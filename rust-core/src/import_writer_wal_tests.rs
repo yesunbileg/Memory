@@ -1,0 +1,453 @@
+//! Test-only borrower of a deliberate private synthetic WAL WRITE owner.
+//! This path is not compiled in normal library or any product binary.
+
+use super::{
+    DetachedImportError as Error, DetachedImportSummary as Summary, Result, apply_detached_import,
+    apply_prepared, prepare_packet, storage, write_settings,
+};
+use rusqlite::{
+    Connection, DatabaseName, OpenFlags, Transaction, TransactionBehavior, TransactionState,
+};
+use serde_json::{Value, json};
+use std::{
+    env,
+    fs::{self, DirBuilder, OpenOptions},
+    io::ErrorKind,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        process::ExitStatusExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const SCHEMA: &str = include_str!("../tests/fixtures/import_writer_v3.sql");
+const ORACLE: &str = include_str!("../tests/fixtures/import_writer_oracle.json");
+const DIRECTORY_PREFIX: &str = "memory-synthetic-normalized-wal-";
+const DB_NAME: &str = "synthetic-wal-v3.sqlite";
+const MARKER: &str = "synthetic-test-only-normalized-wal-owner";
+const CHILD_ENV: &str = "MEMORY_TEST_NORMALIZED_WAL_DIR";
+const ARMED: &str = "uncommitted-normalized-packet-armed";
+const SOURCE_RECEIPT: &str = "synthetic-test-only-source-checkpoint";
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> (Self, Connection) {
+        let dir = loop {
+            let path = env::temp_dir().join(format!(
+                "{DIRECTORY_PREFIX}{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => break path.canonicalize().unwrap(),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("synthetic fixture directory unavailable: {error}"),
+            }
+        };
+        let fixture = Self(dir);
+        let mut db = Connection::open(fixture.path()).unwrap();
+        fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o600)).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        configure(&db);
+        db.execute("INSERT INTO settings VALUES (?1,'true')", [MARKER])
+            .unwrap();
+        apply_detached_import(&mut db, &input()[..1]).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        (fixture, db)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join(DB_NAME)
+    }
+
+    fn signal(&self) -> PathBuf {
+        self.0.join(ARMED)
+    }
+
+    fn wal_size(&self) -> u64 {
+        let mut name = self.path().into_os_string();
+        name.push("-wal");
+        fs::metadata(name)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn input() -> Vec<Value> {
+    serde_json::from_str::<Value>(ORACLE).unwrap()["input"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn configure(db: &Connection) {
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
+         PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;",
+    )
+    .unwrap();
+    db.busy_timeout(Duration::ZERO).unwrap();
+}
+
+fn open_existing(path: &Path) -> Connection {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    configure(&db);
+    db
+}
+
+fn state(db: &Connection) -> (i64, i64, i64) {
+    db.query_row(
+        "SELECT (SELECT count(*) FROM main.conversations),
+                (SELECT count(*) FROM main.messages),
+                (SELECT count(*) FROM main.checkpoints)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn exact_rows(db: &Connection, sql: &str) -> Value {
+    use rusqlite::types::ValueRef;
+
+    let mut statement = db.prepare(sql).unwrap();
+    let width = statement.column_count();
+    let rows = statement
+        .query_map([], |row| {
+            (0..width)
+                .map(|i| {
+                    Ok(match row.get_ref(i)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Text(bytes) => json!(std::str::from_utf8(bytes).unwrap()),
+                        ValueRef::Integer(value) => json!(value),
+                        _ => panic!("unexpected synthetic oracle representation"),
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    json!(rows.map(std::result::Result::unwrap).collect::<Vec<_>>())
+}
+
+fn normalized_rows(db: &Connection) -> Value {
+    json!({
+        "conversations": exact_rows(db, "SELECT * FROM main.conversations ORDER BY id"),
+        "messages": exact_rows(db, "SELECT * FROM main.messages ORDER BY conversation_id,sequence"),
+        "checkpoints": exact_rows(db, "SELECT * FROM main.checkpoints WHERE key GLOB 'message-version:*' ORDER BY key"),
+    })
+}
+
+fn assert_python_parity(db: &Connection) {
+    let oracle: Value = serde_json::from_str(ORACLE).unwrap();
+    assert_eq!(normalized_rows(db), oracle["expected"]);
+}
+
+fn checkpoint(db: &Connection, key: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.checkpoints WHERE key=?1)",
+        [key],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn write_tx(db: &mut Connection) -> Transaction<'_> {
+    db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap()
+}
+
+fn wal_packet(tx: &Transaction<'_>, normalized: &[Value]) -> Result<Summary> {
+    // This is an executable test contract, not authorization for a product
+    // caller. Real app ownership/coordination cannot be proved by BEGIN or a marker.
+    if tx.is_autocommit()
+        || tx.is_readonly(DatabaseName::Main).map_err(storage)?
+        || tx
+            .transaction_state(Some(DatabaseName::Main))
+            .map_err(storage)?
+            != TransactionState::Write
+    {
+        return Err(Error::OwnerRequired);
+    }
+    write_settings(tx, "wal")?;
+    if !tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key=?1 AND value='true')",
+            [MARKER],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(storage)?
+    {
+        return Err(Error::OwnerRequired);
+    }
+    let packet = prepare_packet(normalized)?;
+    tx.execute_batch("SAVEPOINT memory_test_only_normalized_batch")
+        .map_err(storage)?;
+    match apply_prepared(tx, &packet) {
+        Ok(summary) => {
+            tx.execute_batch("RELEASE memory_test_only_normalized_batch")
+                .map_err(storage)?;
+            Ok(summary)
+        }
+        Err(error) => {
+            // Do not hand back a handled failure unless the batch rolled back.
+            tx.execute_batch(
+                "ROLLBACK TO memory_test_only_normalized_batch;
+                 RELEASE memory_test_only_normalized_batch",
+            )
+            .map_err(storage)?;
+            Err(error)
+        }
+    }
+}
+
+#[test]
+fn real_normalized_insert_and_exact_replay_commit_with_source_receipt() {
+    let (fixture, mut owner) = Fixture::new();
+    let reader = open_existing(&fixture.path());
+    let baseline = state(&reader);
+    let records = input();
+    assert_eq!(
+        apply_detached_import(&mut owner, &records[1..]),
+        Err(Error::OwnerRequired)
+    );
+    let tx = write_tx(&mut owner);
+    assert_eq!(
+        wal_packet(&tx, &records[1..]),
+        Ok(Summary {
+            inserted: 1,
+            exact_replays: 0
+        }),
+    );
+    assert_eq!(
+        wal_packet(&tx, &records),
+        Ok(Summary {
+            inserted: 0,
+            exact_replays: 2
+        }),
+    );
+    tx.execute(
+        "INSERT INTO main.checkpoints VALUES (?1,'after normalized WAL packet')",
+        [SOURCE_RECEIPT],
+    )
+    .unwrap();
+    assert_eq!(state(&reader), baseline);
+    assert!(!checkpoint(&reader, SOURCE_RECEIPT));
+    tx.commit().unwrap();
+
+    let (conversations, messages, checkpoints) = state(&reader);
+    assert_eq!(
+        (conversations, messages),
+        (
+            2,
+            baseline.1 + records[1]["messages"].as_array().unwrap().len() as i64
+        )
+    );
+    assert!(
+        checkpoints > baseline.2 + 1,
+        "the shared writer also saved message-version checkpoints"
+    );
+    assert!(checkpoint(&reader, SOURCE_RECEIPT));
+    assert_python_parity(&reader);
+}
+
+#[test]
+fn failed_second_record_rolls_back_the_whole_batch_inside_the_callers_transaction() {
+    let (fixture, mut owner) = Fixture::new();
+    let baseline = state(&owner);
+    let records = input();
+    let read_tx = owner.transaction().unwrap();
+    assert_eq!(
+        wal_packet(&read_tx, &records[1..]),
+        Err(Error::OwnerRequired)
+    );
+    read_tx.rollback().unwrap();
+
+    let mut changed = records[0].clone();
+    changed["messages"][0]["text"] = json!("synthetic conflict that must not overwrite");
+    let tx = write_tx(&mut owner);
+    tx.execute(
+        "INSERT INTO main.checkpoints VALUES ('synthetic-prior-owner-change','yes')",
+        [],
+    )
+    .unwrap();
+    let attempted_changes = tx.total_changes();
+    assert_eq!(
+        wal_packet(&tx, &[records[1].clone(), changed]),
+        Err(Error::RequiresReconciliation)
+    );
+    assert!(
+        tx.total_changes() > attempted_changes,
+        "first record executed before the second failed"
+    );
+    assert_eq!(state(&tx), (baseline.0, baseline.1, baseline.2 + 1));
+    assert!(!checkpoint(&tx, SOURCE_RECEIPT));
+    assert!(checkpoint(&tx, "synthetic-prior-owner-change"));
+    tx.commit().unwrap();
+    let reader = open_existing(&fixture.path());
+    assert_eq!(state(&reader), (baseline.0, baseline.1, baseline.2 + 1));
+}
+
+#[test]
+fn wal_borrower_keeps_existing_offline_state_gate() {
+    let (_fixture, mut owner) = Fixture::new();
+    let baseline = state(&owner);
+    let tx = write_tx(&mut owner);
+    tx.execute("DELETE FROM main.settings WHERE key=?1", [MARKER])
+        .unwrap();
+    assert_eq!(wal_packet(&tx, &input()[1..]), Err(Error::OwnerRequired));
+    tx.execute("INSERT INTO main.settings VALUES (?1,'true')", [MARKER])
+        .unwrap();
+    tx.execute(
+        "INSERT INTO settings VALUES('notebook_id','synthetic-block-marker')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(wal_packet(&tx, &input()[1..]), Err(Error::UnsupportedState));
+    assert_eq!(state(&tx), baseline);
+    tx.rollback().unwrap();
+}
+
+struct KillChild(Child);
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn crash_after_real_inserts_spill_rolls_back_packet_and_source_receipt() {
+    let (fixture, keeper) = Fixture::new();
+    let baseline = state(&keeper);
+    let baseline_rows = normalized_rows(&keeper);
+    let committed_wal = fixture.wal_size();
+    let mut child = KillChild(
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "import_writer::synthetic_wal_tests::crash_child",
+            ])
+            .env(CHILD_ENV, &fixture.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let timeout = Instant::now() + Duration::from_secs(10);
+    while !fixture.signal().is_file() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "child failed before arming"
+        );
+        assert!(
+            Instant::now() < timeout,
+            "child did not reach actual normalized write"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        fixture.wal_size() > committed_wal,
+        "WAL must already have uncommitted spilled frames"
+    );
+    let mut competitor = open_existing(&fixture.path());
+    assert!(matches!(
+        competitor.transaction_with_behavior(TransactionBehavior::Immediate),
+        Err(error) if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    ));
+    assert_eq!(state(&keeper), baseline);
+    child.0.kill().unwrap();
+    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    drop(competitor);
+    drop(keeper);
+
+    let mut restored = open_existing(&fixture.path());
+    assert_eq!(state(&restored), baseline);
+    assert_eq!(normalized_rows(&restored), baseline_rows);
+    assert!(!checkpoint(&restored, SOURCE_RECEIPT));
+    assert_eq!(
+        restored
+            .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert!(
+        !restored
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+
+    let tx = write_tx(&mut restored);
+    assert_eq!(wal_packet(&tx, &input()[1..]).unwrap().inserted, 1);
+    tx.execute(
+        "INSERT INTO checkpoints VALUES (?1,'explicit recovery')",
+        [SOURCE_RECEIPT],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert!(checkpoint(&restored, SOURCE_RECEIPT));
+    assert_python_parity(&restored);
+}
+
+#[test]
+#[ignore = "only launched by the synthetic WAL SIGKILL test"]
+fn crash_child() {
+    let dir = PathBuf::from(env::var_os(CHILD_ENV).expect("missing controlled fixture"));
+    assert_eq!(dir, dir.canonicalize().unwrap());
+    assert_eq!(
+        dir.parent(),
+        Some(env::temp_dir().canonicalize().unwrap().as_path())
+    );
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with(DIRECTORY_PREFIX)
+    );
+    let path = dir.join(DB_NAME);
+    let parent = fs::symlink_metadata(&dir).unwrap();
+    let file = fs::symlink_metadata(&path).unwrap();
+    assert!(parent.is_dir() && parent.mode() & 0o777 == 0o700);
+    assert!(file.is_file() && file.mode() & 0o777 == 0o600 && file.nlink() == 1);
+    assert_eq!(file.uid(), parent.uid());
+    let mut db = open_existing(&path);
+    db.execute_batch("PRAGMA cache_size=8; PRAGMA cache_spill=ON;")
+        .unwrap();
+    let mut record = input().remove(1);
+    record["messages"][0]["text"] = json!("synthetic data only ".repeat(110_000));
+    let tx = write_tx(&mut db);
+    assert_eq!(wal_packet(&tx, &[record]).unwrap().inserted, 1);
+    tx.execute(
+        "INSERT INTO checkpoints VALUES (?1,'not committed')",
+        [SOURCE_RECEIPT],
+    )
+    .unwrap();
+    assert!(checkpoint(&tx, SOURCE_RECEIPT));
+    let _signal = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(dir.join(ARMED))
+        .unwrap();
+    thread::sleep(Duration::from_secs(20));
+    tx.rollback().unwrap();
+    panic!("synthetic crash child was not stopped");
+}

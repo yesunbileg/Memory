@@ -46,6 +46,10 @@ fn owner(connection: &Connection) -> Result<()> {
     if !writable_idle {
         return Err(DetachedImportError::OwnerRequired);
     }
+    write_settings(connection, "delete")
+}
+
+fn write_settings(connection: &Connection, required_journal: &str) -> Result<()> {
     let journal: String = connection
         .pragma_query_value(Some(DatabaseName::Main), "journal_mode", |r| r.get(0))
         .map_err(storage)?;
@@ -58,7 +62,7 @@ fn owner(connection: &Connection) -> Result<()> {
     let trusted_schema: bool = connection
         .pragma_query_value(None, "trusted_schema", |r| r.get(0))
         .map_err(storage)?;
-    if journal != "delete" || synchronous < 2 || !foreign_keys || trusted_schema {
+    if journal != required_journal || synchronous < 2 || !foreign_keys || trusted_schema {
         return Err(DetachedImportError::OwnerRequired);
     }
     Ok(())
@@ -283,6 +287,46 @@ fn insert(tx: &Transaction<'_>, c: &PreparedConversation<'_>, models: &str) -> R
     Ok(())
 }
 
+fn prepare_packet(normalized: &[Value]) -> Result<Vec<PreparedConversation<'_>>> {
+    let conversations =
+        prepare_normalized_packet(normalized).map_err(DetachedImportError::InvalidInput)?;
+    for c in &conversations {
+        let unique_models: HashSet<_> = c.models.iter().collect();
+        if unique_models.len() != c.models.len()
+            || c.messages
+                .iter()
+                .enumerate()
+                .any(|(i, m)| i64::try_from(i + 1) != Ok(m.sequence))
+        {
+            return Err(DetachedImportError::RequiresReconciliation);
+        }
+    }
+    Ok(conversations)
+}
+
+// Owns neither connection nor commit. In production this is private to the
+// validated DELETE transaction below; only synthetic unit tests borrow WAL.
+fn apply_prepared(
+    tx: &Transaction<'_>,
+    conversations: &[PreparedConversation<'_>],
+) -> Result<DetachedImportSummary> {
+    offline_state(tx)?;
+    let mut summary = DetachedImportSummary::default();
+    for c in conversations {
+        require_no_alternate(tx, &c.id)?;
+        let models = model_bytes(&c.models);
+        match conversation_match(tx, c, &models)? {
+            Some(true) if messages_match(tx, c)? => summary.exact_replays += 1,
+            Some(_) => return Err(DetachedImportError::RequiresReconciliation),
+            None => {
+                insert(tx, c, &models)?;
+                summary.inserted += 1;
+            }
+        }
+    }
+    Ok(summary)
+}
+
 /// Atomically import already normalized, alias-free insert or exact replay
 /// records into a trusted, private *detached* Memory v3 archive.
 ///
@@ -302,38 +346,17 @@ pub fn apply_detached_import(
     connection: &mut Connection,
     normalized: &[Value],
 ) -> Result<DetachedImportSummary> {
-    let conversations =
-        prepare_normalized_packet(normalized).map_err(DetachedImportError::InvalidInput)?;
-    for c in &conversations {
-        let unique_models: HashSet<_> = c.models.iter().collect();
-        if unique_models.len() != c.models.len()
-            || c.messages
-                .iter()
-                .enumerate()
-                .any(|(i, m)| i64::try_from(i + 1) != Ok(m.sequence))
-        {
-            return Err(DetachedImportError::RequiresReconciliation);
-        }
-    }
+    let conversations = prepare_packet(normalized)?;
     owner(connection)?;
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    offline_state(&tx)?;
-    let mut summary = DetachedImportSummary::default();
-    for c in &conversations {
-        require_no_alternate(&tx, &c.id)?;
-        let models = model_bytes(&c.models);
-        match conversation_match(&tx, c, &models)? {
-            Some(true) if messages_match(&tx, c)? => summary.exact_replays += 1,
-            Some(_) => return Err(DetachedImportError::RequiresReconciliation),
-            None => {
-                insert(&tx, c, &models)?;
-                summary.inserted += 1;
-            }
-        }
-    }
+    let summary = apply_prepared(&tx, &conversations)?;
     tx.commit()
         .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
     Ok(summary)
 }
+
+#[cfg(test)]
+#[path = "import_writer_wal_tests.rs"]
+mod synthetic_wal_tests;
