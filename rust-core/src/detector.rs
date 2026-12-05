@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+mod legacy_password;
 mod python312_word_ranges;
 mod yaml_guard;
 
@@ -27,6 +28,8 @@ pub enum Category {
     DatabasePasswordFlag,
     GoogleCookie,
     Jwt,
+    CommandPassword,
+    Pgpass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +519,7 @@ pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     jwt_spans(text, &mut candidates)?;
     credential_query_spans(text, &mut candidates)?;
     database_flag_spans(text, &mut candidates)?;
+    legacy_password::spans(text, &mut candidates)?;
     pem_spans(text, &mut candidates)?;
     candidates.sort_unstable_by_key(|item| (item.bytes.start, item.bytes.end, item.category));
     Ok(PartialScan { candidates })

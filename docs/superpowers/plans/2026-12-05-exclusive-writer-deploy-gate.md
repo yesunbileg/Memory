@@ -42,3 +42,23 @@ Do not make Rust the default writer from this evidence alone. First:
 
 The test suite verifies process death and local filesystem atomic replacement,
 not sudden power failure, arbitrary writers, or deployment on the user's host.
+
+## Admission and rollback refusal
+
+The internal admission guard reads Linux's authenticated Unix socket peer
+credentials. Same-UID peers are not isolated. A different UID, where
+available, still does not prove that legacy clients were drained and denied
+direct reopening, so the current implementation refuses activation. A
+synthetic run in the single-UID test namespace could not launch an alternate
+UID; no claim is made that a production isolated service was started.
+
+A successor comparison witness is read from one pinned SQLite snapshot.
+It includes committed WAL frames, the file identity and archive instance ID,
+schema, and exact typed SQL values, including bytes following a NUL in TEXT.
+Unverifiable identity/state, an acknowledged write, or a changed successor
+never permits reverting the route. Even a matching witness cannot authorize
+rollback while the external writer boundary is unverified. The witness is
+not a backup, a replacement for version reconciliation, or a proof that no
+unenrolled process can write immediately afterward. This does not change the
+ordinary CLI. Tests drive its existing backup, detached import, build and
+show commands on copies and verify that the guard refuses appropriately.
