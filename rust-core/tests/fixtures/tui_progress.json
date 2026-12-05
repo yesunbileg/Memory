@@ -1,0 +1,224 @@
+[
+  {
+    "name": "no_evidence",
+    "activity": {},
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "NotebookLM sync явагдаж байна",
+    "metrics": []
+  },
+  {
+    "name": "prepare",
+    "activity": {
+      "phase": "prepare",
+      "segment_id": "SEG-001"
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "SEG-001 · Илгээх багцыг бэлтгэж байна",
+    "metrics": []
+  },
+  {
+    "name": "before_ack",
+    "activity": {
+      "phase": "upload",
+      "segment_id": "SEG-001",
+      "tasks_processed": 0,
+      "tasks_total": 4
+    },
+    "compact": true,
+    "show_batch": true,
+    "phase_label": "Илгээж байна",
+    "metrics": [
+      "Багц · 0/4 боловсруулсан · 0%",
+      "Хурд · эхний баталгаажуулалт хүлээж байна"
+    ]
+  },
+  {
+    "name": "no_batch",
+    "activity": {
+      "phase": "upload"
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "Шинэ хувилбарыг илгээж байна",
+    "metrics": [
+      "Багцын нийт хэмжээ тодорхойгүй",
+      "Хурд · эхний баталгаажуулалт хүлээж байна"
+    ]
+  },
+  {
+    "name": "batch_unknown_rate_known",
+    "activity": {
+      "phase": "upload",
+      "upload_bytes_acknowledged": 1024,
+      "upload_seconds": 1
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "Шинэ хувилбарыг илгээж байна",
+    "metrics": [
+      "Багцын нийт хэмжээ тодорхойгүй",
+      "Markdown · 1.0 KiB · дундаж 1.0 KiB/с"
+    ]
+  },
+  {
+    "name": "receipts",
+    "activity": {
+      "phase": "readiness",
+      "segment_id": "SEG-002",
+      "tasks_processed": 1,
+      "tasks_total": 4,
+      "upload_bytes_acknowledged": 8192,
+      "upload_seconds": 2,
+      "docs_write_bytes_acknowledged": 2048,
+      "docs_write_seconds": 0.5
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "SEG-002 · Эх индексжихийг хүлээж байна",
+    "metrics": [
+      "Багц · 1/4 боловсруулсан · 25%",
+      "Markdown · 8.0 KiB · дундаж 4.0 KiB/с",
+      "Docs · 2.0 KiB · дундаж 4.0 KiB/с"
+    ]
+  },
+  {
+    "name": "completion_keeps_rates_hides_batch",
+    "activity": {
+      "phase": "cleanup",
+      "tasks_processed": 3,
+      "tasks_total": 3,
+      "docs_write_bytes_acknowledged": 1048576,
+      "docs_write_seconds": 10000000
+    },
+    "compact": true,
+    "show_batch": false,
+    "phase_label": "Баталгаажуулж байна",
+    "metrics": [
+      "Docs · 1.0 MiB · дундаж <1 B/с"
+    ]
+  },
+  {
+    "name": "invalid_types",
+    "activity": {
+      "phase": "upload",
+      "tasks_processed": false,
+      "tasks_total": 4,
+      "upload_bytes_acknowledged": 1024.0,
+      "upload_seconds": 1,
+      "docs_write_bytes_acknowledged": 1,
+      "docs_write_seconds": true
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "Шинэ хувилбарыг илгээж байна",
+    "metrics": [
+      "Багцын нийт хэмжээ тодорхойгүй",
+      "Хурд · эхний баталгаажуулалт хүлээж байна"
+    ]
+  },
+  {
+    "name": "invalid_zero_duration",
+    "activity": {
+      "phase": "upload",
+      "docs_write_bytes_acknowledged": 1,
+      "docs_write_seconds": 0,
+      "tasks_processed": 5,
+      "tasks_total": 4
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "Шинэ хувилбарыг илгээж байна",
+    "metrics": [
+      "Багцын нийт хэмжээ тодорхойгүй",
+      "Хурд · эхний баталгаажуулалт хүлээж байна"
+    ]
+  },
+  {
+    "name": "int_duration",
+    "activity": {
+      "phase": "reconcile",
+      "upload_bytes_acknowledged": 1,
+      "upload_seconds": 9223372036854775807
+    },
+    "compact": true,
+    "show_batch": true,
+    "phase_label": "Тулгаж байна",
+    "metrics": [
+      "Markdown · 1 B · дундаж <1 B/с"
+    ]
+  },
+  {
+    "name": "float_outside_duration",
+    "activity": {
+      "phase": "cleanup",
+      "docs_write_bytes_acknowledged": 1,
+      "docs_write_seconds": 9.223372036854776e+18
+    },
+    "compact": true,
+    "show_batch": true,
+    "phase_label": "Баталгаажуулж байна",
+    "metrics": []
+  },
+  {
+    "name": "valid_huge_batch",
+    "activity": {
+      "phase": "cleanup",
+      "tasks_processed": 999999999999999,
+      "tasks_total": 1000000000000000
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "Баталгаажуулж, хуучин хувилбарыг цэвэрлэж байна",
+    "metrics": [
+      "Багц · 999,999,999,999,999/1,000,000,000,000,000 боловсруулсан · 99%"
+    ]
+  },
+  {
+    "name": "slow_and_round_ties",
+    "activity": {
+      "phase": "upload",
+      "docs_write_bytes_acknowledged": 5,
+      "docs_write_seconds": 2,
+      "upload_bytes_acknowledged": 17,
+      "upload_seconds": 2
+    },
+    "compact": false,
+    "show_batch": false,
+    "phase_label": "Шинэ хувилбарыг илгээж байна",
+    "metrics": [
+      "Markdown · 17 B · дундаж 8 B/с",
+      "Docs · 5 B · дундаж 2 B/с"
+    ]
+  },
+  {
+    "name": "nonfinite_rate_omitted",
+    "activity": {
+      "phase": "upload",
+      "docs_write_bytes_acknowledged": 1,
+      "docs_write_seconds": 1e-320
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "Шинэ хувилбарыг илгээж байна",
+    "metrics": [
+      "Багцын нийт хэмжээ тодорхойгүй",
+      "Хурд · эхний баталгаажуулалт хүлээж байна"
+    ]
+  },
+  {
+    "name": "million_grouping",
+    "activity": {
+      "phase": "reconcile",
+      "tasks_processed": 1000000,
+      "tasks_total": 4000000
+    },
+    "compact": false,
+    "show_batch": true,
+    "phase_label": "Одоо байгаа эхийг тулгаж байна",
+    "metrics": [
+      "Багц · 1,000,000/4,000,000 боловсруулсан · 25%"
+    ]
+  }
+]

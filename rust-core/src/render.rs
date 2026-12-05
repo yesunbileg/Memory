@@ -1,0 +1,458 @@
+//! Staged local port of deterministic rendering, not an outbound publication path.
+//!
+//! Credential recognition and residual verification remain the responsibility of the
+//! production masking oracle. A span plan is not a detector or an upload authorization.
+//! SQL membership/metadata snapshot selection, heading/timezone policy, receipts,
+//! and revision writes remain in Python. No API in this module reads files or transmits.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+const MAX_FIELD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SPANS: usize = 100_000;
+const MAX_RENDER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RENDER_ITEMS: usize = 500_000;
+const MASKING_POLICY: usize = 3;
+
+/// Sanitized marker for an unavailable or failed production oracle.
+#[derive(Clone, Copy)]
+pub struct OracleFailure;
+
+/// One field masked and checked by the caller-supplied production oracle.
+/// Deliberately has no raw-field constructor or Debug implementation.
+pub struct MaskedText(String);
+
+impl MaskedText {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Match privacy._mask_spans for Python Unicode code-point ranges, not bytes or UTF-16.
+/// Invalid evidence is rejected, never clipped to fit. CR and LF are not masked.
+fn apply_spans(text: &str, mut spans: Vec<Range<usize>>) -> Result<String, OracleFailure> {
+    if spans.len() > MAX_SPANS {
+        return Err(OracleFailure);
+    }
+    let chars = text.chars().count();
+    if spans
+        .iter()
+        .any(|span| span.start > span.end || span.end > chars)
+    {
+        return Err(OracleFailure);
+    }
+    spans.retain(|range| !range.is_empty());
+    spans.sort_unstable_by_key(|range| (range.start, range.end));
+    // The farthest endpoint seen among all already-started spans handles merges
+    // and overlaps without a separate copy of the plan.
+    let mut ranges = spans.into_iter().peekable();
+    let mut until = 0;
+    let mut masked = String::with_capacity(text.len());
+    for (index, ch) in text.chars().enumerate() {
+        while ranges.peek().is_some_and(|span| span.start <= index) {
+            let span = ranges.next().ok_or(OracleFailure)?;
+            until = until.max(span.end);
+        }
+        masked.push(if index < until && !matches!(ch, '\r' | '\n') {
+            '*'
+        } else {
+            ch
+        });
+    }
+    Ok(masked)
+}
+
+fn is_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\r' | '\n'
+            | '\x0b'
+            | '\x0c'
+            | '\x1c'
+            | '\x1d'
+            | '\x1e'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// Mirror Python str.splitlines(keepends=True), including its non-ASCII delimiters.
+fn visit_lines(
+    text: &str,
+    mut visit: impl FnMut(&str) -> Result<(), OracleFailure>,
+) -> Result<(), OracleFailure> {
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if !is_line_break(ch) {
+            continue;
+        }
+        let mut end = index + ch.len_utf8();
+        if ch == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+            chars.next();
+            end += 1;
+        }
+        visit(&text[start..end])?;
+        start = end;
+    }
+    if start < text.len() {
+        visit(&text[start..])?;
+    }
+    Ok(())
+}
+
+/// Rust application/fail-closed orchestration of the policy-3 masking result.
+/// `spans` must run the production classifier on this exact field. `finds_secret`
+/// must run the production detector again on the candidate (true = finding).
+/// Neither callback may log content. Any reported oracle failure, bad span,
+/// over-budget field, or residual finding returns a constant placeholder.
+pub fn mask_for_upload(
+    text: &str,
+    spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
+    mut finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
+) -> MaskedText {
+    fn checked(
+        text: &str,
+        spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
+        mut finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
+    ) -> Result<String, OracleFailure> {
+        if text.len() > MAX_FIELD_BYTES {
+            return Err(OracleFailure);
+        }
+        let masked = apply_spans(text, spans(text)?)?;
+        if !finds_secret(&masked)? {
+            return Ok(masked);
+        }
+        let mut fallback = String::with_capacity(masked.len());
+        visit_lines(&masked, |line| {
+            if finds_secret(line)? {
+                fallback.extend(line.chars().map(
+                    |ch| {
+                        if matches!(ch, '\r' | '\n') { ch } else { '*' }
+                    },
+                ));
+            } else {
+                fallback.push_str(line);
+            }
+            Ok(())
+        })?;
+        if finds_secret(&fallback)? {
+            return Err(OracleFailure);
+        }
+        Ok(fallback)
+    }
+    MaskedText(checked(text, spans, &mut finds_secret).unwrap_or_else(|_| "***".into()))
+}
+
+/// Count the substrings used by Python's str.split() word budgets. Python
+/// treats C0 U+001C through U+001F as whitespace in addition to White_Space.
+pub fn python_word_count(text: &str) -> usize {
+    text.split(|ch: char| ch.is_whitespace() || ('\x1c'..='\x1f').contains(&ch))
+        .filter(|word| !word.is_empty())
+        .count()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OutboundSchema {
+    V1,
+    V2,
+}
+
+pub struct ConversationMeta {
+    /// Structural local ID, not an external account or provider identifier.
+    pub id: String,
+    pub platform: Option<MaskedText>,
+    pub title: Option<MaskedText>,
+    pub models: Vec<MaskedText>,
+    pub created_at: Option<MaskedText>,
+    pub updated_at: Option<MaskedText>,
+}
+
+pub struct OutboundMessage {
+    pub conversation_id: String,
+    pub sequence: u64,
+    /// Already selected (schema, provider/timezone, roles/kinds) by the owner.
+    pub heading: MaskedText,
+    pub body: MaskedText,
+}
+
+pub struct OutboundSegment {
+    pub schema: OutboundSchema,
+    pub segment_id: String,
+    /// Existing Python-produced outbound marker. Never supply the HMAC key.
+    pub receipt: String,
+    /// Output limit is additionally clamped by this module's fixed hard ceiling.
+    pub max_bytes: usize,
+    pub metadata: Vec<ConversationMeta>,
+    /// In persisted segment_membership position order, not by conversation.
+    pub messages: Vec<OutboundMessage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderError {
+    InvalidStructure,
+    MissingMetadata,
+    DuplicateSequence,
+    OutputTooLarge,
+}
+
+struct Lines {
+    output: String,
+    max: usize,
+    first: bool,
+}
+
+impl Lines {
+    fn piece(&mut self, text: &str) -> Result<(), RenderError> {
+        if text.len() > self.max.saturating_sub(self.output.len()) {
+            return Err(RenderError::OutputTooLarge);
+        }
+        self.output.push_str(text);
+        Ok(())
+    }
+
+    fn newline(&mut self) -> Result<(), RenderError> {
+        if self.first {
+            self.first = false;
+        } else {
+            self.piece("\n")?;
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, text: &str) -> Result<(), RenderError> {
+        self.newline()?;
+        self.piece(text)
+    }
+
+    fn scalar(&mut self, text: Option<&str>) -> Result<(), RenderError> {
+        if let Some(text) = text {
+            // serde_json and Python ensure_ascii=False agree for UTF-8 strings.
+            // Skip allocation for input that could not fit even unescaped.
+            if text.len() > self.max.saturating_sub(self.output.len()) {
+                return Err(RenderError::OutputTooLarge);
+            }
+            let quoted = serde_json::to_string(text).map_err(|_| RenderError::InvalidStructure)?;
+            self.piece(&quoted)
+        } else {
+            self.piece("null")
+        }
+    }
+
+    fn field(&mut self, key: &str, text: Option<&str>) -> Result<(), RenderError> {
+        self.line(key)?;
+        self.piece(": ")?;
+        self.scalar(text)
+    }
+
+    fn metadata(&mut self, data: &ConversationMeta) -> Result<(), RenderError> {
+        self.line("## ")?;
+        self.piece(&data.id)?;
+        self.line("")?;
+        self.line("```yaml")?;
+        self.field("conversation_id", Some(&data.id))?;
+        self.field("platform", data.platform.as_ref().map(MaskedText::as_str))?;
+        self.field("title", data.title.as_ref().map(MaskedText::as_str))?;
+        self.line("models: [")?;
+        for (index, model) in data.models.iter().enumerate() {
+            if index != 0 {
+                self.piece(", ")?;
+            }
+            self.scalar(Some(model.as_str()))?;
+        }
+        self.piece("]")?;
+        self.field(
+            "created_at",
+            data.created_at.as_ref().map(MaskedText::as_str),
+        )?;
+        self.field(
+            "updated_at",
+            data.updated_at.as_ref().map(MaskedText::as_str),
+        )?;
+        self.line("```")?;
+        self.line("")
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_')
+}
+
+/// Render the common, bounded v1/v2 Markdown framing without selecting which
+/// messages are authorized for outbound publication. The caller owns that proof.
+/// Preserve each conversation's existing membership slots while sorting its rows
+/// into canonical sequence, matching SegmentBuilder._render.
+pub fn render_outbound(segment: &OutboundSegment) -> Result<String, RenderError> {
+    if segment.messages.len() > MAX_RENDER_ITEMS || segment.metadata.len() > MAX_RENDER_ITEMS {
+        return Err(RenderError::OutputTooLarge);
+    }
+    if !segment
+        .segment_id
+        .strip_prefix("SEG-")
+        .is_some_and(|digits| {
+            (3..=20).contains(&digits.len()) && digits.bytes().all(|ch| ch.is_ascii_digit())
+        })
+        || segment.receipt.len() != 64
+        || !segment
+            .receipt
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+    {
+        return Err(RenderError::InvalidStructure);
+    }
+
+    let mut metadata = HashMap::new();
+    for data in &segment.metadata {
+        if !valid_id(&data.id) || metadata.insert(data.id.as_str(), data).is_some() {
+            return Err(RenderError::InvalidStructure);
+        }
+    }
+    let mut grouped = HashMap::<&str, Vec<&OutboundMessage>>::new();
+    for message in &segment.messages {
+        if !metadata.contains_key(message.conversation_id.as_str()) {
+            return Err(RenderError::MissingMetadata);
+        }
+        grouped
+            .entry(message.conversation_id.as_str())
+            .or_default()
+            .push(message);
+    }
+    for rows in grouped.values_mut() {
+        // Consume the smallest sequence first with pop().
+        rows.sort_unstable_by(|a, b| b.sequence.cmp(&a.sequence));
+        if rows
+            .windows(2)
+            .any(|pair| pair[0].sequence == pair[1].sequence)
+        {
+            return Err(RenderError::DuplicateSequence);
+        }
+    }
+
+    let mut lines = Lines {
+        output: String::new(),
+        max: segment.max_bytes.min(MAX_RENDER_BYTES),
+        first: true,
+    };
+    lines.line("---")?;
+    lines.line(match segment.schema {
+        OutboundSchema::V1 => "schema: 1",
+        OutboundSchema::V2 => "schema: 2",
+    })?;
+    lines.line("segment_id: ")?;
+    lines.piece(&segment.segment_id)?;
+    lines.line(&format!("masking_policy: {MASKING_POLICY}"))?;
+    lines.line("archive_receipt: ")?;
+    lines.piece(&segment.receipt)?;
+    lines.line("timezone: Asia/Ulaanbaatar")?;
+    lines.line("---")?;
+    lines.line("")?;
+    lines.line("# ")?;
+    lines.piece(&segment.segment_id)?;
+    lines.line("")?;
+
+    let mut previous = None;
+    for slot in &segment.messages {
+        let id = slot.conversation_id.as_str();
+        let row = grouped
+            .get_mut(id)
+            .and_then(|rows| rows.pop())
+            .ok_or(RenderError::InvalidStructure)?;
+        if previous != Some(id) {
+            lines.metadata(metadata.get(id).ok_or(RenderError::MissingMetadata)?)?;
+            previous = Some(id);
+        }
+        lines.line(row.heading.as_str())?;
+        lines.line("")?;
+        lines.line(row.body.as_str())?;
+        lines.line("")?;
+        if segment.schema == OutboundSchema::V1 {
+            lines.line("---")?;
+            lines.line("")?;
+        }
+    }
+    Ok(lines.output)
+}
+
+#[derive(Clone, Copy)]
+pub struct SegmentLimits {
+    pub target_words: usize,
+    pub max_words: usize,
+    pub max_active: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Assignment {
+    Append,
+    /// Open a segment; seal the previous open one first, if present.
+    Open,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AssignmentPlan {
+    pub actions: Vec<Assignment>,
+    /// An over-target open slot was closed, but no source slot was free.
+    pub seal_after_last: bool,
+    pub budget_exhausted: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanError {
+    InvalidInput,
+    OversizedMessage,
+}
+
+/// Plan body-word assignment only, without assigning IDs or modifying archives.
+/// Python still owns row selection, rendered-source ceilings, metadata refresh,
+/// rollback, retry/split, immutable snapshots, and remote source decisions.
+pub fn plan_assignments(
+    limits: SegmentLimits,
+    mut active: usize,
+    mut open_words: Option<usize>,
+    pending_word_counts: &[usize],
+) -> Result<AssignmentPlan, PlanError> {
+    if limits.target_words == 0
+        || limits.target_words > limits.max_words
+        || !(2..=49).contains(&limits.max_active)
+        || active > limits.max_active
+        || pending_word_counts.len() > MAX_RENDER_ITEMS
+        || open_words.is_some_and(|used| active == 0 || used > limits.max_words)
+    {
+        return Err(PlanError::InvalidInput);
+    }
+    if pending_word_counts
+        .iter()
+        .any(|&words| words > limits.max_words)
+    {
+        return Err(PlanError::OversizedMessage);
+    }
+    let mut plan = AssignmentPlan {
+        actions: Vec::new(),
+        seal_after_last: false,
+        budget_exhausted: false,
+    };
+    for &words in pending_word_counts {
+        let seal = open_words.is_some_and(|used| {
+            used > 0 && (used > limits.target_words || words > limits.target_words - used)
+        });
+        if open_words.is_none() || seal {
+            if active == limits.max_active {
+                plan.seal_after_last = seal;
+                plan.budget_exhausted = true;
+                break;
+            }
+            active += 1;
+            open_words = Some(words);
+            plan.actions.push(Assignment::Open);
+        } else if let Some(used) = open_words.as_mut() {
+            // Fits the target, or an empty segment accepts one max-sized item.
+            *used += words;
+            plan.actions.push(Assignment::Append);
+        }
+    }
+    Ok(plan)
+}

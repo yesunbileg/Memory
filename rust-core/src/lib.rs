@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod import;
+pub mod mcp_input;
+pub mod render;
+pub mod storage;
+pub mod sync_queue;
+pub mod tui_progress;
+
 use rusqlite::{Connection, DatabaseName, Transaction, TransactionState};
 
 pub const SCHEMA_VERSION: i64 = 3;
@@ -21,6 +28,11 @@ pub struct CatalogCounts {
 /// SQLite locking (not immutable or nolock), and pin `main` with a real read.
 /// This function never opens an archive or controls transaction/sidecar lifetime.
 pub fn live_counts(tx: &Transaction<'_>) -> CatalogResult<CatalogCounts> {
+    validate_live_owner(tx)?;
+    catalog_counts(tx)
+}
+
+pub(crate) fn validate_live_owner(tx: &Transaction<'_>) -> CatalogResult<()> {
     if !tx
         .is_readonly(DatabaseName::Main)
         .map_err(|_| "archive_unavailable")?
@@ -47,8 +59,7 @@ pub fn live_counts(tx: &Transaction<'_>) -> CatalogResult<CatalogCounts> {
     if journal != "wal" {
         return Err("wal_owner_required");
     }
-    valid_archive(tx)?;
-    catalog_counts(tx)
+    valid_archive(tx)
 }
 
 #[doc(hidden)]

@@ -367,3 +367,60 @@ fn live_counts_refuse_immutable_access_to_a_wal_archive() {
         "wal_owner_required"
     );
 }
+
+#[test]
+fn catalog_and_chronological_page_share_one_wal_snapshot() {
+    use memory_rust_catalog::{live_counts, storage::chronological_first_page};
+
+    let tmp = TestDir::new();
+    let path = tmp.0.join("combined.sqlite");
+    let writer = fixture(&path);
+    writer
+        .execute_batch(
+            "ALTER TABLE conversations ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+             UPDATE conversations SET created_at=NULL WHERE id='CX-3333333333333333';
+             PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;",
+        )
+        .unwrap();
+
+    let mut reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    reader.execute_batch("PRAGMA trusted_schema=OFF;").unwrap();
+    let before = reader.transaction().unwrap();
+    before
+        .query_row("SELECT count(*) FROM conversations", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+
+    let counts = live_counts(&before).unwrap();
+    assert_eq!((counts.conversations, counts.messages), (4, 3));
+    writer
+        .execute_batch(
+            "BEGIN;
+             INSERT INTO conversations VALUES
+                ('GM-5555555555555555','gemini',NULL,'2026-11-11T00:00:00Z','','',1);
+             INSERT INTO messages VALUES ('new','test','GM-5555555555555555');
+             COMMIT;",
+        )
+        .unwrap();
+    let old_page = chronological_first_page(&before, 1).unwrap();
+    assert_eq!(old_page.items[0].id, "CX-1111111111111111");
+    assert_eq!(old_page.items[0].message_count, 2);
+    assert!(old_page.has_more);
+    assert_eq!(live_counts(&before).unwrap(), counts);
+    before.commit().unwrap();
+
+    let after = reader.transaction().unwrap();
+    after
+        .query_row("SELECT count(*) FROM conversations", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    let counts = live_counts(&after).unwrap();
+    let new_page = chronological_first_page(&after, 1).unwrap();
+    assert_eq!((counts.conversations, counts.messages), (5, 4));
+    assert_eq!(new_page.items[0].id, "GM-5555555555555555");
+    assert_eq!(new_page.items[0].message_count, 1);
+}

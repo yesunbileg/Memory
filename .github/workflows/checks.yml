@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the verified Rust toolchain
         run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --no-self-update
-      - name: Check and test the detached archive reader
+      - name: Check and test the Rust archive core
         run: |
           cargo +1.88.0 fmt --manifest-path rust-core/Cargo.toml --check
           cargo +1.88.0 test --locked --manifest-path rust-core/Cargo.toml
