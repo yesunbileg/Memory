@@ -144,6 +144,9 @@ class Store:
             _validate_archive(probe)
         self.connection = sqlite3.connect(uri + "?mode=rw", uri=True, timeout=30)
         try:
+            # Recheck on the connection we will use: the read-only probe
+            # cannot establish ownership across an intervening schema change.
+            _validate_archive(self.connection)
             self.path.chmod(0o600)
             self.connection.row_factory = sqlite3.Row
             self.connection.execute("PRAGMA foreign_keys=ON")

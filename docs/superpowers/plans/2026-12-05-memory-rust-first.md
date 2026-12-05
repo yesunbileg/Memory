@@ -7,6 +7,8 @@
 
 **First privacy checkpoint:** Rust now recognizes credential query value spans alongside its existing advisory classes. Python still owns policy filtering, complete masking, and the final publication gate. Do not enable a new policy epoch or rewrite any outbound snapshot from this checkpoint. Rehearse migration with private copies; do not send or replay uncertain jobs. Continue with SQLite ownership, sync decisions, and normal MCP/TUI routing only as their gates pass.
 
+**Writer cutover safety gate:** Changing SQLite's schema marker alone is not an ownership fence: a legacy connection opened before the change can still write. The current Python client revalidates on the write-capable connection before setup, which closes the tested probe/open window but does not revoke previously opened handles. Do not enable a new production writer in place. Prove that legacy writers are drained or denied access, publish a separately prepared archive behind an explicit single-owner boundary, and verify recovery on an unchanged portable copy before selecting Rust by default.
+
 ## Execution order and gates
 
 | Phase | Work and dependency | Acceptance / rollback |

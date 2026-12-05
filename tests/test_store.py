@@ -449,3 +449,35 @@ def test_status_exposes_only_safe_sync_preflight_categories(tmp_path):
         ]
         store.set_setting("sync_preflight_errors", [])
         assert store.status()["sync_preflight_errors"] == []
+
+
+def test_revalidates_writable_connection_before_permitted_archive_setup(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from ai_memory.archive_files import backup_archive
+    from ai_memory.diagnostics import PublicInputError
+    from ai_memory.revisions import SCHEMA_VERSION
+
+    snapshot = tmp_path / "synthetic-closed.sqlite"
+    with Store(tmp_path / "synthetic-owner.sqlite") as owner:
+        owner.ingest(conversation())
+        backup_archive(owner, snapshot)
+    snapshot.chmod(0o640)
+    connect = sqlite3.connect
+    fenced = []
+
+    def connect_with_schema_transition(path, *a, **kw):
+        if path == snapshot.as_uri() + "?mode=rw":
+            with closing(connect(snapshot)) as different_owner:
+                different_owner.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+                different_owner.commit()
+            fenced.append(snapshot.read_bytes())
+        return connect(path, *a, **kw)
+
+    monkeypatch.setattr(sqlite3, "connect", connect_with_schema_transition)
+    with pytest.raises(PublicInputError, match="Archive schema is newer"):
+        Store(snapshot, existing=True)
+    assert len(fenced) == 1
+    assert snapshot.stat().st_mode & 0o777 == 0o640
+    assert snapshot.read_bytes() == fenced[0]
+    assert not list(tmp_path.glob(snapshot.name + "-*"))
