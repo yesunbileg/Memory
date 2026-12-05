@@ -100,7 +100,7 @@ fn write_wrapped(out: &mut String, text: &str, width: usize) {
     out.push('\n');
 }
 
-fn utc_label(epoch: f64) -> String {
+pub(crate) fn utc_label(epoch: f64) -> String {
     // The chronology uses zero as the "no usable timestamp" key.
     if epoch == 0.0 || !(-62_135_683_200.0..253_402_387_200.0).contains(&epoch) {
         return "No timestamp".to_owned();

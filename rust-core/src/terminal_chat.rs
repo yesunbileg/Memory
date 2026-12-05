@@ -1,0 +1,433 @@
+//! Keyboard and layout core over Memory's metadata and bounded message pages.
+//! It never opens SQLite, imports, publishes, or emits terminal control bytes.
+
+use crate::{SCHEMA_VERSION, storage::ChronologicalPage, terminal_preview::utc_label};
+use serde_json::Value;
+use std::collections::HashSet;
+use unicode_width::UnicodeWidthChar;
+
+pub const MAX_ITEMS: usize = 50;
+const MAX_BODY_CHARS: usize = 2_048;
+const MAX_BACK_PAGES: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    Open,
+    Back,
+    NextPage,
+    PreviousPage,
+    ScrollDown,
+    ScrollUp,
+    Quit,
+}
+
+impl Key {
+    /// Decode one complete input key; partial/unknown escape sequences are not commands.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Some(match bytes {
+            b"\x1b[A" | b"k" => Self::Up,
+            b"\x1b[B" | b"j" => Self::Down,
+            b"\r" | b"\n" => Self::Open,
+            b"\x1b" | b"h" => Self::Back,
+            b"\x1b[6~" | b"]" => Self::NextPage,
+            b"\x1b[5~" | b"[" => Self::PreviousPage,
+            b"d" => Self::ScrollDown,
+            b"u" => Self::ScrollUp,
+            b"q" => Self::Quit,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageRequest {
+    pub chat_id: String,
+    pub after_sequence: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    LoadMessages(MessageRequest),
+    Quit,
+}
+
+struct ChatRow {
+    id: String,
+    epoch_seconds: f64,
+    message_count: i64,
+}
+
+struct Message {
+    sequence: i64,
+    role: &'static str,
+    text: String,
+    clipped: bool,
+}
+
+#[derive(Default)]
+struct LoadedPage {
+    after: i64,
+    messages: Vec<Message>,
+    next: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum PageMove {
+    Open,
+    Next,
+    Previous,
+}
+
+struct Reader {
+    page: LoadedPage,
+    stack: Vec<i64>,
+    message: usize,
+    body_scroll: usize,
+    pending: Option<(i64, PageMove)>,
+    failed: bool,
+}
+
+pub struct ChatNavigator {
+    chats: Vec<ChatRow>,
+    has_more_chats: bool,
+    selected: usize,
+    reader: Option<Reader>,
+}
+
+impl ChatNavigator {
+    pub fn new(page: &ChronologicalPage) -> Result<Self, &'static str> {
+        if page.items.len() > MAX_ITEMS {
+            return Err("chat_page_too_large");
+        }
+        let mut ids = HashSet::with_capacity(page.items.len());
+        let mut chats = Vec::with_capacity(page.items.len());
+        for row in &page.items {
+            if !valid_chat_id(&row.id) || row.message_count < 0 || !ids.insert(row.id.as_str()) {
+                return Err("invalid_chat_page");
+            }
+            chats.push(ChatRow {
+                id: row.id.clone(),
+                epoch_seconds: row.epoch_seconds,
+                message_count: row.message_count,
+            });
+        }
+        Ok(Self {
+            chats,
+            has_more_chats: page.has_more,
+            selected: 0,
+            reader: None,
+        })
+    }
+
+    pub fn key(&mut self, key: Key) -> Option<Effect> {
+        if key == Key::Quit {
+            return Some(Effect::Quit);
+        }
+        if key == Key::Back {
+            self.reader = None;
+            return None;
+        }
+        let chat = self.chats.get(self.selected)?;
+        if let Some(reader) = self.reader.as_mut() {
+            if reader.pending.is_some() {
+                return None;
+            }
+            let request = match key {
+                Key::NextPage if reader.stack.len() < MAX_BACK_PAGES => {
+                    reader.page.next.map(|after| (after, PageMove::Next))
+                }
+                Key::PreviousPage => reader
+                    .stack
+                    .last()
+                    .copied()
+                    .map(|after| (after, PageMove::Previous)),
+                Key::Open if reader.failed && reader.page.messages.is_empty() => {
+                    Some((0, PageMove::Open))
+                }
+                Key::Up | Key::Down => {
+                    reader.message = shift(reader.message, reader.page.messages.len(), key);
+                    reader.body_scroll = 0;
+                    None
+                }
+                Key::ScrollUp => {
+                    reader.body_scroll = reader.body_scroll.saturating_sub(6);
+                    None
+                }
+                Key::ScrollDown => {
+                    reader.body_scroll = (reader.body_scroll + 6).min(MAX_BODY_CHARS);
+                    None
+                }
+                _ => None,
+            };
+            let (after_sequence, _) = request?;
+            reader.pending = request;
+            reader.failed = false;
+            return Some(Effect::LoadMessages(MessageRequest {
+                chat_id: chat.id.clone(),
+                after_sequence,
+            }));
+        }
+        if key == Key::Open {
+            self.reader = Some(Reader {
+                page: LoadedPage::default(),
+                stack: Vec::new(),
+                message: 0,
+                body_scroll: 0,
+                pending: Some((0, PageMove::Open)),
+                failed: false,
+            });
+            return Some(Effect::LoadMessages(MessageRequest {
+                chat_id: chat.id.clone(),
+                after_sequence: 0,
+            }));
+        }
+        self.selected = shift(self.selected, self.chats.len(), key);
+        None
+    }
+
+    /// Consume the v1 envelope for the pending request. Never display unexpected data.
+    pub fn load_messages(&mut self, response: &Value) -> Result<(), &'static str> {
+        let reader = self.reader.as_mut().ok_or("no_pending_request")?;
+        let (after, action) = reader.pending.ok_or("no_pending_request")?;
+        let page = read_page(response, &self.chats[self.selected].id, after)?;
+        match action {
+            PageMove::Open => reader.stack.clear(),
+            PageMove::Next => reader.stack.push(reader.page.after),
+            PageMove::Previous => {
+                reader.stack.pop();
+            }
+        }
+        reader.page = page;
+        reader.pending = None;
+        reader.failed = false;
+        reader.message = 0;
+        reader.body_scroll = 0;
+        Ok(())
+    }
+
+    pub fn fail_messages(&mut self) {
+        if let Some(reader) = self.reader.as_mut() {
+            if reader.pending.take().is_some() {
+                reader.failed = true;
+            }
+        }
+    }
+
+    /// Return one bounded plain-text screen; terminals can handle repaint themselves.
+    pub fn render(&self, width: usize, height: usize) -> String {
+        let width = width.clamp(32, 120);
+        let height = height.clamp(10, 80);
+        if let Some(reader) = &self.reader {
+            return render_reader(reader, width, height);
+        }
+        let mut lines = vec![
+            "Memory | archived chats".to_owned(),
+            "j/k: select  Enter: open  q: quit".to_owned(),
+        ];
+        if self.chats.is_empty() {
+            lines.push("No archived conversations.".into());
+        } else {
+            let more = if self.has_more_chats {
+                " (first page)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Selection {}/{}{more}",
+                self.selected + 1,
+                self.chats.len()
+            ));
+            if width >= 72 {
+                lines.push("  Conversation        UTC                          Messages".into());
+            }
+            let slots = height - lines.len();
+            let start = self
+                .selected
+                .saturating_sub(slots / 2)
+                .min(self.chats.len().saturating_sub(slots));
+            for (index, chat) in self.chats.iter().enumerate().skip(start).take(slots) {
+                let marker = if index == self.selected { ">" } else { " " };
+                let id = &chat.id;
+                if width >= 72 {
+                    lines.push(format!(
+                        "{marker} {id:<19} {:<28} {:>8}",
+                        utc_label(chat.epoch_seconds),
+                        chat.message_count
+                    ));
+                } else {
+                    lines.push(format!("{marker} {id}   {} messages", chat.message_count));
+                }
+            }
+        }
+        screen(lines, width, height)
+    }
+}
+
+fn shift(current: usize, length: usize, key: Key) -> usize {
+    match key {
+        Key::Up => current.saturating_sub(1),
+        Key::Down => (current + 1).min(length.saturating_sub(1)),
+        _ => current,
+    }
+}
+
+fn valid_chat_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 19
+        && matches!(
+            &bytes[..3],
+            b"CG-" | b"CL-" | b"CX-" | b"CV-" | b"GM-" | b"OC-"
+        )
+        && bytes[3..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b))
+}
+
+fn valid_message_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_page(
+    response: &Value,
+    expected_chat: &str,
+    after: i64,
+) -> Result<LoadedPage, &'static str> {
+    let bad = "invalid_message_page";
+    if response["page_version"].as_u64() != Some(1)
+        || response["schema_version"].as_i64() != Some(SCHEMA_VERSION)
+        || response["conversation_id"].as_str() != Some(expected_chat)
+        || response["includes_body"].as_bool() != Some(true)
+    {
+        return Err(bad);
+    }
+    let rows = response["items"].as_array().ok_or(bad)?;
+    if rows.len() > MAX_ITEMS {
+        return Err(bad);
+    }
+    let mut previous = after;
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sequence = row["sequence"]
+            .as_i64()
+            .filter(|&seq| seq > previous)
+            .ok_or(bad)?;
+        let role = match row["role"].as_str() {
+            Some("user") => "You",
+            Some("assistant") => "Assistant",
+            _ => return Err(bad),
+        };
+        if !row["id"].as_str().is_some_and(valid_message_id)
+            || !matches!(
+                row["kind"].as_str(),
+                Some("text" | "progress" | "thinking_summary")
+            )
+        {
+            return Err(bad);
+        }
+        let (text, clipped) = sanitized(row["text"].as_str().ok_or(bad)?);
+        messages.push(Message {
+            sequence,
+            role,
+            text,
+            clipped,
+        });
+        previous = sequence;
+    }
+    let next = match response.get("next_after_sequence").ok_or(bad)? {
+        Value::Null => None,
+        value => Some(
+            value
+                .as_i64()
+                .filter(|&cursor| cursor == previous && cursor > after)
+                .ok_or(bad)?,
+        ),
+    };
+    Ok(LoadedPage {
+        after,
+        messages,
+        next,
+    })
+}
+
+fn sanitized(input: &str) -> (String, bool) {
+    let mut chars = input.chars();
+    let text = chars
+        .by_ref()
+        .take(MAX_BODY_CHARS)
+        .map(|ch| match ch {
+            '\n' => '\n',
+            '\t' => ' ',
+            '\r' => ' ',
+            // Block ANSI/C1 and bidi formatting without changing the archive.
+            '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '�',
+            ch if ch.is_control() => '�',
+            _ => ch,
+        })
+        .collect();
+    (text, chars.next().is_some())
+}
+
+fn render_reader(reader: &Reader, width: usize, height: usize) -> String {
+    let mut lines = vec![
+        "Memory | archived messages".to_owned(),
+        "j/k: message  [/]: page  h: chats  q: quit".to_owned(),
+        "u/d: scroll within message".to_owned(),
+    ];
+    if reader.pending.is_some() {
+        lines.push("Loading archived messages...".into());
+    } else if reader.failed {
+        lines.push("Could not read the requested messages.".into());
+    }
+    if let Some(message) = reader.page.messages.get(reader.message) {
+        lines.push(format!("{} · message {}", message.role, message.sequence));
+        let body = wrap(&message.text, width);
+        let slots = height - lines.len() - 1;
+        let start = reader.body_scroll.min(body.len().saturating_sub(slots));
+        let end = body.len().min(start + slots);
+        lines.extend_from_slice(&body[start..end]);
+        if message.clipped {
+            lines.push("Message excerpt (text limit reached).".into());
+        } else if start != 0 || end < body.len() {
+            lines.push("Scroll for more of this message.".into());
+        }
+    } else if reader.pending.is_none() && !reader.failed {
+        lines.push("No messages in this page.".into());
+    }
+    screen(lines, width, height)
+}
+
+fn wrap(value: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut col = 0;
+    for ch in value.chars() {
+        let cell = ch.width().unwrap_or_default();
+        if ch == '\n' || col + cell > width {
+            lines.push(String::new());
+            col = 0;
+        }
+        if ch != '\n' && (cell != 0 || col > 0) {
+            lines.last_mut().unwrap().push(ch);
+            col += cell;
+        }
+    }
+    lines
+}
+
+fn screen(lines: Vec<String>, width: usize, height: usize) -> String {
+    let mut output = lines
+        .into_iter()
+        .flat_map(|line| wrap(&line, width))
+        .take(height)
+        .collect::<Vec<_>>()
+        .join("\n");
+    output.push('\n');
+    output
+}

@@ -5,10 +5,12 @@ pub mod import;
 pub mod import_writer;
 pub mod mcp_input;
 pub mod render;
+pub mod show;
 pub mod storage;
 pub mod sync_decision;
 pub mod sync_queue;
 pub mod sync_recovery;
+pub mod terminal_chat;
 pub mod terminal_preview;
 pub mod tui_progress;
 

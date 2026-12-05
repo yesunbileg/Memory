@@ -293,3 +293,225 @@ pub fn decide(input: Input) -> Result<Decision, &'static str> {
         _ => result(Action::Unknown, Reason::LocalStateUnverified),
     }
 }
+
+/// Local observations from one caller-owned, read-only WAL snapshot. Even
+/// eligible sources describe persisted receipts, not live account/capability.
+#[derive(Clone, Copy, Debug)]
+pub struct ManualLocal {
+    pub local: Local,
+    pub binding: Binding,
+    pub schedule: Schedule,
+}
+
+impl ManualLocal {
+    /// A local read cannot prove account, notebook, or write access.
+    pub fn advise(self, now: f64) -> Result<Decision, &'static str> {
+        decide(Input {
+            mode: Mode::Manual,
+            now,
+            archive: Archive::Readable,
+            local: self.local,
+            binding: self.binding,
+            opted_in: None,
+            schedule: Schedule::None,
+            manual_schedule: self.schedule,
+            notebook: Access::Unknown,
+            docs: Docs::NotNeeded,
+        })
+    }
+}
+
+/// Read the ordinary Markdown-only manual projection from a pinned snapshot.
+/// Legacy Python remains the owner of Docs, cold plans, and comparison of the
+/// individual contents of previously published, stale Markdown revisions.
+/// The result cannot authorize sync or establish any remote fact.
+pub fn read_manual_local(
+    tx: &rusqlite::Transaction<'_>,
+    masking_policy: i64,
+) -> Result<ManualLocal, &'static str> {
+    use rusqlite::{OptionalExtension, params, types::ValueRef};
+    use serde_json::Value;
+
+    crate::validate_live_owner(tx)?;
+    // This pilot follows the current v3 Markdown policy only. An old/caller-
+    // chosen masking policy must not reclassify an older receipt as covered.
+    if masking_policy != 3 {
+        return Err("manual_sync_requires_python");
+    }
+    let setting = |key: &str| -> Result<Value, &'static str> {
+        let saved: Option<String> = tx
+            .query_row(
+                "SELECT value FROM main.settings WHERE key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| "archive_unavailable")?;
+        saved
+            .map(|data| serde_json::from_str(&data).map_err(|_| "invalid_sync_facts"))
+            .unwrap_or(Ok(Value::Null))
+    };
+    for key in ["docs_web_session", "cold_archive_plan"] {
+        if !matches!(setting(key)?, Value::Null | Value::Bool(false)) {
+            return Err("manual_sync_requires_python");
+        }
+    }
+
+    let binding = match setting("notebook_id")? {
+        Value::Null => Binding::Unbound,
+        Value::String(s) if s.is_empty() => Binding::Unbound,
+        Value::String(s)
+            if s.len() <= 128
+                && s.as_bytes()[0].is_ascii_alphanumeric()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            Binding::Bound
+        }
+        _ => Binding::Unknown,
+    };
+    let import_failures = match setting("import_failures")? {
+        Value::Array(failures) => Some(failures.len() as u64),
+        Value::Null => {
+            // An absent key defaults to []; an explicitly stored null stays unknown.
+            let present: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='import_failures')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| "archive_unavailable")?;
+            (!present).then_some(0)
+        }
+        _ => None,
+    };
+
+    let (unassigned, pending_conversations, pending_segments, eligible, stale_coverage, immediate) =
+        tx.query_row(
+            "WITH held AS (
+                 SELECT DISTINCT segment_id FROM main.sync_jobs WHERE stage='missing'
+             ), eligible AS (
+                 SELECT m.segment_id,m.revision AS mapped_revision,s.revision,s.content_hash
+                 FROM main.source_map m JOIN main.segments s ON s.id=m.segment_id
+                 JOIN main.source_receipts r
+                   ON r.source_id=m.source_id AND r.segment_id=m.segment_id AND r.revision=m.revision
+                 JOIN main.outbound_revisions o
+                   ON o.segment_id=m.segment_id AND o.revision=m.revision
+                  AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
+                 WHERE s.state!='retired' AND r.masking_policy=?1 AND r.remote_state='ready'
+                   AND NOT EXISTS(SELECT 1 FROM held h WHERE h.segment_id=s.id)
+             ), covered AS (
+                 SELECT DISTINCT sm.message_id FROM main.segment_messages sm
+                 JOIN eligible e ON e.segment_id=sm.segment_id
+                 WHERE e.mapped_revision=e.revision AND e.content_hash!=''
+             )
+             SELECT
+                 (SELECT count(*) FROM main.messages m
+                    WHERE NOT EXISTS(SELECT 1 FROM main.segment_messages sm
+                       JOIN main.segments s ON s.id=sm.segment_id
+                       WHERE sm.message_id=m.id AND s.state!='retired')),
+                 (SELECT count(*) FROM (
+                    SELECT DISTINCT m.conversation_id FROM main.messages m
+                    WHERE NOT EXISTS(SELECT 1 FROM covered c WHERE c.message_id=m.id))),
+                 (SELECT count(*) FROM main.segments s LEFT JOIN main.source_map m ON m.segment_id=s.id
+                    WHERE s.state!='retired'
+                      AND (m.source_id IS NULL OR m.revision!=s.revision OR s.content_hash='')),
+                 (SELECT count(*) FROM eligible),
+                 EXISTS(SELECT 1 FROM eligible WHERE mapped_revision!=revision OR content_hash=''),
+                 EXISTS(SELECT 1 FROM main.segments s LEFT JOIN main.source_map m ON m.segment_id=s.id
+                    WHERE s.state!='retired'
+                      AND NOT EXISTS(SELECT 1 FROM held h WHERE h.segment_id=s.id)
+                      AND (s.content_hash='' OR (
+                         (m.source_id IS NULL OR m.revision!=s.revision)
+                         AND NOT EXISTS(SELECT 1 FROM main.sync_jobs j
+                           WHERE j.segment_id=s.id AND j.revision=s.revision)
+                      ) OR (
+                         m.revision=s.revision AND NOT EXISTS(SELECT 1 FROM main.source_receipts r
+                             WHERE r.source_id=m.source_id AND r.masking_policy=?1)
+                      )))",
+            params![masking_policy],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?,
+                    r.get::<_, u64>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?)),
+        )
+        .map_err(|_| "archive_unavailable")?;
+    if stale_coverage {
+        return Err("manual_sync_requires_python");
+    }
+    let immediate = immediate || unassigned > 0;
+
+    let (jobs, missing, in_flight, unknown, retry) = tx
+        .query_row(
+            "SELECT
+                 (SELECT count(*) FROM main.sync_jobs WHERE stage NOT IN ('done','superseded')),
+                 EXISTS(SELECT 1 FROM main.sync_jobs WHERE stage='missing'),
+                 EXISTS(SELECT 1 FROM main.sync_jobs WHERE stage NOT IN ('done','superseded','missing')
+                   AND (stage IN ('uploading','uncertain','registered','processing','ready','cleanup')
+                     OR new_source_id IS NOT NULL OR prior_source_ids IS NOT NULL)),
+                 EXISTS(SELECT 1 FROM main.sync_jobs
+                   WHERE stage NOT IN ('pending','blocked','uploading','uncertain','registered',
+                                      'processing','ready','cleanup','done','superseded','missing')),
+                 (SELECT min(j.next_attempt) FROM main.sync_jobs j
+                  WHERE j.stage NOT IN ('done','superseded','missing')
+                    AND NOT EXISTS(SELECT 1 FROM main.sync_jobs h
+                        WHERE h.segment_id=j.segment_id AND h.stage='missing'))",
+            [],
+            |r| {
+                let epoch = |n: f64| {
+                    if (0.0..=253_402_300_799.0).contains(&n) {
+                        Schedule::At(n)
+                    } else {
+                        Schedule::Unknown
+                    }
+                };
+                let retry = match r.get_ref(4)? {
+                    ValueRef::Null => Schedule::None,
+                    ValueRef::Integer(n) => epoch(n as f64),
+                    ValueRef::Real(n) => epoch(n),
+                    _ => Schedule::Unknown,
+                };
+                Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, retry))
+            },
+        )
+        .map_err(|_| "archive_unavailable")?;
+    let recovery = if unknown {
+        Recovery::Unknown
+    } else if in_flight {
+        // A contradictory Pending/Blocked label with a persisted pre-send
+        // inventory stays in recovery instead of advertising a fresh send.
+        Recovery::InFlight
+    } else if missing && !immediate && retry == Schedule::None {
+        Recovery::MissingOnly
+    } else {
+        Recovery::None
+    };
+    let status = if pending_segments > 0 || pending_conversations > 0 || jobs > 0 {
+        LocalStatus::Pending
+    } else if eligible > 0 {
+        LocalStatus::UpToDate
+    } else {
+        LocalStatus::NoSources
+    };
+    let schedule = if immediate {
+        Schedule::At(0.)
+    } else if retry != Schedule::None {
+        retry
+    } else if status == LocalStatus::Pending && recovery != Recovery::MissingOnly {
+        Schedule::Unknown
+    } else {
+        Schedule::None
+    };
+
+    Ok(ManualLocal {
+        local: Local {
+            status,
+            unassigned_messages: unassigned,
+            pending_conversations,
+            pending_jobs: jobs,
+            eligible_sources: Some(eligible),
+            recovery,
+            import_failures,
+        },
+        binding,
+        schedule,
+    })
+}
