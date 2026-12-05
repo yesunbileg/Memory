@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use memory_rust_catalog::{SCHEMA_VERSION, catalog_counts, valid_archive};
 use rusqlite::{Connection, DatabaseName, OpenFlags};
 use serde_json::{Value, json};
 use std::{
@@ -13,8 +14,6 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
-
-const SCHEMA_VERSION: i64 = 3;
 
 type CatalogResult<T> = Result<T, &'static str>;
 
@@ -76,48 +75,6 @@ fn snapshot_uri(path: &Path) -> String {
     uri
 }
 
-fn valid_archive(db: &Connection) -> CatalogResult<()> {
-    let version: i64 = db
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|_| "not_memory_archive")?;
-    if version == 0 {
-        return Err("not_memory_archive");
-    }
-    if version != SCHEMA_VERSION {
-        return Err("unsupported_schema");
-    }
-    let tables: i64 = db
-        .query_row(
-            "SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name IN (
-             'conversations','messages','segments','segment_messages','segment_metadata',
-             'segment_parents','source_map','sync_jobs','checkpoints','settings',
-             'outbound_revisions','source_receipts','legacy_job_snapshots','registered_sources')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| "not_memory_archive")?;
-    if tables != 14 {
-        return Err("not_memory_archive");
-    }
-    // The current schema has no SQLite application ID. Its revision migration
-    // writes a JSON string of 64 lowercase hexadecimal characters as a receipt
-    // marker. Return only its shape check, never the receipt key itself.
-    let marker: bool = db
-        .query_row(
-            r#"SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='receipt_key'
-               AND typeof(value)='text' AND length(value)=66
-               AND substr(value,1,1)='"' AND substr(value,-1)='"'
-               AND substr(value,2,64) NOT GLOB '*[^0-9a-f]*')"#,
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| "not_memory_archive")?;
-    if !marker {
-        return Err("not_memory_archive");
-    }
-    Ok(())
-}
-
 fn inspect(path: &Path, page: Option<PageRequest<'_>>) -> CatalogResult<Value> {
     let snapshot = offline_snapshot(path)?;
     // immutable is only appropriate because the caller supplies a detached,
@@ -142,33 +99,19 @@ fn inspect(path: &Path, page: Option<PageRequest<'_>>) -> CatalogResult<Value> {
     let result = if let Some(page) = page {
         conversation_page(&tx, page)?
     } else {
-        counts(&tx)?
+        let stats = catalog_counts(&tx)?;
+        json!({
+            "schema_version": stats.schema_version,
+            "conversations": stats.conversations,
+            "messages": stats.messages,
+            "active_segments": stats.active_segments,
+            "mapped_sources": stats.mapped_sources,
+            "pending_jobs": stats.pending_jobs,
+        })
     };
     tx.commit().map_err(|_| "archive_unavailable")?;
     reject_sidecars(&snapshot)?;
     Ok(result)
-}
-
-fn counts(db: &Connection) -> CatalogResult<Value> {
-    db.query_row(
-        "SELECT (SELECT count(*) FROM main.conversations),
-              (SELECT count(*) FROM main.messages),
-              (SELECT count(*) FROM main.segments WHERE state!='retired'),
-              (SELECT count(*) FROM main.source_map),
-              (SELECT count(*) FROM main.sync_jobs WHERE stage NOT IN ('done','superseded'))",
-        [],
-        |row| {
-            Ok(json!({
-                "schema_version": SCHEMA_VERSION,
-                "conversations": row.get::<_, i64>(0)?,
-                "messages": row.get::<_, i64>(1)?,
-                "active_segments": row.get::<_, i64>(2)?,
-                "mapped_sources": row.get::<_, i64>(3)?,
-                "pending_jobs": row.get::<_, i64>(4)?,
-            }))
-        },
-    )
-    .map_err(|_| "not_memory_archive")
 }
 
 struct PageRequest<'a> {

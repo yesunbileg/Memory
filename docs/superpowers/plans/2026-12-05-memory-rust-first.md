@@ -31,6 +31,13 @@ Tasks in different lanes may run in parallel when their contracts and fixture ow
 
 ### Phase 1: live local projections
 
+- [x] Prove an internal Rust v3 counts operation over an existing read-only,
+  pinned WAL transaction. Verify committed/uncommitted visibility across
+  transactions, reject immutable/unpinned/writeable owners, and keep database
+  and WAL payload bytes unchanged during the operation. The helper never
+  opens a path; normal sidecar lifecycle belongs to the owner connection.
+  Python integration, live path ownership and chronological parity are open.
+
 - [ ] Write RED cross-runtime parity for a bounded first visible page,
   page boundaries with equal timestamps, mixed offsets, missing timestamps,
   Unicode, filter/selection preservation, and a new message committed in WAL

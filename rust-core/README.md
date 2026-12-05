@@ -61,3 +61,22 @@ interpret them as dates), and `message_count`. Conversation metadata remains
 private even though the reader does not return titles, account names,
 external IDs, or messages. Keep page output and cursors within the intended
 local workflow.
+
+## Experimental live-WAL library
+
+The Rust library (not the command) exposes `live_counts(&Transaction)` for
+six typed counts taken from one **already pinned** Memory v3 read snapshot.
+The owner must open a trusted local archive read-only with normal SQLite WAL
+locking, set `trusted_schema=OFF`, begin a transaction, and read from
+`main` to pin the snapshot before calling. `BEGIN` alone (or `SELECT 1`)
+does not pin it. The library rejects an unpinned transaction, a writable
+owner, and connections that do not report WAL mode, including an immutable
+open of a live WAL archive.
+
+The helper has no path argument and does not open files, commit, checkpoint,
+manage locks, or set options. SQLite's **owner connection** may create or
+update WAL coordination sidecars, which is why this is not a standalone
+path-based live command. Keep the owner connection alive during the read
+and close/reopen it on coordinated archive replacement. Take a fresh
+transaction to observe new committed writes; an already pinned transaction
+keeps its earlier view. This is not yet called by the Python backend or TUI.

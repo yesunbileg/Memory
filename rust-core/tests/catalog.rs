@@ -235,3 +235,135 @@ fn rejects_invalid_cursors_and_limits_without_echoing_them() {
         );
     }
 }
+
+#[test]
+fn live_counts_see_only_committed_wal_data_in_the_callers_snapshot() {
+    let dir = TestDir::new();
+    let path = dir.0.join("live.sqlite");
+    let mut writer = fixture(&path);
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    let mut reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    reader.execute_batch("PRAGMA trusted_schema=OFF;").unwrap();
+
+    let first = reader.transaction().unwrap();
+    // Pin the owner's WAL snapshot before any writer activity.
+    assert_eq!(
+        first
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    let db_before = fs::read(&path).unwrap();
+
+    let pending = writer.transaction().unwrap();
+    pending
+        .execute(
+            "INSERT INTO messages VALUES ('d','private live body','CG-2222222222222222')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        memory_rust_catalog::live_counts(&first).unwrap().messages,
+        3
+    );
+    pending.commit().unwrap();
+    assert_eq!(
+        memory_rust_catalog::live_counts(&first).unwrap().messages,
+        3
+    );
+    first.commit().unwrap();
+
+    let fresh = reader.transaction().unwrap();
+    assert_eq!(
+        fresh
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    let wal = dir.0.join("live.sqlite-wal");
+    let shm = dir.0.join("live.sqlite-shm");
+    assert!(shm.exists());
+    let wal_before = fs::read(&wal).unwrap();
+    let stats = memory_rust_catalog::live_counts(&fresh).unwrap();
+    assert_eq!(
+        (
+            stats.conversations,
+            stats.messages,
+            stats.active_segments,
+            stats.mapped_sources,
+            stats.pending_jobs
+        ),
+        (4, 4, 2, 1, 2)
+    );
+    assert_eq!(stats.schema_version, 3);
+    assert_eq!(fs::read(&path).unwrap(), db_before);
+    assert_eq!(fs::read(wal).unwrap(), wal_before);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+}
+
+#[test]
+fn live_counts_require_a_readonly_owner_and_supported_archive() {
+    let dir = TestDir::new();
+    let path = dir.0.join("live.sqlite");
+    let mut writer = fixture(&path);
+    let readwrite = writer.transaction().unwrap();
+    assert_eq!(
+        memory_rust_catalog::live_counts(&readwrite).unwrap_err(),
+        "readonly_owner_required"
+    );
+    readwrite.rollback().unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=2;")
+        .unwrap();
+    let mut reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let tx = reader.transaction().unwrap();
+    assert_eq!(
+        memory_rust_catalog::live_counts(&tx).unwrap_err(),
+        "snapshot_not_pinned"
+    );
+    tx.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(
+        memory_rust_catalog::live_counts(&tx).unwrap_err(),
+        "unsafe_owner_settings"
+    );
+    tx.execute_batch("PRAGMA trusted_schema=OFF;").unwrap();
+    assert_eq!(
+        memory_rust_catalog::live_counts(&tx).unwrap_err(),
+        "unsupported_schema"
+    );
+}
+
+#[test]
+fn live_counts_refuse_immutable_access_to_a_wal_archive() {
+    let dir = TestDir::new();
+    let path = dir.0.join("live.sqlite");
+    let writer = fixture(&path);
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+         INSERT INTO messages VALUES ('d','private WAL body','CG-2222222222222222');",
+        )
+        .unwrap();
+
+    // Misconfigured callers that use immutable=1 do not see the WAL.
+    let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    let mut reader = Connection::open_with_flags(uri, flags).unwrap();
+    reader.execute_batch("PRAGMA trusted_schema=OFF;").unwrap();
+    let tx = reader.transaction().unwrap();
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM main.messages", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        memory_rust_catalog::live_counts(&tx).unwrap_err(),
+        "wal_owner_required"
+    );
+}
