@@ -256,12 +256,50 @@ class SyncEngine:
             )
         return True
 
-    async def _migrate_inflight_snapshot(self, job):
-        """Restart an unredacted in-flight upload as a safe replacement."""
-        db = self.store.connection
-        current = db.execute(
-            "SELECT revision,state FROM segments WHERE id=?", (job["segment_id"],)
+    async def _prove_legacy_inflight(self, job) -> bytes | None:
+        """An ID or matching title alone is not proof that this upload landed."""
+        source_id = job["new_source_id"]
+        if not source_id or not self._owns(source_id):
+            return None
+        title = job["title"]
+        prefix = re.escape(f"{job['segment_id']}-r{job['revision']}-")
+        if not re.fullmatch(prefix + r"[a-f0-9]{16,64}\.md", title):
+            return None
+        saved = self.store.connection.execute(
+            "SELECT snapshot FROM legacy_job_snapshots WHERE job_id=? AND title=?",
+            (job["id"], title),
         ).fetchone()
+        path = self.output_dir / title
+        if path.is_symlink():
+            return None
+        try:
+            raw = path.read_bytes() if path.is_file() else None
+            if saved is not None:
+                if raw is not None and raw != saved[0]:
+                    return None
+                raw = saved[0]
+            if not raw:
+                return None
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeError):
+            return None
+        suffix = title.removeprefix(f"{job['segment_id']}-r{job['revision']}-").removesuffix(".md")
+        if not (digest(text).startswith(suffix) or snapshot_sha256(raw).startswith(suffix)):
+            return None
+        self._emit_progress("reconcile", job["segment_id"])
+        try:
+            matches = [s for s in await self.adapter.list_sources() if s["id"] == source_id]
+            if len(matches) != 1 or matches[0]["title"] != source_names.submitted_markdown_name(
+                self.store, job
+            ):
+                return None
+            return raw if await self.adapter.get_source_text(source_id) == text else None
+        except (NotebookLMError, ConnectionError, TimeoutError):
+            return None
+
+    async def _migrate_inflight_snapshot(self, job):
+        """Prepare a legacy replacement only outside an unresolved upload attempt."""
+        db = self.store.connection
         saved = db.execute(
             "SELECT snapshot FROM outbound_revisions WHERE segment_id=? AND revision=? AND masking_policy=?",
             (job["segment_id"], job["revision"], MASKING_POLICY),
@@ -269,33 +307,30 @@ class SyncEngine:
         if saved:
             # Current-format jobs already have immutable validated bytes independently of files.
             path = self.output_dir / job["title"]
-            if not path.exists():
+            if job["stage"] not in ("registered", "ready") and not path.exists():
                 self._write_snapshot(job["title"], bytes(saved[0]).decode("utf-8"))
             return
-        old_ids = json.loads(job["old_source_ids"])
-        if job["new_source_id"]:
-            # A persisted registration ID, not a filename, proves ownership of old content.
-            self._emit_progress("reconcile", job["segment_id"])
-            remote = next(
-                (s for s in await self.adapter.list_sources() if s["id"] == job["new_source_id"]),
-                None,
-            )
-            if (
-                remote
-                and remote["title"] == source_names.submitted_markdown_name(self.store, job)
-                and self._owns(job["new_source_id"])
-            ):
-                old_ids.append(job["new_source_id"])
-        elif job["stage"] in ("uploading", "uncertain"):
-            # v1 has no pre-registration inventory or receipt. Quarantine the old
-            # attempt but allow the new local revision to make progress.
+        legacy = await self._prove_legacy_inflight(job)
+        if legacy is None:
+            # Preserve the original ID and bytes for a future evidence-only check.
             with db:
-                if current["revision"] == job["revision"]:
-                    db.execute(
-                        "UPDATE segments SET revision=revision+1 WHERE id=?", (job["segment_id"],)
-                    )
                 db.execute("UPDATE sync_jobs SET stage='uncertain' WHERE id=?", (job["id"],))
-            raise UploadUncertain("Legacy upload lacks ownership evidence")
+            raise UploadUncertain("Legacy upload lacks ownership or content evidence")
+        old_ids = json.loads(job["old_source_ids"])
+        old_ids.append(job["new_source_id"])
+        with db:
+            db.execute(
+                "INSERT OR IGNORE INTO legacy_job_snapshots(job_id,title,snapshot) VALUES(?,?,?)",
+                (job["id"], job["title"], legacy),
+            )
+            archived = db.execute(
+                "SELECT title,snapshot FROM legacy_job_snapshots WHERE job_id=?", (job["id"],)
+            ).fetchone()
+            if tuple(archived) != (job["title"], legacy):
+                raise SnapshotError("Legacy snapshot conflicts with the original archive")
+        current = db.execute(
+            "SELECT revision,state FROM segments WHERE id=?", (job["segment_id"],)
+        ).fetchone()
         if current["revision"] != job["revision"] or current["state"] == "retired":
             if old_ids and not self._carry_old_sources(job["segment_id"], old_ids):
                 raise SnapshotError("Stale upload has no active replacement")
@@ -306,6 +341,8 @@ class SyncEngine:
             job["stage"] = "superseded"
             return
         _, safe_text, safe_title = self._prepare_snapshot(job["segment_id"], job["revision"])
+        if safe_title == job["title"] and safe_text.encode("utf-8") != legacy:
+            raise SnapshotError("Replacement title collides with the original archive")
         self._write_snapshot(safe_title, safe_text)
         with db:
             self.store.save_outbound(job["segment_id"], job["revision"], safe_text)
@@ -323,17 +360,45 @@ class SyncEngine:
             old_source_ids=json.dumps(old_ids),
         )
 
-    def _migrate_mapped_sources(self):
+    def _legacy_upload_holds(self, *, include_identified=True):
+        """Keep older ambiguous sends from being bypassed by a new revision or merge."""
+        held = {
+            row[0]
+            for row in self.store.connection.execute(
+                """WITH RECURSIVE held(id) AS (
+                    SELECT j.segment_id FROM sync_jobs j
+                    WHERE j.stage IN ('uploading','uncertain','processing','registered','ready')
+                      AND (? OR j.new_source_id IS NULL)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM outbound_revisions o
+                        WHERE o.segment_id=j.segment_id AND o.revision=j.revision
+                          AND o.masking_policy=?
+                      )
+                    UNION
+                    SELECT p.segment_id FROM segment_parents p JOIN held h ON p.parent_id=h.id
+                )
+                SELECT id FROM held""",
+                (include_identified, MASKING_POLICY),
+            )
+        }
+        # A cold compaction plan only attaches lineage after new sources are ready.
+        plan = self.store.get_setting(cold_archive.PLAN)
+        if plan and held.intersection(plan["parents"]):
+            held.update(plan["children"])
+        return held
+
+    def _migrate_mapped_sources(self, held):
         """Schedule a replacement when an older archive mapped an unredacted source."""
         db = self.store.connection
         with db:
             db.execute(
                 """UPDATE segments SET revision=revision+1
-                WHERE state!='retired' AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=segments.id AND j.stage='missing') AND EXISTS (SELECT 1 FROM source_map sm
+                WHERE state!='retired' AND id NOT IN (SELECT value FROM json_each(?))
+                AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=segments.id AND j.stage='missing') AND EXISTS (SELECT 1 FROM source_map sm
                   WHERE sm.segment_id=segments.id AND sm.revision=segments.revision
                     AND NOT EXISTS (SELECT 1 FROM source_receipts r WHERE r.source_id=sm.source_id
                     AND r.masking_policy=?))""",
-                (MASKING_POLICY,),
+                (json.dumps(sorted(held)), MASKING_POLICY),
             )
 
     async def _recover_terminal_upload_failure(self, job):
@@ -381,15 +446,20 @@ class SyncEngine:
     def _enqueue(self, *, segment_ids=None):
         db = self.store.connection
         if segment_ids is None:
-            self._migrate_mapped_sources()
+            self._migrate_mapped_sources(self._legacy_upload_holds())
         with db:
             db.execute("BEGIN IMMEDIATE")
+            # An identified attempt may need an already-staged successor to
+            # receive cleanup ownership. Preparing it is not permission to send.
+            held = self._legacy_upload_holds(include_identified=False)
             plan = self.store.get_setting(cold_archive.PLAN)
             parents = set(plan["parents"]) if plan else set()
             for row in db.execute("""SELECT s.* FROM segments s LEFT JOIN source_map sm ON s.id=sm.segment_id
                 WHERE s.state!='retired' AND s.content_hash!='' AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id AND j.stage='missing') AND (sm.source_id IS NULL OR sm.revision!=s.revision) ORDER BY s.rowid""").fetchall():
-                if row["id"] in parents or (
-                    segment_ids is not None and row["id"] not in segment_ids
+                if (
+                    row["id"] in held
+                    or row["id"] in parents
+                    or (segment_ids is not None and row["id"] not in segment_ids)
                 ):
                     continue
                 existing = db.execute(
@@ -744,6 +814,7 @@ class SyncEngine:
     async def _process(self, job) -> bool:
         db = self.store.connection
         job = dict(job)
+        entered_stage = job["stage"]
         path = self.output_dir / job["title"]
         current = db.execute(
             "SELECT revision,state FROM segments WHERE id=?", (job["segment_id"],)
@@ -760,12 +831,20 @@ class SyncEngine:
                 db.execute("UPDATE sync_jobs SET stage='superseded' WHERE id=?", (job["id"],))
             path.unlink(missing_ok=True)
             return False
-        if job["stage"] in ("uploading", "processing", "uncertain"):
+        if job["stage"] in ("uploading", "processing", "uncertain", "registered", "ready"):
             await self._migrate_inflight_snapshot(job)
             if job["stage"] == "superseded":
                 return False
             path = self.output_dir / job["title"]
         await self._recover_terminal_upload_failure(job)
+        if (
+            entered_stage not in ("pending", "blocked")
+            and job["stage"] in ("pending", "blocked")
+            and job["segment_id"] in self._legacy_upload_holds()
+        ):
+            # A recovered job may become sendable inside this method, bypassing
+            # the batch's pending guard. Other unresolved attempts still fence it.
+            return False
         if (
             self.docs_client is not None
             and job["stage"] in ("pending", "blocked")
@@ -1076,12 +1155,20 @@ class SyncEngine:
 
     async def _drain_batch(self, result, changed, jobs):
         db = self.store.connection
+        held = self._legacy_upload_holds()
         for job in jobs:
             cancelled = False
             try:
                 job = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
                 if job is None or job["stage"] in ("done", "superseded", "missing"):
                     continue
+                if job["segment_id"] in held and job["stage"] in ("pending", "blocked"):
+                    # An earlier job in this batch may just have proved an old
+                    # attempt and carried it to this successor.
+                    held = self._legacy_upload_holds()
+                    if job["segment_id"] in held:
+                        result["deferred"] += 1
+                        continue
                 if job["next_attempt"] > time.time() and not self._pending_snapshot_changed(
                     job["id"]
                 ):

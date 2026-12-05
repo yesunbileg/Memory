@@ -578,9 +578,10 @@ async def test_terminal_error_never_adopts_ready_source_with_a_different_title(t
         md.mkdir()
         (md / safe_title).write_text(safe_text, encoding="utf-8")
         with store.connection:
+            store.save_outbound(segment["id"], segment["revision"], safe_text)
             store.connection.execute(
-                """INSERT INTO sync_jobs(segment_id,revision,title,stage,new_source_id,error)
-                VALUES(?,?,?,'processing','foreign-ready','network_error')""",
+                """INSERT INTO sync_jobs(segment_id,revision,title,stage,new_source_id,error,failure_phase)
+                VALUES(?,?,?,'processing','foreign-ready','network_error','upload')""",
                 (segment["id"], segment["revision"], safe_title),
             )
         remote = Remote()
@@ -842,52 +843,274 @@ async def test_explicit_legacy_cleanup_retries_completed_replacement(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["uploading", "processing"])
-async def test_legacy_inflight_unproven_source_never_claimed_or_deleted(tmp_path, stage):
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "absent",
+        "unavailable",
+        "read_unavailable",
+        "unowned",
+        "wrong_title",
+        "wrong_bytes",
+        "verified",
+    ],
+)
+async def test_legacy_inflight_requires_exact_owned_remote_source(tmp_path, evidence):
     secret = "password = 'SyntheticPass987654!'"
-    with Store(tmp_path / "db") as store:
+    db_path = tmp_path / "db"
+    snapshot_dir = tmp_path / "md"
+    snapshot_dir.mkdir()
+
+    class ObservedRemote(Remote):
+        lose_inventory_once = False
+
+        async def list_sources(self):
+            if self.lose_inventory_once:
+                self.lose_inventory_once = False
+                raise TimeoutError("synthetic failed inventory")
+            return await super().list_sources()
+
+        async def get_source_text(self, source_id):
+            if evidence == "read_unavailable":
+                raise TimeoutError("synthetic failed source read")
+            return await super().get_source_text(source_id)
+
+    remote = ObservedRemote()
+    with Store(db_path) as store:
         store.ingest(
             conversation(
-                external_id=f"inflight-{stage}",
+                external_id="inflight-processing",
                 messages=[dict(conversation()["messages"][0], text=secret)],
-            ),
+            )
         )
         builder = SegmentBuilder(store)
         builder.build()
-        segment = store.connection.execute("SELECT * FROM segments").fetchone()
-        original = builder.render(segment["id"])
-        old_title = f"{segment['id']}-r{segment['revision']}-{digest(original)[:16]}.md"
-        snapshot_dir = tmp_path / "md"
-        snapshot_dir.mkdir()
-        (snapshot_dir / old_title).write_text(original, encoding="utf-8")
-        remote = Remote()
-        remote.sources["legacy-raw"] = {"title": old_title, "ready": False, "text": original}
+        segment_id, revision = store.connection.execute(
+            "SELECT id,revision FROM segments"
+        ).fetchone()
+        original = builder.render(segment_id)
+        old_title = f"{segment_id}-r{revision}-{digest(original)[:16]}.md"
+        old_path = snapshot_dir / old_title
+        legacy = original.encode("utf-8")
+        old_path.write_bytes(legacy)
+        if evidence != "absent":
+            remote.sources["legacy-raw"] = {
+                "title": "wrong" if evidence == "wrong_title" else old_title,
+                "ready": False,
+                "text": original + "edited" if evidence == "wrong_bytes" else original,
+            }
         with store.connection:
-            cursor = store.connection.execute(
+            job_id = store.connection.execute(
                 """INSERT INTO sync_jobs(segment_id,revision,title,stage,new_source_id)
-                VALUES(?,?,?,?,?)""",
-                (
-                    segment["id"],
-                    segment["revision"],
-                    old_title,
-                    stage,
-                    "legacy-raw" if stage == "processing" else None,
-                ),
-            )
-        if stage == "processing":
-            with store.connection:
+                VALUES(?,?,?,'processing','legacy-raw')""",
+                (segment_id, revision, old_title),
+            ).lastrowid
+            if evidence != "verified":
                 store.connection.execute(
-                    "UPDATE sync_jobs SET old_source_ids='[]' WHERE id=?", (cursor.lastrowid,)
+                    "INSERT INTO legacy_job_snapshots VALUES(?,?,?)", (job_id, old_title, legacy)
                 )
-        result = await SyncEngine(store, builder, remote, snapshot_dir).run_once()
-        if stage == "uploading":
-            assert result["blocked"][0]["reason"] == "UploadUncertain"
-            await SyncEngine(store, builder, remote, snapshot_dir).run_once()
-        assert remote.sources["legacy-raw"]["text"] == original
-        assert not [op for op in remote.operations if op[0] == "delete"]
-        mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
-        assert mapped != "legacy-raw"
-        assert "SyntheticPass987654!" not in remote.sources[mapped]["text"]
+            if evidence != "unowned":
+                store.connection.execute("INSERT INTO registered_sources VALUES('legacy-raw')")
+            if evidence == "unavailable":
+                # The original failure stays deferred, but so must an already
+                # queued successor when its own retry deadline is due.
+                store.connection.execute(
+                    "UPDATE segments SET revision=revision+1 WHERE id=?", (segment_id,)
+                )
+                store.connection.execute(
+                    "INSERT INTO sync_jobs(segment_id,revision,title) VALUES(?,?,?)",
+                    (segment_id, revision + 1, "superseding-candidate.md"),
+                )
+    before = {key: value.copy() for key, value in remote.sources.items()}
+    for _ in range(2):
+        remote.lose_inventory_once = evidence == "unavailable"
+        with Store(db_path, existing=True) as store:
+            make_retries_due(store)
+            result = await SyncEngine(store, SegmentBuilder(store), remote, snapshot_dir).run_once()
+    with Store(db_path, existing=True) as store:
+        if evidence == "verified":
+            assert [kind for kind, _ in remote.operations] == ["upload", "ready", "delete"]
+            mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
+            assert (
+                mapped != "legacy-raw"
+                and "SyntheticPass987654!" not in remote.sources[mapped]["text"]
+            )
+        else:
+            assert result["completed"] == 0
+            assert any(item["reason"] == "UploadUncertain" for item in result["blocked"])
+            assert remote.operations == [] and remote.sources == before
+            assert old_path.read_bytes() == legacy
+            assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+            assert tuple(
+                store.connection.execute(
+                    "SELECT title,stage,new_source_id FROM sync_jobs WHERE id=?", (job_id,)
+                ).fetchone()
+            ) == (old_title, "uncertain", "legacy-raw")
+        assert (
+            bytes(
+                store.connection.execute(
+                    "SELECT snapshot FROM legacy_job_snapshots WHERE job_id=?", (job_id,)
+                ).fetchone()[0]
+            )
+            == legacy
+        )
+
+
+@pytest.mark.asyncio
+async def test_proven_legacy_source_cannot_bypass_another_unresolved_attempt(tmp_path):
+    with Store(tmp_path / "db") as store:
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        builder.build()
+        segment, revision = store.connection.execute("SELECT id,revision FROM segments").fetchone()
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO sync_jobs(segment_id,revision,title,stage) VALUES(?,?,'older.md','uncertain')",
+                (segment, revision),
+            )
+            store.connection.execute("UPDATE segments SET revision=revision+1")
+            revision += 1
+            original = builder.render(segment)
+            title = f"{segment}-r{revision}-{digest(original)[:16]}.md"
+            job_id = store.connection.execute(
+                """INSERT INTO sync_jobs(segment_id,revision,title,stage,new_source_id)
+                VALUES(?,?,?,'processing','verified')""",
+                (segment, revision, title),
+            ).lastrowid
+            store.connection.execute("INSERT INTO registered_sources VALUES('verified')")
+        output = tmp_path / "md"
+        output.mkdir()
+        (output / title).write_bytes(original.encode())
+        remote = Remote()
+        remote.sources["verified"] = {"title": title, "ready": True, "text": original}
+        engine = SyncEngine(store, builder, remote, output)
+        await engine.run_once()
+        make_retries_due(store)
+        await engine.run_once()
+        assert remote.operations == []
+        assert tuple(
+            store.connection.execute(
+                "SELECT stage,new_source_id FROM sync_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        ) == ("pending", None)
+        assert (
+            bytes(
+                store.connection.execute(
+                    "SELECT snapshot FROM legacy_job_snapshots WHERE job_id=?", (job_id,)
+                ).fetchone()[0]
+            )
+            == original.encode()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["uploading", "uncertain"])
+@pytest.mark.parametrize("already_advanced", [False, True])
+async def test_legacy_send_without_registration_does_not_enqueue_or_send_a_replacement(
+    tmp_path, stage, already_advanced
+):
+    db_path = tmp_path / "db"
+    snapshot_dir = tmp_path / "md"
+    snapshot_dir.mkdir()
+    remote = Remote()
+    secret = "password = 'SyntheticPass987654!'"
+    with Store(db_path) as store:
+        store.ingest(conversation(messages=[dict(conversation()["messages"][0], text=secret)]))
+        builder = SegmentBuilder(store)
+        builder.build()
+        segment_id, revision = store.connection.execute(
+            "SELECT id,revision FROM segments"
+        ).fetchone()
+        original = builder.render(segment_id)
+        title = f"{segment_id}-r{revision}-{digest(original)[:16]}.md"
+        legacy = original.encode("utf-8")
+        (snapshot_dir / title).write_bytes(legacy)
+        remote.sources["possible-lost-ack"] = {"title": title, "ready": False, "text": original}
+        with store.connection:
+            job_id = store.connection.execute(
+                "INSERT INTO sync_jobs(segment_id,revision,title,stage) VALUES(?,?,?,?)",
+                (segment_id, revision, title, stage),
+            ).lastrowid
+            store.connection.execute(
+                "INSERT INTO legacy_job_snapshots VALUES(?,?,?)", (job_id, title, legacy)
+            )
+            if already_advanced:
+                # An older release could already have bumped the version and enqueued it.
+                store.connection.execute(
+                    "UPDATE segments SET revision=? WHERE id=?", (revision + 1, segment_id)
+                )
+                store.connection.execute(
+                    "INSERT INTO sync_jobs(segment_id,revision,title) VALUES(?,?,?)",
+                    (segment_id, revision + 1, "previously-queued.md"),
+                )
+
+    # Reopen the actual SQLite Store and run the real worker twice.
+    results = []
+    for _ in range(2):
+        with Store(db_path, existing=True) as store:
+            make_retries_due(store)
+            result = await SyncEngine(store, SegmentBuilder(store), remote, snapshot_dir).run_once()
+            results.append(result)
+    assert remote.operations == []
+    assert remote.sources == {
+        "possible-lost-ack": {"title": title, "ready": False, "text": original}
+    }
+    assert [result["completed"] for result in results] == [0, 0]
+    assert all(
+        any(failure["reason"] == "UploadUncertain" for failure in result["blocked"])
+        for result in results
+    )
+    assert {p.name: p.read_bytes() for p in snapshot_dir.glob("*.md")} == {title: legacy}
+    with Store(db_path, existing=True) as store:
+        assert store.connection.execute("SELECT revision FROM segments").fetchone()[0] == (
+            revision + int(already_advanced)
+        )
+        assert [
+            tuple(row)
+            for row in store.connection.execute(
+                "SELECT revision,title,stage,new_source_id FROM sync_jobs ORDER BY id"
+            )
+        ] == [(revision, title, "uncertain", None)] + (
+            [(revision + 1, "previously-queued.md", "pending", None)] if already_advanced else []
+        )
+        assert [
+            tuple(row)
+            for row in store.connection.execute(
+                "SELECT job_id,title,snapshot FROM legacy_job_snapshots"
+            )
+        ] == [(job_id, title, legacy)]
+        assert not store.connection.execute("SELECT 1 FROM outbound_revisions").fetchone()
+        assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_merge_cannot_publish_an_unresolved_legacy_upload_lineage(tmp_path):
+    with Store(tmp_path / "db") as store:
+        builder = SegmentBuilder(store, target_words=1)
+        store.ingest(conversation(external_id="old"))
+        store.ingest(conversation(external_id="later"))
+        builder.build()
+        segment_id, revision = store.connection.execute(
+            "SELECT id,revision FROM segments ORDER BY id LIMIT 1"
+        ).fetchone()
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO sync_jobs(segment_id,revision,title,stage) VALUES(?,?,?,'uncertain')",
+                (segment_id, revision, "ambiguous.md"),
+            )
+        successor = builder.merge_oldest(include_open=True)
+        assert store.connection.execute(
+            "SELECT 1 FROM segment_parents WHERE segment_id=? AND parent_id=?",
+            (successor, segment_id),
+        ).fetchone()
+        remote = Remote()
+        result = await SyncEngine(store, builder, remote, tmp_path / "md").run_once()
+        assert result["completed"] == 0
+        assert any(failure["reason"] == "UploadUncertain" for failure in result["blocked"])
+        assert not remote.operations
+        assert not store.connection.execute(
+            "SELECT 1 FROM sync_jobs WHERE segment_id=?", (successor,)
+        ).fetchone()
 
 
 @pytest.mark.asyncio
@@ -930,6 +1153,10 @@ async def test_stale_raw_source_cleanup_moves_to_current_revision_job(tmp_path, 
                 ),
             )
 
+        if stage == "processing":
+            with store.connection:
+                store.connection.execute("INSERT INTO registered_sources VALUES('legacy-raw')")
+
         current = store.get_conversation(
             store.connection.execute("SELECT id FROM conversations").fetchone()[0]
         )
@@ -939,8 +1166,12 @@ async def test_stale_raw_source_cleanup_moves_to_current_revision_job(tmp_path, 
         result = await SyncEngine(store, builder, remote, snapshot_dir).run_once()
 
         assert not result["blocked"]
-        assert "legacy-raw" in remote.sources and remote.sources["legacy-raw"]["text"] == original
-        assert not [op for op in remote.operations if op[0] == "delete"]
+        if stage == "processing":
+            assert "legacy-raw" not in remote.sources
+            assert remote.operations[-1] == ("delete", "legacy-raw")
+        else:
+            assert remote.sources["legacy-raw"]["text"] == original
+            assert not [op for op in remote.operations if op[0] == "delete"]
         mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
         assert (
             mapped != "legacy-raw" and "SyntheticPass987654!" not in remote.sources[mapped]["text"]
