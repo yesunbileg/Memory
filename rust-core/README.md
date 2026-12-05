@@ -34,6 +34,11 @@ The JSON fields are `schema_version`, `conversations`, `messages`,
 Failures produce a fixed category on stderr without paths, contents, values
 from settings, or SQLite diagnostics.
 
+With rustup, this checkout uses Rust 1.100.1 via the root
+`rust-toolchain.toml`. CI uses the same toolchain for formatting, Rust tests,
+and Python integration tests. The core still declares Rust 1.85 as its
+minimum, checked separately in CI.
+
 Run the isolated Rust test suite with:
 
 ```sh

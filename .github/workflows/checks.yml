@@ -14,17 +14,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install the verified Rust toolchain
-        run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --no-self-update
+        run: |
+          version="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$version"
+          rustup toolchain install "$version" --profile minimal --component rustfmt --no-self-update
+          cargo --version
       - name: Check and test the Rust archive core
         run: |
-          cargo +1.88.0 fmt --manifest-path rust-core/Cargo.toml --check
-          cargo +1.88.0 test --locked --manifest-path rust-core/Cargo.toml
+          cargo fmt --manifest-path rust-core/Cargo.toml --check
+          cargo test --locked --manifest-path rust-core/Cargo.toml
       - uses: astral-sh/setup-uv@v6
         with:
           version: 0.13.5
       - name: Verify opt-in Rust CLI, MCP SDK and terminal PTY
         run: |
-          cargo +1.88.0 build --locked --manifest-path rust-core/Cargo.toml
+          cargo build --locked --manifest-path rust-core/Cargo.toml
           uv sync --frozen --python 3.12
           export AI_MEMORY_RUST_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-catalog"
           export AI_MEMORY_RUST_MCP_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-mcp"
@@ -40,14 +44,14 @@ jobs:
             tests/test_rust_sync_retry_live.py tests/test_rust_mcp_gateway.py \
             tests/test_tui_rust_progress.py
 
-  rust-current:
+  rust-msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install and test Rust 1.100.1
+      - name: Verify the minimum Rust version (1.85.0)
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update
-          cargo +1.100.1 test --locked --manifest-path rust-core/Cargo.toml
+          rustup toolchain install 1.85.0 --profile minimal --no-self-update
+          cargo +1.85.0 check --locked --all-targets --manifest-path rust-core/Cargo.toml
 
   offline:
     runs-on: ubuntu-latest
