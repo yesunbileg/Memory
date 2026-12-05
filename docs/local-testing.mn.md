@@ -69,7 +69,9 @@ Brave-ийн ашиглах profile дээрээ NotebookLM-д нэвтэрсэ�
 
 Chrome/Firefox бол `brave`-ийг `chrome`/`firefox` гэж солино. Profile сонгох бол `--browser-cookies 'brave::Profile 1'`; олон Google account-тай бол `--account YOUR_EMAIL` нэмнэ. Desktop keyring түгжээтэй байвал эхлээд өөрийн desktop session-д unlock хийнэ.
 
-Өмнө `NOTEBOOKLM_HOME` эсвэл тусгай storage файл тохируулсан бол тэрийгээ хэрэглэнэ. Тусгай файлтай login жишээ: `notebooklm login --browser-cookies brave --storage /private/path/storage_state.json`. MCP болон sync хийхэд ижил нэвтрэлтийн тохиргоо ашиглана. Дахин нэвтрэхдээ шинэ notebook үүсгэх шаардлагагүй. Анхны notebook тохиргоо бол [README](../README.md#connect-notebooklm)-ийн `init --notebook-id` алхмыг ашиглана.
+Холбогдсон архивт NotebookLM ба Google Docs-ийн нэвтрэлтийг нэг удаа шинэчлэх бол `mem` дотор `/login`, эсвэл `ai-memory --db PATH google-login` ажиллуулна. Хоёуланг тусад нь шалгах боловч Docs sync-ийг идэвхжүүлэхгүй. Энэ команд архивын хувийн нэвтрэлтийг шинэчилнэ, өмнөх гадаад storage файлыг өөрчлөхгүй.
+
+Хэрэв `NOTEBOOKLM_HOME` эсвэл тусгай storage файлаа SDK-ээр үргэлжлүүлэн удирдах бол SDK-ийн login командыг хэрэглэнэ. Тусгай файлтай login жишээ: `notebooklm login --browser-cookies brave --storage /private/path/storage_state.json`. MCP болон sync хийхэд ижил нэвтрэлтийн тохиргоо ашиглана. Дахин нэвтрэхдээ шинэ notebook үүсгэх шаардлагагүй. Анхны notebook тохиргоо бол [README](../README.md#connect-notebooklm)-ийн `init --notebook-id` алхмыг ашиглана.
 
 Хиймэл өгөгдлөөр туршихдаа хоосон notebook зориуд үүсгэж ID-г нь ав. Локал гаралтын хавтас мөн хоосон байна. Нэр нь таарсан notebook эсвэл хуучин архив ашиглахгүй.
 

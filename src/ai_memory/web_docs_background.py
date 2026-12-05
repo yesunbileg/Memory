@@ -100,3 +100,32 @@ class BackgroundDocsTransport(WebDocsTransport):
     async def release(self):
         async with self._lock:
             await self._close_worker()
+
+
+async def require_docs_ready(storage):
+    """Probe the existing Docs landing page without publishing or creating a file."""
+    client = BackgroundDocsTransport(storage)
+    try:
+        async with asyncio.timeout(30):
+            if (await client.call("ping")).get("status") != "ready":
+                raise DocsWebError("docs_web_unavailable")
+    except TimeoutError:
+        raise DocsWebError("docs_web_unavailable", definitely_not_sent=True) from None
+    finally:
+        await client.release()
+
+
+async def probe_docs_login(storage):
+    """Report Docs readiness independently from the verified NotebookLM login."""
+    try:
+        await require_docs_ready(storage)
+    except DocsWebError as error:
+        return {
+            "ready": False,
+            "code": (
+                "docs_web_auth_required"
+                if error.code == "docs_web_auth_required"
+                else "docs_web_unavailable"
+            ),
+        }
+    return {"ready": True}

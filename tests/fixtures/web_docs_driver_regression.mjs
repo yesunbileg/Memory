@@ -13,7 +13,7 @@ const command = [{ ty: 'mlti', mts: [{ ty: 'is', ibi: 1, s: 'new' }] }];
 const input = { action: 'write', id, transaction: 'tx-1', before: 'old-hash', after: 'new-hash', commands: command, recover: false };
 
 function makeBrowser({ hash = input.before, revision = 7, recovery = false, pending = null, failRead = false, ack = 'normal', cache = true, cachedHash = input.before, bootstrapTimeout = false, signedOut = false } = {}) {
-  const stats = { reads: 0, posts: [], closed: 0 };
+  const stats = { reads: 0, posts: [], closed: 0, navigations: [] };
   const remote = { hash, revision };
   const state = { memoryWebDocs: {} };
   const item = {
@@ -42,7 +42,10 @@ function makeBrowser({ hash = input.before, revision = 7, recovery = false, pend
           }
           return { url: () => `${origin}/document/d/${id}/docos/p/uc?id=${id}&sid=synthetic&token=synthetic` };
         },
-        goto: async () => signedOut ? { status: () => 401 } : undefined,
+        goto: async url => {
+          stats.navigations.push(url);
+          return signedOut ? { status: () => 401 } : undefined;
+        },
         url: () => signedOut ? "https://accounts.google.com/signin" : origin,
         waitForLoadState: async () => {},
         locator: () => ({ waitFor: async () => {} }),
@@ -178,3 +181,61 @@ test('another transaction cannot reuse a pending packet', async () => {
   assert.equal(b.stats.reads, 0);
   assert.equal(b.stats.posts.length, 0);
 });
+
+for (const authuser of [0, 2]) {
+  test(`Docs ping rejects a different Google slot (selected ${authuser})`, async () => {
+    const navigations = [];
+    let redirected = false;
+    let signedOut = false;
+    const state = { memoryGoogleAuthuser: authuser };
+    const context = {
+      newPage: async () => ({
+        goto: async url => {
+          navigations.push(url);
+          return { status: () => signedOut ? 401 : 200 };
+        },
+        url: () => signedOut ? 'https://accounts.google.com/signin'
+          : redirected ? `${origin}/document/u/${authuser === 0 ? 2 : 0}/` : navigations.at(-1),
+        isClosed: () => false,
+        close: async () => {},
+      }),
+    };
+    async function ping() {
+      let result;
+      await runInNewContext(`(async () => {\n${driver}\n})()`, {
+        input: { action: 'ping' }, state, context, URL, URLSearchParams, Buffer,
+        console: { log: line => { result = JSON.parse(line.split('AI_MEMORY_DOCS_RESULT=')[1]); } },
+      });
+      return result;
+    }
+    assert.deepEqual(await ping(), { status: 'ready' });
+    redirected = true;
+    assert.deepEqual(await ping(), { status: 'unavailable' });
+    signedOut = true;
+    assert.deepEqual(await ping(), { status: 'auth_required' });
+    assert.deepEqual(navigations, Array(3).fill(`${origin}/document/u/${authuser}/`));
+  });
+
+  test(`Docs editor and text export explicitly route to Google slot ${authuser}`, async () => {
+    const b = makeBrowser();
+    b.state.memoryGoogleAuthuser = authuser;
+    assert.deepEqual(await b.run('check'), { hash: input.before, revision: 7 });
+    assert.equal(new URL(b.stats.navigations.at(-1)).searchParams.get('authuser'), String(authuser));
+
+    const requests = [];
+    b.state.memoryDocsExportPage = {
+      isClosed: () => false,
+      evaluate: (fn, args) => runInNewContext(`(${fn})(args)`, {
+        args, URL, AbortSignal, location: { origin },
+        fetch: async url => {
+          requests.push(url);
+          return { ok: false };
+        },
+      }),
+    };
+    assert.deepEqual(await b.run('inspect'), { status: 'changed', hash: input.before });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].pathname, `/document/d/${id}/export`);
+    assert.equal(requests[0].searchParams.get('authuser'), String(authuser));
+  });
+}

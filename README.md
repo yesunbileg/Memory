@@ -44,13 +44,16 @@ how capture, NotebookLM sync and questions fit together.
 
 For first-time setup, sign into NotebookLM in Brave, then use `/setup` to
 create a notebook or paste the link or ID of one you already use. To renew
-access, open `/connect` and choose **Нэвтрэх**. The form accepts a Brave profile
-and a Google email when several accounts share that profile. The connection
-screen shows the verified notebook, account and access when available.
-`/login Profile 1` is also available for direct login with that profile.
-Leave the fields blank during renewal to reuse the archive's last verified
-account and saved Brave profile. Each archive has its own auth file after
-setup or renewal, unless you explicitly configured a storage path.
+access, open `/connect` and choose **Google нэвтрэх**, or run `/login`.
+One Brave import serves both NotebookLM and Google Docs, with separate
+readiness results. It does not activate Docs publication.
+The form accepts a Brave profile and a Google email when several accounts are
+signed in. `/login Profile 1` is also available for direct login.
+Blank fields reuse the archive's last verified account and saved Brave profile.
+Memory setup and login use private storage under the archive's `.files`
+directory. If built-in login switches an archive away from a previously
+configured external storage file, it reports the switch and leaves that file
+unchanged so other archives or tools can keep using it.
 
 The extension's **Sync now** saves selected web chats in the local archive.
 Every archived chat follows the same publication rules. Linking a notebook does
@@ -100,9 +103,14 @@ Incremental scans checkpoint the selected path's file inventory. Codex and OpenC
 
 Sign in to NotebookLM in **the Brave, Chrome or Firefox profile you already use**, then import that session with notebooklm-py's supported cookie reader. This does not launch another browser or require a separate Chromium/Playwright installation. A service-account credential does not authenticate NotebookLM. Keep the saved session private and outside version control.
 
-Keep your existing auth location when reauthenticating. Login, sync and MCP
-must use the same saved session. Custom locations use `NOTEBOOKLM_HOME` or an
-explicit `--storage` file.
+For an already bound archive, use the same Memory login from the terminal:
+`ai-memory --db PATH google-login` (optional `--profile 'Profile 1'` and
+`--account YOUR_EMAIL`). It checks the bound notebook and the Docs landing
+page without creating a document or changing publication settings.
+
+If you prefer an externally managed session, use the SDK login steps below
+and retain your `NOTEBOOKLM_HOME` or explicit `--storage` path. Run the SDK
+login to renew that external file rather than Memory's archive-private login.
 
 ```bash
 # Install the optional cookie reader; no browser download is needed.
@@ -123,7 +131,7 @@ succeeds. Local-only `ai-memory status` does not require authentication and neve
 
 Replace `brave` with `chrome` or `firefox` for those browsers. For a specific Brave profile, use `--browser-cookies 'brave::Profile 1'`; for multiple signed-in Google accounts, add `--account YOUR_EMAIL`. Run this on the same computer and as the same operating-system user as the signed-in browser; a cloud host cannot read your laptop's browser profile. If cookie extraction fails, check the selected profile and desktop keyring access before retrying.
 
-Use the same `NOTEBOOKLM_HOME` for login, sync, MCP and the demo. If your archive already uses an explicit storage file, pass that file to login with `--storage /private/path/storage_state.json`; configure the archive with `init --storage` only when changing its auth location. Reauthentication does not require a new notebook. To test against Google using **only synthetic data** in a dedicated demo notebook:
+For the SDK-managed flow, use the same `NOTEBOOKLM_HOME` for login, sync, MCP and the demo. If your archive already uses an explicit storage file, pass that file to login with `--storage /private/path/storage_state.json`; configure the archive with `init --storage` only when changing its auth location. Reauthentication does not require a new notebook. To test against Google using **only synthetic data** in a dedicated demo notebook:
 
 ```bash
 .venv/bin/python scripts/live_demo.py --notebook-id YOUR_EMPTY_DEMO_NOTEBOOK_ID --output data/new-live-demo

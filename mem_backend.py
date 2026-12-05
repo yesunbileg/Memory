@@ -36,9 +36,9 @@ _SYNC_STOP_GRACE = 5.0
 _TIMEOUTS = {
     "ask": 420,
     "check": 90,
-    "login": 135,
+    "login": 165,
     "docs-connect": 90,
-    "setup": 165,
+    "setup": 205,
     **dict.fromkeys(_SYNC_OPERATIONS, 1800),
 }
 
@@ -661,7 +661,7 @@ def _worker(repo: str, db: str, operation: str) -> int:
             message = str(error)
             if error.code == "auth_required":
                 message = (
-                    "Brave дээр NotebookLM-ээ нээдэг Google аккаунтаар нэвтэрч, "
+                    "Brave дээр NotebookLM болон Docs ашигладаг Google аккаунтаар нэвтэрч, "
                     "Холболт цонхоор дахин оролдоорой."
                 )
             result = {"error": {"code": error.code, "message": message}}

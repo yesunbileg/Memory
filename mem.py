@@ -273,7 +273,7 @@ COMMANDS = [
     Cmd("provider", "Provider сонгох", "Архивын шүүлтүүр", "Provider", ("providers",)),
     Cmd("connect", "Холболт", "Extension, Google Docs, NotebookLM", "Холболт", ("status",)),
     Cmd("setup", "NotebookLM тохируулах", "Notebook үүсгэх эсвэл бэлэн notebook холбох", "Холболт"),
-    Cmd("login", "NotebookLM-д нэвтрэх", "Brave-д нэвтэрсэн Google аккаунтаар холбох", "Холболт"),
+    Cmd("login", "Google-д нэвтрэх", "NotebookLM ба Docs-д нэг Brave нэвтрэлт ашиглах", "Холболт"),
     Cmd("docs-connect", "Google Docs холбох", "Brave-ийн Docs нэвтрэлтийг ашиглах", "Холболт"),
     Cmd("check", "Холболт шалгах", "Алхам алхмаар шалгана", "Холболт"),
     Cmd("flow", "Ажлын урсгал", "Архиваас NotebookLM хүрэх урсгал", "Санах ой"),
@@ -776,8 +776,8 @@ class NotebookDialog(ModalScreen[str]):
         self.configured = None
 
     ACTIONS = (
-        ("login", "Нэвтрэх", True),
-        ("docs-connect", "Docs холбох", True),
+        ("login", "Google нэвтрэх", True),
+        ("docs-connect", "Docs sync идэвхжүүлэх", True),
         ("check", "Шалгах", True),
         ("flow", "Урсгал", True),
         ("create", "Notebook үүсгэх", False),
@@ -831,7 +831,7 @@ class NotebookForm(ModalScreen[dict[str, str]]):
     TITLES = {
         "create": "Notebook үүсгэх",
         "attach": "Бэлэн notebook холбох",
-        "login": "Brave-ээр нэвтрэх",
+        "login": "Google-д Brave-ээр нэвтрэх",
     }
 
     def __init__(self, mode: str, account: str = "") -> None:
@@ -843,7 +843,7 @@ class NotebookForm(ModalScreen[dict[str, str]]):
             yield Static(self.TITLES[self.mode], classes="nb-heading")
             with VerticalScroll(id="nb-scroll"):
                 yield Static(
-                    "NotebookLM нээдэг Google аккаунтаараа Brave-д нэвтэрсэн байна.",
+                    "Brave-д NotebookLM болон Docs ашигладаг Google аккаунтаараа нэвтэрнэ. Memory нэг нэвтрэлтийг хоёуланд нь ашиглана.",
                     classes="nb-text",
                 )
                 if self.mode != "login":
@@ -2888,7 +2888,11 @@ class Mem(App):
                 rows.append(
                     tx(f"Docs sync идэвхтэй · {docs['indexed_parts']} Docs индексжсэн", GREEN)
                 )
-            rows.append(tx("Brave-д Google Docs-д нэвтэрч, Docs холбох товчийг дарна.", MUTED))
+            rows.append(
+                tx("NotebookLM, Docs нэг Google нэвтрэлттэй. /login командаар шинэчилнэ.", MUTED)
+            )
+            if docs is None:
+                rows.append(tx("Docs-оор нийтлэхийг тусад нь идэвхжүүлнэ.", MUTED))
         if self.sync_activity:
             rows.append(tx(sync_phase_text(self.sync_activity), BLUE))
         rows += [
@@ -3040,7 +3044,7 @@ class Mem(App):
             "sync": "Архивын өөрчлөлтийг sync хийх",
             "auto": "NotebookLM руу автомат sync хийх",
             "check": "Холболт шалгах",
-            "login": "NotebookLM-д нэвтрэх",
+            "login": "Google-д нэвтрэх",
             "docs-connect": "Google Docs холбох",
             "setup": "NotebookLM анх тохируулах",
         }
@@ -3090,7 +3094,7 @@ class Mem(App):
         remote_step = Step(
             {
                 "check": "NotebookLM холболт",
-                "login": "Brave-ийн нэвтрэлтийг холбох",
+                "login": "NotebookLM болон Docs-ийн нэвтрэлтийг шалгах",
                 "docs-connect": "Brave-ийн Google Docs нэвтрэлтийг шалгах",
                 "setup": "NotebookLM тохируулж байна",
             }.get(
@@ -3179,6 +3183,34 @@ class Mem(App):
                 ready = self.notebook_status.get("ready_sources", 0)
                 title = self.notebook_status.get("title")
                 remote_step.detail = f"{title} · {ready} бэлэн эх" if title else f"{ready} бэлэн эх"
+                if kind in {"login", "setup"} and (docs := result.get("google_docs")):
+                    if docs.get("ready"):
+                        remote_step.detail += " · Docs бэлэн"
+                        if not docs.get("enabled"):
+                            job.notes.append(
+                                tx("Docs sync идэвхжээгүй. /docs-connect-оор идэвхжүүлнэ.", MUTED)
+                            )
+                    elif docs.get("code") == "docs_web_auth_required":
+                        job.notes.append(
+                            tx(
+                                "Docs нэвтрэлт батлагдаагүй. Ижил Google аккаунтаар Docs-ийг Brave дээр нээгээд /login ажиллуулна уу.",
+                                YELLOW,
+                            )
+                        )
+                    else:
+                        job.notes.append(
+                            tx(
+                                "Docs-ийг шалгаж чадсангүй. Brave, Playwright болон сүлжээг шалгана уу.",
+                                YELLOW,
+                            )
+                        )
+                    if result.get("google_storage", {}).get("previous_storage_kept"):
+                        job.notes.append(
+                            tx(
+                                "Энэ архив тусдаа нэвтрэлттэй боллоо. Өмнөх storage файлыг өөрчлөөгүй.",
+                                MUTED,
+                            )
+                        )
             elif kind == "docs-connect":
                 remote_step.detail = "Google Docs sync идэвхтэй"
             else:

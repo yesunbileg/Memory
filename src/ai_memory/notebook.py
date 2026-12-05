@@ -263,17 +263,72 @@ def _notebook_identity(info: dict) -> dict:
     return {key: info[key] for key in keys}
 
 
-def _archive_auth_path(store) -> Path:
+_GOOGLE_AUTH_PREFIX = "google-auth-"
+_OWNED_GOOGLE_AUTH = "google_auth_owned"
+
+
+def _owned_google_auth_path(store, value) -> Path | None:
+    if not isinstance(value, str):
+        return None
+    path = Path(value)
+    if (
+        path.parent == store.workspace
+        and re.fullmatch(r"google-auth-[a-f0-9]{32}\.json", path.name)
+        and not store.workspace.is_symlink()
+        and not path.is_symlink()
+    ):
+        return path
+    return None
+
+
+def _save_google_login(store, staged: Path, info: dict, profile: str, *, bind: bool) -> dict:
+    from .private_io import write_private_text
+
+    previous = store.get_setting("storage_path")
+    owned_value = store.get_setting(_OWNED_GOOGLE_AUTH)
+    old_owned = _owned_google_auth_path(store, owned_value)
     store.workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return store.workspace / f"notebooklm-auth-{uuid4().hex}.json"
+    destination = store.workspace / f"{_GOOGLE_AUTH_PREFIX}{uuid4().hex}.json"
+    if _owned_google_auth_path(store, str(destination)) is None:
+        raise OSError("Unsafe archive auth destination")
+    values = {
+        "storage_path": str(destination),
+        _OWNED_GOOGLE_AUTH: str(destination),
+        "notebook_identity": _notebook_identity(info),
+        "notebook_login_profile": profile.strip(),
+    }
+    if bind:
+        values["notebook_id"] = info["id"]
+    write_private_text(destination, staged.read_text(encoding="utf-8"), overwrite=False)
+    try:
+        with store.connection:
+            store.connection.executemany(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                ((key, json.dumps(value)) for key, value in values.items()),
+            )
+            if bind:
+                store.connection.execute("DELETE FROM settings WHERE key=?", (_SETUP_PENDING,))
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    # Only clean up a file issued for this workspace; never touch standalone
+    # SDK storage, a manual --storage override, or a different archive's auth.
+    if old_owned:
+        with suppress(OSError):
+            old_owned.unlink(missing_ok=True)
+    return {
+        "scope": "archive_private",
+        "previous_storage_kept": bool(previous and previous != str(old_owned)),
+    }
 
 
-def _clear_resolved_auth_failure(store) -> None:
+def _clear_resolved_auth_failure(store, *, docs_ready=False) -> None:
     errors = store.get_setting("sync_preflight_errors", [])
+    resolved = ("auth_required", "docs_web_auth_required") if docs_ready else ("auth_required",)
     remaining = [
         error
         for error in errors
-        if not isinstance(error, dict) or error.get("reason") != "auth_required"
+        if not isinstance(error, dict) or error.get("reason") not in resolved
     ]
     if remaining != errors:
         store.set_setting("sync_preflight_errors", remaining)
@@ -334,16 +389,15 @@ def _brave_storage(profile: str, account: str):
 
 
 def login_from_brave(db_path: Path, profile: str = "", account: str = "") -> dict:
-    """Replace the archive's auth file only after checking its bound notebook."""
+    """Use one Brave import to renew the NotebookLM and Docs session."""
     from .archive_lock import archive_lock
-    from .private_io import write_private_text
     from .store import Store
+    from .web_docs_background import probe_docs_login
 
     with Store(db_path, existing=True) as store, archive_lock(store.path):
         notebook_id = store.get_setting("notebook_id")
         if not notebook_id:
             raise NotebookLMError("NotebookLM тохируулаагүй байна.", "not_configured")
-        storage = store.get_setting("storage_path")
         profile = profile.strip() or store.get_setting("notebook_login_profile") or ""
         previous = store.get_setting("notebook_identity") or {}
         account = account.strip() or previous.get("account") or ""
@@ -351,27 +405,11 @@ def login_from_brave(db_path: Path, profile: str = "", account: str = "") -> dic
             info, _ = asyncio.run(
                 _inspect_notebook(staged, notebook_id, account=account, bound=True)
             )
-            session = staged.read_text(encoding="utf-8")
-            identity = _notebook_identity(info)
-            destination = Path(storage).expanduser() if storage else _archive_auth_path(store)
-            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(destination, session, overwrite=bool(storage))
-            try:
-                with store.connection:
-                    store.connection.executemany(
-                        "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                        (
-                            ("storage_path", json.dumps(str(destination))),
-                            ("notebook_identity", json.dumps(identity)),
-                            ("notebook_login_profile", json.dumps(profile)),
-                        ),
-                    )
-            except BaseException:
-                if not storage:
-                    destination.unlink(missing_ok=True)
-                raise
-            _clear_resolved_auth_failure(store)
-    return {"notebook": info}
+            docs = asyncio.run(probe_docs_login(staged))
+            docs["enabled"] = bool(store.get_setting("docs_web_session"))
+            storage = _save_google_login(store, staged, info, profile, bind=False)
+            _clear_resolved_auth_failure(store, docs_ready=docs["ready"])
+    return {"notebook": info, "google_docs": docs, "google_storage": storage}
 
 
 def _unconfirmed_create() -> NotebookLMError:
@@ -387,8 +425,8 @@ def setup_notebook_from_brave(
 ) -> dict:
     """Bind a verified notebook to an unbound archive using an archive-specific session."""
     from .archive_lock import archive_lock
-    from .private_io import write_private_text
     from .store import Store
+    from .web_docs_background import probe_docs_login
 
     value = value.strip()
     if mode == "attach":
@@ -426,33 +464,16 @@ def setup_notebook_from_brave(
                     raise _unconfirmed_create() from None
                 raise
 
-            destination = _archive_auth_path(store)
-            credentials_saved = False
-            try:
-                with store.connection:
-                    store.connection.executemany(
-                        "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                        (
-                            ("notebook_id", json.dumps(info["id"])),
-                            ("storage_path", json.dumps(str(destination))),
-                            ("notebook_identity", json.dumps(_notebook_identity(info))),
-                            ("notebook_login_profile", json.dumps(profile.strip())),
-                        ),
-                    )
-                    store.connection.execute("DELETE FROM settings WHERE key=?", (_SETUP_PENDING,))
-                    write_private_text(
-                        destination, staged.read_text(encoding="utf-8"), overwrite=False
-                    )
-                    credentials_saved = True
-            except BaseException:
-                if credentials_saved:
-                    destination.unlink(missing_ok=True)
-                raise
+            # Finish the verified bind before the optional Docs check. A new
+            # notebook must not be left unbound if the user cancels the probe.
+            storage = _save_google_login(store, staged, info, profile, bind=True)
+            docs = asyncio.run(probe_docs_login(staged))
+            docs["enabled"] = bool(store.get_setting("docs_web_session"))
         if store.get_setting("tui_auto_sync") is True:
             from .auto_publish import kick_sync
 
             kick_sync(store)
-    return {"notebook": info}
+    return {"notebook": info, "google_docs": docs, "google_storage": storage}
 
 
 def check_notebook_connection(db_path: Path) -> dict:

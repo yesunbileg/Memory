@@ -334,9 +334,13 @@ def test_terminal_brave_login_saves_only_a_verified_session(tmp_path, monkeypatc
         assert result["notebook"]["account"] == "signed-in@example.test"
         assert result["notebook"]["can_write"] is None
         assert result["notebook"]["checked_at"].endswith("+00:00")
-        assert credential.read_text() == "fresh session"
-        assert credential.stat().st_mode & 0o777 == 0o600
+        assert credential.read_text() == "old session"
+        assert result["google_storage"]["previous_storage_kept"] is True
         with Store(db, existing=True) as archive:
+            owned = Path(archive.get_setting("storage_path"))
+            assert owned.parent == archive.workspace
+            assert owned.read_text() == "fresh session"
+            assert owned.stat().st_mode & 0o777 == 0o600
             assert archive.get_setting("sync_preflight_errors") == []
             assert archive.get_setting("notebook_identity") == {
                 key: result["notebook"][key]
@@ -442,7 +446,9 @@ def test_brave_relogin_uses_the_archive_account_and_profile_when_form_is_blank(
     monkeypatch.setattr(notebook, "_brave_storage", browser_session)
     monkeypatch.setattr(notebook, "_inspect_notebook", verify)
     assert notebook.login_from_brave(db)["notebook"]["account"] == "selected@example.test"
-    assert credential.read_text() == "fresh session"
+    assert credential.read_text() == "old session"
+    with Store(db, existing=True) as archive:
+        assert Path(archive.get_setting("storage_path")).read_text() == "fresh session"
 
 
 def test_brave_notebook_setup_attaches_to_validated_id_and_initializes_archive(

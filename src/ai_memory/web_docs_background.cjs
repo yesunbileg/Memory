@@ -5,9 +5,14 @@ const vm = require("node:vm");
 const [playwright, brave, storage] = process.argv.slice(2);
 
 async function run() {
-  let cookies;
+  let cookies, authuser;
   try {
-    cookies = JSON.parse(fs.readFileSync(storage, "utf8")).cookies;
+    const saved = JSON.parse(fs.readFileSync(storage, "utf8"));
+    cookies = saved.cookies;
+    // notebooklm-py persists the selected account alongside Playwright cookies.
+    const accountSlot = saved.notebooklm?.account?.authuser;
+    if (accountSlot != null && (!Number.isSafeInteger(accountSlot) || accountSlot < 0)) throw Error();
+    authuser = accountSlot ?? 0;
     if (!Array.isArray(cookies) || !cookies.length) throw Error();
     // The saved cookie export can label non-Secure cookies SameSite=None.
     // Chromium rejects that combination. Lax retains same-site editor access.
@@ -25,6 +30,7 @@ async function run() {
   try {
     const context = await browser.newContext({ storageState: { cookies, origins: [] } });
     const state = Object.create(null);
+    state.memoryGoogleAuthuser = authuser;
     process.stdout.write("ready\n");
     for await (const path of input) {
       let output;

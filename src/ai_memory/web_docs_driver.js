@@ -1,5 +1,12 @@
 // Run in an authenticated headless Brave worker. Keep private save URLs in this session.
 const origin = "https://docs.google.com";
+const authuser = state.memoryGoogleAuthuser ?? 0;
+
+function editorUrl(path) {
+  const url = new URL(path, origin);
+  url.searchParams.set("authuser", String(authuser));
+  return url;
+}
 const cache = (state.memoryWebDocs ??= {});
 const creations = (state.memoryWebDocsCreations ??= Object.create(null));
 let saveStarted = false;
@@ -77,7 +84,7 @@ async function loadDocumentModel(id, includeText, editing) {
         && url.searchParams.get("id") === id && url.searchParams.has("sid")
         && url.searchParams.has("token");
     }, {timeout: 24000});
-    const navigation = page.goto(`${origin}/document/d/${id}/edit`, {waitUntil: "commit"})
+    const navigation = page.goto(editorUrl(`/document/d/${id}/edit`).toString(), {waitUntil: "commit"})
       .then(response => verifyEditorAccess(page, response));
     const [request] = await Promise.all([bootstrap, navigation]);
     await page.waitForLoadState("domcontentloaded");
@@ -159,8 +166,11 @@ async function inspectDocument(id, known) {
         throw error;
       }
     }
-    const hash = await page.evaluate(async id => {
-      const response = await fetch("/document/d/" + id + "/export?format=txt", {
+    const hash = await page.evaluate(async ({id, authuser}) => {
+      const route = new URL("/document/d/" + id + "/export", location.origin);
+      route.searchParams.set("format", "txt");
+      route.searchParams.set("authuser", String(authuser));
+      const response = await fetch(route, {
         cache: "no-store", signal: AbortSignal.timeout(10000),
       });
       if (!response.ok || !response.headers.get("content-type")?.startsWith("text/plain")) {
@@ -170,7 +180,7 @@ async function inspectDocument(id, known) {
         .decode(await response.arrayBuffer()).replaceAll("\r\n", "\n");
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
       return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-    }, id);
+    }, {id, authuser});
     if (hash && hash === known) return {status: "ready", hash};
   } catch {
     // An unavailable or lossy export is never evidence of a changed document.
@@ -199,7 +209,7 @@ async function createDocument(title) {
   if (creations[title]) return {id: creations[title]};
   const page = await newDocumentPage();
   try {
-    await page.goto(`${origin}/document/u/0/create`, {waitUntil: "commit", timeout: 18000});
+    await page.goto(`${origin}/document/u/${authuser}/create`, {waitUntil: "commit", timeout: 18000});
     await page.waitForURL(url => Boolean(documentId(url)), {waitUntil: "commit", timeout: 22000});
     const id = documentId(page.url());
     if (!id) throw Error("Google Docs did not return a document ID");
@@ -211,7 +221,7 @@ async function createDocument(title) {
 }
 
 async function readDocumentTitle(page, id) {
-  const url = new URL(`${origin}/document/d/${id}/edit`);
+  const url = editorUrl(`/document/d/${id}/edit`);
   // Fetch a new editor document instead of reading the title the previous page set locally.
   url.searchParams.set("memory_title_check", String(Date.now()));
   const response = await page.goto(url.toString(), {waitUntil: "commit", timeout: 14000});
@@ -263,7 +273,7 @@ async function findDocument(title) {
   if (creations[title]) return {ids: [creations[title]]};
   const page = await newDocumentPage();
   try {
-    const url = new URL("https://drive.google.com/drive/u/0/search");
+    const url = new URL(`https://drive.google.com/drive/u/${authuser}/search`);
     url.searchParams.set("q", 'title:"' + title.replaceAll('"', ' ') + '"');
     await page.goto(url.toString(), {waitUntil: "commit"});
     // The search box also echoes the query. Only a Drive file tile/row owns a file ID.
@@ -336,12 +346,14 @@ async function send(item, input) {
 async function checkAccess() {
   const page = await newDocumentPage();
   try {
-    const response = await page.goto(`${origin}/document/u/0/`, {
+    const response = await page.goto(`${origin}/document/u/${authuser}/`, {
       waitUntil: "domcontentloaded", timeout: 20000,
     });
     const current = new URL(page.url());
     if (requiresSignIn(page, response)) return {status: "auth_required"};
-    if (current.origin !== origin || response?.status() >= 400) {
+    const accountPath = `/document/u/${authuser}`;
+    if (current.origin !== origin || !response || response.status() >= 400
+      || (current.pathname !== accountPath && !current.pathname.startsWith(accountPath + "/"))) {
       return {status: "unavailable"};
     }
     return {status: "ready"};

@@ -62,6 +62,11 @@ def parser():
         action="store_true",
         help="Enable 30-day Markdown archiving and compact eligible NotebookLM sources",
     )
+    google_login = sub.add_parser(
+        "google-login", help="Brave-ээр NotebookLM болон Google Docs-ийн нэвтрэлтийг шинэчлэх"
+    )
+    google_login.add_argument("--profile", default="", help="Brave профайл (сонголтоор)")
+    google_login.add_argument("--account", default="", help="Google имэйл (сонголтоор)")
     sub.add_parser("docs-web-enable", help="Publish through linked Google Docs in the background")
     docs_recovery = sub.add_parser(
         "docs-recovery", help="Inspect Google Docs publication recovery state locally"
@@ -372,6 +377,10 @@ def execute(args, *, progress=None):
         tool = "memory_ask" if args.command == "ask" else "memory_status"
         arguments = {"question": args.question} if args.command == "ask" else {}
         return asyncio.run(_gateway_call(args.db, tool, arguments))
+    if args.command == "google-login":
+        from .notebook import login_from_brave
+
+        return login_from_brave(args.db, profile=args.profile, account=args.account)
     try:
         archive = Store(args.db, existing=args.command not in {"init", "collect"})
     except FileNotFoundError:
@@ -385,24 +394,15 @@ def execute(args, *, progress=None):
             return docs_recovery(store, args.segment_id)
         if args.command == "docs-web-enable":
             from .archive_lock import archive_lock
-            from .web_docs_background import BACKGROUND_SESSION, BackgroundDocsTransport
+            from .web_docs_background import BACKGROUND_SESSION, require_docs_ready
             from .web_docs_publication import enable_web_docs
-            from .web_docs_transport import DocsWebError
-
-            async def check_docs():
-                client = BackgroundDocsTransport(store.get_setting("storage_path"))
-                try:
-                    if (await client.call("ping")).get("status") != "ready":
-                        raise DocsWebError("docs_web_unavailable")
-                finally:
-                    await client.release()
 
             with archive_lock(store.path):
                 if not store.get_setting("notebook_id"):
                     raise PublicInputError(
                         "Bind the existing NotebookLM notebook before enabling Google Docs"
                     )
-                asyncio.run(check_docs())
+                asyncio.run(require_docs_ready(store.get_setting("storage_path")))
                 enable_web_docs(store, BACKGROUND_SESSION)
             return {"docs_web_enabled": True, "status": store.status()}
         if args.command == "init":
@@ -491,10 +491,25 @@ def main(argv=None, *, progress=None):
             )
             print(f"AI Memory could not connect. {message}", flush=True)
             return 1
-        if isinstance(exc, FileNotFoundError) and args.command in {"status", "check"}:
+        if isinstance(exc, FileNotFoundError) and args.command in {
+            "status",
+            "check",
+            "google-login",
+        }:
             result = {"error": {"code": "archive_not_found", "message": "Archive does not exist."}}
         elif isinstance(exc, NotebookLMError):
-            result = {"error": provider_failure(exc)}
+            login_errors = {
+                "not_configured": "Эхлээд энэ архивыг NotebookLM notebook-тэй холбоно уу.",
+                "invalid_profile": "Brave профайлын нэрээ шалгана уу.",
+                "invalid_account": "Google аккаунтын имэйлээ шалгана уу.",
+                "account_unverified": "Сонгосон Google аккаунтыг баталгаажуулж чадсангүй.",
+                "auth_required": "NotebookLM ашигладаг Google аккаунтаараа Brave-д нэвтэрнэ үү.",
+                "timeout": "Google нэвтрэлтийг шалгах хугацаа хэтэрлээ.",
+            }
+            if args.command == "google-login" and exc.code in login_errors:
+                result = {"error": {"code": exc.code, "message": login_errors[exc.code]}}
+            else:
+                result = {"error": provider_failure(exc)}
         elif isinstance(exc, ValueError):
             result = {
                 "error": {

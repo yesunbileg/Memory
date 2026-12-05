@@ -56,6 +56,7 @@ def test_background_worker_imports_cookies_privately_and_reuses_its_context(tmp_
                     }
                 ],
                 "origins": [{"origin": "https://other.example", "localStorage": []}],
+                "notebooklm": {"account": {"authuser": 2, "email": "profile@example.test"}},
             }
         )
     )
@@ -75,7 +76,9 @@ exports.chromium = { launch: async options => {
     action = tmp_path / "operation.js"
     action.write_text("""
 state.count = 1 + (state.count || 0);
-console.log("AI_MEMORY_DOCS_RESULT=" + JSON.stringify({count: state.count, context: context.mark}));
+console.log("AI_MEMORY_DOCS_RESULT=" + JSON.stringify({
+  count: state.count, context: context.mark, accountSlot: state.memoryGoogleAuthuser,
+}));
 """)
     result = subprocess.run(
         [
@@ -94,10 +97,11 @@ console.log("AI_MEMORY_DOCS_RESULT=" + JSON.stringify({count: state.count, conte
     lines = result.stdout.splitlines()
     assert lines[0] == "ready"
     assert [json.loads(line.split("=", 1)[1]) for line in lines[1:]] == [
-        {"count": 1, "context": "fixture context"},
-        {"count": 2, "context": "fixture context"},
+        {"count": 1, "context": "fixture context", "accountSlot": 2},
+        {"count": 2, "context": "fixture context", "accountSlot": 2},
     ]
     assert "private-example" not in result.stdout + result.stderr
+    assert "profile@example.test" not in result.stdout + result.stderr
 
 
 def test_audit_meter_runs_in_worker_and_reports_only_numeric_metadata(tmp_path):
