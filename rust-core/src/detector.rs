@@ -7,6 +7,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+mod entropy;
+
+pub use entropy::{EntropyPreview, scan_entropy};
 mod legacy_password;
 mod python312_word_ranges;
 mod yaml_guard;
