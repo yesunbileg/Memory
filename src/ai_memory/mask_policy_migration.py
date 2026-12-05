@@ -57,6 +57,10 @@ SELECT j.id,j.stage,j.segment_id,j.revision,j.title,j.new_source_id,j.prior_sour
                 OR EXISTS(SELECT 1 FROM main.legacy_job_snapshots l WHERE l.job_id=previous.id)
                 OR EXISTS(SELECT 1 FROM main.checkpoints k WHERE k.key='markdown-upload-name:' || previous.id)
              )
+       ),
+       EXISTS(
+           SELECT 1 FROM main.segment_parents lineage
+           WHERE lineage.segment_id=j.segment_id OR lineage.parent_id=j.segment_id
        )
 FROM main.sync_jobs j LEFT JOIN main.segments s ON s.id=j.segment_id
 LEFT JOIN main.outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
@@ -89,6 +93,11 @@ def plan_v4(db: sqlite3.Connection) -> MaskingV4Plan:
 
 
 def _inspect(db: sqlite3.Connection) -> MaskingV4Plan:
+    # A restore deliberately discards provider journals while retaining Markdown
+    # history. A new pending row cannot prove that restored content was never sent.
+    if db.execute("SELECT 1 FROM main.settings WHERE key='restored_from'").fetchone():
+        return MaskingV4Plan(holds=("restored_history_requires_review",))
+
     tables = {
         row[0] for row in db.execute("SELECT name FROM main.sqlite_schema WHERE type='table'")
     }
@@ -160,6 +169,7 @@ def _job_hold(row, secret):
         receipt,
         mapping,
         prior_jobs,
+        merged_lineage,
     ) = row
     if stage not in ("pending", "blocked"):
         return _STAGE_HOLDS.get(stage, "unknown_job_stage")
@@ -180,6 +190,11 @@ def _job_hold(row, secret):
         # Even '[]' is evidence when stored in prior_source_ids: the upload
         # entry was committed after observing an empty provider inventory.
         return "not_proven_never_entered_upload"
+    if merged_lineage:
+        # A fresh segment ID after merging does not prove that the same
+        # content has never entered upload. Keep related segments out of this
+        # narrow preview until the full lineage can be classified.
+        return "merged_lineage_requires_review"
     if (
         type(revision) is not int
         or revision < 1

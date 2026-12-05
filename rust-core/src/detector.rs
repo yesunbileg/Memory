@@ -20,6 +20,8 @@ pub enum Category {
     PrivateKeyPayload,
     CredentialQuery,
     DatabasePasswordFlag,
+    GoogleCookie,
+    Jwt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +268,76 @@ fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), Sc
     Ok(())
 }
 
+// Python's re \b treats preceding Unicode letters/numbers as word
+// characters. Rust's Unicode property version and its Other_Alphabetic marks can
+// differ from Python, so this remains advisory and cannot replace that detector.
+fn plausible_word_start(text: &str, start: usize) -> bool {
+    text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| ch != '_' && !ch.is_alphanumeric())
+}
+
+fn google_cookie_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    const PREFIXES: [&str; 5] = [
+        "__Secure-1PSID=",
+        "__Secure-3PSID=",
+        "SID=",
+        "HSID=",
+        "SAPISID=",
+    ];
+    let mut search_from = 0;
+    for (start, ch) in text.char_indices() {
+        if start < search_from || !matches!(ch, '_' | 'S' | 'H') {
+            continue;
+        }
+        let Some(prefix) = PREFIXES
+            .iter()
+            .find(|prefix| text[start..].starts_with(**prefix))
+        else {
+            continue;
+        };
+        if !plausible_word_start(text, start) {
+            continue;
+        }
+        let value = start + prefix.len();
+        let end = text[value..]
+            .find(|ch: char| python_whitespace(ch) || matches!(ch, ';' | ',' | '"' | '\''))
+            .map_or(text.len(), |offset| value + offset);
+        if value < end {
+            add(out, Category::GoogleCookie, value, end)?;
+            search_from = end;
+        }
+    }
+    Ok(())
+}
+
+fn jwt_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    let b = text.as_bytes();
+    let mut search_from = 0;
+    for (start, marker) in text.match_indices("eyJ") {
+        if start < search_from || !plausible_word_start(text, start) {
+            continue;
+        }
+        let mut begin = start + marker.len();
+        for segment in 0..3 {
+            let end = consume(b, begin, token_char);
+            if end - begin < 12 {
+                break;
+            }
+            if segment == 2 {
+                add(out, Category::Jwt, start, end)?;
+                search_from = end;
+            } else if b.get(end) == Some(&b'.') {
+                begin = end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn database_flag_span(line: &str) -> Option<Range<usize>> {
     let inline_space = |ch| matches!(ch, ' ' | '\t');
     let mut command = line.trim_start_matches(inline_space);
@@ -392,7 +464,7 @@ fn pem_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
 
 /// Advisory raw match locations for explicit classes. Python must still apply
 /// policy exceptions (for example placeholders), all unsupported classes
-/// (including assignments, cookies, JWTs and entropy), and final verification.
+/// (including assignments and entropy), and final verification.
 /// Resource-limit errors offer no advisory candidates.
 pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     if text.len() > MAX_INPUT_BYTES {
@@ -401,6 +473,8 @@ pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     let mut candidates = Vec::new();
     provider_spans(text, &mut candidates)?;
     webhook_spans(text, &mut candidates)?;
+    google_cookie_spans(text, &mut candidates)?;
+    jwt_spans(text, &mut candidates)?;
     credential_query_spans(text, &mut candidates)?;
     database_flag_spans(text, &mut candidates)?;
     pem_spans(text, &mut candidates)?;

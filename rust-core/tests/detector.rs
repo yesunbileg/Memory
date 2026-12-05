@@ -227,3 +227,50 @@ fn database_flag_spans_match_python_prompt_options_and_unicode() {
             .collect(),
     );
 }
+
+#[test]
+fn google_cookie_matches_python_value_ranges_and_word_boundary() {
+    let text = concat!(
+        "αSID=skip _HSID=skip ١SAPISID=skip ",
+        "🙂SID=alpha; HSID=beta,gamma SAPISID=δ\u{001c}more\r\n",
+        "__Secure-1PSID=first __Secure-3PSID=\"quoted\" ",
+        "__Secure-2PSID=skip sid=skip SID=\u{00a0}skip ",
+        "e\u{0301}SID=combining SAPISID=outer=SID=inner"
+    );
+    let expected = [
+        "alpha",
+        "beta",
+        "δ",
+        "first",
+        "combining",
+        "outer=SID=inner",
+    ]
+    .iter()
+    .map(|value| {
+        let start = text.find(value).unwrap();
+        (start, start + value.len())
+    })
+    .collect();
+    check(text, Category::GoogleCookie, expected);
+}
+
+#[test]
+fn jwt_matches_python_minimums_greedy_segments_and_word_boundary() {
+    let valid = "eyJAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC";
+    let long = format!("{valid}_tail");
+    let text = format!(
+        "α{valid} _{valid} ١{valid} eyJAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC \
+         eyJAAAAAAAAAAAA.BBBBBBBBBBB.CCCCCCCCCCCC eyJAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCC \
+         🙂{long}.fourth e\u{0301}{valid}! eyjAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC"
+    );
+    let start1 = text.find(&long).unwrap();
+    let start2 = text.rfind(valid).unwrap();
+    check(
+        &text,
+        Category::Jwt,
+        vec![
+            (start1, start1 + long.len()),
+            (start2, start2 + valid.len()),
+        ],
+    );
+}

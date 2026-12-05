@@ -243,3 +243,122 @@ def test_planner_holds_possible_earlier_upload(candidate, tmp_path, sql):
         db.execute(sql)
     result = preview(candidate, tmp_path)
     assert not result.eligible and result.candidates == 0
+
+
+def test_prior_upload_in_merge_parent_holds_child_migration(candidate, tmp_path):
+    """A new segment ID does not clear publication ambiguity in its parent."""
+    with candidate.connection as db:
+        db.execute(
+            "INSERT INTO segments(id,state,revision,created_at) "
+            "VALUES('SEG-999','retired',1,'2026-11-10T15:00:00Z')"
+        )
+        db.execute("INSERT INTO segment_parents SELECT segment_id,'SEG-999' FROM sync_jobs")
+        db.execute(
+            "INSERT INTO sync_jobs(segment_id,revision,title,stage,prior_source_ids) "
+            "VALUES('SEG-999',1,'synthetic-parent.md','superseded','[]')"
+        )
+
+    result = preview(candidate, tmp_path)
+
+    assert not result.eligible
+    assert result.candidates == 0
+    assert result.holds == ("merged_lineage_requires_review",)
+
+
+@pytest.mark.parametrize(
+    ("stage", "candidates", "blocked", "exit_code"),
+    [("pending", 1, [], 0), ("uncertain", 0, ["unresolved_upload"], 1)],
+)
+def test_migration_preview_survives_kill_and_reopen(
+    candidate, tmp_path, stage, candidates, blocked, exit_code
+):
+    import json
+    import select
+    import signal
+    import subprocess
+    import sys
+
+    from ai_memory.archive_files import backup_archive
+
+    with candidate.connection as db:
+        db.execute("UPDATE sync_jobs SET stage=?", (stage,))
+    snapshot = tmp_path / "crash-preview.sqlite"
+    backup_archive(candidate, snapshot)
+    original = snapshot.read_bytes()
+    script = """
+import signal
+import sys
+
+from ai_memory import mask_policy_migration
+from ai_memory.cli import main
+
+def stop_inside_pinned_snapshot(db):
+    assert db.in_transaction
+    assert db.execute("PRAGMA query_only").fetchone()[0] == 1
+    print("pinned", flush=True)
+    while True:
+        signal.pause()
+
+mask_policy_migration._inspect = stop_inside_pinned_snapshot
+raise SystemExit(main(["masking-migration-plan", "--snapshot", sys.argv[1]]))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(snapshot)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            assert select.select([process.stdout], [], [], 10)[0], "CLI did not reach pinned read"
+            assert process.stdout.readline().strip() == "pinned"
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+        assert process.returncode == -signal.SIGKILL
+
+    resumed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from ai_memory.cli import main; raise SystemExit(main())",
+            "masking-migration-plan",
+            "--snapshot",
+            str(snapshot),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert resumed.returncode == exit_code
+    assert json.loads(resumed.stdout) == {
+        "scope": "local_snapshot_only",
+        "applied": False,
+        "remote_verified": False,
+        "candidate_jobs": candidates,
+        "blocked": blocked,
+    }
+    assert snapshot.read_bytes() == original
+    assert not list(tmp_path.glob("crash-preview.sqlite-*"))
+    assert candidate.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == stage
+
+
+def test_restored_history_cannot_prove_content_was_never_sent(candidate, tmp_path):
+    from ai_memory.archive_files import backup_archive, restore_archive
+
+    with candidate.connection as db:
+        db.execute("UPDATE sync_jobs SET stage='uncertain',prior_source_ids='[]'")
+    assert preview(candidate, tmp_path).holds == ("unresolved_upload",)
+    backup = tmp_path / "original-history.sqlite"
+    backup_archive(candidate, backup)
+    path = tmp_path / "restored.sqlite"
+    restore_archive(path, backup)
+    with Store(path) as restored:
+        builder = SegmentBuilder(restored)
+        builder.build()
+        SyncEngine(restored, builder, None, tmp_path / "restored-sync")._enqueue()
+        assert restored.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "pending"
+        assert not restored.connection.execute("SELECT 1 FROM segment_parents").fetchone()
+        result = preview(restored, tmp_path)
+        assert result.candidates == 0
+        assert result.holds == ("restored_history_requires_review",)
