@@ -665,10 +665,12 @@ class JobDialog(ModalScreen):
         frame = SPIN[int(time.monotonic() * 12) % len(SPIN)]
         self.query_one("#dtitle", Static).update(Text(job.title, style="bold " + rgb(TEXT)))
         rows: list[Text] = [Text("")]
+        stopping = job.status == "stopping"
         for s in job.steps:
+            stopping_step = stopping and s.state == "running"
             g = {
                 "pending": ("·", MUTED),
-                "running": (frame, BLUE),
+                "running": ("–", MUTED) if stopping_step else (frame, BLUE),
                 "done": ("✔", GREEN),
                 "fail": ("✕", RED),
                 "skip": ("–", MUTED),
@@ -677,15 +679,16 @@ class JobDialog(ModalScreen):
                 (g[0] + " ", rgb(g[1])),
                 (s.label, rgb(TEXT if s.state in ("running", "done", "fail") else MUTED)),
             )
-            right = tx(s.detail, RED if s.state == "fail" else MUTED)
+            right = tx("" if stopping_step else s.detail, RED if s.state == "fail" else MUTED)
             if right and left.cell_len + right.cell_len + 2 > w:
                 rows.extend((left, Text.assemble("  ", right)))
             else:
                 rows.append(lr(left, right, w))
-            for metric in self.app.project_sync_progress(
-                s.progress, show_batch=s.state == "running"
-            ):
-                rows.append(tx(f"  {metric}", BLUE))
+            if not stopping:
+                for metric in self.app.project_sync_progress(
+                    s.progress, show_batch=s.state == "running"
+                ):
+                    rows.append(tx(f"  {metric}", BLUE))
         if job.notes:
             rows.append(Text(""))
             rows.extend(job.notes)

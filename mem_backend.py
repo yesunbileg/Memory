@@ -74,8 +74,10 @@ def _single_line(value: str) -> str:
 
 def _epoch(value: str | None) -> float:
     if value:
-        with suppress(ValueError, OSError, OverflowError):
+        try:
             return datetime.fromisoformat(value).timestamp()
+        except (ValueError, OSError, OverflowError):
+            pass
     return 0.0
 
 
@@ -331,7 +333,27 @@ class Backend:
     def _chats(conn, published: dict[str, int], active_segment: str | None = None) -> list[dict]:
         from ai_memory.diagnostics import SAFE_FAILURES
 
-        query = """
+        if active_segment is None:
+            active_lookup = active_join = ""
+            running_value = "0"
+            parameters = ()
+        else:
+            # Resolve this segment once via its existing membership index. Projecting
+            # distinct conversations keeps one row per chat even for multi-message segments.
+            active_lookup = """
+            , active_chats AS (
+                SELECT DISTINCT m.conversation_id
+                FROM segments s
+                JOIN segment_messages sm ON sm.segment_id=s.id
+                JOIN messages m ON m.id=sm.message_id
+                WHERE s.id=? AND s.state!='retired'
+            )
+            """
+            active_join = "LEFT JOIN active_chats ON active_chats.conversation_id=c.id"
+            running_value = "active_chats.conversation_id IS NOT NULL"
+            parameters = (active_segment,)
+
+        query = f"""
             WITH message_totals AS (
                 SELECT conversation_id, count(*) AS total FROM messages GROUP BY conversation_id
             ), errors AS (
@@ -345,23 +367,30 @@ class Backend:
                      AND j.stage NOT IN ('done','superseded'))
                 ) GROUP BY m.conversation_id
             )
+            {active_lookup}
             SELECT c.id,c.platform,c.account,c.title,c.project,c.created_at,c.updated_at,
                 c.revision,COALESCE(message_totals.total,0) AS total,errors.reason,
-                EXISTS(
-                    SELECT 1 FROM messages active_message
-                    JOIN segment_messages active_assignment ON active_assignment.message_id=active_message.id
-                    JOIN segments active_segment ON active_segment.id=active_assignment.segment_id
-                    WHERE active_message.conversation_id=c.id AND active_assignment.segment_id=?
-                    AND active_segment.state!='retired'
-                ) AS running
+                {running_value} AS running
             FROM conversations c LEFT JOIN message_totals ON message_totals.conversation_id=c.id
             LEFT JOIN errors ON errors.conversation_id=c.id
+            {active_join}
         """
         chats = []
-        for row in conn.execute(query, (active_segment,)):
-            total, covered = row["total"], published.get(row["id"], 0)
-            reason = row["reason"] or ""
-            if row["running"]:
+        for (
+            cid,
+            platform,
+            account,
+            title,
+            project,
+            created,
+            updated,
+            revision,
+            total,
+            reason,
+            running,
+        ) in conn.execute(query, parameters):
+            covered = published.get(cid, 0)
+            if running:
                 nb = "running"
             elif total and total == covered:
                 nb = "done"
@@ -371,19 +400,19 @@ class Backend:
                 nb = "partial"
             else:
                 nb = "pending"
-            platform = row["platform"]
+            provider = PROVIDER_LABELS.get(platform)
             chats.append(
                 {
-                    "id": row["id"],
-                    "ai": PROVIDER_LABELS.get(platform, _single_line(platform)),
-                    "title": _single_line(row["title"] or "") or row["id"],
-                    "project": _single_line(row["project"] or ""),
-                    "account": _single_line(row["account"]),
+                    "id": cid,
+                    "ai": provider if provider is not None else _single_line(platform),
+                    "title": _single_line(title or "") or cid,
+                    "project": _single_line(project or ""),
+                    "account": _single_line(account),
                     "platform": platform,
-                    "created_at": row["created_at"],
-                    "updated_at": row["updated_at"],
-                    "ts": _epoch(row["updated_at"]) or _epoch(row["created_at"]),
-                    "revision": row["revision"],
+                    "created_at": created,
+                    "updated_at": updated,
+                    "ts": _epoch(updated) or _epoch(created),
+                    "revision": revision,
                     "local": True,
                     "nb": nb,
                     "parts": (covered, total),
@@ -394,7 +423,8 @@ class Backend:
                     "message_count": total,
                 }
             )
-        return sorted(chats, key=lambda item: (-item["ts"], item["id"]))
+        chats.sort(key=lambda item: (-item["ts"], item["id"]))
+        return chats
 
     def messages(self, cid: str) -> list[tuple[str, str]]:
         with self._archive() as (conn, _):

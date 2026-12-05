@@ -10,6 +10,7 @@ from ai_memory.archive_files import backup_archive
 from ai_memory.rust_sync_advisory import SyncAdvisoryError, snapshot_facts
 from ai_memory.segments import SegmentBuilder
 from ai_memory.store import Store
+from ai_memory.sync import SyncEngine
 from ai_memory.web_docs_publication import enable_web_docs
 
 _NOW = 1_780_000_000
@@ -199,3 +200,39 @@ def test_attested_source_is_local_evidence_not_provider_permission(tmp_path):
         assert recovered["recovery"] == "in_flight"
         assert recovered["local_status"] == "pending"
         assert recovered["eligible_sources"] == 1
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("held", [False, True])
+def test_old_mapping_without_masking_receipt_needs_sync_now(tmp_path, automatic, held):
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("notebook_id", "synthetic")
+        store.set_setting("tui_auto_sync", automatic)
+        store.ingest(conversation())
+        SegmentBuilder(store).build()
+        sid, revision = store.connection.execute("SELECT id,revision FROM segments").fetchone()
+        # Legacy mapping predates attestation and must not be reported as a no-op
+        # or as unknown-deadline work: enqueue replaces it at the next run.
+        with store.connection as db:
+            db.execute("INSERT INTO source_map VALUES(?,?,?)", (sid, _PRIVATE, revision))
+            if held:
+                db.execute(
+                    "INSERT INTO sync_jobs(segment_id,revision,title,stage) VALUES(?,?,?,'missing')",
+                    (sid, revision, "synthetic-held"),
+                )
+        snapshot = _backup(store, tmp_path / "backup.sqlite")
+        facts = snapshot_facts(snapshot, "manual", now=_NOW)
+        _assert_matches_oracle(store, facts)
+        assert facts["local_status"] == "pending"
+        assert facts["manual_due"] == (None if held else 0)
+        assert facts["auto_due"] == (0 if automatic and not held else None)
+        assert facts["recovery"] == ("missing_only" if held else "none")
+        assert facts["eligible_sources"] == 0
+        assert facts["notebook_access"] == "unknown"
+
+        # Exercise the real local queue insertion without a provider.
+        SyncEngine(store, SegmentBuilder(store), None, tmp_path / "sync")._enqueue()
+        actual_rev = store.connection.execute("SELECT revision FROM segments").fetchone()[0]
+        assert actual_rev == (revision if held else revision + 1)
+        stage = store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0]
+        assert stage == ("missing" if held else "pending")

@@ -745,10 +745,32 @@ class Store:
                     (key, json.dumps(value)),
                 )
 
+    def _has_mapped_masking_replacement(self) -> bool:
+        """Find current mappings that the queue must replace under today's policy."""
+        from .privacy import MASKING_POLICY
+
+        db = self.connection
+        return (
+            db.execute("PRAGMA user_version").fetchone()[0] >= 2
+            and db.execute(
+                """
+                SELECT 1 FROM segments s JOIN source_map sm
+                    ON sm.segment_id=s.id AND sm.revision=s.revision
+                WHERE s.state!='retired'
+                    AND NOT EXISTS (SELECT 1 FROM sync_jobs j
+                        WHERE j.segment_id=s.id AND j.stage='missing')
+                    AND NOT EXISTS (SELECT 1 FROM source_receipts r
+                        WHERE r.source_id=sm.source_id AND r.masking_policy=?)
+                LIMIT 1
+                """,
+                (MASKING_POLICY,),
+            ).fetchone()
+            is not None
+        )
+
     def auto_sync_due(self) -> float | None:
         """Return immediate work or the earliest retry for an opted-in archive."""
         from . import cold_archive
-        from .privacy import MASKING_POLICY
         from .web_docs_publication import DOCS_SETTING
 
         if self.get_setting("tui_auto_sync", False) is not True or not self.get_setting(
@@ -781,22 +803,7 @@ class Store:
             (json.dumps(plan["parents"] if plan else []),),
         ).fetchone():
             return 0
-        if (
-            db.execute("PRAGMA user_version").fetchone()[0] >= 2
-            and db.execute(
-                """
-            SELECT 1 FROM segments s JOIN source_map sm
-                ON sm.segment_id=s.id AND sm.revision=s.revision
-            WHERE s.state!='retired'
-                AND NOT EXISTS (SELECT 1 FROM sync_jobs j
-                    WHERE j.segment_id=s.id AND j.stage='missing')
-                AND NOT EXISTS (SELECT 1 FROM source_receipts r
-                    WHERE r.source_id=sm.source_id AND r.masking_policy=?)
-            LIMIT 1
-            """,
-                (MASKING_POLICY,),
-            ).fetchone()
-        ):
+        if self._has_mapped_masking_replacement():
             return 0
         due = db.execute("""
             SELECT MIN(j.next_attempt) FROM sync_jobs j

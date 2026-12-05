@@ -95,17 +95,21 @@ def _project(conn, mode, now):
         if docs and store.get_setting(cold_archive.ENABLED)
         else None
     )
-    immediate = bool(status["unassigned_messages"]) or bool(
-        conn.execute(
-            """SELECT 1 FROM segments s LEFT JOIN source_map sm ON sm.segment_id=s.id
+    immediate = (
+        bool(status["unassigned_messages"])
+        or store._has_mapped_masking_replacement()
+        or bool(
+            conn.execute(
+                """SELECT 1 FROM segments s LEFT JOIN source_map sm ON sm.segment_id=s.id
             WHERE s.state!='retired' AND s.id NOT IN (SELECT value FROM json_each(?))
             AND NOT EXISTS(SELECT 1 FROM sync_jobs hold WHERE hold.segment_id=s.id AND hold.stage='missing')
             AND (s.content_hash='' OR (
                 (sm.source_id IS NULL OR sm.revision!=s.revision)
                 AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id AND j.revision=s.revision)))
             LIMIT 1""",
-            (json.dumps(hybrid_plan["parents"] if hybrid_plan else []),),
-        ).fetchone()
+                (json.dumps(hybrid_plan["parents"] if hybrid_plan else []),),
+            ).fetchone()
+        )
     )
     has_docs_attempt = docs_access == "unknown" and (
         status["google_docs"]["updating_segments"] > 0
