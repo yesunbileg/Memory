@@ -76,10 +76,11 @@ or delete anything. Python still owns scheduling, credentials, account
 binding, persistent state transitions, and provider calls. Existing behavior
 does not consult this module.
 
-The next observable slice is an explicit `sync-plan` dry run, not a change to
-`sync` or the automatic worker. An adapter should read active binding
+The explicit `sync-plan` dry run reads a **closed v3 portable backup**, not
+the live archive. It does not change `sync` or the automatic worker. The
+adapter reads active binding
 presence, opt-in, the status/queue projection, holds and local schedule from
-one pinned read-only snapshot. It must not open an archive with a constructor
+one pinned read-only snapshot. It does not open an archive with a constructor
 that can initialize or migrate it, fetch remote inventory, refresh Google
 auth, start background work, or emit raw binding or credential values.
 Report provider/Docs access as unknown unless separately verified against the
@@ -93,12 +94,25 @@ an uncertain or existing attempt must be inspected, not retried
 automatically. Only an explicit execution path can recheck current archive
 state and authorize any operation. A “due” advisory never grants permission.
 
-The dry-run adapter must first replay synthetic cases for disabled/unbound
-automatic sync, pending and clean archives, bounded retry deadlines,
-missing-only holds mixed with runnable work, ambiguous operations, unknown
-or stale preflight, Docs requirements, and archive changes during a read.
-Compare SQLite content/sidecars, provider call and spawn counts before and
-after: no write, network, or worker action belongs to this route.
+Run the opt-in command from an installed Python package and a trusted Rust binary:
+
+```sh
+cargo build --locked --release --bin memory-rust-sync-advisory --manifest-path rust-core/Cargo.toml
+ai-memory --db /path/to/archive.sqlite backup /private/sync-plan.sqlite
+ai-memory sync-plan --snapshot /private/sync-plan.sqlite \
+  --rust-bin "$PWD/rust-core/target/release/memory-rust-sync-advisory" --mode automatic
+```
+
+The backup command creates the portable artifact; the subsequent adviser
+does not modify it. Use manual mode to inspect the local distinction between
+“automatic disabled” and “not configured”; it does not grant permission to
+sync. Rust receives only a bounded scalar projection via stdin, not the
+backup path or credentials. With provider access unverified it can report
+local backlog, no-op, blocked, reconciliation or unknown, but never due for
+execution. Its JSON timing is derived from the backup's captured local data,
+not a live schedule or an authorization. Test opt-out, pending/unbound
+archives, sidecar refusal and safe errors with both real processes.
+
 
 ## Partial credential span detector
 

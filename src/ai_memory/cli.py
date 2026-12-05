@@ -54,6 +54,14 @@ def parser():
         "--rust-bin", type=Path, required=True, help="Absolute path to your trusted Rust catalog"
     )
     catalog.add_argument("--limit", type=int, choices=range(1, 101), default=50, metavar="1..100")
+    sync_plan = sub.add_parser("sync-plan", help="Check local sync need from a closed backup")
+    sync_plan.add_argument(
+        "--snapshot", type=Path, required=True, help="Closed portable backup; does not use --db"
+    )
+    sync_plan.add_argument(
+        "--rust-bin", type=Path, required=True, help="Absolute path to your trusted Rust adviser"
+    )
+    sync_plan.add_argument("--mode", choices=("automatic", "manual"), default="automatic")
     restore = sub.add_parser("restore", help="Restore a backup into a new --db archive path")
     restore.add_argument("backup", type=Path)
     build = sub.add_parser("build", help="Generate Markdown segments, without networking")
@@ -282,6 +290,10 @@ def _preflight_errors(result):
 
 
 def execute(args, *, progress=None):
+    if args.command == "sync-plan":
+        from .rust_sync_bridge import sync_plan
+
+        return sync_plan(args.snapshot, args.rust_bin, args.mode)
     if args.command == "rust-catalog":
         from .rust_catalog import chronological_backup
 

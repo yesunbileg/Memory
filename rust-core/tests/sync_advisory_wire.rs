@@ -1,0 +1,127 @@
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn request() -> Value {
+    json!({
+        "version": 1, "mode": "automatic", "now": 1000.0, "archive": "readable",
+        "local_status": "pending", "unassigned_messages": 1, "pending_conversations": 1,
+        "pending_jobs": 0, "eligible_sources": 0, "recovery": "none", "import_failures": 2,
+        "binding": "bound", "opted_in": true, "auto_due": 0.0, "manual_due": "unknown",
+        "notebook_access": "unknown", "docs_access": "not_needed",
+    })
+}
+
+fn wire(bytes: &[u8], args: &[&str]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_memory-rust-sync-advisory"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(bytes);
+    child.wait_with_output().unwrap()
+}
+
+fn advisory(request: Value) -> Value {
+    let result = wire(request.to_string().as_bytes(), &[]);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(result.stderr.is_empty());
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn rejected(bytes: &[u8], args: &[&str], expected: &str) {
+    let result = wire(bytes, args);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stderr).unwrap(),
+        json!({"version":1,"error":expected})
+    );
+    assert_eq!(result.stderr.iter().filter(|&&b| b == b'\n').count(), 1);
+}
+
+#[test]
+fn pending_local_backlog_is_not_provider_authorization() {
+    assert_eq!(
+        advisory(request()),
+        json!({
+            "version":1, "advisory_only":true, "action":"unknown", "reason":"notebook_access_unknown",
+            "local_need":"pending", "next_at":null, "eligible_sources":0, "import_failures":2,
+        })
+    );
+}
+
+#[test]
+fn dispositions_preserve_scope_and_local_evidence() {
+    let mut value = request();
+    value["auto_due"] = json!(1040);
+    let result = advisory(value.clone());
+    assert_eq!(result["action"], "no_op");
+    assert_eq!(result["reason"], "retry_later");
+    assert_eq!(result["next_at"], 1040.0);
+    value["opted_in"] = json!(false);
+    assert_eq!(advisory(value.clone())["reason"], "not_opted_in");
+    value["opted_in"] = json!(true);
+    value["auto_due"] = Value::Null;
+    value["pending_jobs"] = json!(1);
+    value["unassigned_messages"] = json!(0);
+    value["recovery"] = json!("missing_only");
+    let result = advisory(value.clone());
+    assert_eq!(result["action"], "reconcile");
+    assert_eq!(result["reason"], "missing_hold");
+    value["archive"] = json!("busy");
+    assert_eq!(advisory(value)["eligible_sources"], Value::Null);
+}
+
+#[test]
+fn malformed_or_untrusted_fields_are_not_echoed_or_accepted() {
+    let raw = request().to_string();
+    let duplicate = raw.replacen(
+        r#""opted_in":true"#,
+        r#""opted_in":false,"opted_in":true"#,
+        1,
+    );
+    rejected(duplicate.as_bytes(), &[], "invalid_request");
+    rejected(
+        raw.as_bytes(),
+        &["/private/not-a-wire-argument"],
+        "invalid_arguments",
+    );
+    rejected(b"{\"sentinel-private-chat\"::}", &[], "invalid_request");
+    rejected(format!("{raw} {raw}").as_bytes(), &[], "invalid_request");
+    rejected(&[b' '; 4097], &[], "request_too_large");
+    let mut value = request();
+    value["secret_path"] = json!("/private/restricted");
+    rejected(value.to_string().as_bytes(), &[], "invalid_request");
+    let mut value = request();
+    value["version"] = json!(2);
+    rejected(value.to_string().as_bytes(), &[], "unsupported_version");
+    let mut value = request();
+    value["notebook_access"] = json!("verified");
+    rejected(value.to_string().as_bytes(), &[], "untrusted_access_claim");
+    value["notebook_access"] = json!("unknown");
+    value["docs_access"] = json!("verified");
+    rejected(value.to_string().as_bytes(), &[], "untrusted_access_claim");
+    value["docs_access"] = json!("not_needed");
+    value["now"] = json!(-1);
+    rejected(value.to_string().as_bytes(), &[], "invalid_sync_clock");
+    value["now"] = json!(1000);
+    value["local_status"] = json!("up_to_date");
+    rejected(value.to_string().as_bytes(), &[], "inconsistent_sync_facts");
+}
+
+#[test]
+fn exact_request_limit_accepts_whitespace_but_a_hidden_extra_byte_fails() {
+    let mut request = request().to_string().into_bytes();
+    request.resize(4096, b' ');
+    let result = wire(&request, &[]);
+    assert!(result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["local_need"],
+        "pending"
+    );
+    request.push(b' ');
+    rejected(&request, &[], "request_too_large");
+}

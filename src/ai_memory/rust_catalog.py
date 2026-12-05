@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import select
 import selectors
 import signal
 import stat
@@ -76,10 +77,27 @@ def _has_path(path: Path) -> bool:
 
 
 def _run(binary: Path, snapshot: Path, limit: int) -> bytes:
+    return _run_local_rust(
+        [str(binary), "--snapshot", str(snapshot), "--chronological", "--limit", str(limit)],
+        child_errors=_CHILD_ERRORS,
+    )
+
+
+def _run_local_rust(
+    argv: list[str],
+    *,
+    child_errors: set[str],
+    request: bytes | None = None,
+    error_json: bool = False,
+) -> bytes:
+    # A fresh pipe accepts one atomic bounded request before we drain output.
+    # Do not write arbitrary data outside the selector's time limits.
+    if request is not None and len(request) > select.PIPE_BUF:
+        raise _BridgeError("rust_invalid_request")
     try:
         process = subprocess.Popen(
-            [str(binary), "--snapshot", str(snapshot), "--chronological", "--limit", str(limit)],
-            stdin=subprocess.DEVNULL,
+            argv,
+            stdin=subprocess.DEVNULL if request is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env={"PATH": os.defpath, "LC_ALL": "C"},
@@ -89,6 +107,10 @@ def _run(binary: Path, snapshot: Path, limit: int) -> bytes:
         raise _BridgeError("rust_binary_unavailable") from None
     complete = False
     try:
+        if request is not None:
+            with process.stdin as stdin, suppress(BrokenPipeError):
+                if os.write(stdin.fileno(), request) != len(request):
+                    raise _BridgeError("rust_process_failed")
         with process.stdout as stdout, process.stderr as stderr, selectors.DefaultSelector() as sel:
             sel.register(stdout, selectors.EVENT_READ, (_MAX_STDOUT, bytearray()))
             sel.register(stderr, selectors.EVENT_READ, (_MAX_STDERR, bytearray()))
@@ -122,8 +144,25 @@ def _run(binary: Path, snapshot: Path, limit: int) -> bytes:
             process.wait()
     if status:
         code = bytes(err).strip().decode("ascii", errors="replace")
+        if error_json and not out and status in {1, 2}:
+            try:
+                record = json.loads(code, object_pairs_hook=_unique_keys)
+                code = (
+                    record["error"]
+                    if type(record) is dict
+                    and record.keys() == {"version", "error"}
+                    and type(record["version"]) is int
+                    and record["version"] == 1
+                    and type(record["error"]) is str
+                    else ""
+                )
+            except (ValueError, RecursionError):
+                code = ""
+        allowed = {1, 2} if error_json else {1}
         raise _BridgeError(
-            code if status == 1 and not out and code in _CHILD_ERRORS else "rust_process_failed"
+            code
+            if status in allowed and not out and code in child_errors
+            else "rust_process_failed"
         )
     if err:
         raise _BridgeError("rust_invalid_response")
