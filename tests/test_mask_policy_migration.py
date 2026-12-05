@@ -223,3 +223,23 @@ def test_cli_requires_explicit_copy_even_when_global_db_is_set(tmp_path, capsys)
     with pytest.raises(SystemExit, match="2"):
         main(["--db", str(ignored), "masking-migration-plan"])
     assert not ignored.exists() and str(ignored) not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO registered_sources VALUES('unattributed-registration')",
+        """INSERT INTO source_receipts
+           SELECT 'old-on-same-segment',id,0,3,content_hash,5,'ready' FROM segments""",
+        "INSERT INTO checkpoints VALUES('source-adoption:possible', 'true')",
+        """INSERT INTO sync_jobs(segment_id,revision,title,stage,prior_source_ids)
+           SELECT id,0,'older.md','superseded','[]' FROM segments""",
+        """INSERT INTO sync_jobs(segment_id,revision,title,stage)
+           SELECT id,0,'older.md','done' FROM segments""",
+    ],
+)
+def test_planner_holds_possible_earlier_upload(candidate, tmp_path, sql):
+    with candidate.connection as db:
+        db.execute(sql)
+    result = preview(candidate, tmp_path)
+    assert not result.eligible and result.candidates == 0

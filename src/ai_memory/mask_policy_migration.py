@@ -44,8 +44,20 @@ SELECT j.id,j.stage,j.segment_id,j.revision,j.title,j.new_source_id,j.prior_sour
             THEN o.snapshot END,
        EXISTS(SELECT 1 FROM main.legacy_job_snapshots l WHERE l.job_id=j.id),
        EXISTS(SELECT 1 FROM main.checkpoints k WHERE k.key='markdown-upload-name:' || j.id),
-       EXISTS(SELECT 1 FROM main.source_receipts r WHERE r.segment_id=j.segment_id AND r.revision=j.revision),
-       EXISTS(SELECT 1 FROM main.source_map m WHERE m.segment_id=j.segment_id)
+       j.segment_id IN (SELECT r.segment_id FROM main.source_receipts r WHERE r.segment_id IS NOT NULL),
+       EXISTS(SELECT 1 FROM main.source_map m WHERE m.segment_id=j.segment_id),
+       EXISTS(
+           SELECT 1 FROM main.sync_jobs previous
+           WHERE previous.segment_id=j.segment_id AND previous.id!=j.id
+             AND (
+                previous.stage IS NOT 'superseded' OR previous.new_source_id IS NOT NULL
+                OR previous.prior_source_ids IS NOT NULL OR previous.old_source_ids IS NOT '[]'
+                OR previous.failure_phase IS NOT NULL OR previous.attempts IS NOT 0
+                OR previous.next_attempt IS NOT 0 OR previous.error IS NOT NULL
+                OR EXISTS(SELECT 1 FROM main.legacy_job_snapshots l WHERE l.job_id=previous.id)
+                OR EXISTS(SELECT 1 FROM main.checkpoints k WHERE k.key='markdown-upload-name:' || previous.id)
+             )
+       )
 FROM main.sync_jobs j LEFT JOIN main.segments s ON s.id=j.segment_id
 LEFT JOIN main.outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
 WHERE j.stage IS NULL OR j.stage NOT IN ('done','superseded')
@@ -90,6 +102,15 @@ def _inspect(db: sqlite3.Connection) -> MaskingV4Plan:
         return MaskingV4Plan(holds=("docs_or_cold_archive_review",))
     if db.execute("SELECT 1 FROM main.source_map LIMIT 1").fetchone():
         return MaskingV4Plan(holds=("mapped_sources_require_review",))
+
+    if db.execute(
+        """SELECT 1 FROM main.registered_sources
+           UNION ALL SELECT 1 FROM main.checkpoints
+           WHERE key GLOB 'source-adoption:*' OR key GLOB 'remote-absence:*'
+           LIMIT 1"""
+    ).fetchone():
+        # Provider activity may not have been recorded as a source map.
+        return MaskingV4Plan(holds=("remote_registration_requires_review",))
 
     key_row = db.execute(
         "SELECT value FROM main.settings WHERE key='receipt_key' AND typeof(value)='text' "
@@ -138,6 +159,7 @@ def _job_hold(row, secret):
         submitted,
         receipt,
         mapping,
+        prior_jobs,
     ) = row
     if stage not in ("pending", "blocked"):
         return _STAGE_HOLDS.get(stage, "unknown_job_stage")
@@ -153,6 +175,7 @@ def _job_hold(row, secret):
         or submitted
         or receipt
         or mapping
+        or prior_jobs
     ):
         # Even '[]' is evidence when stored in prior_source_ids: the upload
         # entry was committed after observing an empty provider inventory.
