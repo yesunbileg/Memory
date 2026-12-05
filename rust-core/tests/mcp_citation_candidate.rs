@@ -53,3 +53,43 @@ fn expanded_output_and_ambiguous_json_numbers_defer_instead_of_returning_partial
         serde_json::from_str("18446744073709551616").unwrap();
     assert!(candidate::project(&case).is_none());
 }
+
+#[test]
+fn absent_or_untrusted_passage_proofs_never_promote_message_ids() {
+    let cases: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let good = cases
+        .iter()
+        .find(|v| v["name"] == "compact_exact_passage_with_python_whitespace")
+        .unwrap();
+    let mut source_only = good["expected"].clone();
+    let entry = source_only["sources"][0].as_object_mut().unwrap();
+    entry.remove("message_ids");
+    entry.remove("conversation_id");
+
+    let mut case = good.clone();
+    case["segments"]["SEG-001"]["outbound"] = Value::Null;
+    assert_eq!(candidate::project(&case), Some(source_only.clone()));
+    let mut case = good.clone();
+    case["segments"]["SEG-001"]["rows"][0]["passage"]["masked_body"] =
+        Value::String("Generated words for an isolated test fixture only. Additional text.".into());
+    assert_eq!(candidate::project(&case), Some(source_only));
+
+    let mut case = good.clone();
+    case["segments"]["SEG-001"]
+        .as_object_mut()
+        .unwrap()
+        .remove("outbound");
+    assert!(
+        candidate::project(&case).is_none(),
+        "projection unavailable"
+    );
+    for (key, value) in [
+        ("revision", Value::from(999)),
+        ("hex", Value::from("not-hex")),
+        ("hex", Value::from("00".repeat(64 * 1024 + 1))),
+    ] {
+        let mut case = good.clone();
+        case["segments"]["SEG-001"]["outbound"][key] = value;
+        assert!(candidate::project(&case).is_none(), "{key}");
+    }
+}

@@ -1,0 +1,136 @@
+//! Pure synthetic parity for the ordinary masked immutable snapshot fallback.
+//! Trusted Python projections supply raw-candidate text and the exact masked
+//! body/heading; verify the stored bytes before attributing an excerpt.
+
+use super::{HeadingHit, Headings, Source, bounded};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
+const MAX_BODY: usize = 16 * 1024;
+const MAX_HEADING: usize = 512;
+pub(super) const WORK_BUDGET: usize = 32 * 1024 * 1024;
+
+pub(super) enum SnapshotError {
+    Defer,
+    InvalidUtf8,
+}
+
+pub(super) struct Snapshot {
+    bytes: String,
+    normalized: String,
+    compact: bool,
+}
+
+pub(super) fn python_space(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}')
+}
+
+fn normalize(text: &str) -> String {
+    text.split(python_space)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn nybble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl Snapshot {
+    pub(super) fn load(proof: &Value, source: Source<'_>) -> Result<Option<Self>, SnapshotError> {
+        let outbound = proof.get("outbound").ok_or(SnapshotError::Defer)?;
+        if outbound.is_null() {
+            // The trusted reader explicitly observed no saved row.
+            return Ok(None);
+        }
+        if outbound.get("revision").and_then(Value::as_i64) != Some(source.carried_revision) {
+            return Err(SnapshotError::Defer);
+        }
+        let hex = bounded(
+            outbound.get("hex").ok_or(SnapshotError::Defer)?,
+            MAX_SNAPSHOT_BYTES * 2,
+        )
+        .ok_or(SnapshotError::Defer)?;
+        if hex.len() % 2 != 0 {
+            return Err(SnapshotError::Defer);
+        }
+        let bytes: Vec<_> = hex
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| Some((nybble(pair[0])? << 4) | nybble(pair[1])?))
+            .collect::<Option<_>>()
+            .ok_or(SnapshotError::Defer)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != source.sha {
+            return Ok(None);
+        }
+        let bytes = String::from_utf8(bytes).map_err(|_| SnapshotError::InvalidUtf8)?;
+        Ok(Some(Self {
+            compact: bytes.starts_with("---\nschema: 2\n"),
+            normalized: format!(" {} ", normalize(&bytes)),
+            bytes,
+        }))
+    }
+
+    pub(super) fn verify<'a>(
+        &self,
+        passage: &str,
+        proof: &Value,
+        headings: &Headings<'a>,
+        budget: &mut usize,
+    ) -> Option<Option<HeadingHit<'a>>> {
+        let quote = normalize(passage);
+        if quote.chars().take(24).count() < 24 || quote.split(' ').take(4).count() < 4 {
+            return Some(None);
+        }
+        *budget = budget.checked_sub(self.normalized.len())?;
+        // Python str.count is non-overlapping, as is str::matches.
+        if self.normalized.matches(&quote).take(2).count() != 1 {
+            return Some(None);
+        }
+        for row in proof.get("rows")?.as_array()? {
+            let heading = row.get("heading")?.as_str()?;
+            let Some(hit) = headings.get(heading) else {
+                continue;
+            };
+            let data = row.get("passage")?;
+            let candidate = bounded(data.get("candidate_body")?, MAX_BODY)?;
+            *budget = budget.checked_sub(candidate.len())?;
+            if !quote.contains('*') && !candidate.contains(&quote) {
+                continue;
+            }
+            let raw_masked = bounded(data.get("masked_body")?, MAX_BODY)?;
+            *budget = budget.checked_sub(raw_masked.len())?;
+            let body = normalize(raw_masked);
+            if !body.contains(&quote) {
+                continue;
+            }
+            if self.compact {
+                let compact = bounded(data.get("compact_heading")?, MAX_HEADING)?;
+                let block = format!("\n{compact}\n\n{raw_masked}\n");
+                *budget = budget.checked_sub(self.bytes.len())?;
+                let mut occurrences = self.bytes.match_indices(&block);
+                if let Some((start, _)) = occurrences.next()
+                    && occurrences.next().is_none()
+                {
+                    let suffix = &self.bytes[start + block.len()..];
+                    if suffix.starts_with("\n##") || suffix.chars().all(python_space) {
+                        return Some(Some(*hit));
+                    }
+                }
+            } else {
+                let block = format!(" {} {body} --- ", normalize(heading));
+                *budget = budget.checked_sub(self.normalized.len())?;
+                if self.normalized.contains(&block) {
+                    return Some(Some(*hit));
+                }
+            }
+        }
+        Some(None)
+    }
+}

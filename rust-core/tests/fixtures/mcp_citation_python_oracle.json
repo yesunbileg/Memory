@@ -1060,7 +1060,7 @@
     }
   },
   {
-    "name": "quote_path_requires_python",
+    "name": "compact_exact_passage_with_python_whitespace",
     "frozen": {
       "fixture-source": {
         "source_id": "fixture-source",
@@ -1088,28 +1088,160 @@
             "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
             "conversation_id": "CG-DA39F2CAE4107625",
             "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
-            "position": 0
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
           },
           {
             "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
             "conversation_id": "CG-DA39F2CAE4107625",
             "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
-            "position": 1
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
           },
           {
             "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
             "conversation_id": "CG-13DA4A750B26DD14",
             "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
-            "position": 2
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
           },
           {
             "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
             "conversation_id": "CG-13DA4A750B26DD14",
             "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
-            "position": 3
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
           }
         ],
-        "quoted_headings": []
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words\u001cfor\tan isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "Generated words\u001cfor\tan isolated test fixture only.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false,
+          "conversation_id": "CG-DA39F2CAE4107625",
+          "message_ids": [
+            "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7"
+          ]
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "legacy_exact_passage",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "7878e9a85ab1fdae498901f0b5fe77a7c88e6a5e2c2637261eb0d3936f44f46c"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "7878e9a85ab1fdae498901f0b5fe77a7c88e6a5e2c2637261eb0d3936f44f46c"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20310a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232043472d4441333946324341453431303736323520c2b7203030303120c2b7205573657220c2b720323032362d30312d30315430303a30313a30305a0a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a2d2d2d0a0a2323232043472d4441333946324341453431303736323520c2b7203030303220c2b720417373697374616e7420c2b720323032362d30312d30315430303a30323a30305a0a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a2d2d2d0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232043472d3133444134413735304232364444313420c2b7203030303120c2b7205573657220c2b720323032362d30312d30315430303a30313a30305a0a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2d2d2d0a0a2323232043472d3133444134413735304232364444313420c2b7203030303220c2b720417373697374616e7420c2b720323032362d30312d30315430303a30323a30305a0a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a2d2d2d0a"
+        }
       }
     },
     "provider": {
@@ -1123,6 +1255,854 @@
       ]
     },
     "sync_status": "up_to_date",
-    "expected": null
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false,
+          "conversation_id": "CG-DA39F2CAE4107625",
+          "message_ids": [
+            "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7"
+          ]
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "masked_compact_exact_passage",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "7dab742fa3d446abf3e85ee4ba504c5889eb9d95351b57c88bc95a8656fcec55",
+        "sha256": "8a1af27ff5c0f07ff05f8e87fe4c06fac6cde2533b56ce2fe1980fbbe8b0a221"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "7dab742fa3d446abf3e85ee4ba504c5889eb9d95351b57c88bc95a8656fcec55",
+        "sha256": "8a1af27ff5c0f07ff05f8e87fe4c06fac6cde2533b56ce2fe1980fbbe8b0a221"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "A generated passphrase fixture uses DB_PASSWORD=test-value to check the masked match.",
+              "masked_body": "A generated passphrase fixture uses DB_PASSWORD=********** to check the masked match.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412067656e6572617465642070617373706872617365206669787475726520757365732044425f50415353574f52443d2a2a2a2a2a2a2a2a2a2a20746f20636865636b20746865206d61736b6564206d617463682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "A generated passphrase fixture uses DB_PASSWORD=********** to check the masked match.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "A generated passphrase fixture uses DB_PASSWORD=********** to check the masked match.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false,
+          "conversation_id": "CG-DA39F2CAE4107625",
+          "message_ids": [
+            "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7"
+          ]
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "unmasked_secret_not_present_in_snapshot",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "7dab742fa3d446abf3e85ee4ba504c5889eb9d95351b57c88bc95a8656fcec55",
+        "sha256": "8a1af27ff5c0f07ff05f8e87fe4c06fac6cde2533b56ce2fe1980fbbe8b0a221"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "7dab742fa3d446abf3e85ee4ba504c5889eb9d95351b57c88bc95a8656fcec55",
+        "sha256": "8a1af27ff5c0f07ff05f8e87fe4c06fac6cde2533b56ce2fe1980fbbe8b0a221"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "A generated passphrase fixture uses DB_PASSWORD=test-value to check the masked match.",
+              "masked_body": "A generated passphrase fixture uses DB_PASSWORD=********** to check the masked match.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412067656e6572617465642070617373706872617365206669787475726520757365732044425f50415353574f52443d2a2a2a2a2a2a2a2a2a2a20746f20636865636b20746865206d61736b6564206d617463682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "A generated passphrase fixture uses DB_PASSWORD=test-value to check the masked match.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "A generated passphrase fixture uses DB_PASSWORD=test-value to check the masked match.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "ambiguous_repeated_passage",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "4e4b7cda2ce701e3feee1d6d5c3ffeeb1d14f53039a59acbda1d9fdbbe7d34c2",
+        "sha256": "01cea8224d6ecb647cd71553d90272ed1d9106e627e699558c56aae081d014b5"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "4e4b7cda2ce701e3feee1d6d5c3ffeeb1d14f53039a59acbda1d9fdbbe7d34c2",
+        "sha256": "01cea8224d6ecb647cd71553d90272ed1d9106e627e699558c56aae081d014b5"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "compact_block_bad_boundary",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "143345b9c18366d891d0c4f7c2d3dd999f50acc2c690c33858e08138fc0a88d3"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "143345b9c18366d891d0c4f7c2d3dd999f50acc2c690c33858e08138fc0a88d3"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a4e6f74206120626c6f636b20626f756e646172792e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "legacy_missing_separator",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "5a9499549886a0c08bd6ecb9ea2c4813558b75e0c6d6b2d278dfa6b789116ad0"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "5a9499549886a0c08bd6ecb9ea2c4813558b75e0c6d6b2d278dfa6b789116ad0"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20310a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232043472d4441333946324341453431303736323520c2b7203030303120c2b7205573657220c2b720323032362d30312d30315430303a30313a30305a0a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a4e6f74206120736570617261746f722e0a0a2323232043472d4441333946324341453431303736323520c2b7203030303220c2b720417373697374616e7420c2b720323032362d30312d30315430303a30323a30305a0a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a2d2d2d0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232043472d3133444134413735304232364444313420c2b7203030303120c2b7205573657220c2b720323032362d30312d30315430303a30313a30305a0a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2d2d2d0a0a2323232043472d3133444134413735304232364444313420c2b7203030303220c2b720417373697374616e7420c2b720323032362d30312d30315430303a30323a30305a0a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a2d2d2d0a"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "passage_under_quoted_heading",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "8a1117b5a9466fbcff7685d89a7f50ba44047dd720d42b50733d563e1ca9b9cb",
+        "sha256": "03e6cb3f6607556be74f1b58b9950e3d2586a4515628a788f5275227a1298f68"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "8a1117b5a9466fbcff7685d89a7f50ba44047dd720d42b50733d563e1ca9b9cb",
+        "sha256": "03e6cb3f6607556be74f1b58b9950e3d2586a4515628a788f5275227a1298f68"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Artificial quoted heading: ### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+              "masked_body": "Artificial quoted heading:\n### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [
+          "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z"
+        ],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a4172746966696369616c2071756f7465642068656164696e673a0a2323232043472d4441333946324341453431303736323520c2b7203030303120c2b7205573657220c2b720323032362d30312d30315430303a30313a30305a0a"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "immutable_snapshot_checksum_mismatch",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a457874726120627974657320616674657220696d6d757461626c652073746f726167652e"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "immutable_snapshot_hash_matches_invalid_utf8",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "3e5654009069c7686afd8455b0a24cc2bd422df0e90d1af6de1ed8202e81eea2"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "3e5654009069c7686afd8455b0a24cc2bd422df0e90d1af6de1ed8202e81eea2"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0,
+            "passage": {
+              "candidate_body": "Generated words for an isolated test fixture only.",
+              "masked_body": "Generated words for an isolated test fixture only.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2,
+            "passage": {
+              "candidate_body": "A separate generated paragraph.",
+              "masked_body": "A separate generated paragraph.",
+              "compact_heading": "### User | 01-01 08:01"
+            }
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3,
+            "passage": {
+              "candidate_body": "Second artificial message.",
+              "masked_body": "Second artificial message.",
+              "compact_heading": "### ChatGPT | 01-01 08:02"
+            }
+          }
+        ],
+        "quoted_headings": [],
+        "outbound": {
+          "revision": 1,
+          "hex": "2d2d2d0a736368656d613a20320a7365676d656e745f69643a205345472d3030310a6d61736b696e675f706f6c6963793a20330a617263686976655f726563656970743a20333537653963366463303133326330616563363665343263393664383037396639333736623630336637643763353538626535633337633232323164393233350a74696d657a6f6e653a20417369612f556c61616e6261617461720a2d2d2d0a0a23205345472d3030310a0a23232043472d444133394632434145343130373632350a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d44413339463243414534313037363235220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652030220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a47656e65726174656420776f72647320666f7220616e2069736f6c6174656420746573742066697874757265206f6e6c792e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0a0a23232043472d313344413441373530423236444431340a0a60606079616d6c0a636f6e766572736174696f6e5f69643a202243472d31334441344137353042323644443134220a706c6174666f726d3a202263686174677074220a7469746c653a202253796e74686574696320636173652031220a6d6f64656c733a205b5d0a637265617465645f61743a206e756c6c0a757064617465645f61743a206e756c6c0a6060600a0a2323232055736572207c2030312d30312030383a30310a0a412073657061726174652067656e657261746564207061726167726170682e0a0a2323232043686174475054207c2030312d30312030383a30320a0a5365636f6e64206172746966696369616c206d6573736167652e0aff"
+        }
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "notebooklm_error",
+        "message": "NotebookLM retrieval failed. Check memory_status and retry."
+      },
+      "sync_status": "up_to_date"
+    }
   }
 ]

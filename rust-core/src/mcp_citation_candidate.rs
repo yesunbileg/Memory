@@ -5,6 +5,10 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+#[path = "mcp_citation_passage.rs"]
+mod passage_match;
+use passage_match::{Snapshot, SnapshotError, WORK_BUDGET, python_space};
+
 const MAX_SOURCES: usize = 64;
 const MAX_REFERENCES: usize = 64;
 const MAX_PROOF_ROWS: usize = 1024;
@@ -131,22 +135,17 @@ fn reference(reference: &Value) -> Option<Ref<'_>> {
     })
 }
 
-fn matched<'a>(passage: &str, index: &Headings<'a>) -> Option<Vec<HeadingHit<'a>>> {
+fn matched<'a>(passage: &str, index: &Headings<'a>) -> (Vec<HeadingHit<'a>>, bool) {
     let lines: HashSet<_> = passage.split_terminator(is_line_break).collect();
     let mut hits: Vec<_> = lines
         .iter()
         .filter_map(|line| index.get(line).copied())
         .collect();
-    if hits.is_empty()
+    let try_passage = hits.is_empty()
         && passage.chars().take(24).count() >= 24
-        && !lines.iter().any(|line| line.starts_with("### "))
-    {
-        // Python requires the immutable, hash-verified masked snapshot for
-        // long plain passages. This candidate cannot assert source-only parity.
-        return None;
-    }
+        && !lines.iter().any(|line| line.starts_with("### "));
     hits.sort_unstable();
-    Some(hits)
+    (hits, try_passage)
 }
 
 pub(super) fn project(packet: &Value) -> Option<Value> {
@@ -218,10 +217,7 @@ pub(super) fn project(packet: &Value) -> Option<Value> {
         };
         refs.push((candidate, *source));
     }
-    if answer
-        .chars()
-        .all(|ch| ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}'))
-    {
+    if answer.chars().all(python_space) {
         return failure(sync, "empty_answer", "NotebookLM returned an empty reply.");
     }
     if refs.is_empty() {
@@ -233,6 +229,8 @@ pub(super) fn project(packet: &Value) -> Option<Value> {
     }
     let mut sources = Vec::new();
     let mut indexes = HashMap::new();
+    let mut snapshots = HashMap::new();
+    let mut work_budget = WORK_BUDGET;
     let mut passage_bytes = 0;
     let mut emitted_ids = 0;
     for (reference, source) in refs {
@@ -245,8 +243,37 @@ pub(super) fn project(packet: &Value) -> Option<Value> {
                     entry.insert(heading_index(proofs.get(source.segment)?)?)
                 }
             };
+            let (mut hits, try_passage) = matched(passage, index);
+            if try_passage {
+                let proof = proofs.get(source.segment)?;
+                let snapshot = match snapshots.entry((
+                    source.segment,
+                    source.carried_revision,
+                    source.sha,
+                )) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        match Snapshot::load(proof, source) {
+                            Ok(snapshot) => entry.insert(snapshot),
+                            Err(SnapshotError::Defer) => return None,
+                            Err(SnapshotError::InvalidUtf8) => {
+                                return failure(
+                                    sync,
+                                    "notebooklm_error",
+                                    "NotebookLM retrieval failed. Check memory_status and retry.",
+                                );
+                            }
+                        }
+                    }
+                };
+                if let Some(snapshot) = snapshot
+                    && let Some(found) = snapshot.verify(passage, proof, index, &mut work_budget)?
+                {
+                    hits.push(found);
+                }
+            }
             let mut group_index = HashMap::new();
-            for (_, conversation, message) in matched(passage, index)? {
+            for (_, conversation, message) in hits {
                 emitted_ids += 1;
                 if emitted_ids > MAX_OUTPUT_MESSAGE_IDS {
                     return None;

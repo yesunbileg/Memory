@@ -13,8 +13,24 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from ai_memory.gateway import create_server
 from ai_memory.publication import allowed_sources
-from ai_memory.segments import SegmentBuilder, message_heading
+from ai_memory.segments import (
+    SegmentBuilder,
+    compact_message_heading,
+    mask_for_upload,
+    message_heading,
+)
 from ai_memory.store import Store
+
+PASSAGE = "Generated words for an isolated test fixture only."
+SECRET_PASSAGE = (
+    "A generated passphrase fixture uses DB_PASSWORD=test-value to check the masked match."
+)
+
+
+def fixture_body(mode, index):
+    if index == 0:
+        return SECRET_PASSAGE if mode in ("passage_masked", "passage_unmasked") else PASSAGE
+    return PASSAGE if mode == "passage_repeated" else "A separate generated paragraph."
 
 
 def item(sequence, text):
@@ -41,9 +57,7 @@ def seed(path, mode):
                     "messages": [
                         item(
                             1,
-                            "Generated words for an isolated test fixture only."
-                            if i == 0
-                            else "A separate generated paragraph.",
+                            fixture_body(mode, i),
                         ),
                         item(2, "Second artificial message."),
                     ],
@@ -71,7 +85,7 @@ def seed(path, mode):
                         "position": pos,
                     }
                 )
-        if mode == "spoof":
+        if mode in ("spoof", "passage_spoof"):
             quoted.append(proof[0]["heading"])
             db.execute(
                 "UPDATE messages SET text=? WHERE id=?",
@@ -81,7 +95,22 @@ def seed(path, mode):
         builder._refresh("SEG-001")
         revision = db.execute("SELECT revision FROM segments WHERE id='SEG-001'").fetchone()[0]
         db.execute("INSERT INTO source_map VALUES ('SEG-001','fixture-source',?)", (revision,))
-        store.save_outbound("SEG-001", revision, builder.render_outbound("SEG-001"))
+        schema = 1 if mode in ("passage_legacy", "passage_legacy_cut") else 2
+        rendered = builder.render_outbound("SEG-001", schema=schema)
+        if mode == "passage_boundary":
+            rendered = rendered.replace(PASSAGE + "\n", PASSAGE + "\nNot a block boundary.\n", 1)
+        if mode == "passage_legacy_cut":
+            rendered = rendered.replace(PASSAGE + "\n\n---", PASSAGE + "\n\nNot a separator.", 1)
+        outbound = rendered.encode()
+        if mode == "passage_invalid_utf8":
+            outbound += b"\xff"
+        store.save_outbound("SEG-001", revision, outbound)
+        if mode == "passage_bad_hash":
+            outbound += b"\nExtra bytes after immutable storage."
+            db.execute(
+                "UPDATE outbound_revisions SET snapshot=? WHERE segment_id='SEG-001'",
+                (outbound,),
+            )
         store.attest_source("fixture-source", "SEG-001", revision)
         if mode == "unreferenced_lost":
             db.execute("UPDATE segments SET state='sealed' WHERE id='SEG-001'")
@@ -94,7 +123,22 @@ def seed(path, mode):
             store.save_outbound("SEG-002", revision, builder.render_outbound("SEG-002"))
             store.attest_source("fixture-unused", "SEG-002", revision)
         db.commit()
-        return {"rows": proof, "quoted_headings": quoted}, allowed_sources(store)
+        bundle = {"rows": proof, "quoted_headings": quoted}
+        if mode.startswith("passage_"):
+            bundle["outbound"] = {"revision": revision, "hex": outbound.hex()}
+            for record in proof:
+                row = db.execute(
+                    "SELECT m.*,c.platform FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.id=?",
+                    (record["message_id"],),
+                ).fetchone()
+                record["passage"] = {
+                    "candidate_body": " ".join(row["text"].split()),
+                    "masked_body": mask_for_upload(row["text"]),
+                    "compact_heading": mask_for_upload(
+                        compact_message_heading(row, row["platform"])
+                    ),
+                }
+        return bundle, allowed_sources(store)
 
 
 class FakeProvider:
@@ -150,7 +194,16 @@ async def generate():
         "malformed_reference_overrides_blank_answer": ("normal", 8),
         "ordinary_source_only_and_null_defaults": ("normal", 9),
         "non_object_provider_payload": ("normal", 10),
-        "quote_path_requires_python": ("normal", 11),
+        "compact_exact_passage_with_python_whitespace": ("passage_compact", 11),
+        "legacy_exact_passage": ("passage_legacy", 11),
+        "masked_compact_exact_passage": ("passage_masked", 11),
+        "unmasked_secret_not_present_in_snapshot": ("passage_unmasked", 11),
+        "ambiguous_repeated_passage": ("passage_repeated", 11),
+        "compact_block_bad_boundary": ("passage_boundary", 11),
+        "legacy_missing_separator": ("passage_legacy_cut", 11),
+        "passage_under_quoted_heading": ("passage_spoof", 11),
+        "immutable_snapshot_checksum_mismatch": ("passage_bad_hash", 11),
+        "immutable_snapshot_hash_matches_invalid_utf8": ("passage_invalid_utf8", 11),
     }
     output = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -167,6 +220,11 @@ async def generate():
                 }
 
             answer = "Synthetic provider result [1]"
+            quote = {
+                "passage_compact": PASSAGE.replace(" for ", "\u001cfor\t"),
+                "passage_masked": mask_for_upload(SECRET_PASSAGE),
+                "passage_unmasked": SECRET_PASSAGE,
+            }.get(mode, PASSAGE)
             candidates = [
                 {
                     "answer": answer,
@@ -193,7 +251,7 @@ async def generate():
                 ["fake provider sent an array"],
                 {
                     "answer": answer,
-                    "references": [ref("Generated words for an isolated test fixture only.")],
+                    "references": [ref(quote)],
                 },
             ]
             adapter = FakeProvider(path, candidates[choice], mode)
@@ -215,11 +273,15 @@ async def generate():
                     "segments": {"SEG-001": proof},
                     "provider": candidates[choice],
                     "sync_status": expected["sync_status"],
-                    "expected": None if choice == 11 else expected,
+                    "expected": expected,
                 }
             )
-            if choice == 11:
+            if mode in ("passage_compact", "passage_legacy", "passage_masked"):
                 assert expected["sources"][0]["message_ids"] == [proof["rows"][0]["message_id"]]
+            elif mode == "passage_invalid_utf8":
+                assert expected["error"]["code"] == "notebooklm_error"
+            elif mode.startswith("passage_"):
+                assert "message_ids" not in expected["sources"][0], name
     return output
 
 
