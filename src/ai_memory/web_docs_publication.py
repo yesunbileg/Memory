@@ -450,22 +450,11 @@ class DocsPublisher:
             document_id, source_id = row["document_id"], row["source_id"]
             if source_id:
                 item = registered.get(source_id)
-                if item is None:
-                    with self.db:
-                        retain_docs_link_protection(self.store, source_id)
-                        cleared = self.db.execute(
-                            """UPDATE google_docs_parts SET source_id=NULL,linking=0,indexed_hash=NULL
-                               WHERE source_id=? AND NOT EXISTS (
-                                   SELECT 1 FROM source_receipts WHERE source_id=?
-                                   UNION ALL SELECT 1 FROM source_map WHERE source_id=?)""",
-                            (source_id, source_id, source_id),
-                        ).rowcount
-                    if not cleared:
-                        raise DocsWebError("remote_missing")
-                    source_id = None
-                elif item.get("drive_document_id", document_id) != document_id:
+                if item is None or item.get("drive_document_id", document_id) != document_id:
+                    # The link is already recorded, even if its first index
+                    # hasn't completed. Inventory omission does not prove the
+                    # link is gone; keep the association and do not add again.
                     raise DocsWebError("remote_missing")
-            if source_id:
                 covered.add(source_id)
             elif document_id and document_id in attached:
                 matches = [

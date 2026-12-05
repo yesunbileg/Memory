@@ -123,6 +123,53 @@ fn known_source(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<bool> {
     )
 }
 
+fn local_only_membership(tx: &Transaction<'_>, segment: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM main.segment_messages sm
+             JOIN main.messages m ON m.id=sm.message_id
+             JOIN main.conversations c ON c.id=m.conversation_id
+             WHERE sm.segment_id=?1 AND c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:'
+         )",
+        [segment],
+        |row| row.get(0),
+    )
+}
+
+// Preserve the ordinary worker's durable lineage fences. The detached
+// path does not interpret an active cold-archive plan: its provisional
+// parent edges are not yet present in segment_parents.
+fn holds_new_claim(
+    tx: &Transaction<'_>,
+    segment: &str,
+    masking_policy: i64,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "WITH RECURSIVE ancestors(id) AS (
+            SELECT parent_id FROM main.segment_parents WHERE segment_id=?1
+            UNION
+            SELECT p.parent_id FROM main.segment_parents p JOIN ancestors a ON p.segment_id=a.id
+         )
+         SELECT EXISTS (SELECT 1 FROM main.settings WHERE key='cold_archive_plan')
+         OR EXISTS (
+            SELECT 1 FROM ancestors a JOIN main.sync_jobs j ON j.segment_id=a.id
+            WHERE j.stage IN ('uploading','uncertain')
+               OR (j.stage='processing' AND j.failure_phase='finalize_uncertain')
+               OR (j.stage='superseded' AND j.failure_phase='google_docs_cutover'
+                   AND j.new_source_id IS NULL)
+               OR (j.stage IN ('processing','registered','ready') AND (
+                    EXISTS (SELECT 1 FROM main.checkpoints c
+                            WHERE c.key='source-adoption:' || j.new_source_id)
+                    OR NOT EXISTS (SELECT 1 FROM main.outbound_revisions o
+                                   WHERE o.segment_id=j.segment_id AND o.revision=j.revision
+                                         AND o.masking_policy=?2)
+               ))
+         )",
+        params![segment, masking_policy],
+        |row| row.get(0),
+    )
+}
+
 /// Run at most one transfer. Reopening a previously claimed archive never
 /// obtains another claim, even if the transport never returned or no ID exists.
 /// This simple Markdown path does not model provider registration callbacks.
@@ -177,7 +224,10 @@ pub fn run(
     let Some((title, segment, revision)) = job else {
         return Ok(Report::NotEligible);
     };
-    if !title_matches(&title, &segment, revision, &hash) {
+    if !title_matches(&title, &segment, revision, &hash)
+        || local_only_membership(&tx, &segment).map_err(|_| Error::Storage)?
+        || holds_new_claim(&tx, &segment, masking_policy).map_err(|_| Error::Storage)?
+    {
         return Ok(Report::NotEligible);
     }
     let claimed = tx
@@ -311,7 +361,9 @@ pub fn reconcile(db: &mut Connection, evidence: Evidence<'_>) -> Result<Reconcil
     let Some((title, segment, revision, prior_json)) = row else {
         return Ok(Reconciled::NotEligible);
     };
-    if !title_matches(&title, &segment, revision, &hash) {
+    if !title_matches(&title, &segment, revision, &hash)
+        || local_only_membership(&tx, &segment).map_err(|_| Error::Storage)?
+    {
         return Ok(Reconciled::NotEligible);
     }
     let Ok(prior) = serde_json::from_str::<Vec<String>>(&prior_json) else {
@@ -351,7 +403,8 @@ pub fn reconcile(db: &mut Connection, evidence: Evidence<'_>) -> Result<Reconcil
     .map_err(|_| Error::Storage)?;
     let updated = tx
         .execute(
-            "UPDATE main.sync_jobs SET stage='registered',new_source_id=?3,failure_phase=NULL
+            "UPDATE main.sync_jobs SET stage='processing',new_source_id=?3,
+                failure_phase='finalize_uncertain'
          WHERE id=?1 AND prior_source_ids=?2 AND stage IN ('uploading','uncertain')
            AND new_source_id IS NULL",
             params![job_id, prior_json, id],

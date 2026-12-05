@@ -629,16 +629,21 @@ class SyncEngine:
             WHERE segment_id=? AND revision=?""",
             (segment, revision),
         ).fetchone()
-        if not snapshot or snapshot["masking_policy"] != MASKING_POLICY:
-            raise SnapshotError("Missing masked snapshot for Google Docs")
-        text = bytes(snapshot["snapshot"]).decode("utf-8")
         if (
-            snapshot_sha256(text) != snapshot["sha256"]
-            or _filename(segment, revision, text) != job["title"]
-            or redact_sensitive(text) != text
-            or find_sensitive(text)
+            not snapshot
+            or snapshot["masking_policy"] != MASKING_POLICY
+            or not isinstance(raw := snapshot["snapshot"], bytes)
         ):
-            raise SnapshotError("Google Docs snapshot failed validation")
+            raise OutboundSnapshotConflict(segment)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError:
+            raise OutboundSnapshotConflict(segment) from None
+        sha = snapshot_sha256(raw)
+        if sha != snapshot["sha256"] or _filename(segment, revision, text) != job["title"]:
+            raise OutboundSnapshotConflict(segment)
+        if redact_sensitive(text) != text or find_sensitive(text):
+            raise SnapshotError("Google Docs snapshot failed masking validation")
         old = list(dict.fromkeys(json.loads(job["old_source_ids"]) + self._old_sources(segment)))
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -646,12 +651,14 @@ class SyncEngine:
                 raise SnapshotError("Pending segment changed before Google Docs publication")
             if segment in self._dispatch_upload_holds(native=False):
                 return None
+            self._check_outbound_approval(job, raw, sha)
 
         def protect_publication():
             if self._pending_snapshot_changed(job["id"]):
                 raise SnapshotError("Pending segment changed during Google Docs publication")
             if segment in self._dispatch_upload_holds(native=False):
                 raise UploadUncertain("An earlier upload remains unresolved")
+            self._check_outbound_approval(job, raw, sha)
 
         publisher = DocsPublisher(
             self.store,
@@ -686,8 +693,7 @@ class SyncEngine:
         # Publication eligibility changes atomically with all parts of this revision.
         with db:
             db.execute("BEGIN IMMEDIATE")
-            if self._pending_snapshot_changed(job["id"]):
-                raise SnapshotError("Segment changed during Google Docs publication")
+            protect_publication()
             for source in sources:
                 self.store.attest_source(source, segment, revision)
             db.execute(
@@ -946,9 +952,8 @@ class SyncEngine:
             ).fetchone()
         )
 
-    def _check_markdown_approval(self, job, text):
-        """Check the selected job and its immutable bytes under the send transaction."""
-        raw = text.encode("utf-8")
+    def _check_outbound_approval(self, job, raw, sha):
+        """Recheck the selected job and exact authorized bytes before publication."""
         row = self.store.connection.execute(
             """SELECT COALESCE(o.masking_policy=? AND o.sha256=? AND o.snapshot=?, 0)
                FROM sync_jobs j
@@ -960,7 +965,7 @@ class SyncEngine:
                  AND s.state IN ('open','sealed') AND s.content_hash<>''""",
             (
                 MASKING_POLICY,
-                snapshot_sha256(raw),
+                sha,
                 raw,
                 job["id"],
                 job["segment_id"],
@@ -1143,7 +1148,8 @@ class SyncEngine:
                                     # Recheck after awaiting remote inventory, on the same
                                     # transaction that would claim an outbound attempt.
                                     raise _DispatchDeferred
-                                self._check_markdown_approval(job, text)
+                                raw = text.encode("utf-8")
+                                self._check_outbound_approval(job, raw, snapshot_sha256(raw))
                                 source_names.set_markdown_submission_name(self.store, job)
                                 db.execute(
                                     "UPDATE sync_jobs SET stage='uploading',old_source_ids=?,prior_source_ids=?,failure_phase=NULL WHERE id=?",

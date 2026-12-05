@@ -202,12 +202,18 @@ async def _gateway_call(db_path, name, arguments):
 
 async def _run_automatic_sync(engine):
     """Observe /auto off even when it comes from another process."""
-    from .auto_publish import STARTED_AT
+    from .auto_publish import STARTED_AT, archive_is_current
+
+    def still_enabled():
+        return (
+            archive_is_current(engine.store)
+            and engine.store.get_setting("tui_auto_sync", False) is True
+        )
 
     async def start_if_enabled():
         # The preference can change after the due check, including while
         # initializing adapters or before this task first gets to run.
-        if engine.store.get_setting("tui_auto_sync", False) is not True:
+        if not still_enabled():
             return None
         engine.store.set_setting(STARTED_AT, time.time())
         return await engine._run_once_locked(automatic=True)
@@ -216,7 +222,7 @@ async def _run_automatic_sync(engine):
     try:
         while not worker.done():
             await asyncio.wait({worker}, timeout=1)
-            if not worker.done() and engine.store.get_setting("tui_auto_sync", False) is not True:
+            if not worker.done() and not still_enabled():
                 return None
         return worker.result()
     finally:
@@ -230,6 +236,7 @@ async def sync_archive(
     store, *, progress=None, automatic=False, archive_cold=False, docs_client=None
 ):
     from .archive_lock import archive_lock
+    from .auto_publish import archive_is_current
     from .cold_archive import ENABLED, NEXT_CHECK
     from .notebook import NotebookLMAdapter
     from .sync import SyncEngine
@@ -238,7 +245,11 @@ async def sync_archive(
     # Hold the same lock as notebook rebinding before reading its settings.
     with archive_lock(store.path):
         if automatic:
+            if not archive_is_current(store):
+                return {"automatic": "stopped"}
             due = store.auto_sync_due()
+            if not archive_is_current(store):
+                return {"automatic": "stopped"}
             if (
                 due is None
                 or due > time.time()

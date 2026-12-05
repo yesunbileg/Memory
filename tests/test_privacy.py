@@ -689,3 +689,28 @@ def test_clipped_literal_wrapped_by_an_outer_yaml_quote_already_clears_the_gate(
 
     assert find_sensitive(text) == []
     assert redact_sensitive(text) == text
+
+
+def test_digit_free_prose_never_needs_entropy_token_scan(monkeypatch):
+    from ai_memory import privacy
+
+    class NeverScan:
+        def finditer(self, _text):
+            pytest.fail("entropy token scan cannot contribute without an ASCII digit")
+
+    # Full-width digits do not count, but explicit assignments still do.
+    prose = "Монгол тайлбар １２３ with Unicode and ordinary prose.\r\n" * 30
+    with monkeypatch.context() as patch:
+        patch.setattr(privacy, "_LONG_TOKEN", NeverScan())
+        assert find_sensitive(prose) == []
+        assert redact_sensitive(prose) == prose
+        text = prose + 'password = "synthetic-value"'
+        assert find_sensitive(text) == ["credential_assignment"]
+        assert redact_sensitive(text) == prose + 'password = "***************"'
+
+
+def test_ascii_digits_preserve_entropy_detection_after_unicode_prose():
+    token = "aBc1DeF2gHi3JkL4mNo5PqR6sTu7Vw_"
+    prose = "Монгол тайлбар １２３ and a plain Unicode prefix.\r\n"
+    assert find_sensitive(prose + token) == ["credential_entropy"]
+    assert redact_sensitive(prose + token) == prose + "*" * len(token)

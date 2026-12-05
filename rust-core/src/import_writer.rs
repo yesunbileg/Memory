@@ -144,6 +144,7 @@ fn version<'a>(
 
 struct ExistingConversation {
     revision: i64,
+    clock_advanced: bool,
     advanced_from: Option<String>,
 }
 
@@ -186,19 +187,25 @@ fn matched_conversation(
     if !same || revision < 1 || rows.next().map_err(storage)?.is_some() {
         return Err(DetachedImportError::RequiresReconciliation);
     }
-    let advanced_from = if stored_update.as_deref() == c.updated_at {
-        None
-    } else if matches!(
-        (stored_update.as_deref().and_then(aware_timestamp_micros),
-         c.updated_at.and_then(aware_timestamp_micros)),
-        (Some(old), Some(new)) if new > old
-    ) {
-        stored_update
+    let clock_advanced = stored_update.as_deref() != c.updated_at;
+    let advanced_from = if clock_advanced {
+        let old = stored_update.filter(|clock| !clock.is_empty());
+        let Some(new) = c.updated_at.and_then(aware_timestamp_micros) else {
+            return Err(DetachedImportError::RequiresReconciliation);
+        };
+        if old
+            .as_deref()
+            .is_some_and(|clock| aware_timestamp_micros(clock).is_none_or(|value| new <= value))
+        {
+            return Err(DetachedImportError::RequiresReconciliation);
+        }
+        old
     } else {
-        return Err(DetachedImportError::RequiresReconciliation);
+        None
     };
     Ok(Some(ExistingConversation {
         revision,
+        clock_advanced,
         advanced_from,
     }))
 }
@@ -211,6 +218,7 @@ struct Prefix<'a> {
 fn matched_prefix<'a>(
     tx: &Transaction<'_>,
     c: &'a PreparedConversation<'_>,
+    clock_advanced: bool,
     advanced_from: Option<&str>,
 ) -> Result<Prefix<'a>> {
     // A complete row, order, and stored source clock must match, not only a
@@ -256,8 +264,12 @@ fn matched_prefix<'a>(
             // Store.ingest advances existing fallback versions when the
             // conversation clock advances, even though content hashes stay
             // unchanged. Only the exact old-to-new pair is admissible here.
-            if advanced_from.is_none()
+            if !clock_advanced
                 || incoming_version != c.updated_at
+                // If there was no conversation clock, Python could fall
+                // back to the retained message timestamp instead. Do not
+                // infer the old version for a dated or mismatched prefix.
+                || (advanced_from.is_none() && m.timestamp.is_some_and(|clock| !clock.is_empty()))
                 || !same_text(row, 8, advanced_from).map_err(storage)?
             {
                 return Err(DetachedImportError::RequiresReconciliation);
@@ -384,9 +396,14 @@ fn apply_prepared(
         let models = model_bytes(&c.models);
         match matched_conversation(tx, c, &models)? {
             Some(existing) => {
-                let prefix = matched_prefix(tx, c, existing.advanced_from.as_deref())?;
+                let prefix = matched_prefix(
+                    tx,
+                    c,
+                    existing.clock_advanced,
+                    existing.advanced_from.as_deref(),
+                )?;
                 if prefix.length == c.messages.len() {
-                    if existing.advanced_from.is_some() {
+                    if existing.clock_advanced {
                         // This operation counts only strict suffix appends,
                         // not metadata-only updates.
                         return Err(DetachedImportError::RequiresReconciliation);
@@ -399,20 +416,22 @@ fn apply_prepared(
                         .ok_or(DetachedImportError::RequiresReconciliation)?;
                     insert_message_suffix(tx, c, prefix.length)?;
                     if !prefix.advance_versions.is_empty() {
-                        let mut update = tx
-                            .prepare_cached(
-                                "UPDATE main.checkpoints SET value=?1 WHERE key=?2 AND value=?3",
-                            )
+                        let mut write = tx
+                            .prepare_cached(if existing.advanced_from.is_some() {
+                                "UPDATE main.checkpoints SET value=?1 WHERE key=?2 AND value=?3"
+                            } else {
+                                "INSERT INTO main.checkpoints (value,key) VALUES (?1,?2)"
+                            })
                             .map_err(storage)?;
                         for id in prefix.advance_versions {
-                            let rows = update
-                                .execute(params![
-                                    c.updated_at,
-                                    format!("message-version:{id}"),
-                                    existing.advanced_from
-                                ])
-                                .map_err(storage)?;
-                            if rows != 1 {
+                            let key = format!("message-version:{id}");
+                            let written = if let Some(old) = &existing.advanced_from {
+                                write.execute(params![c.updated_at, key, old])
+                            } else {
+                                write.execute(params![c.updated_at, key])
+                            }
+                            .map_err(storage)?;
+                            if written != 1 {
                                 return Err(DetachedImportError::RequiresReconciliation);
                             }
                         }
@@ -449,6 +468,8 @@ fn apply_prepared(
 /// transcript must contain every stored message as an unchanged, dense prefix.
 /// A nonempty suffix advances the local revision once, and may advance a supported
 /// timezone-aware conversation clock and exactly matching fallback versions.
+/// A previously undated prefix may acquire inherited versions only when no
+/// prior message timestamp or checkpoint competes with the first aware clock.
 /// Edits, truncated snapshots, other metadata/version changes, conflicting
 /// identities and alternates abort the entire packet.
 /// Neither a failed/unsupported call nor a commit-unconfirmed outcome is a

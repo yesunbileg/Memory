@@ -392,3 +392,122 @@ fn distant_one_microsecond_advance_is_not_rounded_into_a_tie() {
         1
     );
 }
+
+#[test]
+fn first_aware_clock_can_advance_an_undated_exact_suffix() {
+    let (input, _) = entries();
+    let (archive, mut db) = Archive::create();
+    let mut base = input[0].clone();
+    base["updated_at"] = Value::Null;
+    for message in base["messages"].as_array_mut().unwrap() {
+        message["updated_at"] = Value::Null;
+        message["timestamp"] = Value::Null;
+    }
+    apply_detached_import(&mut db, &[base.clone()]).unwrap();
+    let original = dump(&db);
+    let original_bytes = fs::read(archive.path()).unwrap();
+    let mut advanced = base;
+    advanced["updated_at"] = json!("2025-02-01T12:00:00Z");
+    assert_eq!(
+        apply_detached_import(&mut db, &[advanced.clone()]),
+        Err(Error::RequiresReconciliation)
+    );
+    let messages = advanced["messages"].as_array_mut().unwrap();
+    messages.push(json!({
+        "native_id":"first-clock-suffix", "sequence":messages.len()+1,
+        "role":"assistant", "text":"Synthetic suffix begins dated history."
+    }));
+    let other = input[1].clone();
+    let other_id = prepare_normalized(&other).unwrap().messages[0].id.clone();
+    db.execute(
+        "INSERT INTO checkpoints VALUES(?1, 'unrelated stale witness')",
+        [format!("message-version:{other_id}")],
+    )
+    .unwrap();
+    let before_failed_packet = fs::read(archive.path()).unwrap();
+    let writes = db.total_changes();
+    assert_eq!(
+        apply_detached_import(&mut db, &[advanced.clone(), other]),
+        Err(Error::RequiresReconciliation)
+    );
+    assert!(
+        db.total_changes() > writes,
+        "first record must exercise rollback"
+    );
+    assert_eq!(fs::read(archive.path()).unwrap(), before_failed_packet);
+    assert_ne!(before_failed_packet, original_bytes);
+    assert_eq!(dump(&db)["messages"], original["messages"]);
+    assert!(!archive.has_sidecars());
+
+    drop(db);
+    let mut db = Connection::open(archive.path()).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
+        .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut db, &[advanced.clone()])
+            .unwrap()
+            .appended,
+        1
+    );
+    let after = dump(&db);
+    assert_eq!(
+        rows(&db, "SELECT revision FROM conversations"),
+        json!([[2]])
+    );
+    assert_eq!(
+        after["messages"].as_array().unwrap().len(),
+        original["messages"].as_array().unwrap().len() + 1
+    );
+    for turn in prepare_normalized(&advanced).unwrap().messages {
+        assert_eq!(
+            db.query_row(
+                "SELECT value FROM checkpoints WHERE key=?1",
+                [format!("message-version:{}", turn.id)],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "2025-02-01T12:00:00Z"
+        );
+    }
+    assert_eq!(
+        apply_detached_import(&mut db, &[advanced])
+            .unwrap()
+            .exact_replays,
+        1
+    );
+    assert_eq!(dump(&db), after);
+    assert!(!archive.has_sidecars());
+}
+
+#[test]
+fn first_aware_clock_does_not_infer_a_competing_prefix_clock() {
+    let (input, _) = entries();
+    for known_clock in ["timestamp", "updated_at"] {
+        let (archive, mut db) = Archive::create();
+        let mut base = input[0].clone();
+        base["updated_at"] = Value::Null;
+        for message in base["messages"].as_array_mut().unwrap() {
+            message["updated_at"] = Value::Null;
+            message["timestamp"] = Value::Null;
+        }
+        // The retained message has separate January evidence even though the
+        // conversation itself was undated. The new fallback cannot guess it away.
+        base["messages"][0][known_clock] = json!("2025-01-01T00:00:00Z");
+        apply_detached_import(&mut db, &[base.clone()]).unwrap();
+        let original = fs::read(archive.path()).unwrap();
+        let mut advanced = base;
+        advanced["updated_at"] = json!("2025-02-01T12:00:00Z");
+        advanced["messages"][0]["updated_at"] = Value::Null;
+        let messages = advanced["messages"].as_array_mut().unwrap();
+        messages.push(json!({
+            "native_id":"first-clock-suffix", "sequence":messages.len()+1,
+            "role":"assistant", "text":"Synthetic suffix cannot erase a competing clock."
+        }));
+        assert_eq!(
+            apply_detached_import(&mut db, &[advanced]),
+            Err(Error::RequiresReconciliation)
+        );
+        assert_eq!(fs::read(archive.path()).unwrap(), original);
+        assert!(!archive.has_sidecars());
+    }
+}

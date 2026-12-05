@@ -345,3 +345,38 @@ def test_older_exact_adoption_holds_successor_until_mapping(tmp_path, monkeypatc
         if configured:
             monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
             assert rust_live_sync_clock.live_auto_due(store) == (True, 1800)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_auto_due_rechecks_archive_path_identity_before_accepting_answer(
+    tmp_path, monkeypatch, cached
+):
+    from ai_memory import rust_live_sync_clock
+
+    path = tmp_path / "archive.sqlite"
+    replacement = tmp_path / "replacement.sqlite"
+    helper = tmp_path / "memory-rust-sync-clock"
+    helper.touch()
+    with Store(replacement) as writer:
+        writer.set_setting("notebook_id", "different-notebook")
+    with Store(path) as store:
+        monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: helper)
+        if cached:
+            monkeypatch.setattr(rust_live_sync_clock, "read_auto_due", lambda *_: (True, None))
+            assert rust_live_sync_clock.live_auto_due(store) == (True, None)
+            take_stamp = rust_live_sync_clock._change_stamp
+
+            def stamp_then_replace(*args):
+                stamp = take_stamp(*args)
+                replacement.replace(path)
+                return stamp
+
+            monkeypatch.setattr(rust_live_sync_clock, "_change_stamp", stamp_then_replace)
+        else:
+
+            def answer_then_replace(*_):
+                replacement.replace(path)
+                return True, None
+
+            monkeypatch.setattr(rust_live_sync_clock, "read_auto_due", answer_then_replace)
+        assert rust_live_sync_clock.live_auto_due(store) == (False, None)

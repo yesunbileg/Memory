@@ -110,11 +110,15 @@ def live_auto_due(store) -> tuple[bool, float | None]:
         stamp = _change_stamp(store, before, binary)
         cached = getattr(store, "_native_sync_clock", None)
         if cached is not None and cached[0] == stamp:
+            if _identity(store.path) != before:
+                return _UNAVAILABLE
             return True, cached[1]
         available, due = read_auto_due(store.path, before)
         if not available:
             return _UNAVAILABLE
-        if _change_stamp(store, before, binary) != stamp:
+        # The open Store's counters don't change when its path is replaced.
+        # Ensure the clock still belongs to that path after reading the stamp.
+        if _change_stamp(store, before, binary) != stamp or _identity(store.path) != before:
             return _UNAVAILABLE
         store._native_sync_clock = (stamp, due)
         return True, due

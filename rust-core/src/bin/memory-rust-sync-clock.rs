@@ -10,20 +10,29 @@ use serde_json::Value;
 
 const QUERY: &str = include_str!("../../../src/ai_memory/sync_schedule.sql");
 
-// Same dirty/unassigned conditions as SegmentBuilder. Recovery and remote
-// inventory are separate from local rendering and must still run. As in the
-// automatic clock, CASE skips the message scan when every chat is local-only.
+// Same dirty/unassigned conditions and bounded sample as the automatic clock.
+// The full fallback remains authoritative when the sample may omit messages.
+// Recovery and remote inventory are separate from local rendering.
 const PREPARE: &str = "
+WITH candidate_sample(id) AS (
+        SELECT m.id FROM main.conversations c
+        CROSS JOIN main.messages m ON m.conversation_id=c.id
+        WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
+        LIMIT 33
+    )
 SELECT EXISTS(SELECT 1 FROM main.segments WHERE state!='retired' AND content_hash='')
-    OR CASE WHEN EXISTS(SELECT 1 FROM main.conversations c
-        WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:'))
-    THEN EXISTS(SELECT 1 FROM main.messages m
+    OR CASE WHEN (SELECT count(*) FROM candidate_sample)<33
+    THEN EXISTS(SELECT 1 FROM candidate_sample m
+        WHERE NOT EXISTS(SELECT 1 FROM main.segment_messages sm
+            WHERE sm.message_id=m.id AND sm.segment_id IN (
+                SELECT s.id FROM main.segments s WHERE s.state!='retired')))
+    ELSE EXISTS(SELECT 1 FROM main.messages m
         WHERE NOT EXISTS(SELECT 1 FROM main.segment_messages sm
             WHERE sm.message_id=m.id AND sm.segment_id IN (
                 SELECT s.id FROM main.segments s WHERE s.state!='retired'))
           AND EXISTS(SELECT 1 FROM main.conversations c WHERE c.id=m.conversation_id
             AND NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')))
-    ELSE 0 END
+    END
 ";
 
 enum Answer {
@@ -137,12 +146,112 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::PREPARE;
+    use super::{PREPARE, QUERY};
     use rusqlite::Connection;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn sparse_publishable_history_skips_private_message_sweep() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/import_writer_v3.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO conversations(id,external_id,platform,account,models)
+               VALUES('local','dot:fixture','chatgpt','synthetic','[]'),
+                     ('ordinary','fixture','chatgpt','synthetic','[]');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+               INSERT INTO messages(id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+               SELECT 'm'||i,'local','n'||i,i,'user','text','fixture','digest' FROM n;
+             INSERT INTO messages(id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+               VALUES('ordinary-message','ordinary','ordinary',1,'user','text','fixture','digest');",
+        )
+        .unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let observed = callbacks.clone();
+        db.progress_handler(
+            100,
+            Some(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        );
+        for assigned in [false, true] {
+            if assigned {
+                db.execute_batch(
+                    "INSERT INTO segments(id,state,revision,created_at,content_hash)
+                       VALUES('S','sealed',1,'2026','digest');
+                     INSERT INTO segment_messages VALUES('S','ordinary-message',0);
+                     INSERT INTO source_map VALUES('S','source',1);
+                     INSERT INTO source_receipts VALUES('source','S',1,3,'sha','2026','ready');",
+                )
+                .unwrap();
+            }
+            callbacks.store(0, Ordering::Relaxed);
+            assert_eq!(
+                db.query_row(PREPARE, [], |row| row.get::<_, bool>(0))
+                    .unwrap(),
+                !assigned
+            );
+            let steps = callbacks.load(Ordering::Relaxed) * 100;
+            assert!(
+                steps < 2_000,
+                "sparse prepare used at least {steps} VM steps"
+            );
+
+            callbacks.store(0, Ordering::Relaxed);
+            let checked: (bool, Option<f64>, bool) = db
+                .query_row(QUERY, rusqlite::params![3, "{}", "[]"], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(checked, (!assigned, None, false));
+            let steps = callbacks.load(Ordering::Relaxed) * 100;
+            // The queued legacy-ownership check may still inspect old Dot rows.
+            assert!(
+                steps < 100_000,
+                "sparse automatic check used at least {steps} VM steps"
+            );
+        }
+    }
+
+    #[test]
+    fn full_candidate_sample_cannot_hide_work_after_the_sample() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/import_writer_v3.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO conversations(id,external_id,platform,account,models)
+               VALUES('ordinary','fixture','chatgpt','synthetic','[]');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<33)
+               INSERT INTO messages(id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+               SELECT printf('m%03d',i),'ordinary','n'||i,i,'user','text','fixture','digest' FROM n;
+             INSERT INTO segments(id,state,revision,created_at,content_hash)
+                 VALUES('S','sealed',1,'2026','digest');
+             INSERT INTO segment_messages SELECT 'S',id,sequence FROM messages;
+             INSERT INTO source_map VALUES('S','source',1);
+             INSERT INTO source_receipts VALUES('source','S',1,3,'sha','2026','ready');",
+        ).unwrap();
+        assert!(
+            !db.query_row(PREPARE, [], |row| row.get::<_, bool>(0))
+                .unwrap()
+        );
+        db.execute(
+            "INSERT INTO messages(id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+             VALUES('z-tail','ordinary','tail',34,'user','text','fixture','digest')",
+            [],
+        ).unwrap();
+        assert!(
+            db.query_row(PREPARE, [], |row| row.get::<_, bool>(0))
+                .unwrap()
+        );
+        let checked: bool = db
+            .query_row(QUERY, rusqlite::params![3, "{}", "[]"], |row| row.get(0))
+            .unwrap();
+        assert!(checked);
+    }
 
     #[test]
     fn prepare_does_not_sweep_local_only_message_history() {

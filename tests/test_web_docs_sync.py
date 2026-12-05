@@ -950,3 +950,92 @@ async def test_historical_docs_cutover_hold_is_scoped_to_its_lineage(tmp_path):
             (held_segment, old_revision),
         ).fetchone()
         assert tuple(row) == ("superseded", "google_docs_cutover", old_bytes)
+
+
+async def test_overtaken_docs_revision_keeps_link_when_indexing_inventory_temporarily_omits_it(
+    tmp_path,
+):
+    class DelayedIndex(Notebook):
+        omitted = False
+        timeout_once = True
+
+        def __init__(self):
+            super().__init__()
+            self.links = []
+
+        async def add_document(self, document_id, title):
+            source_id = f"drive-link-{len(self.links)}"
+            self.links.append((source_id, document_id))
+            self.sources[source_id] = {
+                "title": title,
+                "ready": False,
+                "drive_document_id": document_id,
+            }
+            return source_id
+
+        async def list_sources(self):
+            if self.omitted:
+                return [row for row in await super().list_sources() if row["id"] != "drive-link-0"]
+            return await super().list_sources()
+
+        async def refresh_document(self, source_id, receipt, *, refresh=True):
+            if self.timeout_once:
+                self.timeout_once = False
+                raise NotebookLMError("Synthetic indexing response lost", "timeout")
+            await super().refresh_document(source_id, receipt, refresh=refresh)
+
+    path = tmp_path / "archive.sqlite"
+    docs, notebook = Docs(), DelayedIndex()
+    chat = conversation()
+    chat["messages"][0]["text"] = "Original publication revision."
+    with Store(path) as store:
+        store.set_setting("notebook_id", "notebook")
+        store.ingest(chat)
+        enable_web_docs(store, 8)
+        first = await SyncEngine(
+            store, SegmentBuilder(store), notebook, tmp_path / "sync", docs_client=docs
+        ).run_once()
+        assert first["completed"] == 0 and first["blocked"][0]["reason"] == "timeout"
+        assert not allowed_sources(store)
+        original = tuple(
+            store.connection.execute(
+                "SELECT document_id,source_id,linking,written_hash,indexed_hash FROM google_docs_parts"
+            ).fetchone()
+        )
+        assert original[:3] == ("document-0", "drive-link-0", 0)
+        assert original[3] and original[4] is None
+    before = docs.documents.copy()
+    notebook.omitted = True
+    with Store(path) as store:
+        chat["messages"][0]["text"] = "New publication revision after restart."
+        store.ingest(chat)
+        engine = SyncEngine(
+            store, SegmentBuilder(store), notebook, tmp_path / "sync", docs_client=docs
+        )
+        blocked = await engine.run_once()
+        assert notebook.links == [("drive-link-0", "document-0")]
+        assert blocked["completed"] == 0
+        assert any(item["reason"] == "remote_missing" for item in blocked["blocked"])
+        assert not allowed_sources(store)
+        assert docs.documents == before
+        assert (
+            tuple(
+                store.connection.execute(
+                    "SELECT document_id,source_id,linking,written_hash,indexed_hash FROM google_docs_parts"
+                ).fetchone()
+            )
+            == original
+        )
+    notebook.omitted = False
+    with Store(path) as store:
+        with store.connection:
+            store.connection.execute("UPDATE sync_jobs SET next_attempt=0")
+        finished = await SyncEngine(
+            store, SegmentBuilder(store), notebook, tmp_path / "sync", docs_client=docs
+        ).run_once()
+        assert finished["completed"] == 1 and not finished["blocked"]
+        assert list(allowed_sources(store)) == ["drive-link-0"]
+        assert notebook.links == [("drive-link-0", "document-0")]
+        assert list(docs.documents) == ["document-0"]
+        assert "New publication revision after restart." in docs.documents["document-0"]
+        assert "Original publication revision." not in docs.documents["document-0"]

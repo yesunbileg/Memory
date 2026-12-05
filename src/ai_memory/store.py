@@ -836,9 +836,10 @@ class Store:
             published = published_message_counts(self, sources)
         ready = waiting = 0
         for chat_id, total in db.execute(
-            f"""SELECT m.conversation_id,count(*) FROM messages m
-            JOIN conversations c ON c.id=m.conversation_id
-            WHERE NOT {LOCAL_ONLY_DOT_SQL} GROUP BY m.conversation_id""",
+            f"""SELECT c.id,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id)
+            FROM conversations c
+            WHERE NOT {LOCAL_ONLY_DOT_SQL}
+              AND EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id)""",
         ):
             if published.get(chat_id, 0) == total:
                 ready += 1
@@ -846,11 +847,16 @@ class Store:
                 waiting += 1
         pending = count("""SELECT COUNT(*) FROM segments s LEFT JOIN source_map sm ON s.id=sm.segment_id
             WHERE s.state!='retired' AND (sm.source_id IS NULL OR sm.revision!=s.revision OR s.content_hash='')""")
-        unassigned = count(f"""SELECT COUNT(*) FROM messages m
-            JOIN conversations c ON c.id=m.conversation_id
-            WHERE NOT {LOCAL_ONLY_DOT_SQL}
-            AND NOT EXISTS(SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
-                WHERE sm.message_id=m.id AND s.state!='retired')""")
+        # CASE skips the membership query for all-local history without changing
+        # the common query plan for archives containing publishable messages.
+        unassigned = count(f"""SELECT CASE
+            WHEN EXISTS(SELECT 1 FROM conversations c WHERE NOT {LOCAL_ONLY_DOT_SQL})
+            THEN (SELECT COUNT(*) FROM messages m
+                  JOIN conversations c ON c.id=m.conversation_id
+                  WHERE NOT {LOCAL_ONLY_DOT_SQL}
+                  AND NOT EXISTS(SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
+                    WHERE sm.message_id=m.id AND s.state!='retired'))
+            ELSE 0 END""")
         cleanup = count("SELECT COUNT(*) FROM sync_jobs WHERE stage NOT IN ('done','superseded')")
         sync_errors = [
             {

@@ -623,6 +623,10 @@ def _assignment_patterns(text: str, folded: str):
 
 
 def _entropy_spans(text: str):
+    # A candidate must contain an ASCII letter and an ASCII digit. Ordinary
+    # prose without digits cannot contribute any entropy findings.
+    if not _DIGIT.search(text):
+        return
     public = iter(_PUBLIC_KEY.finditer(text))
     public_key = next(public, None)
     item_end, skip_item = 0, False

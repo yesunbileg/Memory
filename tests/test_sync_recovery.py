@@ -152,14 +152,15 @@ async def test_docs_retries_create_after_background_worker_did_not_start(tmp_pat
 
 
 @pytest.mark.parametrize("use_docs", [False, True])
-async def test_recreates_missing_unpublished_notebook_source(tmp_path, use_docs):
+async def test_missing_unpublished_source_respects_route_recovery_evidence(tmp_path, use_docs):
     class Disappears(Notebook if use_docs else Remote):
         missing = None
+        retained_source = None
 
         async def wait_ready(self, source_id):
             if self.missing is None:
                 self.missing = source_id
-                self.sources.pop(source_id)
+                self.retained_source = self.sources.pop(source_id)
             if source_id == self.missing and source_id not in self.sources:
                 raise _safe_error(SourceNotFoundError(source_id))
             await super().wait_ready(source_id)
@@ -175,8 +176,24 @@ async def test_recreates_missing_unpublished_notebook_source(tmp_path, use_docs)
         assert (await engine.run_once())["blocked"]
         assert not allowed_sources(store)
         make_retries_due(store)
-        assert not (await engine.run_once())["blocked"]
-        assert len(allowed_sources(store)) == 1
+        if use_docs:
+            # Even SourceNotFound and an empty list may refer to a link that
+            # is temporarily invisible. Do not recreate its recorded Drive link.
+            result = await engine.run_once()
+            assert [row["reason"] for row in result["blocked"]] == ["remote_missing"]
+            assert not allowed_sources(store) and not remote.sources
+            assert (
+                store.connection.execute("SELECT source_id FROM google_docs_parts").fetchone()[0]
+                == remote.missing
+            )
+            remote.sources[remote.missing] = remote.retained_source
+            make_retries_due(store)
+            assert not (await engine.run_once())["blocked"]
+            assert set(allowed_sources(store)) == {remote.missing}
+        else:
+            # Keep the separate acknowledged Markdown recovery behavior.
+            assert not (await engine.run_once())["blocked"]
+            assert len(allowed_sources(store)) == 1
         assert not any(action == "delete" for action, _ in remote.operations)
 
 

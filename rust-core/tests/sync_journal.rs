@@ -186,6 +186,76 @@ fn invalid_snapshot_and_preexisting_attempt_do_not_claim() {
     std::fs::remove_file(file).unwrap();
 }
 
+fn add_local_only_membership(db: &Connection) {
+    db.execute_batch(
+        "INSERT INTO conversations (id,external_id,platform,account,models)
+         VALUES ('private','dot:fixture','chatgpt','account','[]');
+         INSERT INTO messages (id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+         VALUES ('message','private','one',1,'user','text','fixture','hash');
+         INSERT INTO segment_messages VALUES ('SEG-001','message',0);",
+    )
+    .unwrap();
+}
+
+#[test]
+fn local_only_membership_never_crosses_the_claim_boundary() {
+    let (file, mut db) = fixture();
+    add_local_only_membership(&db);
+    assert_eq!(
+        run(&mut db, attempt(), |_, _| panic!(
+            "local-only content reached transfer"
+        ))
+        .unwrap(),
+        Report::NotEligible
+    );
+    assert_eq!(state(&db), ("pending".into(), None, None));
+    drop(db);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn earlier_uncertain_attempt_holds_a_new_segment_in_the_same_lineage() {
+    let (file, mut db) = fixture();
+    db.execute_batch(
+        "INSERT INTO segments(id, revision, state, content_hash, created_at)
+         VALUES ('SEG-002',1,'retired','middle','fixture'), ('SEG-003',1,'retired','parent','fixture');
+         INSERT INTO segment_parents VALUES ('SEG-001','SEG-002'), ('SEG-002','SEG-003');
+         INSERT INTO sync_jobs(id,segment_id,revision,title,stage,prior_source_ids)
+         VALUES (2,'SEG-003',1,'history.md','uncertain','[]');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut db, attempt(), |_, _| panic!(
+            "descendant bypassed uncertain attempt"
+        ))
+        .unwrap(),
+        Report::NotEligible
+    );
+    assert_eq!(state(&db), ("pending".into(), None, None));
+    drop(db);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn cold_archive_plan_is_outside_the_detached_claim_scope() {
+    let (file, mut db) = fixture();
+    db.execute(
+        "INSERT INTO settings VALUES ('cold_archive_plan',?1)",
+        [r#"{"parents":[],"children":["SEG-001"]}"#],
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut db, attempt(), |_, _| panic!(
+            "cold-archive transition reached transfer"
+        ))
+        .unwrap(),
+        Report::NotEligible
+    );
+    assert_eq!(state(&db), ("pending".into(), None, None));
+    drop(db);
+    std::fs::remove_file(file).unwrap();
+}
+
 mod reconciliation {
     use super::*;
     use memory_rust_catalog::{
@@ -241,11 +311,17 @@ mod reconciliation {
         assert_eq!(
             state(&db),
             (
-                "registered".into(),
+                "processing".into(),
                 Some("[\"existing\"]".into()),
                 Some("new".into())
             )
         );
+        let phase: String = db
+            .query_row("SELECT failure_phase FROM sync_jobs WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(phase, "finalize_uncertain");
         assert_eq!(actions(&db), (1, 0, 0));
         let witness: String = db
             .query_row(
@@ -327,6 +403,24 @@ mod reconciliation {
         assert_eq!(
             reconcile(&mut db, evidence(&candidates)).unwrap(),
             Reconciled::Held
+        );
+        assert_eq!(state(&db), held_state);
+        assert_eq!(actions(&db), (0, 0, 0));
+        drop(db);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn local_only_membership_cannot_acquire_an_adoption_witness() {
+        let (file, mut db) = fixture();
+        run(&mut db, attempt(), |_, _| Err(Failure::AckLost)).unwrap();
+        add_local_only_membership(&db);
+        let held_state = state(&db);
+        let expected_title = title(1);
+        let candidates = [candidate("new", &expected_title, Some(b"fixture"))];
+        assert_eq!(
+            reconcile(&mut db, evidence(&candidates)).unwrap(),
+            Reconciled::NotEligible
         );
         assert_eq!(state(&db), held_state);
         assert_eq!(actions(&db), (0, 0, 0));
