@@ -1,10 +1,19 @@
 //! Read-only local chronology projection. The caller owns the live read snapshot.
 
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{
+    cmp::Ordering,
+    collections::BinaryHeap,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use rusqlite::{Row, Transaction};
+use rusqlite::{Connection, DatabaseName, OpenFlags, Row, Transaction};
 
-use crate::validate_live_owner;
+use crate::{CatalogResult, valid_archive, validate_live_owner};
 
 #[derive(Debug, PartialEq)]
 pub struct ChronologicalPage {
@@ -182,10 +191,14 @@ pub fn chronological_first_page(
     tx: &Transaction<'_>,
     limit: usize,
 ) -> Result<ChronologicalPage, &'static str> {
+    validate_live_owner(tx)?;
+    chronological_page(tx, limit)
+}
+
+fn chronological_page(tx: &Transaction<'_>, limit: usize) -> CatalogResult<ChronologicalPage> {
     if !(1..=100).contains(&limit) {
         return Err("invalid_limit");
     }
-    validate_live_owner(tx)?;
     let mut statement = tx
         .prepare("SELECT id,created_at,updated_at,revision FROM main.conversations")
         .map_err(|_| "not_memory_archive")?;
@@ -236,4 +249,105 @@ pub fn chronological_first_page(
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
     Ok(ChronologicalPage { items, has_more })
+}
+
+// Both CLI modes and the chronology entry point share the same detached
+// snapshot gates. Exposed for the companion binary, not for live files.
+#[doc(hidden)]
+pub fn inspect_detached_snapshot<T>(
+    path: &Path,
+    inspect: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> CatalogResult<T> {
+    let snapshot = offline_snapshot(path)?;
+    // immutable is only appropriate because the caller supplies a detached,
+    // closed backup; it avoids SQLite creating temp archive sidecars.
+    let mut db = Connection::open_with_flags(
+        snapshot_uri(&snapshot),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|_| "archive_unavailable")?;
+    if !db
+        .is_readonly(DatabaseName::Main)
+        .map_err(|_| "archive_unavailable")?
+    {
+        return Err("archive_unavailable");
+    }
+    db.busy_timeout(Duration::from_millis(250))
+        .map_err(|_| "archive_unavailable")?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
+        .map_err(|_| "archive_unavailable")?;
+    let tx = db.transaction().map_err(|_| "archive_unavailable")?;
+    valid_archive(&tx)?;
+    let result = inspect(&tx)?;
+    tx.commit().map_err(|_| "archive_unavailable")?;
+    reject_sidecars(&snapshot)?;
+    Ok(result)
+}
+
+fn reject_sidecars(path: &Path) -> CatalogResult<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(Path::new(&sidecar)) {
+            Ok(_) => return Err("snapshot_required"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("archive_unavailable"),
+        }
+    }
+    Ok(())
+}
+
+fn offline_snapshot(path: &Path) -> CatalogResult<PathBuf> {
+    let path = path.canonicalize().map_err(|_| "archive_unavailable")?;
+    if !path
+        .metadata()
+        .map_err(|_| "archive_unavailable")?
+        .is_file()
+    {
+        return Err("archive_unavailable");
+    }
+    reject_sidecars(&path)?;
+    let mut header = [0u8; 100];
+    File::open(&path)
+        .map_err(|_| "archive_unavailable")?
+        .read_exact(&mut header)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                "not_memory_archive"
+            } else {
+                "archive_unavailable"
+            }
+        })?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err("not_memory_archive");
+    }
+    // SQLite database header bytes 18/19 hold write/read pager versions.
+    if header[18..=19] != [1, 1] {
+        return Err("snapshot_required");
+    }
+    Ok(path)
+}
+
+fn snapshot_uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            // Encode Unix path bytes (including non-UTF8) before adding URI options.
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    uri
+}
+
+/// Return the same bounded first-page projection as the live reader, but from
+/// a caller-designated, closed, detached SQLite backup. The path guard rejects
+/// WAL headers and sidecars, and never opens writable or manages the archive.
+pub fn detached_chronological_first_page(
+    path: &Path,
+    limit: usize,
+) -> CatalogResult<ChronologicalPage> {
+    inspect_detached_snapshot(path, |tx| chronological_page(tx, limit))
 }

@@ -1,117 +1,63 @@
 #![forbid(unsafe_code)]
 
-use memory_rust_catalog::{SCHEMA_VERSION, catalog_counts, valid_archive};
-use rusqlite::{Connection, DatabaseName, OpenFlags};
+use memory_rust_catalog::{
+    SCHEMA_VERSION, catalog_counts,
+    storage::{detached_chronological_first_page, inspect_detached_snapshot},
+};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
-    fmt::Write as _,
-    fs::{self, File},
-    io::{self, Read, Write as _},
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    io::{self, Write as _},
+    path::Path,
     process::ExitCode,
-    time::Duration,
 };
 
 type CatalogResult<T> = Result<T, &'static str>;
 
-fn reject_sidecars(path: &Path) -> CatalogResult<()> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        match fs::symlink_metadata(Path::new(&sidecar)) {
-            Ok(_) => return Err("snapshot_required"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err("archive_unavailable"),
+enum View<'a> {
+    Counts,
+    BinaryId(PageRequest<'a>),
+    Chronological(usize),
+}
+
+fn inspect(path: &Path, view: View<'_>) -> CatalogResult<Value> {
+    match view {
+        View::Chronological(limit) => {
+            let page = detached_chronological_first_page(path, limit)?;
+            let items: Vec<_> = page
+                .items
+                .into_iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id,
+                        "epoch_seconds": item.epoch_seconds,
+                        "message_count": item.message_count,
+                        "revision": item.revision,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION,
+                "page_version": 1,
+                "items": items,
+                "has_more": page.has_more,
+            }))
         }
+        View::BinaryId(page) => inspect_detached_snapshot(path, |tx| conversation_page(tx, page)),
+        View::Counts => inspect_detached_snapshot(path, |tx| {
+            let stats = catalog_counts(tx)?;
+            Ok(json!({
+                "schema_version": stats.schema_version,
+                "conversations": stats.conversations,
+                "messages": stats.messages,
+                "active_segments": stats.active_segments,
+                "mapped_sources": stats.mapped_sources,
+                "pending_jobs": stats.pending_jobs,
+            }))
+        }),
     }
-    Ok(())
-}
-
-fn offline_snapshot(path: &Path) -> CatalogResult<PathBuf> {
-    let path = path.canonicalize().map_err(|_| "archive_unavailable")?;
-    if !path
-        .metadata()
-        .map_err(|_| "archive_unavailable")?
-        .is_file()
-    {
-        return Err("archive_unavailable");
-    }
-    reject_sidecars(&path)?;
-    let mut header = [0u8; 100];
-    File::open(&path)
-        .map_err(|_| "archive_unavailable")?
-        .read_exact(&mut header)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                "not_memory_archive"
-            } else {
-                "archive_unavailable"
-            }
-        })?;
-    if &header[..16] != b"SQLite format 3\0" {
-        return Err("not_memory_archive");
-    }
-    // SQLite database header bytes 18/19 hold write/read pager versions.
-    if header[18..=19] != [1, 1] {
-        return Err("snapshot_required");
-    }
-    Ok(path)
-}
-
-fn snapshot_uri(path: &Path) -> String {
-    let mut uri = String::from("file:");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            // Encode Unix path bytes (including non-UTF8) before adding URI options.
-            let _ = write!(uri, "%{byte:02X}");
-        }
-    }
-    uri.push_str("?mode=ro&immutable=1");
-    uri
-}
-
-fn inspect(path: &Path, page: Option<PageRequest<'_>>) -> CatalogResult<Value> {
-    let snapshot = offline_snapshot(path)?;
-    // immutable is only appropriate because the caller supplies a detached,
-    // closed backup; it avoids SQLite creating temp archive sidecars.
-    let mut db = Connection::open_with_flags(
-        snapshot_uri(&snapshot),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(|_| "archive_unavailable")?;
-    if !db
-        .is_readonly(DatabaseName::Main)
-        .map_err(|_| "archive_unavailable")?
-    {
-        return Err("archive_unavailable");
-    }
-    db.busy_timeout(Duration::from_millis(250))
-        .map_err(|_| "archive_unavailable")?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
-        .map_err(|_| "archive_unavailable")?;
-    let tx = db.transaction().map_err(|_| "archive_unavailable")?;
-    valid_archive(&tx)?;
-    let result = if let Some(page) = page {
-        conversation_page(&tx, page)?
-    } else {
-        let stats = catalog_counts(&tx)?;
-        json!({
-            "schema_version": stats.schema_version,
-            "conversations": stats.conversations,
-            "messages": stats.messages,
-            "active_segments": stats.active_segments,
-            "mapped_sources": stats.mapped_sources,
-            "pending_jobs": stats.pending_jobs,
-        })
-    };
-    tx.commit().map_err(|_| "archive_unavailable")?;
-    reject_sidecars(&snapshot)?;
-    Ok(result)
 }
 
 struct PageRequest<'a> {
@@ -131,6 +77,20 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b))
 }
 
+fn parse_limit(value: &str) -> Option<usize> {
+    if value.is_empty()
+        || value.len() > 3
+        || value.starts_with('0')
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=100).contains(n))
+}
+
 fn page_request(args: &[OsString]) -> Option<PageRequest<'_>> {
     let mut after = None;
     let mut limit = None;
@@ -139,20 +99,7 @@ fn page_request(args: &[OsString]) -> Option<PageRequest<'_>> {
         let value = args.next()?.to_str()?;
         match flag.to_str()? {
             "--after" if after.is_none() && valid_id(value) => after = Some(value),
-            "--limit" if limit.is_none() => {
-                if value.is_empty()
-                    || value.len() > 3
-                    || value.starts_with('0')
-                    || !value.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    return None;
-                }
-                limit = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=100).contains(n));
-                limit?;
-            }
+            "--limit" if limit.is_none() => limit = Some(parse_limit(value)?),
             _ => return None,
         }
     }
@@ -219,21 +166,21 @@ fn main() -> ExitCode {
         eprintln!("invalid_arguments");
         return ExitCode::from(2);
     }
-    let page = match rest {
-        [] => None,
-        [mode, rest @ ..] if mode == "--list" => match page_request(rest) {
-            Some(page) => Some(page),
-            None => {
-                eprintln!("invalid_arguments");
-                return ExitCode::from(2);
-            }
-        },
-        _ => {
-            eprintln!("invalid_arguments");
-            return ExitCode::from(2);
-        }
+    let view = match rest {
+        [] => Some(View::Counts),
+        [mode, rest @ ..] if mode == "--list" => page_request(rest).map(View::BinaryId),
+        [mode] if mode == "--chronological" => Some(View::Chronological(50)),
+        [mode, arg, value] if mode == "--chronological" && arg == "--limit" => value
+            .to_str()
+            .and_then(parse_limit)
+            .map(View::Chronological),
+        _ => None,
     };
-    match inspect(Path::new(path), page) {
+    let Some(view) = view else {
+        eprintln!("invalid_arguments");
+        return ExitCode::from(2);
+    };
+    match inspect(Path::new(path), view) {
         Ok(value) => {
             if writeln!(io::stdout().lock(), "{value}").is_err() {
                 ExitCode::FAILURE

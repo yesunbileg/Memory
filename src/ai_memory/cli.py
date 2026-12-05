@@ -44,6 +44,16 @@ def parser():
         "backup", help="Make a portable private SQLite backup including pending snapshots"
     )
     backup.add_argument("destination", type=Path)
+    catalog = sub.add_parser(
+        "rust-catalog", help="Read metadata from a closed backup (opt-in Rust)"
+    )
+    catalog.add_argument(
+        "--snapshot", type=Path, required=True, help="Closed portable backup; does not use --db"
+    )
+    catalog.add_argument(
+        "--rust-bin", type=Path, required=True, help="Absolute path to your trusted Rust catalog"
+    )
+    catalog.add_argument("--limit", type=int, choices=range(1, 101), default=50, metavar="1..100")
     restore = sub.add_parser("restore", help="Restore a backup into a new --db archive path")
     restore.add_argument("backup", type=Path)
     build = sub.add_parser("build", help="Generate Markdown segments, without networking")
@@ -272,6 +282,10 @@ def _preflight_errors(result):
 
 
 def execute(args, *, progress=None):
+    if args.command == "rust-catalog":
+        from .rust_catalog import chronological_backup
+
+        return chronological_backup(args.snapshot, args.rust_bin, args.limit)
     if args.command == "restore":
         return restore_archive(args.db, args.backup)
     if args.command == "demo":

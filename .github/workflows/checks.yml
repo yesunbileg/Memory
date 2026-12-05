@@ -19,6 +19,15 @@ jobs:
         run: |
           cargo +1.88.0 fmt --manifest-path rust-core/Cargo.toml --check
           cargo +1.88.0 test --locked --manifest-path rust-core/Cargo.toml
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.5
+      - name: Verify opt-in Python CLI against the built Rust catalog
+        run: |
+          cargo +1.88.0 build --locked --manifest-path rust-core/Cargo.toml
+          uv sync --frozen --python 3.12
+          export AI_MEMORY_RUST_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-catalog"
+          uv run --frozen --python 3.12 python -m pytest -q tests/test_rust_catalog_cli_e2e.py
 
   offline:
     runs-on: ubuntu-latest

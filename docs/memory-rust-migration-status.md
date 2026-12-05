@@ -2,8 +2,9 @@
 
 Baseline: `e6fbad1`. Rust is the destination for every feasible Memory
 component. This tranche adds testable Rust implementations of **bounded
-contracts**, not a switch of the Python application's production entry points.
-The public CLI, Textual app, MCP stdio service, live SQLite writer, native host,
+contracts**, not a switch of the Python application's production defaults. An
+explicit diagnostic CLI command is available for detached backup metadata.
+The existing CLI, Textual app, MCP stdio service, live SQLite writer, native host,
 and publisher continue on the existing paths. A built Rust module is not
 evidence that its surrounding workflow has migrated.
 
@@ -32,9 +33,36 @@ Python and JS contract suites without enabling any experimental route. Tests
 use synthetic fixtures; an offline policy/projection result is not evidence
 of signed-in Google behavior or an end-to-end latency improvement.
 
-The next cutover candidate is a single optional local read route after live
-archive opening, WAL, paging, and parity tests. Disabling that route must
-leave the same archive and public behavior without a migration. Writes,
+The next cutover candidate is a single optional **live** local read route
+after WAL, paging, and parity tests. Disabling that route must leave the same
+archive and public behavior without a migration. Writes,
 authoritative receipts, provider calls, terminal rendering and MCP stdio
 need their own fixture, crash/recovery and deployment gates. See the
 [Rust-first plan](superpowers/plans/2026-12-05-memory-rust-first.md).
+
+
+## Opt-in backup catalog
+
+Build a trusted local Rust binary and pass its absolute path explicitly:
+
+```sh
+cargo build --locked --release --manifest-path rust-core/Cargo.toml
+ai-memory --db /path/to/archive.sqlite backup /private/new-backup.sqlite
+ai-memory rust-catalog --snapshot /private/new-backup.sqlite \
+  --rust-bin "$PWD/rust-core/target/release/memory-rust-catalog" --limit 50
+```
+
+Begin only after the backup command has completed. Keep the backup private
+and closed to writers until the catalog exits. Do not use a raw copy of an
+active SQLite archive: WAL-format files and any WAL/SHM/journal sidecars are
+rejected. The files and their containing directories must not be replaced
+during the read. Header checks cannot prove that all writers are stopped.
+
+The command returns the first 1–100 chats by descending conversation time
+(with archive ID tie-break), containing only IDs, timestamp, message count,
+and revision, along with whether there are more matches. The metadata still
+belongs to the private archive. This is not the live TUI, full status,
+publication readiness, or a search result. This endpoint does not support
+chronological continuation or timestamps outside its documented profile;
+errors are reported, not retried through a different backend. Existing CLI,
+TUI, MCP and capture paths keep their previous defaults.
