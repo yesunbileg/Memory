@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 import time
@@ -14,6 +13,7 @@ from .diagnostics import PublicInputError
 from .revisions import SCHEMA_VERSION
 from .rust_catalog import _BridgeError, _check_snapshot
 from .store import Store, _validate_archive
+from .sync_schedule import queue_clock
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_publication import DOCS_SETTING
 
@@ -81,36 +81,15 @@ def _project(conn, mode, now):
     jobs = {row["stage"] for row in job_evidence}
     if conn.execute("SELECT 1 FROM sync_jobs WHERE stage='missing' LIMIT 1").fetchone():
         jobs.add("missing")
-    has_registration = any(row["registered"] for row in job_evidence)
-    runnable_queue = _deadline(
-        conn.execute("""SELECT MIN(j.next_attempt) FROM sync_jobs j
-            WHERE j.stage NOT IN ('done','superseded','missing')
-            AND NOT EXISTS(SELECT 1 FROM sync_jobs hold
-                WHERE hold.segment_id=j.segment_id AND hold.stage='missing')""").fetchone()[0]
-    )
-    # Manual mode does not borrow the auto timer. Some apparently pending
-    # segments are missing-held or already have a job at a future time.
+    local_attempt = any(row["registered"] for row in job_evidence)
+    # A held successor's immediate timestamp is not a runnable retry.
     hybrid_plan = (
         store.get_setting(cold_archive.PLAN)
         if docs and store.get_setting(cold_archive.ENABLED)
         else None
     )
-    immediate = (
-        bool(status["unassigned_messages"])
-        or store._has_mapped_masking_replacement()
-        or bool(
-            conn.execute(
-                """SELECT 1 FROM segments s LEFT JOIN source_map sm ON sm.segment_id=s.id
-            WHERE s.state!='retired' AND s.id NOT IN (SELECT value FROM json_each(?))
-            AND NOT EXISTS(SELECT 1 FROM sync_jobs hold WHERE hold.segment_id=s.id AND hold.stage='missing')
-            AND (s.content_hash='' OR (
-                (sm.source_id IS NULL OR sm.revision!=s.revision)
-                AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id AND j.revision=s.revision)))
-            LIMIT 1""",
-                (json.dumps(hybrid_plan["parents"] if hybrid_plan else []),),
-            ).fetchone()
-        )
-    )
+    immediate, runnable_queue, historical_hold = queue_clock(store, plan=hybrid_plan)
+    runnable_queue = _deadline(runnable_queue)
     has_docs_attempt = docs_access == "unknown" and (
         status["google_docs"]["updating_segments"] > 0
         or conn.execute("""SELECT 1 FROM google_docs_parts p JOIN segments s ON s.id=p.segment_id
@@ -118,7 +97,13 @@ def _project(conn, mode, now):
     )
     if not jobs <= _JOB_STAGES:
         recovery = "unknown"
-    elif jobs & _ACTIVE_JOB_STAGES or has_registration or has_docs_attempt or hybrid_plan:
+    elif (
+        jobs & _ACTIVE_JOB_STAGES
+        or local_attempt
+        or historical_hold
+        or has_docs_attempt
+        or hybrid_plan
+    ):
         recovery = "in_flight"
     elif "missing" in jobs and not immediate and runnable_queue is None and auto_due is None:
         recovery = "missing_only"

@@ -69,7 +69,7 @@ fn digits(bytes: &[u8]) -> Option<i64> {
     })
 }
 
-fn aware_timestamp(value: &str) -> Option<f64> {
+pub(crate) fn aware_timestamp_micros(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
     if !(20..=32).contains(&bytes.len())
         || [bytes[4], bytes[7], bytes[10], bytes[13], bytes[16]] != *b"--T::"
@@ -134,9 +134,13 @@ fn aware_timestamp(value: &str) -> Option<f64> {
         + day
         - 1;
     let seconds = days_from_epoch * 86_400 + hour * 3_600 + (minute - offset_minutes) * 60 + second;
+    Some(seconds * 1_000_000 + micros)
+}
+
+fn aware_timestamp(value: &str) -> Option<f64> {
     // Python's aware timestamp conversion rounds the exact rational result once.
     // For ordinary archive dates the microsecond integer is exactly representable.
-    let total_micros = seconds * 1_000_000 + micros;
+    let total_micros = aware_timestamp_micros(value)?;
     let magnitude = total_micros.unsigned_abs();
     if magnitude <= 1 << 53 {
         return Some(total_micros as f64 / 1_000_000.0);

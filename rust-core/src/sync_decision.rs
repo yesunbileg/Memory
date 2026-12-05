@@ -402,7 +402,7 @@ pub fn read_manual_local(
         _ => None,
     };
 
-    let (unassigned, pending_conversations, pending_segments, eligible, stale_coverage, immediate) =
+    let (unassigned, pending_conversations, pending_segments, eligible, stale_coverage) =
         tx.query_row(
             "WITH held AS (
                  SELECT DISTINCT segment_id FROM main.sync_jobs WHERE stage='missing'
@@ -433,10 +433,55 @@ pub fn read_manual_local(
                     WHERE s.state!='retired'
                       AND (m.source_id IS NULL OR m.revision!=s.revision OR s.content_hash='')),
                  (SELECT count(*) FROM eligible),
-                 EXISTS(SELECT 1 FROM eligible WHERE mapped_revision!=revision OR content_hash=''),
+                 EXISTS(SELECT 1 FROM eligible WHERE mapped_revision!=revision OR content_hash='')",
+            params![masking_policy],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?,
+                    r.get::<_, u64>(3)?, r.get::<_, bool>(4)?)),
+        )
+        .map_err(|_| "archive_unavailable")?;
+    if stale_coverage {
+        return Err("manual_sync_requires_python");
+    }
+
+    // Same local publication facts as sync_schedule.py. In particular,
+    // a newly queued successor cannot wake the route while its predecessor
+    // may already be remote, but the predecessor's own retry remains due.
+    let (jobs, missing, in_flight, unknown, retry, immediate, historical) = tx
+        .query_row(
+            "WITH RECURSIVE held(id) AS (
+                 SELECT j.segment_id FROM main.sync_jobs j
+                   WHERE j.stage IN ('uploading','uncertain')
+                       OR (j.stage='processing' AND j.failure_phase='finalize_uncertain')
+                       OR (j.stage='superseded' AND j.failure_phase='google_docs_cutover'
+                           AND j.new_source_id IS NULL)
+                       OR (j.stage IN ('processing','registered','ready') AND NOT EXISTS (
+                           SELECT 1 FROM main.outbound_revisions o
+                           WHERE o.segment_id=j.segment_id AND o.revision=j.revision
+                             AND o.masking_policy=?1))
+                 UNION
+                 SELECT p.segment_id FROM main.segment_parents p JOIN held h ON p.parent_id=h.id
+             ), missing(id) AS (
+                 SELECT DISTINCT segment_id FROM main.sync_jobs WHERE stage='missing'
+             )
+             SELECT
+                 (SELECT count(*) FROM main.sync_jobs WHERE stage NOT IN ('done','superseded')),
+                 EXISTS(SELECT 1 FROM missing),
+                 EXISTS(SELECT 1 FROM main.sync_jobs
+                   WHERE stage NOT IN ('done','superseded','missing')
+                     AND (stage IN ('uploading','uncertain','registered','processing','ready','cleanup')
+                       OR new_source_id IS NOT NULL OR prior_source_ids IS NOT NULL)),
+                 EXISTS(SELECT 1 FROM main.sync_jobs
+                   WHERE stage NOT IN ('pending','blocked','uploading','uncertain','registered',
+                                      'processing','ready','cleanup','done','superseded','missing')),
+                 (SELECT min(j.next_attempt) FROM main.sync_jobs j
+                  WHERE j.stage NOT IN ('done','superseded','missing')
+                    AND NOT EXISTS(SELECT 1 FROM missing h WHERE h.id=j.segment_id)
+                    AND (j.stage NOT IN ('pending','blocked')
+                         OR NOT EXISTS(SELECT 1 FROM held h WHERE h.id=j.segment_id))),
                  EXISTS(SELECT 1 FROM main.segments s LEFT JOIN main.source_map m ON m.segment_id=s.id
                     WHERE s.state!='retired'
-                      AND NOT EXISTS(SELECT 1 FROM held h WHERE h.segment_id=s.id)
+                      AND NOT EXISTS(SELECT 1 FROM missing h WHERE h.id=s.id)
+                      AND NOT EXISTS(SELECT 1 FROM held h WHERE h.id=s.id)
                       AND (s.content_hash='' OR (
                          (m.source_id IS NULL OR m.revision!=s.revision)
                          AND NOT EXISTS(SELECT 1 FROM main.sync_jobs j
@@ -444,33 +489,11 @@ pub fn read_manual_local(
                       ) OR (
                          m.revision=s.revision AND NOT EXISTS(SELECT 1 FROM main.source_receipts r
                              WHERE r.source_id=m.source_id AND r.masking_policy=?1)
-                      )))",
-            params![masking_policy],
-            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?,
-                    r.get::<_, u64>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?)),
-        )
-        .map_err(|_| "archive_unavailable")?;
-    if stale_coverage {
-        return Err("manual_sync_requires_python");
-    }
-    let immediate = immediate || unassigned > 0;
-
-    let (jobs, missing, in_flight, unknown, retry) = tx
-        .query_row(
-            "SELECT
-                 (SELECT count(*) FROM main.sync_jobs WHERE stage NOT IN ('done','superseded')),
-                 EXISTS(SELECT 1 FROM main.sync_jobs WHERE stage='missing'),
-                 EXISTS(SELECT 1 FROM main.sync_jobs WHERE stage NOT IN ('done','superseded','missing')
-                   AND (stage IN ('uploading','uncertain','registered','processing','ready','cleanup')
-                     OR new_source_id IS NOT NULL OR prior_source_ids IS NOT NULL)),
+                      ))),
                  EXISTS(SELECT 1 FROM main.sync_jobs
-                   WHERE stage NOT IN ('pending','blocked','uploading','uncertain','registered',
-                                      'processing','ready','cleanup','done','superseded','missing')),
-                 (SELECT min(j.next_attempt) FROM main.sync_jobs j
-                  WHERE j.stage NOT IN ('done','superseded','missing')
-                    AND NOT EXISTS(SELECT 1 FROM main.sync_jobs h
-                        WHERE h.segment_id=j.segment_id AND h.stage='missing'))",
-            [],
+                    WHERE stage='superseded' AND failure_phase='google_docs_cutover'
+                      AND new_source_id IS NULL)",
+            params![masking_policy],
             |r| {
                 let epoch = |n: f64| {
                     if (0.0..=253_402_300_799.0).contains(&n) {
@@ -485,13 +508,15 @@ pub fn read_manual_local(
                     ValueRef::Real(n) => epoch(n),
                     _ => Schedule::Unknown,
                 };
-                Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, retry))
+                Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, retry,
+                    r.get::<_, bool>(5)?, r.get::<_, bool>(6)?))
             },
         )
         .map_err(|_| "archive_unavailable")?;
+    let immediate = immediate || unassigned > 0;
     let recovery = if unknown {
         Recovery::Unknown
-    } else if in_flight {
+    } else if in_flight || historical {
         // A contradictory Pending/Blocked label with a persisted pre-send
         // inventory stays in recovery instead of advertising a fresh send.
         Recovery::InFlight
@@ -500,7 +525,7 @@ pub fn read_manual_local(
     } else {
         Recovery::None
     };
-    let status = if pending_segments > 0 || pending_conversations > 0 || jobs > 0 {
+    let status = if pending_segments > 0 || pending_conversations > 0 || jobs > 0 || historical {
         LocalStatus::Pending
     } else if eligible > 0 {
         LocalStatus::UpToDate

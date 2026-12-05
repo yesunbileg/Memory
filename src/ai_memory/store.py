@@ -780,56 +780,29 @@ class Store:
         )
 
     def auto_sync_due(self) -> float | None:
-        """Return immediate work or the earliest retry for an opted-in archive."""
+        """Return immediate work or the earliest runnable retry for an opted-in archive."""
         from . import cold_archive
+        from .sync_schedule import queue_clock
         from .web_docs_publication import DOCS_SETTING
 
-        if self.get_setting("tui_auto_sync", False) is not True or not self.get_setting(
-            "notebook_id"
-        ):
-            return None
-        db = self.connection
-        hybrid = self.get_setting(cold_archive.ENABLED) and self.get_setting(DOCS_SETTING)
-        plan = self.get_setting(cold_archive.PLAN) if hybrid else None
-        if db.execute("""
-            SELECT 1 FROM messages m WHERE NOT EXISTS (
-                SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
-                WHERE sm.message_id=m.id AND s.state!='retired')
-            LIMIT 1
-        """).fetchone():
-            return 0
-        if db.execute(
-            """
-            SELECT 1 FROM segments s LEFT JOIN source_map sm ON sm.segment_id=s.id
-            WHERE s.state!='retired'
-                AND s.id NOT IN (SELECT value FROM json_each(?))
-                AND NOT EXISTS (SELECT 1 FROM sync_jobs j
-                    WHERE j.segment_id=s.id AND j.stage='missing')
-                AND (s.content_hash='' OR (
-                    (sm.source_id IS NULL OR sm.revision!=s.revision)
-                    AND NOT EXISTS (SELECT 1 FROM sync_jobs j
-                        WHERE j.segment_id=s.id AND j.revision=s.revision)))
-            LIMIT 1
-        """,
-            (json.dumps(plan["parents"] if plan else []),),
-        ).fetchone():
-            return 0
-        if self._has_mapped_masking_replacement():
-            return 0
-        due = db.execute("""
-            SELECT MIN(j.next_attempt) FROM sync_jobs j
-            WHERE j.stage NOT IN ('done','superseded','missing')
-            AND NOT EXISTS (SELECT 1 FROM sync_jobs hold
-                WHERE hold.segment_id=j.segment_id AND hold.stage='missing')
-        """).fetchone()[0]
-        if not hybrid:
+        with self.read_snapshot():
+            if self.get_setting("tui_auto_sync", False) is not True or not self.get_setting(
+                "notebook_id"
+            ):
+                return None
+            hybrid = self.get_setting(cold_archive.ENABLED) and self.get_setting(DOCS_SETTING)
+            plan = self.get_setting(cold_archive.PLAN) if hybrid else None
+            immediate, due, _ = queue_clock(self, plan=plan)
+            if immediate:
+                return 0
+            if not hybrid:
+                return due
+            if not plan:
+                archive_due = self.get_setting(cold_archive.NEXT_CHECK, 0)
+                return archive_due if due is None else min(due, archive_due)
+            if "cleanup" not in plan and cold_archive.ready_replacements(self, plan):
+                return 0
             return due
-        if not plan:
-            archive_due = self.get_setting(cold_archive.NEXT_CHECK, 0)
-            return archive_due if due is None else min(due, archive_due)
-        if "cleanup" not in plan and cold_archive.ready_replacements(self, plan):
-            return 0
-        return due
 
     def status(self, *, sources=None, published=None) -> dict:
         with self.read_snapshot():

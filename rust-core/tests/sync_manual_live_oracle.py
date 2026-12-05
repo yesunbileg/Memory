@@ -17,7 +17,8 @@ NAMES = (
     "empty", "unassigned", "unbound", "covered", "missing", "restored",
     "restored_cleanup", "future_retry", "uncertain", "registered", "unknown_stage",
     "unverified_map", "stale_fallback", "docs_fallback", "cold_plan_fallback",
-    "pending_ambiguous_inventory",
+    "pending_ambiguous_inventory", "held_current_successor", "held_descendant",
+    "held_descendant_unrelated_due", "historical_docs_hold",
 )
 
 
@@ -64,6 +65,34 @@ def populate(store, name):
                 observe_inventory(store, [{"id": "fixture-source", "ready": True}])
         return
 
+    if name.startswith("held_") or name == "historical_docs_hold":
+        descendant = name.startswith("held_descendant")
+        historical = name == "historical_docs_hold"
+        with db:
+            db.execute(
+                "UPDATE segments SET state=?,revision=? WHERE id='SEG-001'",
+                ("retired" if descendant else "sealed", 1 if descendant else 2),
+            )
+            if descendant:
+                db.execute("""INSERT INTO segments(id,state,revision,created_at,content_hash)
+                    VALUES('SEG-002','sealed',2,'2025-01-01','fixture')""")
+                db.execute("INSERT INTO segment_parents VALUES('SEG-002','SEG-001')")
+                db.execute("INSERT INTO segment_messages VALUES('SEG-002','m',1)")
+            db.execute("""INSERT INTO sync_jobs
+                (segment_id,revision,title,stage,next_attempt, failure_phase)
+                VALUES('SEG-001',1,'old',?,1800,?)""",
+                ("superseded" if historical else "uncertain",
+                 "google_docs_cutover" if historical else None))
+            db.execute("""INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt)
+                VALUES(?,2,'successor','pending',0)""",
+                ("SEG-002" if descendant else "SEG-001",))
+            if name == "held_descendant_unrelated_due":
+                db.execute("""INSERT INTO segments(id,state,revision,created_at,content_hash)
+                    VALUES('SEG-003','sealed',1,'2025-01-01','fixture')""")
+                db.execute("""INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt)
+                    VALUES('SEG-003',1,'unrelated','pending',1001)""")
+        return
+
     stage = {"uncertain": "uncertain", "registered": "processing",
              "unknown_stage": "foreign_state"}.get(name, "pending")
     with db:
@@ -99,8 +128,9 @@ def generate():
                     case["expected"] = {key: observed[key] for key in relevant}
                     if name == "pending_ambiguous_inventory":
                         assert observed["recovery"] == "none"
-                        # New stricter local signal: a pre-send checkpoint with a
-                        # pending label is not permission to schedule another send.
+                        # The Rust reader conservatively recognizes a persisted
+                        # inventory marker; the established public planner keeps
+                        # a genuinely not-sent retry under its pending projection.
                         case["expected"]["recovery"] = "in_flight"
                 result["cases"].append(case)
     return result

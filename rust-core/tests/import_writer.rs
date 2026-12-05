@@ -282,12 +282,24 @@ fn does_not_overwrite_dangling_version_checkpoint() {
 
 #[test]
 fn failed_later_record_rolls_back_appended_turn_revision_and_checkpoint() {
+    check_append_rollback(false);
+}
+
+#[test]
+fn failed_later_record_rolls_back_newer_conversation_and_fallback_clocks() {
+    check_append_rollback(true);
+}
+
+fn check_append_rollback(advance_clock: bool) {
     let (input, _) = entries();
     let (archive, mut c) = Archive::create();
     apply_detached_import(&mut c, &input).unwrap();
     let original = dump(&c);
     let original_bytes = fs::read(archive.path()).unwrap();
     let mut extended = input[0].clone();
+    if advance_clock {
+        extended["updated_at"] = json!("2024-12-31T20:00:10.001-04:00");
+    }
     let messages = extended["messages"].as_array_mut().unwrap();
     let sequence = messages.len() + 1;
     messages.push(json!({
@@ -304,7 +316,11 @@ fn failed_later_record_rolls_back_appended_turn_revision_and_checkpoint() {
         apply_detached_import(&mut c, &[extended.clone(), conflict]),
         Err(Error::RequiresReconciliation)
     );
-    assert_eq!(c.total_changes() - writes, 3); // turn, clock, and revision
+    // Suffix, new version, and revision, plus two previously inherited clocks.
+    assert_eq!(
+        c.total_changes() - writes,
+        if advance_clock { 5 } else { 3 }
+    );
     assert_eq!(dump(&c), original);
     assert_eq!(fs::read(archive.path()).unwrap(), original_bytes);
     assert!(!archive.has_sidecars());
@@ -318,7 +334,7 @@ fn failed_later_record_rolls_back_appended_turn_revision_and_checkpoint() {
         .unwrap();
     assert_eq!(dump(&reopened), original);
     assert_eq!(
-        apply_detached_import(&mut reopened, &[extended]),
+        apply_detached_import(&mut reopened, &[extended.clone()]),
         Ok(Summary {
             inserted: 0,
             exact_replays: 0,
@@ -333,5 +349,46 @@ fn failed_later_record_rolls_back_appended_turn_revision_and_checkpoint() {
         count(&reopened, "messages"),
         original["messages"].as_array().unwrap().len() as i64 + 1
     );
+    let key = prepare_normalized(&extended).unwrap().id;
+    let clock: String = reopened
+        .query_row(
+            "SELECT updated_at FROM conversations WHERE id=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(clock, extended["updated_at"].as_str().unwrap());
     assert!(!archive.has_sidecars());
+}
+
+#[test]
+fn distant_one_microsecond_advance_is_not_rounded_into_a_tie() {
+    let (input, _) = entries();
+    let (_archive, mut db) = Archive::create();
+    let mut base = input[0].clone();
+    base["updated_at"] = json!("9999-01-01T00:00:00.000000Z");
+    apply_detached_import(&mut db, &[base.clone()]).unwrap();
+
+    let mut later = base;
+    later["updated_at"] = json!("9998-12-31T20:00:00.000001-04:00");
+    let messages = later["messages"].as_array_mut().unwrap();
+    let sequence = messages.len() + 1;
+    messages.push(json!({
+        "native_id": "append/microsecond",
+        "sequence": sequence,
+        "role": "assistant",
+        "text": "Synthetic one-microsecond advance"
+    }));
+    assert_eq!(
+        apply_detached_import(&mut db, &[later.clone()])
+            .unwrap()
+            .appended,
+        1
+    );
+    assert_eq!(
+        apply_detached_import(&mut db, &[later])
+            .unwrap()
+            .exact_replays,
+        1
+    );
 }

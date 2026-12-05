@@ -199,9 +199,13 @@ def test_raw_and_canonical_packets_produce_identical_rows_and_rollback(tmp_path,
     assert sources_before == [p.read_bytes() for p in outputs]
 
 
-def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writer):
+@pytest.mark.parametrize("advance_clock", [False, True], ids=["same-clock", "newer-offset-clock"])
+def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writer, advance_clock):
     initial = json.loads(ORACLE.read_text())["input"][0]
     extended = json.loads(json.dumps(initial))
+    if advance_clock:
+        # Lexically older date, but a newer instant than the source's UTC clock.
+        extended["updated_at"] = "2024-12-31T20:00:10.001-04:00"
     extended["messages"].append(
         {
             "native_id": "new/өгүүлбэр",
@@ -236,6 +240,15 @@ def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writ
     }
     assert source.read_bytes() == before
     assert state(output) == state(oracle)
+    old_versions = dict(state(source)[2])
+    new_versions = dict(state(output)[2])
+    changed_versions = {key for key in old_versions if old_versions[key] != new_versions[key]}
+    inherited_ids = {row[0] for row in state(source)[1] if row[3] in {1, 2}}
+    assert changed_versions == (
+        {f"message-version:{message_id}" for message_id in inherited_ids}
+        if advance_clock
+        else set()
+    )
     assert expected["revision"] == 2
     assert expected["messages"][-1]["text"] == "Exact extension 🦀\r\n"
     assert state(source)[1] == sorted(
@@ -285,4 +298,25 @@ def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writ
         assert result.returncode == 1, (result.stdout, result.stderr)
         assert json.loads(result.stdout)["error"]["code"] == "requires_reconciliation"
         assert not refused.exists()
+    if advance_clock:
+        for label, clock in [
+            ("stale", "2025-01-01T08:00:08+08:00"),
+            ("equal-instant-different-spelling", "2025-01-01T04:00:09.000+04:00"),
+            ("invalid-date", "2025-02-30T00:00:00.001Z"),
+        ]:
+            mutated = {**extended, "updated_at": clock}
+            records.write_text(json.dumps([mutated], ensure_ascii=False))
+            refused = tmp_path / f"refused-{label}.sqlite"
+            result = run_cli(tmp_path, source, records, refused, writer)
+            assert result.returncode == 1
+            assert json.loads(result.stdout)["error"]["code"] == "requires_reconciliation"
+            assert not refused.exists()
+        without_suffix = {**initial, "updated_at": extended["updated_at"]}
+        records.write_text(json.dumps([without_suffix], ensure_ascii=False))
+        refused = tmp_path / "refused-clock-only.sqlite"
+        result = run_cli(tmp_path, source, records, refused, writer)
+        assert result.returncode == 1
+        assert json.loads(result.stdout)["error"]["code"] == "requires_reconciliation"
+        assert not refused.exists()
+    assert source.read_bytes() == before
     assert not (tmp_path / "DEFAULT_ARCHIVE_MUST_NOT_OPEN.sqlite").exists()

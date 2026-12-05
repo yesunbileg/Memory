@@ -3,6 +3,7 @@
 use crate::import::{
     ImportError, PreparedConversation, PreparedMessage, prepare_normalized_packet,
 };
+use crate::storage::aware_timestamp_micros;
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, Row, Transaction, TransactionBehavior, params,
     types::ValueRef,
@@ -141,15 +142,20 @@ fn version<'a>(
     .find(|clock| !clock.is_empty())
 }
 
-fn matched_conversation_revision(
+struct ExistingConversation {
+    revision: i64,
+    advanced_from: Option<String>,
+}
+
+fn matched_conversation(
     tx: &Transaction<'_>,
     c: &PreparedConversation<'_>,
     models: &str,
-) -> Result<Option<i64>> {
+) -> Result<Option<ExistingConversation>> {
     let mut statement = tx
         .prepare_cached(
             "SELECT id, external_id, platform, account, title, project,
-                         created_at, updated_at, source_url, models, revision
+                         created_at, source_url, models, revision, updated_at
                          FROM main.conversations WHERE id=?1
                          OR (platform=?2 AND account=?3 AND external_id=?4)",
         )
@@ -170,20 +176,43 @@ fn matched_conversation_revision(
             c.title,
             c.project,
             c.created_at,
-            c.updated_at,
             c.source_url,
             Some(models),
         ],
     )
     .map_err(storage)?;
-    let revision: i64 = row.get(10).map_err(storage)?;
+    let revision: i64 = row.get(9).map_err(storage)?;
+    let stored_update: Option<String> = row.get(10).map_err(storage)?;
     if !same || revision < 1 || rows.next().map_err(storage)?.is_some() {
         return Err(DetachedImportError::RequiresReconciliation);
     }
-    Ok(Some(revision))
+    let advanced_from = if stored_update.as_deref() == c.updated_at {
+        None
+    } else if matches!(
+        (stored_update.as_deref().and_then(aware_timestamp_micros),
+         c.updated_at.and_then(aware_timestamp_micros)),
+        (Some(old), Some(new)) if new > old
+    ) {
+        stored_update
+    } else {
+        return Err(DetachedImportError::RequiresReconciliation);
+    };
+    Ok(Some(ExistingConversation {
+        revision,
+        advanced_from,
+    }))
 }
 
-fn matched_prefix_len(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Result<usize> {
+struct Prefix<'a> {
+    length: usize,
+    advance_versions: Vec<&'a str>,
+}
+
+fn matched_prefix<'a>(
+    tx: &Transaction<'_>,
+    c: &'a PreparedConversation<'_>,
+    advanced_from: Option<&str>,
+) -> Result<Prefix<'a>> {
     // A complete row, order, and stored source clock must match, not only a
     // digest. This cannot turn an existing changed transcript into a replay.
     let mut query = tx
@@ -196,9 +225,13 @@ fn matched_prefix_len(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Res
         )
         .map_err(storage)?;
     let mut rows = query.query([&c.id]).map_err(storage)?;
+    let mut advance_versions = Vec::new();
     for (idx, m) in c.messages.iter().enumerate() {
         let Some(row) = rows.next().map_err(storage)? else {
-            return Ok(idx);
+            return Ok(Prefix {
+                length: idx,
+                advance_versions,
+            });
         };
         if !all_text(
             row,
@@ -211,7 +244,6 @@ fn matched_prefix_len(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Res
                 m.timestamp,
                 m.model,
                 Some(&m.content_hash),
-                version(c, m),
             ],
         )
         .map_err(storage)?
@@ -219,11 +251,27 @@ fn matched_prefix_len(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Res
         {
             return Err(DetachedImportError::RequiresReconciliation);
         }
+        let incoming_version = version(c, m);
+        if !same_text(row, 8, incoming_version).map_err(storage)? {
+            // Store.ingest advances existing fallback versions when the
+            // conversation clock advances, even though content hashes stay
+            // unchanged. Only the exact old-to-new pair is admissible here.
+            if advanced_from.is_none()
+                || incoming_version != c.updated_at
+                || !same_text(row, 8, advanced_from).map_err(storage)?
+            {
+                return Err(DetachedImportError::RequiresReconciliation);
+            }
+            advance_versions.push(m.id.as_str());
+        }
     }
     if rows.next().map_err(storage)?.is_some() {
         return Err(DetachedImportError::RequiresReconciliation);
     }
-    Ok(c.messages.len())
+    Ok(Prefix {
+        length: c.messages.len(),
+        advance_versions,
+    })
 }
 
 fn require_no_alternate(tx: &Transaction<'_>, id: &str) -> Result<()> {
@@ -334,19 +382,44 @@ fn apply_prepared(
     for c in conversations {
         require_no_alternate(tx, &c.id)?;
         let models = model_bytes(&c.models);
-        match matched_conversation_revision(tx, c, &models)? {
-            Some(revision) => {
-                let prefix = matched_prefix_len(tx, c)?;
-                if prefix == c.messages.len() {
+        match matched_conversation(tx, c, &models)? {
+            Some(existing) => {
+                let prefix = matched_prefix(tx, c, existing.advanced_from.as_deref())?;
+                if prefix.length == c.messages.len() {
+                    if existing.advanced_from.is_some() {
+                        // This operation counts only strict suffix appends,
+                        // not metadata-only updates.
+                        return Err(DetachedImportError::RequiresReconciliation);
+                    }
                     summary.exact_replays += 1;
                 } else {
-                    let next = revision
+                    let next = existing
+                        .revision
                         .checked_add(1)
                         .ok_or(DetachedImportError::RequiresReconciliation)?;
-                    insert_message_suffix(tx, c, prefix)?;
+                    insert_message_suffix(tx, c, prefix.length)?;
+                    if !prefix.advance_versions.is_empty() {
+                        let mut update = tx
+                            .prepare_cached(
+                                "UPDATE main.checkpoints SET value=?1 WHERE key=?2 AND value=?3",
+                            )
+                            .map_err(storage)?;
+                        for id in prefix.advance_versions {
+                            let rows = update
+                                .execute(params![
+                                    c.updated_at,
+                                    format!("message-version:{id}"),
+                                    existing.advanced_from
+                                ])
+                                .map_err(storage)?;
+                            if rows != 1 {
+                                return Err(DetachedImportError::RequiresReconciliation);
+                            }
+                        }
+                    }
                     tx.execute(
-                        "UPDATE main.conversations SET revision=?1 WHERE id=?2",
-                        params![next, c.id],
+                        "UPDATE main.conversations SET revision=?1,updated_at=?2 WHERE id=?3",
+                        params![next, c.updated_at, c.id],
                     )
                     .map_err(storage)?;
                     summary.appended += 1;
@@ -373,10 +446,11 @@ fn apply_prepared(
 /// touch publication state, or send external/production receipts.
 ///
 /// An existing conversation must have exactly matching metadata and the incoming
-/// transcript must contain every stored message and version checkpoint as an
-/// unchanged, dense prefix. A nonempty suffix inserts new rows and advances the
-/// local revision once. Edits, truncated snapshots, changed metadata or versions,
-/// conflicting identities and alternates abort the entire packet.
+/// transcript must contain every stored message as an unchanged, dense prefix.
+/// A nonempty suffix advances the local revision once, and may advance a supported
+/// timezone-aware conversation clock and exactly matching fallback versions.
+/// Edits, truncated snapshots, other metadata/version changes, conflicting
+/// identities and alternates abort the entire packet.
 /// Neither a failed/unsupported call nor a commit-unconfirmed outcome is a
 /// receipt or permission to fall back to a second writer on the same archive.
 pub fn apply_detached_import(

@@ -29,6 +29,7 @@ from .rust_sync_retry import rust_retry
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import Store, digest
 from .sync_activity import progress_fields, sync_activity
+from .sync_schedule import read_hold_roots
 from .web_docs_publication import DOCS_SETTING, docs_source_ownership, retain_docs_link_protection
 
 logger = logging.getLogger(__name__)
@@ -395,19 +396,8 @@ class SyncEngine:
 
     def _dispatch_upload_holds(self, *, native=True, cutover_only=False):
         """Fence new sends while any earlier attempt could already be remote."""
-        roots = set() if cutover_only else self._legacy_upload_holds()
         db = self.store.connection
-        roots.update(
-            row[0]
-            for row in db.execute(
-                """SELECT DISTINCT segment_id FROM sync_jobs
-                WHERE (stage='superseded' AND failure_phase='google_docs_cutover'
-                    AND new_source_id IS NULL)
-                   OR (? AND (stage IN ('uploading','uncertain')
-                       OR (stage='processing' AND failure_phase='finalize_uncertain')))""",
-                (not cutover_only,),
-            )
-        )
+        roots = read_hold_roots(db, cutover_only=cutover_only)
         if not roots:
             return roots
         edges = set(

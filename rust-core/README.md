@@ -160,18 +160,23 @@ The existing default tool list does not change.
 ## Exact-prefix append on a detached copy
 
 The existing local `ai-memory rust-import-copy` workflow also accepts an
-alias-free normalized transcript whose conversation metadata, every prior
-message, and every prior message-version checkpoint exactly match the current
-archive. The input must include the full existing prefix and use dense
-sequence numbers. New suffix rows and their checkpoints are inserted and the
-conversation revision advances once in the same transaction. The CLI reports
+alias-free normalized transcript whose conversation metadata and every prior
+message exactly match the current archive. The input must include the full
+existing prefix and use dense sequence numbers. For a nonempty suffix, the
+conversation timestamp may also advance if both clocks are supported
+offset-aware ISO timestamps and the newer instant is proved exactly. Only
+prior message-version checkpoints equal to the earlier clock may advance,
+and only if the incoming version resolves to the new one. Other stored
+versions must remain exact. These
+updates, new suffix rows, and the single revision advance commit together.
+The CLI reports
 an `appended` count when at least one conversation was extended; it omits that
 field otherwise. The source backup is unchanged, and an exact retry on another
 copy does not advance the revision.
 
-Metadata edits (including changed conversation timestamps), truncated or
-reordered snapshots, changed prefix versions, alternate captures, and
-published or segmented state remain unsupported. Use this only with a closed,
+Other metadata edits, timestamp-only updates, stale or unknown clocks,
+truncated or reordered snapshots, nonmatching prefix versions, alternate
+captures, and published or segmented state remain unsupported. Use this only with a closed,
 private backup and a new output, not a live archive or the normal collector.
 This does not transfer live writer ownership or establish search-index parity.
 
