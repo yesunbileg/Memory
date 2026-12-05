@@ -63,6 +63,10 @@ def parser():
         help="Enable 30-day Markdown archiving and compact eligible NotebookLM sources",
     )
     sub.add_parser("docs-web-enable", help="Publish through linked Google Docs in the background")
+    docs_recovery = sub.add_parser(
+        "docs-recovery", help="Inspect Google Docs publication recovery state locally"
+    )
+    docs_recovery.add_argument("--segment-id", help="Limit recovery information to one segment")
     source_names = sub.add_parser(
         "source-names", help="Apply readable labels to NotebookLM sources"
     )
@@ -375,6 +379,10 @@ def execute(args, *, progress=None):
             return {"automatic": "idle"}
         return {"error": {"code": "archive_not_found", "message": "Archive does not exist."}}
     with archive as store:
+        if args.command == "docs-recovery":
+            from .web_docs_publication import docs_recovery
+
+            return docs_recovery(store, args.segment_id)
         if args.command == "docs-web-enable":
             from .archive_lock import archive_lock
             from .web_docs_background import BACKGROUND_SESSION, BackgroundDocsTransport
@@ -402,6 +410,10 @@ def execute(args, *, progress=None):
                 store.set_setting("notebook_id", args.notebook_id)
             if args.storage:
                 store.set_setting("storage_path", str(args.storage.expanduser().resolve()))
+            if args.notebook_id and store.get_setting("tui_auto_sync") is True:
+                from .auto_publish import kick_sync
+
+                kick_sync(store)
             return store.status()
         if args.command == "auto":
             if args.mode != "status":

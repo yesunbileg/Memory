@@ -71,7 +71,12 @@ def main():
                 raise ValueError("OPENCODE_CONFIG_DIR must be absolute")
             plugin = opencode_dir / "plugins/ai-memory.js"
             if plugin.is_symlink() or (plugin.exists() and plugin.read_bytes() != bridge):
-                raise ValueError("OpenCode plugin path is occupied; refusing to overwrite it")
+                raise ValueError(
+                    f"OpenCode plugin path is occupied; refusing to overwrite it: {plugin}. "
+                    "If this is a previous AI Memory bridge, move it out of the plugins "
+                    "directory and rerun setup. If it is custom, keep it and resolve the "
+                    "path conflict before installing."
+                )
         encoded = (json.dumps(data, indent=2) + "\n").encode()
         if encoded != original:
             write_private(settings, encoded, replace=exists)

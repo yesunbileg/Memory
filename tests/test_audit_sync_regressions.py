@@ -88,7 +88,11 @@ async def test_upload_reads_validated_bytes_not_later_workspace_changes(tmp_path
         expected = []
 
         def edit_workspace(event):
-            if event == {"phase": "reconcile", "segment_id": "SEG-001"} and not expected:
+            if (
+                event["phase"] == "reconcile"
+                and event.get("segment_id") == "SEG-001"
+                and not expected
+            ):
                 (path,) = directory.glob("*.md")
                 expected.append(path.read_bytes())
                 path.write_bytes(b"synthetic local editor write")

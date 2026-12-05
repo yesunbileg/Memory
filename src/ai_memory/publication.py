@@ -214,29 +214,86 @@ async def cleanup_legacy_sources(store, adapter, source_ids):
     return {"candidates": candidates, "deleted": removals, "already_absent": already_absent}
 
 
+def _absence_key(segment_id, revision=None):
+    prefix = f"remote-absence:{segment_id}:"
+    return prefix if revision is None else prefix + str(revision)
+
+
+def forget_inventory_omission(db, segment_id):
+    prefix = _absence_key(segment_id)
+    db.execute("DELETE FROM checkpoints WHERE key>=? AND key<?", (prefix, prefix + "~"))
+
+
 def _missing(db, mapping):
     """Hold all revisions of the segment, not just the one absent from the provider."""
+    segment_id, revision = mapping["segment_id"], mapping["revision"]
+    prior = db.execute(
+        "SELECT stage FROM sync_jobs WHERE segment_id=? AND revision=?", (segment_id, revision)
+    ).fetchone()
+    # Only restore finished publications or resume their already-journaled
+    # cleanup. Historical/unclassified missing jobs still require authorization.
+    if prior is None or prior["stage"] in {"done", "cleanup"}:
+        remembered = json.dumps(prior["stage"] if prior else None)
+        db.execute(
+            "INSERT OR IGNORE INTO checkpoints(key,value) VALUES(?,?)",
+            (_absence_key(segment_id, revision), remembered),
+        )
     db.execute(
         """INSERT INTO sync_jobs(segment_id,revision,title,stage,new_source_id,error)
         VALUES(?,?,?,'missing',?,'remote_missing') ON CONFLICT(segment_id,revision)
         DO UPDATE SET stage='missing',error='remote_missing',next_attempt=0""",
         (
-            mapping["segment_id"],
-            mapping["revision"],
-            f"{mapping['segment_id']}-r{mapping['revision']}-missing.md",
+            segment_id,
+            revision,
+            f"{segment_id}-r{revision}-missing.md",
             mapping["source_id"],
         ),
     )
-    db.execute(
-        "UPDATE segments SET state='sealed' WHERE id=? AND state='open'", (mapping["segment_id"],)
-    )
+    db.execute("UPDATE segments SET state='sealed' WHERE id=? AND state='open'", (segment_id,))
+
+
+def _recover_inventory_omission(db, segment_id, revision, sources):
+    key = _absence_key(segment_id, revision)
+    saved = db.execute("SELECT value FROM checkpoints WHERE key=?", (key,)).fetchone()
+    if not saved:
+        return
+    eligible = db.execute(
+        """SELECT count(*) FROM source_receipts r
+           JOIN outbound_revisions o USING(segment_id,revision)
+           WHERE r.segment_id=? AND r.revision=? AND r.source_id IN (SELECT value FROM json_each(?))
+             AND r.masking_policy=? AND o.masking_policy=r.masking_policy
+             AND o.sha256=r.sha256 AND r.remote_state='ready'""",
+        (segment_id, revision, json.dumps(sorted(sources)), MASKING_POLICY),
+    ).fetchone()[0]
+    if not sources or eligible != len(sources):
+        return
+    prior = json.loads(saved[0])
+    values = (segment_id, revision)
+    if prior is None:
+        changed = db.execute(
+            """DELETE FROM sync_jobs
+               WHERE segment_id=? AND revision=? AND stage='missing' AND error='remote_missing'""",
+            values,
+        )
+    elif prior in {"done", "cleanup"}:
+        changed = db.execute(
+            """UPDATE sync_jobs SET stage=?,error=NULL,next_attempt=0
+               WHERE segment_id=? AND revision=? AND stage='missing' AND error='remote_missing'""",
+            (prior, *values),
+        )
+    else:
+        return
+    if changed.rowcount:
+        db.execute("DELETE FROM checkpoints WHERE key=?", (key,))
 
 
 def observe_inventory(store, sources):
     """Record provider-confirmed observations and return segments that need a readiness check."""
     db = store.connection
     now = time.time()
-    available = {s["id"]: bool(s.get("ready")) for s in sources}
+    inventory = {s["id"]: s for s in sources}
+    available = {sid: source.get("ready") is True for sid, source in inventory.items()}
+    expected = {}
     if store.get_setting(DOCS_SETTING):
         expected = dict(
             db.execute(
@@ -259,9 +316,11 @@ def observe_inventory(store, sources):
             JOIN segments s ON s.id=p.segment_id
             WHERE s.state!='retired' AND p.part>0 AND p.part<d.part_count AND p.source_id IS NOT NULL"""
     unready = set()
+    groups = {}
     with db:
         for mapping in db.execute(mapped).fetchall():
             source_id = mapping["source_id"]
+            groups.setdefault((mapping["segment_id"], mapping["revision"]), set()).add(source_id)
             state = (
                 ("ready" if available[source_id] else "unready")
                 if source_id in available
@@ -275,4 +334,16 @@ def observe_inventory(store, sources):
                 _missing(db, mapping)
             elif state == "unready":
                 unready.add(mapping["segment_id"])
+        for (segment_id, revision), ids in groups.items():
+            # Observe identity and readiness for every part at the same time.
+            # An unrelated new ID, absent source, or sparse Drive metadata
+            # cannot clear a previously confirmed hold.
+            if all(
+                available.get(sid)
+                and (
+                    sid not in expected or inventory[sid].get("drive_document_id") == expected[sid]
+                )
+                for sid in ids
+            ):
+                _recover_inventory_omission(db, segment_id, revision, ids)
     return unready

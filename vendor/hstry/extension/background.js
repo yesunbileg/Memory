@@ -5,7 +5,13 @@ import { bulkPageSelection, pageSelection, forgetPageTab } from './page-selectio
 import { NotLoggedInError, RateLimitedError } from './lib/common.js';
 import { PROVIDERS } from './providers/index.js';
 import { normalizeSettings, updateLocalSettings } from './ui.js';
-import { checkConnection, discoverConnection, unpaired } from './worker-auth.js';
+import {
+  checkConnection,
+  discoverConnection,
+  nativeRequest,
+  unpaired,
+  validPair,
+} from './worker-auth.js';
 import { requestGroups } from './transport.js';
 import { syncTabScopes } from './providers/tab-scopes.js';
 import { sameCaptureTypes } from './providers/selection.js';
@@ -138,7 +144,10 @@ function markStopped(entry) {
 
 async function stopSync() {
   stopEpoch++;
-  for (const owner of activeProviders.values()) owner.abort(localError('sync_stopped'));
+  const owners = new Set(activeProviders.values());
+  for (const owner of owners) owner.abort(localError('sync_stopped'));
+  // Read-only handshakes are immediately abortable. Don't wait for dispatched writes.
+  await Promise.allSettled([...owners].map((owner) => owner.connecting));
   await startupReady;
   const stopped = [];
   await updateStatus((status) => {
@@ -194,7 +203,16 @@ async function clearInterruptedRuns() {
   const status = await getStatus();
   let changed = false;
   for (const entry of Object.values(status)) {
+    if (entry?.connection?.running) {
+      delete entry.connection;
+      changed = true;
+    }
     if (!entry?.running) continue;
+    if (entry.writePending) {
+      markWriteUnconfirmed(entry);
+      changed = true;
+      continue;
+    }
     if (entry.stopRequested) {
       markStopped(entry);
       changed = true;
@@ -240,6 +258,7 @@ function makePush(
   oversizeMemo = new Map(),
   retryOversize = false,
   onOversize = async () => {},
+  onWritePending = async () => {},
 ) {
   return async function push(sourceId, adapter, conversations) {
     if (!settings.nativeHost || !archiveId) throw localError('missing_token');
@@ -274,25 +293,46 @@ function makePush(
       let created = 0,
         updated = 0,
         unchanged = 0;
+      let captureConflicts = 0;
       for (const body of group.bodies) {
         await beforePush();
+        const packet = JSON.parse(body);
+        await onWritePending(true);
+        try {
+          await beforePush();
+        } catch (error) {
+          await onWritePending(false);
+          throw error;
+        }
         let data;
         try {
-          data = await chrome.runtime.sendNativeMessage(settings.nativeHost, JSON.parse(body));
+          data = await nativeRequest(settings.nativeHost, packet, {
+            timeoutMs: 20_000,
+            timeoutCode: 'write_unconfirmed',
+          });
         } catch {
-          throw localError('offline');
+          // A lost or timed-out native response does not prove that no rows were written.
+          throw localError('write_unconfirmed');
         }
-        if (data?.error)
+        if (data?.error) {
+          await onWritePending(false);
           throw localError(
             Object.hasOwn(LOCAL_ERRORS, data.error) ? data.error : 'archive_unavailable',
           );
+        }
+        const conflicts = data?.capture_conflicts ?? 0;
         const counts = [data?.created, data?.updated, data?.unchanged];
         if (
           data?.conversations !== group.count ||
+          !Number.isSafeInteger(conflicts) ||
+          conflicts < 0 ||
+          conflicts > group.count ||
           !counts.every((n) => Number.isSafeInteger(n) && n >= 0) ||
           counts.reduce((a, b) => a + b, 0) !== group.count
         )
-          throw localError('archive_unavailable');
+          throw localError('write_unconfirmed');
+        captureConflicts = Math.max(captureConflicts, conflicts);
+        await onWritePending(false);
         created += data.created;
         updated += data.updated;
         unchanged += data.unchanged;
@@ -301,7 +341,7 @@ function makePush(
       created = Math.min(group.count, created);
       updated = Math.min(group.count - created, updated);
       unchanged = Math.min(group.count - created - updated, unchanged);
-      await onResult({ accepted: group.count, created, updated, unchanged });
+      await onResult({ accepted: group.count, created, updated, unchanged, captureConflicts });
     }
     const skipped = new Set(oversized);
     for (const [index, identity] of identities.entries()) {
@@ -358,10 +398,23 @@ const LOCAL_ERRORS = {
     'A conversation item is too large for the local receiver. Split the source item before retrying.',
   selection_changed: 'Your selection changed. Capture again to use the updated settings.',
   sync_stopped: 'Sync stopped.',
+  write_unconfirmed:
+    'The archive did not confirm the last write. Check the archive, then retry manually.',
 };
 
 function localError(code) {
   return Object.assign(new Error(LOCAL_ERRORS[code]), { code });
+}
+
+function markWriteUnconfirmed(entry) {
+  entry.running = false;
+  entry.stopRequested = false;
+  entry.continuationPending = false;
+  entry.nextRetryMs = null;
+  entry.lastError = LOCAL_ERRORS.write_unconfirmed;
+  entry.lastErrorCode = 'write_unconfirmed';
+  entry.progress = { ...entry.progress, phase: 'failed' };
+  delete entry.writePending;
 }
 
 function safeSyncFailure(error) {
@@ -494,42 +547,53 @@ async function runSync(
     if (activeProviders.get(name) === owner) activeProviders.delete(name);
   };
   try {
-    const tabs = await providerTabs(selected);
-    await chrome.action.setBadgeBackgroundColor({ color: '#007aff' });
-    await chrome.action.setBadgeText({ text: '…' });
-
-    // Verify local credentials before any provider makes remote account or chat reads.
-    const connection = await checkConnection(settings);
-    if (signal.aborted) {
-      await chrome.action.setBadgeText({ text: activeProviders.size > selected.length ? '…' : '' });
-      return { ok: false, code: 'sync_stopped' };
-    }
-    if (!connection.ok) {
-      for (const [name] of selected) {
-        await setStatusEntry(name, {
-          ...(status[name] ?? {}),
-          lastRunMs: Date.now(),
-          trigger,
-          running: false,
-          continuationPending: false,
-          lastError: connection.error,
-          lastErrorCode: connection.code,
-          progress: {
-            phase: 'failed',
-            detected: 0,
-            processed: 0,
-            accepted: 0,
-            created: 0,
-            updated: 0,
-            unchanged: 0,
-          },
-        });
-        release(name);
+    const publishedAt = Date.now();
+    owner.connecting = (async () => {
+      await updateStatus((current) => {
+        for (const [name] of selected) {
+          (current[name] ??= {}).connection = {
+            archiveId: validPair(settings) ? settings.archiveId : null,
+            account: settings.account,
+            running: true,
+            lastRunMs: publishedAt,
+            progressAtMs: publishedAt,
+            progress: { phase: 'connecting' },
+          };
+        }
+      });
+      const result = await checkConnection(settings, { signal });
+      const stopped = signal.aborted;
+      await updateStatus((current) => {
+        for (const [name] of selected) {
+          const entry = current[name];
+          if (!stopped && result.ok) delete entry.connection;
+          else {
+            entry.connection = {
+              ...entry.connection,
+              running: false,
+              lastError: stopped ? LOCAL_ERRORS.sync_stopped : result.error,
+              lastErrorCode: stopped ? 'sync_stopped' : result.code,
+              progress: { phase: stopped ? 'cancelled' : 'failed' },
+            };
+          }
+        }
+      });
+      if (signal.aborted || !result.ok) {
+        for (const [name] of selected) release(name);
       }
+      return result;
+    })();
+    const connection = await owner.connecting;
+    if (signal.aborted) return { ok: false, code: 'sync_stopped' };
+    owner.connecting = null;
+    if (!connection.ok) {
       await chrome.action.setBadgeText({ text: '!' });
       await chrome.action.setBadgeBackgroundColor({ color: '#cc3333' });
       return connection;
     }
+    const tabs = await providerTabs(selected);
+    await chrome.action.setBadgeBackgroundColor({ color: '#007aff' });
+    await chrome.action.setBadgeText({ text: '…' });
 
     let anyError = false;
     let startedReported = false;
@@ -565,6 +629,7 @@ async function runSync(
           !scopeChanged &&
           ((status[name]?.lastErrorCode === 'body_too_large' &&
             status[name]?.receiverLimitBlocked) ||
+            status[name]?.lastErrorCode === 'write_unconfirmed' ||
             status[name]?.nextRetryMs > Date.now())
         ) {
           // Permanent payload failures need an explicit retry or changed scope,
@@ -626,6 +691,8 @@ async function runSync(
             unchanged: continuing ? (status[name]?.progress?.unchanged ?? 0) : 0,
           },
         };
+        delete entry.connection;
+        delete entry.writePending;
         // Arm before publishing a running state or awaiting any provider work.
         // A new worker can resume even if this one never reaches its finally block.
         await scheduleContinuation(name);
@@ -650,6 +717,7 @@ async function runSync(
               created: entry.progress.created + result.created,
               updated: entry.progress.updated + result.updated,
               unchanged: (entry.progress.unchanged ?? 0) + result.unchanged,
+              captureConflicts: (entry.progress.captureConflicts ?? 0) + result.captureConflicts,
             });
           },
           guard,
@@ -659,6 +727,11 @@ async function runSync(
           async (memo, count) => {
             entry.oversizeMemo = [...memo];
             if (count) thisRunOversized = true;
+            await setStatusEntry(name, entry, owner);
+          },
+          async (pending) => {
+            if (pending) entry.writePending = true;
+            else delete entry.writePending;
             await setStatusEntry(name, entry, owner);
           },
         );
@@ -698,7 +771,8 @@ async function runSync(
             entry.selectionWarning = [entry.selectionWarning, OVERSIZE_WARNING]
               .filter(Boolean)
               .join(' ');
-          if (!entry.selectionWarning) entry.lastSuccessMs = Date.now();
+          const needsAttention = entry.selectionWarning || entry.progress.captureConflicts;
+          if (!needsAttention) entry.lastSuccessMs = Date.now();
           else anyError = true;
           entry.lastCount = entry.progress.accepted || result.conversations;
           entry.lastError = null;
@@ -708,7 +782,7 @@ async function runSync(
           entry.continuationPending = Boolean(result.hasMore);
           entry.progress = {
             ...entry.progress,
-            phase: result.hasMore ? 'queued' : entry.selectionWarning ? 'attention' : 'complete',
+            phase: result.hasMore ? 'queued' : needsAttention ? 'attention' : 'complete',
             selection: entry.selection,
             selectionWarning: entry.selectionWarning,
           };
@@ -716,9 +790,16 @@ async function runSync(
           await recordActivity(
             name,
             entry,
-            result.hasMore ? 'queued' : entry.selectionWarning ? 'warning' : 'success',
+            result.hasMore ? 'queued' : needsAttention ? 'warning' : 'success',
           );
         } catch (err) {
+          if (err?.code === 'write_unconfirmed' || entry.writePending) {
+            anyError = true;
+            markWriteUnconfirmed(entry);
+            entry.durationMs = Math.max(0, Date.now() - startedAt);
+            await recordActivity(name, entry, 'error');
+            return;
+          }
           if (signal.aborted) {
             markStopped(entry);
             entry.durationMs = Math.max(0, Date.now() - startedAt);

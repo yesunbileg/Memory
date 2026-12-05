@@ -161,7 +161,7 @@ async def test_uncertain_finalize_with_registration_id_polls_only(tmp_path):
         assert store.status()["sync_status"] == "up_to_date"
 
 
-async def test_late_proof_cleans_stale_attempt_after_new_mapping_finished(tmp_path):
+async def test_late_content_match_keeps_unowned_source_after_new_mapping_finished(tmp_path):
     class DelayedIndex(Remote):
         indexed = False
 
@@ -185,5 +185,15 @@ async def test_late_proof_cleans_stale_attempt_after_new_mapping_finished(tmp_pa
         for _ in range(2):
             make_retries_due(store)
             await engine.run_once()
-        assert set(remote.sources) == {mapped}
+        assert set(remote.sources) == {late, mapped}
+        assert ("delete", late) not in remote.operations
+        assert [r[0] for r in store.connection.execute("SELECT source_id FROM source_map")] == [
+            mapped
+        ]
+        assert (
+            store.connection.execute(
+                "SELECT value FROM checkpoints WHERE key=?", (f"source-adoption:{late}",)
+            ).fetchone()[0]
+            == "discovered"
+        )
         assert store.status()["sync_status"] == "up_to_date"

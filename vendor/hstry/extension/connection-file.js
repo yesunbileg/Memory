@@ -61,6 +61,11 @@ export function connectionPresentation(result) {
       'Check connection',
       'Register AI Memory for this extension ID, then check the connection.',
     ],
+    connection_timeout: [
+      'Local connection timed out',
+      'Check connection',
+      'The native host did not respond. Check the local connection and retry.',
+    ],
     offline: [
       'Your computer is not connected',
       'Offline',

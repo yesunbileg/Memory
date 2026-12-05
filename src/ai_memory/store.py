@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import uuid
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -118,6 +119,14 @@ def _validate_archive(db):
         raise PublicInputError("Archive schema is newer than this application")
 
 
+@dataclass(frozen=True)
+class IngestOutcome:
+    conversation_id: str
+    created: bool
+    updated: bool
+    capture_conflict: bool
+
+
 class Store:
     def __init__(self, path: Path | str, *, existing: bool = False):
         self.path = Path(path).expanduser().resolve()
@@ -178,12 +187,15 @@ class Store:
 
     def archive_instance_id(self) -> str:
         """Persist a logical archive identity, independent of its filesystem location."""
-        with self.connection:
+        instance = self.get_setting("archive_instance_id")
+        if instance is not None:
+            return instance
+        with self.import_transaction():
             self.connection.execute(
                 "INSERT OR IGNORE INTO settings(key,value) VALUES('archive_instance_id',?)",
                 (json.dumps(uuid.uuid4().hex),),
             )
-        return self.get_setting("archive_instance_id")
+            return self.get_setting("archive_instance_id")
 
     def close(self):
         self.connection.close()
@@ -258,24 +270,31 @@ class Store:
             self.connection.execute("BEGIN IMMEDIATE")
             yield
 
-    def _capture_has_tied_edit(self, key, old, incoming, messages):
-        """A provider clock can tie even though two captured bodies disagree."""
+    @contextmanager
+    def read_snapshot(self):
+        """Use one read snapshot, without owning a caller's transaction."""
+        db = self.connection
+        with nullcontext() if db.in_transaction else db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            yield
+
+    def _capture_tied_edits(self, key, old, incoming, messages):
+        """Identify only the fields whose equally ranked versions disagree."""
         update = incoming.get("updated_at")
-        if (
-            update
+        fields = {
+            field
+            for field in _CONVERSATION_METADATA
+            if field != "updated_at"
             and _time_order(update, old["updated_at"]) == 0
-            and any(
-                incoming.get(field) is not None
-                and old[field] is not None
-                and incoming[field] != old[field]
-                for field in _CONVERSATION_METADATA
-                if field != "updated_at"
-            )
-        ):
-            return True
+            and incoming.get(field) is not None
+            and old[field] is not None
+            and incoming[field] != old[field]
+        }
+        tied_ids = set()
         proposed = {m["native_id"]: m for m in messages if m.get("updated_at") or update}
         if not proposed:
-            return False
+            return fields, tied_ids
         for row in self.connection.execute(
             """SELECT m.native_id,m.role,m.kind,m.text,m.timestamp,v.value AS version
                FROM messages m LEFT JOIN checkpoints v ON v.key='message-version:' || m.id
@@ -292,8 +311,8 @@ class Store:
                 message.get("kind", "text"),
                 message["text"],
             ) != (row["role"], row["kind"], row["text"]):
-                return True
-        return False
+                tied_ids.add(row["native_id"])
+        return fields, tied_ids
 
     def _retain_capture_conflict(self, key, incoming, messages):
         # A private alternate, never a published message or an implicit winner.
@@ -318,10 +337,7 @@ class Store:
             "INSERT OR IGNORE INTO checkpoints(key,value) VALUES(?,?)",
             (f"capture-conflict:{key}:{identity}", json.dumps(snapshot, ensure_ascii=False)),
         ).rowcount
-        if inserted:
-            self.connection.execute(
-                "UPDATE conversations SET revision=revision+1 WHERE id=?", (key,)
-            )
+        return bool(inserted)
 
     def _codex_order(self, key, incoming, rank, existing, old_update):
         # Keep only native IDs and rank, not duplicate transcripts. A newer
@@ -421,6 +437,17 @@ class Store:
         reconcile_order: bool = False,
         codex_snapshot: bool = False,
     ) -> str:
+        return self.ingest_outcome(
+            conversation, reconcile_order=reconcile_order, codex_snapshot=codex_snapshot
+        ).conversation_id
+
+    def ingest_outcome(
+        self,
+        conversation: dict,
+        *,
+        reconcile_order: bool = False,
+        codex_snapshot: bool = False,
+    ) -> IngestOutcome:
         c = dict(conversation)
         platform = str(c.get("platform", "")).lower()
         external = c.get("external_id")
@@ -488,13 +515,12 @@ class Store:
         db = self.connection
         with self.import_transaction():
             old = db.execute("SELECT * FROM conversations WHERE id=?", (key,)).fetchone()
-            if (
-                old is not None
-                and platform in _CAPTURE_PLATFORMS
-                and self._capture_has_tied_edit(key, old, c, messages)
-            ):
-                self._retain_capture_conflict(key, c, messages)
-                return key
+            tied_fields, tied_ids = set(), set()
+            alternate_added = False
+            if old is not None and platform in _CAPTURE_PLATFORMS:
+                tied_fields, tied_ids = self._capture_tied_edits(key, old, c, messages)
+                if tied_fields or tied_ids:
+                    alternate_added = self._retain_capture_conflict(key, c, messages)
             if platform == "codex":
                 self._resolve_aliases(key, messages)
             codex_rank = None
@@ -509,7 +535,7 @@ class Store:
                     codex_rank=codex_rank,
                     old_update=old["updated_at"] if old else None,
                 )
-                if reconcile_order
+                if reconcile_order or tied_fields or tied_ids
                 else False
             )
             incoming_update = c.get("updated_at")
@@ -536,7 +562,8 @@ class Store:
             )
             fields = [
                 old[f]
-                if old and (metadata_stale or (f == "updated_at" and not c.get(f)))
+                if old
+                and (f in tied_fields or metadata_stale or (f == "updated_at" and not c.get(f)))
                 else c.get(f)
                 if c.get(f) is not None
                 else (old[f] if old else None)
@@ -566,6 +593,9 @@ class Store:
                 ),
             )
             for m in messages:
+                # Its ID still anchors insertion, but the tied body stays local as an alternate.
+                if m["native_id"] in tied_ids:
+                    continue
                 mid = digest([key, m["native_id"]])
                 values = [
                     m["sequence"],
@@ -642,15 +672,21 @@ class Store:
                         "INSERT OR REPLACE INTO checkpoints(key,value) VALUES(?,?)",
                         (version_key, incoming_version),
                     )
-            if changed and old:
+            if (changed or alternate_added) and old:
                 db.execute("UPDATE conversations SET revision=revision+1 WHERE id=?", (key,))
+            if changed and old:
                 db.execute(
                     """UPDATE segments SET content_hash='' WHERE state='open' AND id IN (
                     SELECT sm.segment_id FROM segment_messages sm JOIN messages m ON m.id=sm.message_id
                     WHERE m.conversation_id=?)""",
                     (key,),
                 )
-        return key
+        return IngestOutcome(
+            conversation_id=key,
+            created=old is None,
+            updated=old is not None and (changed or alternate_added),
+            capture_conflict=bool(tied_fields or tied_ids),
+        )
 
     def conversation_metadata(self, conversation_id: str) -> dict:
         """Return the archive fields without loading any message bodies."""
@@ -667,9 +703,7 @@ class Store:
         db = self.connection
         # SELECT does not implicitly start a transaction in SQLite's default
         # Python mode. Pin all parts to the same WAL snapshot for local review.
-        with nullcontext() if db.in_transaction else db:
-            if not db.in_transaction:
-                db.execute("BEGIN")
+        with self.read_snapshot():
             result = self.conversation_metadata(conversation_id)
             result["messages"] = [
                 dict(r)
@@ -780,6 +814,10 @@ class Store:
         return due
 
     def status(self, *, sources=None, published=None) -> dict:
+        with self.read_snapshot():
+            return self._status(sources=sources, published=published)
+
+    def _status(self, *, sources, published) -> dict:
         from .publication import allowed_sources, publication_status, published_message_counts
         from .web_docs_publication import DOCS_SETTING, docs_status
 

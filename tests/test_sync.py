@@ -68,15 +68,18 @@ async def test_progress_reports_live_segment_phases_during_replacement(tmp_path)
 
     class ObservedRemote(Remote):
         async def upload(self, path, title):
-            assert progress[-1] == {"phase": "upload", "segment_id": "SEG-001"}
+            assert progress[-1]["phase"] == "upload"
+            assert progress[-1]["segment_id"] == "SEG-001"
             return await super().upload(path, title)
 
         async def wait_ready(self, source_id):
-            assert progress[-1] == {"phase": "readiness", "segment_id": "SEG-001"}
+            assert progress[-1]["phase"] == "readiness"
+            assert progress[-1]["segment_id"] == "SEG-001"
             await super().wait_ready(source_id)
 
         async def delete(self, source_id):
-            assert progress[-1] == {"phase": "cleanup", "segment_id": "SEG-001"}
+            assert progress[-1]["phase"] == "cleanup"
+            assert progress[-1]["segment_id"] == "SEG-001"
             await super().delete(source_id)
 
     with Store(tmp_path / "db") as store:
@@ -96,8 +99,17 @@ async def test_progress_reports_live_segment_phases_during_replacement(tmp_path)
     assert result["completed"] == 1
     assert result["blocked"] == []
     assert progress[:2] == [{"phase": "prepare"}, {"phase": "reconcile"}]
-    assert [event["phase"] for event in progress[-3:]] == ["upload", "readiness", "cleanup"]
-    assert all(set(event) <= {"phase", "segment_id"} for event in progress)
+    assert [event["phase"] for event in progress[-5:]] == [
+        "upload",
+        "upload",
+        "readiness",
+        "cleanup",
+        "cleanup",
+    ]
+    assert progress[-5]["tasks_processed"] == 0
+    assert progress[-1]["tasks_processed"] == progress[-1]["tasks_total"] == 1
+    assert "upload_bytes_acknowledged" not in progress[-5]
+    assert progress[-4]["upload_bytes_acknowledged"] > 0
     assert old_id not in remote.sources
 
 

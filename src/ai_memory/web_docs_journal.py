@@ -2,6 +2,8 @@
 
 import json
 import re
+import time
+from contextlib import suppress
 from uuid import uuid4
 
 from .privacy import snapshot_sha256
@@ -54,13 +56,14 @@ def _next_target(before, after):
 
 
 class DocumentJournal:
-    def __init__(self, store, provider, document_id):
+    def __init__(self, store, provider, document_id, *, on_write=None):
         self.db = store.connection
         self.provider = provider
         self.document_id = document_id
         self.key = f"docs-web:{document_id}"
         self.write_payload_bytes = 0
         self.repaired = False
+        self.on_write = on_write
 
     def _load(self):
         row = self.db.execute("SELECT value FROM checkpoints WHERE key=?", (self.key,)).fetchone()
@@ -73,12 +76,22 @@ class DocumentJournal:
                 (self.key, json.dumps(record, ensure_ascii=False)),
             )
 
+    async def _write(self, *args, **kwargs):
+        started = time.monotonic()
+        sent = await self.provider.write(*args, **kwargs)
+        if self.on_write and type(sent) is int and sent > 0:
+            # Positive bytes are the transport's confirmed save-payload count.
+            # Reconciliation without a new write returns zero.
+            with suppress(Exception):
+                self.on_write(sent, time.monotonic() - started)
+        return sent
+
     async def _send(self, record, *, recovering):
         before = record["text"]
         pending = record["pending"]
         after = pending["text"]
         try:
-            sent = await self.provider.write(
+            sent = await self._write(
                 self.document_id,
                 pending["id"],
                 snapshot_sha256(before),
@@ -187,7 +200,7 @@ class DocumentJournal:
             previous_hash = before_hash
             after = _next_target(before, text)
             edits = editor_commands(text_edits(before, after))
-            self.write_payload_bytes += await self.provider.write(
+            self.write_payload_bytes += await self._write(
                 self.document_id,
                 uuid4().hex,
                 before_hash,

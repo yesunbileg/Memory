@@ -183,3 +183,99 @@ def test_concurrent_first_open_sees_only_complete_archive(tmp_path):
         ids = list(workers.map(initialize, range(8)))
     assert len(set(ids)) == 1
     assert not list(tmp_path.glob(".memory-init-*"))
+
+
+def test_tied_capture_retain_alternate_and_archive_new_ordered_turns(tmp_path):
+    with Store(tmp_path / "archive.sqlite") as store:
+        baseline = packet("Primary title", "Canonical answer")
+        assert save_packet(store, baseline)["created"] == 1
+        alternate = packet("Alternate title", "Equally ranked answer")
+        raw_messages = alternate["conversations"][0]["messages"]
+        raw_messages.insert(
+            0,
+            {
+                "role": "user",
+                "content": "Earlier undiscovered question",
+                "createdAt": FIRST - 1_000,
+                "metadata": {"id": "earlier-visible"},
+            },
+        )
+        raw_messages.append(
+            {
+                "role": "user",
+                "content": "An unambiguous new turn",
+                "createdAt": FIRST + 1_000,
+                "metadata": {"id": "new-visible"},
+            }
+        )
+        receipt = save_packet(store, alternate)
+        assert receipt == {
+            "conversations": 1,
+            "created": 0,
+            "updated": 1,
+            "unchanged": 0,
+            "capture_conflicts": 1,
+        }
+        chat = store.get_conversation(only_conversation(store))
+        assert chat["title"] == "Primary title"
+        assert chat["revision"] == 2
+        assert [message["text"] for message in chat["messages"]] == [
+            "Earlier undiscovered question",
+            "Canonical answer",
+            "An unambiguous new turn",
+        ]
+        assert chat["snapshot_conflicts"][0]["messages"][1]["text"] == "Equally ranked answer"
+        assert save_packet(store, alternate) == {
+            "conversations": 1,
+            "created": 0,
+            "updated": 0,
+            "unchanged": 1,
+            "capture_conflicts": 1,
+        }
+        assert store.get_conversation(chat["id"]) == chat
+        builder = SegmentBuilder(store)
+        segment = builder.build()[0]
+        outbound = builder.render_outbound(segment["id"])
+        assert "An unambiguous new turn" in outbound
+        assert "Equally ranked answer" not in outbound
+
+
+def test_status_counts_share_snapshot_with_concurrent_capture(tmp_path):
+    path = tmp_path / "archive.sqlite"
+    with Store(path) as reader, Store(path) as writer:
+        save_packet(reader, packet("First chat", "First message"))
+        added = []
+        update = packet("Second chat", "Second message")
+        update["conversations"][0]["externalId"] = "other-conversation"
+
+        def interpose(sql):
+            if not added and "SELECT COUNT(*) FROM conversations" in sql:
+                added.append(save_packet(writer, update))
+
+        reader.connection.set_trace_callback(interpose)
+        initial = reader.status()
+        reader.connection.set_trace_callback(None)
+        assert added[0]["created"] == 1
+        assert not reader.connection.in_transaction
+        assert (
+            initial["conversations"],
+            initial["messages"],
+            initial["pending_conversations"],
+        ) == (
+            1,
+            1,
+            1,
+        )
+        current = reader.status()
+        assert (
+            current["conversations"],
+            current["messages"],
+            current["pending_conversations"],
+        ) == (
+            2,
+            2,
+            2,
+        )
+        with reader.import_transaction():
+            reader.status()
+            assert reader.connection.in_transaction

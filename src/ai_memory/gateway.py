@@ -380,10 +380,7 @@ class MemoryApplication:
                     if (
                         not isinstance(answer, str)
                         or not isinstance(references, list)
-                        or (
-                            not references
-                            and (not interactive or verified_scope.keys() != frozen.keys())
-                        )
+                        or verified_scope.keys() != frozen.keys()
                         or not all(_valid_reference(ref, verified_scope) for ref in references)
                     ):
                         return failed(
@@ -392,6 +389,11 @@ class MemoryApplication:
                         )
                     if not answer.strip():
                         return failed("empty_answer", "NotebookLM returned an empty reply.")
+                    if not interactive and not references:
+                        return failed(
+                            "no_cited_result",
+                            "NotebookLM returned no cited result. This does not prove the archive lacks evidence; refine the question or check memory_status.",
+                        )
                     sources = _reference_sources(store, references, verified_scope)
                     trace("citations_verified")
                     return finish(

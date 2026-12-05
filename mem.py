@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -45,7 +46,7 @@ SYNC_PHASES = {
     "prepare": "Илгээх багцыг бэлтгэж байна",
     "reconcile": "Одоо байгаа эхийг тулгаж байна",
     "upload": "Шинэ хувилбарыг илгээж байна",
-    "readiness": "Эх бэлэн болохыг хүлээж байна",
+    "readiness": "Эх индексжихийг хүлээж байна",
     "cleanup": "Баталгаажуулж, хуучин хувилбарыг цэвэрлэж байна",
 }
 AUTO_SYNC_RETRY_DELAY = 60
@@ -58,10 +59,67 @@ ASK_ERROR_MESSAGES = {
 }
 
 
-def sync_phase_text(activity: dict) -> str:
+def _payload_size(amount: int | float) -> str:
+    for divisor, unit in ((1024**3, "GiB"), (1024**2, "MiB"), (1024, "KiB")):
+        if amount >= divisor:
+            return f"{amount / divisor:.1f} {unit}"
+    if 0 < amount < 1:
+        return "<1 B"
+    return f"{amount:.0f} B"
+
+
+def _upload_rate(activity: dict, label: str, byte_field: str, time_field: str) -> str | None:
+    amount, seconds = activity.get(byte_field), activity.get(time_field)
+    if (
+        type(amount) is int
+        and 0 < amount <= 2**63 - 1
+        and type(seconds) in (int, float)
+        and 0 < seconds <= 2**63 - 1
+    ):
+        try:
+            rate = amount / seconds
+        except OverflowError:
+            return None
+        if math.isfinite(rate):
+            return f"{label} · {_payload_size(amount)} · дундаж {_payload_size(rate)}/с"
+    return None
+
+
+def sync_progress_lines(activity: dict, *, show_batch: bool = True) -> list[str]:
+    """Batch progress and confirmed application payload rate are independent."""
+    lines = []
+    if show_batch:
+        done, total = activity.get("tasks_processed"), activity.get("tasks_total")
+        if type(done) is int and type(total) is int and 0 <= done <= total and total > 0:
+            lines.append(f"Багц · {done:,}/{total:,} боловсруулсан · {100 * done // total}%")
+        elif activity.get("phase") == "upload":
+            lines.append("Багцын нийт хэмжээ тодорхойгүй")
+    measures = (
+        _upload_rate(activity, "Markdown", "upload_bytes_acknowledged", "upload_seconds"),
+        _upload_rate(activity, "Docs", "docs_write_bytes_acknowledged", "docs_write_seconds"),
+    )
+    lines.extend(rate for rate in measures if rate is not None)
+    if show_batch and activity.get("phase") == "upload" and not any(measures):
+        lines.append("Хурд · эхний баталгаажуулалт хүлээж байна")
+    return lines
+
+
+def _sync_phase_label(activity: dict, *, compact: bool = False) -> str:
+    if compact:
+        return {
+            "prepare": "Бэлтгэж байна",
+            "reconcile": "Тулгаж байна",
+            "upload": "Илгээж байна",
+            "readiness": "Индекс хүлээж байна",
+            "cleanup": "Баталгаажуулж байна",
+        }.get(activity.get("phase"), "Sync явагдаж байна")
     label = SYNC_PHASES.get(activity.get("phase"), "NotebookLM sync явагдаж байна")
     segment = activity.get("segment_id")
     return f"{segment} · {label}" if segment else label
+
+
+def sync_phase_text(activity: dict) -> str:
+    return " · ".join((_sync_phase_label(activity), *sync_progress_lines(activity)))
 
 
 def sync_failure_text(failure: dict) -> str:
@@ -610,6 +668,8 @@ class JobDialog(ModalScreen):
                 rows.extend((left, Text.assemble("  ", right)))
             else:
                 rows.append(lr(left, right, w))
+            for metric in sync_progress_lines(s.progress, show_batch=s.state == "running"):
+                rows.append(tx(f"  {metric}", BLUE))
         if job.notes:
             rows.append(Text(""))
             rows.extend(job.notes)
@@ -1002,6 +1062,7 @@ class Prompt(Vertical):
             with Horizontal(classes="phints"):
                 yield Hint("Ctrl+O", "ишлэл", self.app.cmd_sources, classes="source-hint")
                 yield Hint("Ctrl+P", "команд", self.app.cmd_palette)
+        yield Static(Text(""), classes="ptransfer")
 
     def on_mount(self) -> None:
         self.refresh_meta()
@@ -1016,6 +1077,8 @@ class Prompt(Vertical):
     def refresh_status(self) -> None:
         app = self.app
         st = self.query_one(".pstatus", Static)
+        transfer = self.query_one(".ptransfer", Static)
+        metrics = []
         job = app.job
         active_job = job is not None and job.status in ("running", "stopping")
         active = active_job or bool(app.sync_activity)
@@ -1026,10 +1089,20 @@ class Prompt(Vertical):
             frame = SPIN[int(time.monotonic() * 12) % len(SPIN)]
             done = sum(1 for s in job.steps if s.state in ("done", "skip", "fail"))
             elapsed = int(time.monotonic() - job.started)
-            detail = next((s.detail for s in job.steps if s.state == "running" and s.detail), "")
+            step = next((s for s in job.steps if s.state == "running"), None)
+            detail = (
+                _sync_phase_label(step.progress, compact=app.size.width < 75)
+                if step and step.progress
+                else step.detail
+                if step
+                else ""
+            )
             label = detail or f"{job.title} · {done}/{len(job.steps)}"
+            if step:
+                metrics = sync_progress_lines(step.progress)
             if job.status == "stopping":
                 label = "Зогсоож байна…"
+                metrics = []
             st.update(
                 Text.assemble(
                     (frame + " ", rgb(BLUE)),
@@ -1037,9 +1110,13 @@ class Prompt(Vertical):
                 )
             )
         elif app.sync_activity:
-            st.update(tx(sync_phase_text(app.sync_activity), BLUE))
+            st.update(tx(_sync_phase_label(app.sync_activity, compact=app.size.width < 75), BLUE))
+            metrics = sync_progress_lines(app.sync_activity)
         else:
             st.update(tx(app.archive_state, MUTED))
+        transfer.display = bool(metrics)
+        if metrics:
+            transfer.update(tx("\n".join(metrics), BLUE))
 
     @property
     def inp(self) -> PromptInput:
@@ -1285,18 +1362,33 @@ class ChatDialog(ModalScreen):
             self.set_timer(0.25, lambda: cited.scroll_visible(animate=True))
 
     def refresh_live(self) -> None:
+        if titles := self.query("#dtitle"):
+            title = titles.first(Static)
+            busy = self.app.archive_error_code == "archive_busy"
+            title.update(
+                tx(
+                    "Өмнөх · " + clip(self.chat.title, 28) if busy else clip(self.chat.title, 40),
+                    YELLOW if busy else TEXT,
+                    True,
+                )
+            )
         current = self.app.chat(self.chat.id)
         if current != replace(self.chat, messages=None) and self.query("#cmsgs"):
             self.run_worker(self.reload(current), group="chat-dialog", exclusive=True)
 
     async def reload(self, current: Chat | None) -> None:
+        generation = self.app.archive_generation
         try:
             messages = (
                 await asyncio.to_thread(self.app.backend.messages, current.id) if current else []
             )
         except BackendError:
             return
-        if not self.is_mounted or self.app.chat(self.chat.id) != current:
+        if (
+            not self.is_mounted
+            or generation != self.app.archive_generation
+            or self.app.chat(self.chat.id) != current
+        ):
             return
         content = self.query_one("#cmsgs", VerticalScroll)
         scroll_y = content.scroll_y
@@ -1320,6 +1412,7 @@ class Step:
     label: str
     state: str = "pending"  # pending | running | done | fail | skip
     detail: str = ""
+    progress: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1389,6 +1482,7 @@ class Mem(App):
     .pfoot { height: 1; }
     .pfoot.stacked { layout: vertical; height: 2; }
     .pstatus { width: 1fr; height: 1; }
+    .ptransfer { width: 1fr; height: auto; max-height: 3; display: none; }
     .phints { width: auto; height: 1; }
     .phints > Hint { width: auto; margin-left: 2; }
 
@@ -1519,6 +1613,8 @@ class Mem(App):
         self.auto_sync_due: float | None = None
         self.auto_retry_after = 0.0
         self.reader_key: tuple[str, int, Citation | None] | None = None
+        self.archive_generation = 0
+        self.archive_identity = None
         self.ask_messages: list[dict] = []
         self.ask_worker = None
         self.ask_block: AiBlock | None = None
@@ -1540,6 +1636,8 @@ class Mem(App):
     def archive_state(self) -> str:
         if self.archive_loading:
             return "Архив уншиж байна…"
+        if self.archive_error_code == "archive_busy" and self.chats:
+            return "Архив завгүй · өмнөх мэдээлэл"
         if self.archive_error:
             return "Архив · алдаа"
         return f"SQLite · {len(self.chats)} чат"
@@ -1554,27 +1652,81 @@ class Mem(App):
         ):
             try:
                 st = path.stat()
-                stamps.append((st.st_ino, st.st_size, st.st_mtime_ns))
+                stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
             except OSError:
                 stamps.append(None)
         return tuple(stamps)
+
+    @staticmethod
+    def _archive_identity(stamp: tuple) -> tuple[int, int] | None:
+        return stamp[0][:2] if stamp[0] is not None else None
+
+    def _clear_archive(self) -> None:
+        self.archive_generation += 1
+        self.workers.cancel_group(self, "reader")
+        self.workers.cancel_group(self, "answers")
+        if isinstance(self.screen, ChatDialog):
+            self.screen.dismiss()
+        self.reader_key = None
+        self.cite_id = self.citation = None
+        self.sel.clear()
+        self.chats.clear()
+        self.chat_index.clear()
+        self.account_counts.clear()
+        self.available_providers = list(WEB_PROVIDERS)
+        if not self.scope_selected:
+            self.providers = set(self.available_providers)
+        self.archive_status = {}
+        self.sync_activity = {}
+        self.connection_status = {}
+        self.notebook_status = {}
+        self.last_notebook_check = {}
+        self.auto_sync = False
+        self.auto_sync_preference = None
+        self.auto_sync_due = None
+        self.auto_retry_after = 0.0
+        self.ask_messages.clear()
+        self.ask_worker = self.ask_block = None
+        self.ask_reply_scroll = False
+        self.q("#home").add_class("empty")
+        self.q("#msgs").remove_children()
+        self.q("#pmsgs").remove_children()
 
     async def refresh_archive(self, force: bool = False) -> bool:
         async with self.archive_lock:
             stamp = self.archive_signature()
             if not force and stamp == self.archive_stamp:
                 return not self.archive_error
+            identity = self._archive_identity(stamp)
+            replaced = identity != self.archive_identity
+            if replaced:
+                self._clear_archive()
+                self.archive_identity = identity
+                self.archive_loading = True
+                self.refresh_all()
             old_ids = set(self.chat_index)
             had_snapshot = not self.archive_loading
             try:
                 snapshot = await asyncio.to_thread(self.backend.snapshot)
+                if self._archive_identity(self.archive_signature()) != identity:
+                    self._clear_archive()
+                    self.archive_identity = None
+                    self.archive_stamp = None
+                    self.archive_loading = True
+                    self.refresh_all()
+                    return False
             except BackendError as error:
                 if self.archive_error != str(error):
                     self.note("ERR", "Архив · " + error.code)
                 self.archive_error = str(error)
                 self.archive_error_code = error.code
-                if error.code == "archive_busy":
+                if (
+                    error.code == "archive_busy"
+                    and self._archive_identity(self.archive_signature()) == identity
+                ):
                     stamp = None
+                elif not replaced:
+                    self._clear_archive()
             else:
                 visible_id = self.sel.get(self.cur_prov)
                 previous = self.chat_index.get(visible_id) if visible_id else None
@@ -1786,11 +1938,14 @@ class Mem(App):
         self.run_worker(self.refresh_connection_status(), group="connection-status")
 
     async def refresh_connection_status(self) -> None:
+        generation = self.archive_generation
         timer_active = await asyncio.to_thread(self.backend.background_sync_timer_active)
         try:
             connection = await asyncio.to_thread(self.backend.connection, probe=True)
         except BackendError:
             connection = self.connection_status
+        if generation != self.archive_generation:
+            return
         if connection != self.connection_status or timer_active != self.sync_timer_active:
             self.connection_status = connection
             self.sync_timer_active = timer_active
@@ -1798,10 +1953,13 @@ class Mem(App):
             self.poll_auto_sync()
 
     async def refresh_notebook_status(self) -> None:
+        generation = self.archive_generation
         try:
             result = await self.backend.call("check")
         except BackendError as error:
             result = {"error": {"code": error.code, "message": str(error)}}
+        if generation != self.archive_generation:
+            return
         self.update_notebook_status(result)
         await self.refresh_archive(force=True)
 
@@ -2007,7 +2165,7 @@ class Mem(App):
             return f"{label} · :{port}" if port else label, color
         if self.archive_loading:
             return "Холболтын төлөв уншиж байна", MUTED
-        return "Extension бүртгэл олдсонгүй", MUTED
+        return "Extension-ийн төлөв тодорхойгүй · үндсэн профайлаас бүртгэл олдсонгүй", MUTED
 
     def notebook_label(self) -> tuple[str, tuple]:
         if self.notebook_status.get("connected"):
@@ -2311,20 +2469,30 @@ class Mem(App):
         self.run_worker(self.read_chat(c, key, dialog), group="reader", exclusive=True)
 
     async def read_chat(self, c: Chat, key: tuple[str, int, Citation | None], dialog: bool) -> None:
+        generation = self.archive_generation
         try:
             if citation := key[2]:
                 messages, number = await asyncio.to_thread(self.backend.cited_messages, citation)
             else:
                 messages, number = await asyncio.to_thread(self.backend.messages, c.id), 0
         except BackendError as error:
-            if self.reader_key == key and self.route == "prov":
+            if (
+                generation == self.archive_generation
+                and self.reader_key == key
+                and self.route == "prov"
+            ):
                 self.reader_key = None
                 box = self.q("#pmsgs", VerticalScroll)
                 await box.remove_children()
                 box.mount(Static(tx(str(error), RED)))
                 self.toast(str(error), "error")
             return
-        if self.reader_key != key or self.route != "prov" or self.sel.get(self.cur_prov) != c.id:
+        if (
+            generation != self.archive_generation
+            or self.reader_key != key
+            or self.route != "prov"
+            or self.sel.get(self.cur_prov) != c.id
+        ):
             return
         loaded = replace(c, messages=messages)
         if dialog:
@@ -2335,7 +2503,11 @@ class Mem(App):
         box = self.q("#pmsgs", VerticalScroll)
         ws, cited = self.chat_widgets(loaded, number)
         await box.remove_children()
-        if self.reader_key == key and self.route == "prov":
+        if (
+            generation == self.archive_generation
+            and self.reader_key == key
+            and self.route == "prov"
+        ):
             await box.mount(*ws)
             if cited is not None:
                 self.call_after_refresh(lambda: cited.scroll_visible(animate=False))
@@ -2416,6 +2588,7 @@ class Mem(App):
             self.q("#msgs", VerticalScroll).scroll_end(animate=False, immediate=True)
 
     async def _answer(self, msg: dict, text: str) -> None:
+        generation = self.archive_generation
         msg["started"] = t0 = time.monotonic()
         citations = []
         kind = "INFO"
@@ -2431,6 +2604,8 @@ class Mem(App):
             ):
                 raise BackendError(ASK_ERROR_MESSAGES["not_configured"], code="not_configured")
             result = await self.backend.call("ask", question=text)
+            if generation != self.archive_generation:
+                return
             if error := result.get("error"):
                 code = error.get("code") or "operation_failed"
                 if code == "auth_required":
@@ -2449,7 +2624,10 @@ class Mem(App):
             body = "Асуултыг зогсоосон."
             kind = "WARN"
         finally:
-            self.ask_worker = None
+            if generation == self.archive_generation:
+                self.ask_worker = None
+        if generation != self.archive_generation:
+            return
         msg.update(text=body, pending=False, sources=citations, took=time.monotonic() - t0)
         if self._exit or not self.is_running:
             return
@@ -2927,9 +3105,12 @@ class Mem(App):
         deferred = 0
         work_left = False
         completed = 0
+        generation = self.archive_generation
+        initializing = False
 
         def show_phase(event: dict) -> None:
-            remote_step.detail = sync_phase_text(event)
+            remote_step.progress = event
+            remote_step.detail = _sync_phase_label(event)
 
         try:
             local_step.state = "running"
@@ -2948,12 +3129,14 @@ class Mem(App):
                 job.status = "cancelled"
                 self.refresh_all()
                 return
+            generation = self.archive_generation
+            initializing = kind == "setup" and self.archive_error_code == "archive_missing"
             current_step = remote_step
             remote_step.state = "running"
             if kind == "check":
-                self.connection_status = await asyncio.to_thread(
-                    self.backend.connection, probe=True
-                )
+                connection = await asyncio.to_thread(self.backend.connection, probe=True)
+                if generation == self.archive_generation:
+                    self.connection_status = connection
                 result = await self.backend.call("check")
             elif kind in {"login", "setup"}:
                 result = await self.backend.call(kind, args)
@@ -2967,11 +3150,16 @@ class Mem(App):
                     job.status = "cancelled"
                     await self.refresh_archive(force=True)
                     return
+            archive_ready = await self.refresh_archive(force=True)
+            if generation != self.archive_generation and not (initializing and archive_ready):
+                raise BackendError(
+                    "Архив солигдсон байна. Үйлдлийг дахин эхлүүлнэ үү.",
+                    code="archive_changed",
+                )
             if kind in {"check", "login", "setup"}:
                 self.update_notebook_status(result)
                 if kind in {"login", "setup"} and self.notebook_status.get("connected"):
                     self.auto_retry_after = 0.0
-            archive_ready = await self.refresh_archive(force=True)
             if kind == "setup" and archive_ready:
                 local_step.state, local_step.detail = "done", f"{len(self.chats)} чат"
             if error := result.get("error"):
@@ -3047,7 +3235,11 @@ class Mem(App):
                 if not job.automatic:
                     self.toast(job.title + " дууслаа")
         except BackendError as error:
-            if kind == "check" and current_step is remote_step:
+            if (
+                kind == "check"
+                and current_step is remote_step
+                and generation == self.archive_generation
+            ):
                 self.update_notebook_status({"error": {"code": error.code, "message": str(error)}})
             current_step.state = "fail"
             for step in job.steps:

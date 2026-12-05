@@ -448,6 +448,10 @@ def setup_notebook_from_brave(
                 if credentials_saved:
                     destination.unlink(missing_ok=True)
                 raise
+        if store.get_setting("tui_auto_sync") is True:
+            from .auto_publish import kick_sync
+
+            kick_sync(store)
     return {"notebook": info}
 
 

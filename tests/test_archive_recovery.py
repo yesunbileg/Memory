@@ -86,7 +86,7 @@ def test_preview_masks_private_fields_without_changing_archive(tmp_path, capsys)
         assert store.get_conversation(a)["messages"][0]["text"] == secret_text
 
 
-def test_migration_v1_preserves_jobs_and_backup_restores_snapshot(tmp_path, capsys):
+def test_migration_v1_backup_keeps_jobs_and_restore_keeps_detached_snapshot(tmp_path, capsys):
     from ai_memory.archive_files import workspace_for
     from ai_memory.store import SCHEMA, digest
 
@@ -112,15 +112,13 @@ def test_migration_v1_preserves_jobs_and_backup_restores_snapshot(tmp_path, caps
     cli(path, capsys, "backup", backup)
     dest = tmp_path / "restored" / "new.sqlite"
     cli(dest, capsys, "restore", backup)
-    assert (workspace_for(dest) / "sync" / title).read_bytes() == text.encode()
+    assert (workspace_for(dest) / "prior-sync" / title).read_bytes() == text.encode()
     with Store(dest) as restored:
-        assert (
-            restored.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "uploading"
-        )
-        assert (
-            restored.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
-            == "old-source"
-        )
+        assert restored.connection.execute("SELECT COUNT(*) FROM sync_jobs").fetchone()[0] == 0
+        assert restored.connection.execute("SELECT COUNT(*) FROM source_map").fetchone()[0] == 0
+    with sqlite3.connect(backup) as saved:
+        assert saved.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "uploading"
+        assert saved.execute("SELECT source_id FROM source_map").fetchone()[0] == "old-source"
     cli(dest, capsys, "restore", backup, code=1)
     cli(path, capsys, "backup", backup, code=1)
 
@@ -173,7 +171,7 @@ def test_v1_job_can_reconstruct_original_bytes_without_external_files(tmp_path):
         backup_archive(store, tmp_path / "portable.db")
     dest = tmp_path / "restore" / "archive.db"
     restore_archive(dest, tmp_path / "portable.db")
-    actual = (workspace_for(dest) / "sync" / fixture["title"]).read_bytes()
+    actual = (workspace_for(dest) / "prior-sync" / fixture["title"]).read_bytes()
     assert hashlib.sha256(actual).hexdigest() == fixture["snapshot_sha256"]
     with Store(dest) as store:
         restored = store.get_conversation(fixture["conversation_id"])
@@ -262,6 +260,9 @@ async def test_v2_revoked_chat_returns_to_normal_sync_and_mcp(tmp_path, restore_
 
     with Store(path, existing=True) as store:
         assert tuple(store.connection.iterdump()) == migrated
+        if restore_old_backup:
+            assert store.get_setting("notebook_id") is None
+            store.set_setting("notebook_id", "synthetic-new-notebook")
         engine = SyncEngine(store, SegmentBuilder(store), remote, store.workspace / "sync")
         assert (await engine.run_once())["status"]["ready_conversations"] == 1
         assert (await engine.run_once())["completed"] == 0
@@ -286,7 +287,7 @@ def test_cli_never_echoes_untrusted_error_values(args, capsys, monkeypatch):
     assert "synthetic private" not in capsys.readouterr().out
 
 
-def test_missing_remote_hold_is_portable_without_a_fake_snapshot(tmp_path):
+def test_missing_remote_hold_is_backed_up_without_reactivated_restore_job(tmp_path):
     from ai_memory.archive_files import backup_archive, restore_archive
 
     with Store(tmp_path / "original.db") as store:
@@ -300,7 +301,10 @@ def test_missing_remote_hold_is_portable_without_a_fake_snapshot(tmp_path):
         backup_archive(store, tmp_path / "copy.db")
     restore_archive(tmp_path / "new.db", tmp_path / "copy.db")
     with Store(tmp_path / "new.db") as store:
-        assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "missing"
+        assert store.connection.execute("SELECT COUNT(*) FROM sync_jobs").fetchone()[0] == 0
+        assert not (store.workspace / "prior-sync").exists()
+    with sqlite3.connect(tmp_path / "copy.db") as backup:
+        assert backup.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "missing"
 
 
 def test_backup_rejects_wrong_outbound_filename_digest(tmp_path):
@@ -405,3 +409,79 @@ def test_invalid_backup_does_not_publish_an_unusable_destination(tmp_path, capsy
     cli(destination, capsys, "restore", copy, code=1)
     assert not destination.exists()
     assert not workspace_for(destination).exists()
+
+
+async def test_restored_archive_starts_disconnected_and_cannot_remove_original_publications(
+    tmp_path,
+):
+    from test_sync import Remote
+
+    from ai_memory.archive_files import backup_archive, restore_archive
+    from ai_memory.sync import SyncEngine
+
+    original = tmp_path / "original.db"
+    backup = tmp_path / "copy.db"
+    destination = tmp_path / "restored.db"
+    remote = Remote()
+    with Store(original) as store:
+        original_id = store.archive_instance_id()
+        original_key = store.get_setting("receipt_key")
+        chat_id = store.ingest(conversation())
+        store.set_setting("notebook_id", "previous-notebook")
+        store.set_setting("storage_path", "/synthetic/original/session.json")
+        store.set_setting("tui_auto_sync", True)
+        engine = SyncEngine(store, SegmentBuilder(store), remote, store.workspace / "sync")
+        assert (await engine.run_once())["completed"] == 1
+        original_source = next(iter(remote.sources))
+        original_content = remote.sources[original_source].copy()
+        with store.connection as db:
+            db.execute("INSERT INTO checkpoints VALUES('docs-web:original-document','{}')")
+            db.execute("INSERT INTO checkpoints VALUES('remote-absence:original-source','{}')")
+            db.execute(
+                "INSERT INTO checkpoints VALUES('docs-link-ownership:original-document','{}')"
+            )
+        before = tuple(store.connection.iterdump())
+        backup_archive(store, backup)
+        backup_content = backup.read_bytes()
+    restore = restore_archive(destination, backup)
+    assert backup.read_bytes() == backup_content
+    assert not restore["status"]["notebook_configured"]
+    assert restore["status"]["last_verified_remote"]["eligible_sources"] == 0
+    with Store(original) as store:
+        assert tuple(store.connection.iterdump()) == before
+    action_count = len(remote.operations)
+    with Store(destination) as store:
+        assert store.get_setting("restored_from") == {
+            "archive_instance_id": original_id,
+            "notebook_id": "previous-notebook",
+        }
+        assert store.archive_instance_id() != original_id
+        assert store.get_setting("receipt_key") != original_key
+        assert store.get_setting("storage_path") is None
+        assert store.get_setting("tui_auto_sync") is False
+        assert store.auto_sync_due() is None
+        assert store.get_conversation(chat_id)["messages"]
+        with pytest.raises(ValueError, match="Archive changed"):
+            from ai_memory.ingest import save_packet
+
+            save_packet(
+                store,
+                {
+                    "source": "chatgpt-web",
+                    "adapter": "chatgpt-web",
+                    "conversations": [],
+                    "archive_instance_id": original_id,
+                },
+            )
+        assert not store.connection.execute(
+            "SELECT 1 FROM checkpoints WHERE key GLOB 'docs-*' OR key GLOB 'remote-absence:*'"
+        ).fetchall()
+        assert not store.connection.execute("SELECT 1 FROM registered_sources").fetchall()
+        # Deliberately reuse an existing inventory after explicit binding.
+        # An old registration alone must never grant the restored copy delete ownership.
+        store.set_setting("notebook_id", "previous-notebook")
+        engine = SyncEngine(store, SegmentBuilder(store), remote, store.workspace / "sync")
+        assert (await engine.run_once())["completed"] == 1
+        assert "SEG-002" in remote.operations[action_count][1]
+        assert [op for op, _ in remote.operations[action_count:]] == ["upload", "ready"]
+        assert remote.sources[original_source] == original_content

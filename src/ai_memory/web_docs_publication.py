@@ -12,6 +12,7 @@ from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_docum
 from .web_docs_transport import DocsWebError
 
 DOCS_SETTING = "docs_web_session"
+_LINK_OWNERSHIP = "docs-link-ownership:"
 
 
 def enable_web_docs(store, session):
@@ -95,13 +96,92 @@ def docs_status(store):
     )
 
 
+def docs_recovery(store, segment_id=None):
+    """Explain interrupted operations without mutating local or provider state."""
+    pending = []
+    if not store.get_setting(DOCS_SETTING):
+        return {"docs_recovery": pending}
+    rows = store.connection.execute(
+        """SELECT p.* FROM google_docs_parts p JOIN segments s ON s.id=p.segment_id
+           WHERE s.state!='retired' AND (p.creating=1 OR p.linking=1)
+             AND (? IS NULL OR p.segment_id=?) ORDER BY p.segment_id,p.part""",
+        (segment_id, segment_id),
+    ).fetchall()
+    for row in rows:
+        document_id = row["document_id"]
+        segment, part = row["segment_id"], row["part"]
+        operation = {"segment_id": segment, "part": part + 1}
+        if row["creating"] and not document_id:
+            name = store.connection.execute(
+                "SELECT value FROM checkpoints WHERE key=?",
+                (f"docs-create-name:{segment}:{part}",),
+            ).fetchone()
+            archive_id = store.get_setting("archive_instance_id")
+            title = (
+                json.loads(name[0])
+                if name
+                else f"AI Memory {archive_id[:12]} {segment} part {part + 1}"
+                if archive_id
+                else None
+            )
+            operation.update(
+                state="create_uncertain",
+                drive_creation_title=title,
+                next_step="Check the exact title in the bound Drive account. Sync adopts one matching Doc; "
+                "if Drive confirms no such Doc exists, you can create one blank Doc with that exact title "
+                "and then run sync. Do not create another copy if the outcome is still unclear.",
+            )
+        elif row["creating"]:
+            operation.update(
+                state="title_unconfirmed",
+                document_id=document_id,
+                next_step="Run sync to verify the existing document title, without creating another Doc.",
+            )
+        else:
+            operation.update(
+                state="link_uncertain",
+                document_id=document_id,
+                next_step="Check the exact Drive document in the bound NotebookLM notebook. If it is already linked, "
+                "run sync to verify that link. Only if you confirm that no link exists, attach this same Doc "
+                "once in NotebookLM and run sync; an adopted link is not eligible for automatic deletion.",
+            )
+        pending.append(operation)
+    return {"docs_recovery": pending}
+
+
+def docs_source_ownership(store, source_id):
+    """Return explicit Docs provenance, or protect a legacy Docs association."""
+    db = store.connection
+    marker = db.execute(
+        "SELECT value FROM checkpoints WHERE key=?", (_LINK_OWNERSHIP + source_id,)
+    ).fetchone()
+    if marker:
+        return marker[0]
+    if (
+        store.get_setting(DOCS_SETTING)
+        and db.execute("SELECT 1 FROM google_docs_parts WHERE source_id=?", (source_id,)).fetchone()
+    ):
+        return "discovered"
+    return None
+
+
+def retain_docs_link_protection(store, source_id):
+    """A legacy or adopted association must stay protected after local detach."""
+    if docs_source_ownership(store, source_id) == "discovered":
+        store.connection.execute(
+            "INSERT OR IGNORE INTO checkpoints(key,value) VALUES(?, 'discovered')",
+            (_LINK_OWNERSHIP + source_id,),
+        )
+
+
 class DocsPublisher:
-    def __init__(self, store, notebook, client, progress):
+    def __init__(self, store, notebook, client, progress, *, on_write=None):
         self.store = store
         self.db = store.connection
         self.notebook = notebook
         self.client = client
         self.progress = progress
+        self.on_write = on_write
         self.write_payload_bytes = 0
 
     def _part(self, segment_id, number):
@@ -202,7 +282,9 @@ class DocsPublisher:
             if row["creating"]:
                 try:
                     result = await self.client.call("find", title=creation_title)
-                except DocsWebError:
+                except DocsWebError as error:
+                    if error.code == "docs_web_auth_required":
+                        raise
                     raise DocsWebError("docs_web_create_uncertain") from None
                 candidates = result.get("ids", [])
                 if len(candidates) != 1:
@@ -251,6 +333,7 @@ class DocsPublisher:
             return row["source_id"], False
         if len(matches) > 1:
             raise DocsWebError("docs_web_link_uncertain")
+        request_key = f"docs-link-result:{row['segment_id']}:{row['part']}"
         if matches:
             source_id = matches[0]["id"]
         else:
@@ -281,6 +364,19 @@ class DocsPublisher:
                     raise
                 source_id = linked[0]["id"]
             else:
+                # A returned ID is useful creation evidence only if that ID
+                # was not recorded in the pre-request notebook inventory.
+                # Preserve it before requiring an independent identity read.
+                if (
+                    isinstance(source_id, str)
+                    and source_id
+                    and not any(item["id"] == source_id for item in inventory)
+                ):
+                    with self.db:
+                        self.db.execute(
+                            "INSERT OR REPLACE INTO checkpoints(key,value) VALUES(?,?)",
+                            (request_key, json.dumps([document_id, source_id])),
+                        )
                 # Do not manufacture Drive identity from the add response alone.
                 # An ambiguous result stays in linking state; retry only adopts
                 # an independently observed, uniquely matching Drive source.
@@ -294,11 +390,21 @@ class DocsPublisher:
             if not any(item["id"] == source_id for item in inventory):
                 inventory.append(linked[0])
         with self.db:
+            result = self.db.execute(
+                "SELECT value FROM checkpoints WHERE key=?", (request_key,)
+            ).fetchone()
+            created = bool(result and json.loads(result[0]) == [document_id, source_id])
             self.db.execute(
                 "UPDATE google_docs_parts SET source_id=?,linking=0 WHERE segment_id=? AND part=?",
                 (source_id, row["segment_id"], row["part"]),
             )
-            self.db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (source_id,))
+            self.db.execute(
+                "INSERT OR IGNORE INTO checkpoints(key,value) VALUES(?,?)",
+                (_LINK_OWNERSHIP + source_id, "created" if created else "discovered"),
+            )
+            if created:
+                self.db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (source_id,))
+            self.db.execute("DELETE FROM checkpoints WHERE key=?", (request_key,))
         return source_id, True
 
     async def _verify_part(self, segment_id, number, journal, model):
@@ -338,6 +444,7 @@ class DocsPublisher:
                 item = registered.get(source_id)
                 if item is None:
                     with self.db:
+                        retain_docs_link_protection(self.store, source_id)
                         cleared = self.db.execute(
                             """UPDATE google_docs_parts SET source_id=NULL,linking=0,indexed_hash=NULL
                                WHERE source_id=? AND NOT EXISTS (
@@ -381,7 +488,7 @@ class DocsPublisher:
         for number, part in enumerate(parts):
             title = source_names.docs_name(segment_id, number)
             document_id = await self._document(segment_id, number, title)
-            delta = DocumentJournal(self.store, self.client, document_id)
+            delta = DocumentJournal(self.store, self.client, document_id, on_write=self.on_write)
             wanted_hash = snapshot_sha256(part)
             row = self._part(segment_id, number)
             source_id = row["source_id"]

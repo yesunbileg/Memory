@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ai_memory.archive_files import workspace_for
+from ai_memory.publication import allowed_sources
 from ai_memory.segments import SegmentBuilder
 from ai_memory.store import Store
 from ai_memory.sync import SyncEngine
@@ -235,6 +236,22 @@ def archive_evidence(db):
         }
 
 
+def assert_disconnected_restore(restored, original):
+    actual = archive_evidence(restored)
+    for name in ("conversations", "messages", "outbound_revisions"):
+        assert actual[name] == original[name]
+    assert actual["segments"] == [
+        dict(segment, state="retired") for segment in original["segments"]
+    ]
+    for name in ("source_map", "sync_jobs", "source_receipts", "registered_sources"):
+        assert actual[name] == []
+    with Store(restored, existing=True) as store:
+        assert allowed_sources(store) == {}
+        assert store.get_setting("notebook_id") is None
+        assert store.get_setting("tui_auto_sync") is False
+        assert store.auto_sync_due() is None
+
+
 def account_checkpoint(db, account):
     with Store(db) as store:
         return {
@@ -312,32 +329,51 @@ async def test_mongolian_upload_restarts_and_limits_stdio_citations(tmp_path, tr
     assert pending_evidence["sync_jobs"]
     cli(db, "backup", pending_backup)
     cli(pending_archive, "restore", pending_backup)
-    assert archive_evidence(pending_archive) == pending_evidence
+    assert_disconnected_restore(pending_archive, pending_evidence)
+    (recovery_payload,) = (workspace_for(pending_archive) / "prior-sync").glob("*.md")
+    assert recovery_payload.read_bytes() == outbound
+    assert first_client.read() == remote
 
-    # All local objects are new, while the fake provider remembers its operation.
-    with Store(pending_archive) as restarted:
+    # Reopening the original archive (not a detached restore) can reconcile
+    # its own lost upload response against the remembered remote operation.
+    with Store(db, existing=True) as restarted:
         requeue_after_deadline(restarted)
         result = await SyncEngine(
-            restarted,
-            SegmentBuilder(restarted),
-            FakeNotebook(remote_path),
-            workspace_for(pending_archive) / "sync",
+            restarted, SegmentBuilder(restarted), FakeNotebook(remote_path), snapshot_dir
         ).run_once()
         assert not result["blocked"], result
     remote = FakeNotebook(remote_path).read()
     assert remote["uploads"] == 1
     assert list(remote["sources"]) == [source_id]
     assert remote["sources"][source_id]["ready"] is True
-    evidence = archive_evidence(pending_archive)
+    evidence = archive_evidence(db)
     assert [mapping["source_id"] for mapping in evidence["source_map"]] == [source_id]
     assert evidence["source_receipts"][0]["sha256"] == outbound_digest
     finished_backup = tmp_path / "finished.sqlite"
     finished_archive = tmp_path / "restored-finished" / "memory.sqlite"
-    cli(pending_archive, "backup", finished_backup)
+    cli(db, "backup", finished_backup)
     cli(finished_archive, "restore", finished_backup)
-    assert archive_evidence(finished_archive) == evidence
+    assert_disconnected_restore(finished_archive, evidence)
+
+    # Explicitly bind the restore to a new fake notebook before publishing and
+    # exercising application/stdio citation scope. Nothing touches the original.
+    fresh_remote_path = tmp_path / "fresh-remote.json"
+    new_remote = FakeNotebook(fresh_remote_path)
+    cli(finished_archive, "init", "--notebook-id", "synthetic-restored-notebook")
+    with Store(finished_archive, existing=True) as restored:
+        fresh = await SyncEngine(
+            restored, SegmentBuilder(restored), new_remote, restored.workspace / "sync"
+        ).run_once()
+        assert fresh["completed"] == 1 and not fresh["blocked"], fresh
+        (fresh_source_id,) = allowed_sources(restored)
+        assert (
+            allowed_sources(restored)[fresh_source_id]["segment_id"]
+            != evidence["segments"][0]["id"]
+        )
+    assert new_remote.read()["uploads"] == 1
     verify = verify_mcp_scope if transport == "stdio" else verify_direct_scope
-    await verify(finished_archive, remote_path, source_id)
+    await verify(finished_archive, fresh_remote_path, fresh_source_id)
+    assert FakeNotebook(remote_path).read() == remote
 
 
 def test_mongolian_cli_capture_and_automatic_publication_across_accounts(tmp_path):

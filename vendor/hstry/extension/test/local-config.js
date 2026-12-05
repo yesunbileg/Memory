@@ -67,11 +67,11 @@ await import('../background.js');
 messageListener({ type: 'syncNow' }, popup, () => {});
 for (let turn = 0; turn < 100; turn++) {
   await new Promise((resolve) => setTimeout(resolve, 1));
-  if (writes.some((state) => state.chatgpt?.lastError)) break;
+  if (writes.some((state) => state.chatgpt?.connection?.lastError)) break;
 }
 assert.equal(calls.length, 0);
-assert.match(status.chatgpt.lastError, /token|connection/i);
-assert.equal(status.chatgpt.running, false);
+assert.match(status.chatgpt.connection.lastError, /token|connection/i);
+assert.equal(status.chatgpt.connection.running, false);
 
 function send(message) {
   return new Promise((resolve, reject) => {
@@ -184,7 +184,7 @@ assert.equal(
   'no remote provider reads before successful local authentication',
 );
 assert.equal(status.chatgpt.lastSuccessMs, 111);
-assert.equal(status.chatgpt.lastErrorCode, 'unauthorized');
+assert.equal(status.chatgpt.connection.lastErrorCode, 'unauthorized');
 
 chrome.runtime.sendNativeMessage = async () => ({
   status: 'ok',

@@ -104,7 +104,7 @@ assert.equal(
   5,
   'unverifiable legacy receiver must not read providers or loop continuations',
 );
-assert.equal(status.chatgpt.lastErrorCode, 'archive_changed');
+assert.equal(status.chatgpt.connection.lastErrorCode, 'archive_changed');
 assert.equal(status.chatgpt.continuationPending, false);
 console.log(
   'PASS authenticated destination/account checkpoint scope and conservative legacy replay',

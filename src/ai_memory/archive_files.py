@@ -1,11 +1,13 @@
 """Archive-specific files, immutable exports and portable SQLite backups."""
 
+import json
 import os
 import re
 import shutil
 import sqlite3
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 from .diagnostics import PublicInputError
 from .privacy import snapshot_sha256
@@ -170,6 +172,54 @@ def backup_archive(store, destination):
     return {"backup": str(result), "schema": SCHEMA_VERSION}
 
 
+def _detach_restored_archive(store):
+    """A backup is source history, not a transferable remote ownership lease."""
+    db = store.connection
+    previous = store.get_setting("restored_from", {})
+    notebook_id = store.get_setting("notebook_id") or (
+        previous.get("notebook_id") if isinstance(previous, dict) else None
+    )
+    provenance = {
+        "archive_instance_id": store.get_setting("archive_instance_id"),
+        "notebook_id": notebook_id,
+    }
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM settings WHERE key!='import_failures'")
+        db.executemany(
+            "INSERT INTO settings(key,value) VALUES(?,?)",
+            (
+                ("restored_from", json.dumps(provenance)),
+                ("archive_instance_id", json.dumps(uuid4().hex)),
+                ("receipt_key", json.dumps(os.urandom(32).hex())),
+                ("tui_auto_sync", "false"),
+            ),
+        )
+        # Only provider-independent capture/import checkpoints transfer. All
+        # journals, one-time confirmations and remote ownership proofs stay
+        # with the original archive and portable backup.
+        db.execute("""DELETE FROM checkpoints WHERE NOT (
+            key GLOB 'capture-conflict:*' OR key GLOB 'message-alias:*'
+            OR key GLOB 'message-version:*' OR key GLOB 'codex:*'
+            OR key GLOB 'codex-order:*' OR key GLOB 'codex-meta-rank:*'
+            OR key GLOB 'codex-message-rank:*' OR key GLOB 'codex-index:*'
+            OR key GLOB 'codex-source-conversations:*' OR key GLOB 'opencode:*'
+            OR key GLOB 'cold-markdown:*')""")
+        for table in (
+            "legacy_job_snapshots",
+            "sync_jobs",
+            "source_map",
+            "source_receipts",
+            "registered_sources",
+        ):
+            db.execute(f"DELETE FROM {table}")
+        db.execute("DROP TABLE IF EXISTS google_docs_parts")
+        db.execute("DROP TABLE IF EXISTS google_docs_publications")
+        # Keep local segment history and immutable outbound bytes. A future
+        # build assigns the still-local messages to a new publication series.
+        db.execute("UPDATE segments SET state='retired' WHERE state!='retired'")
+
+
 def restore_archive(destination, backup):
     from .revisions import SCHEMA_VERSION
     from .store import Store
@@ -177,7 +227,11 @@ def restore_archive(destination, backup):
     def restored_status(candidate):
         # SQLite quick_check alone can't detect missing application tables.
         with Store(candidate, existing=True) as restored:
-            return restored.status()
+            _detach_restored_archive(restored)
+            status = restored.status()
+            if restored.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise PublicInputError("Could not finalize disconnected archive copy")
+            return status
 
     path = Path(destination).expanduser().absolute()
     if path.exists() or path.is_symlink() or workspace_for(path).exists():
@@ -198,7 +252,7 @@ def restore_archive(destination, backup):
             work.mkdir(mode=0o700)
             owned = True
             for title, data in _snapshots(db):
-                sync_dir = work / "sync"
+                sync_dir = work / "prior-sync"
                 sync_dir.mkdir(mode=0o700, exist_ok=True)
                 write_private_text(sync_dir / title, data.decode("utf-8"))
             status = _publish_database(db, path, inspect_copy=restored_status)

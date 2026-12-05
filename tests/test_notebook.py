@@ -509,6 +509,54 @@ def test_brave_notebook_setup_attaches_to_validated_id_and_initializes_archive(
         assert auth_path.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize("preference", [None, False, True])
+def test_verified_brave_binding_wakes_only_opted_in_backlog(tmp_path, monkeypatch, preference):
+    from contextlib import contextmanager
+
+    from test_store import conversation
+
+    from ai_memory import notebook
+    from ai_memory.store import Store
+
+    path = tmp_path / "archive.sqlite"
+    with Store(path) as store:
+        store.ingest(conversation())
+        if preference is not None:
+            store.set_setting("tui_auto_sync", preference)
+
+    @contextmanager
+    def staged_session(profile, account):
+        session = tmp_path / "synthetic-session.json"
+        session.write_text("synthetic login result")
+        yield session
+
+    async def verified(session, notebook_id, **kwargs):
+        return {
+            "id": notebook_id,
+            "title": "Fixture",
+            "account": "local@example.test",
+            "role": "owner",
+            "can_write": True,
+            "checked_at": "2026-01-01T00:00:00+00:00",
+        }, []
+
+    wakes = []
+    monkeypatch.setattr(notebook, "_brave_storage", staged_session)
+    monkeypatch.setattr(notebook, "_inspect_notebook", verified)
+    monkeypatch.setattr(
+        "ai_memory.auto_publish.kick_sync",
+        lambda store: wakes.append(
+            (
+                store.get_setting("notebook_id"),
+                Path(store.get_setting("storage_path")).is_file(),
+                store.auto_sync_due(),
+            )
+        ),
+    )
+    notebook.setup_notebook_from_brave(path, "attach", "synthetic")
+    assert wakes == ([("synthetic", True, 0)] if preference is True else [])
+
+
 def test_brave_notebook_setup_guards_invalid_url_and_existing_binding(tmp_path, monkeypatch):
     from ai_memory import notebook
     from ai_memory.store import Store

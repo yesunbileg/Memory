@@ -185,7 +185,9 @@ function summary() {
     const text = state?.stopRequested
       ? 'Stopping…'
       : state?.running
-        ? 'Syncing…'
+        ? state?.progress?.phase === 'connecting'
+          ? 'Connecting…'
+          : 'Syncing…'
         : state?.lastErrorCode
           ? friendlyError('', state.lastErrorCode)
           : state?.selectionWarning

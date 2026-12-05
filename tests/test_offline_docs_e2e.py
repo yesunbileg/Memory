@@ -9,7 +9,7 @@ from ai_memory.publication import allowed_sources
 from ai_memory.segments import SegmentBuilder
 from ai_memory.store import Store
 from ai_memory.sync import SyncEngine
-from ai_memory.web_docs_publication import enable_web_docs
+from ai_memory.web_docs_publication import DOCS_SETTING, enable_web_docs
 from scripts.audit_docs import capture
 
 
@@ -69,6 +69,9 @@ async def test_codex_hook_docs_memory_citation_and_backup(tmp_path):
         count = len(docs.writes)
         assert (await engine.run_once())["docs_web_write_payload_bytes"] == 0
         assert len(docs.writes) == count
+        original_outbound = store.connection.execute(
+            "SELECT segment_id,revision,sha256,snapshot FROM outbound_revisions ORDER BY segment_id,revision"
+        ).fetchall()
         backup = tmp_path / "backup.sqlite"
         backup_archive(store, backup)
     reply = await MemoryApplication(db, notebook).call("memory_ask", {"question": question})
@@ -77,6 +80,8 @@ async def test_codex_hook_docs_memory_citation_and_backup(tmp_path):
     assert ref["source_id"] == source_id and ref["conversation_id"] == chat_id
     assert ref["message_ids"] == [message_id] and ref["stale"] is False
     restored = tmp_path / "restored.sqlite"
+    original_sources = {key: value.copy() for key, value in notebook.sources.items()}
+    original_documents = docs.documents.copy()
     restore_archive(restored, backup)
     with Store(restored, existing=True) as store:
         assert store.connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
@@ -87,4 +92,15 @@ async def test_codex_hook_docs_memory_citation_and_backup(tmp_path):
             snapshot_sha256(answer),
         ]
         assert [m["id"] for m in saved] == [m["id"] for m in messages]
-        assert set(allowed_sources(store)) == {source_id}
+        assert allowed_sources(store) == {}
+        assert store.get_setting("notebook_id") is None
+        assert store.get_setting(DOCS_SETTING) is None
+        assert store.get_setting("tui_auto_sync") is False
+        assert (
+            store.connection.execute(
+                "SELECT segment_id,revision,sha256,snapshot FROM outbound_revisions ORDER BY segment_id,revision"
+            ).fetchall()
+            == original_outbound
+        )
+    assert docs.documents == original_documents and notebook.sources == original_sources
+    assert len(docs.writes) == count

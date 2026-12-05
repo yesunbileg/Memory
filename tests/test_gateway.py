@@ -382,18 +382,21 @@ async def test_foreign_or_absent_citation_withholds_entire_answer(tmp_path):
 
     db = tmp_path / "db"
     seed_archive(db)
-    for refs in (
-        [],
-        [
-            {"source_id": "owned-source", "cited_text": "Which project?"},
-            {"source_id": "foreign", "cited_text": "PRIVATE_TEST_PASSAGE"},
-        ],
+    for refs, code in (
+        ([], "no_cited_result"),
+        (
+            [
+                {"source_id": "owned-source", "cited_text": "Which project?"},
+                {"source_id": "foreign", "cited_text": "PRIVATE_TEST_PASSAGE"},
+            ],
+            "unverified_sources",
+        ),
     ):
         async with create_connected_server_and_client_session(
             create_server(db, adapter=SimulatedNotebook(refs))
         ) as client:
             result = await client.call_tool("memory_ask", {"question": "Шийдвэр?"})
-            assert decode(result)["error"]["code"] == "unverified_sources"
+            assert decode(result)["error"]["code"] == code
             assert "PRIVATE_TEST_PASSAGE" not in str(result)
             assert "NotebookLM answer" not in str(result)
 
@@ -417,7 +420,7 @@ async def test_terminal_chat_displays_uncited_notebooklm_answer(tmp_path):
     assert remote.queries == [("hello", ["owned-source"])]
 
     memory = await app.call("memory_ask", {"question": "hello"})
-    assert memory["error"]["code"] == "unverified_sources"
+    assert memory["error"]["code"] == "no_cited_result"
 
 
 async def test_terminal_chat_rechecks_sources_and_rejects_foreign_citations(tmp_path):
@@ -504,6 +507,54 @@ async def test_scope_is_frozen_and_rechecked_across_provider_wait(tmp_path):
         res = await client.call_tool("memory_ask", {"question": "Өмнөх шийдвэр?"})
         assert decode(res)["error"]["code"] == "unverified_sources"
         assert "SYNTHETIC_PRIVATE" not in str(res)
+
+
+async def test_query_withholds_answer_when_an_uncited_requested_source_changes(tmp_path):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from test_store import conversation
+
+    from ai_memory.gateway import create_server
+    from ai_memory.segments import SegmentBuilder
+    from ai_memory.store import Store
+
+    db = tmp_path / "archive.sqlite"
+    seed_archive(db)
+    with Store(db) as store:
+        with store.connection:
+            store.connection.execute("UPDATE segments SET state='sealed'")
+        store.ingest(conversation(external_id="second-synthetic-chat"))
+        builder = SegmentBuilder(store)
+        builder.build()
+        with store.connection:
+            segment_id, revision = store.connection.execute(
+                "SELECT id,revision FROM segments WHERE state='open'"
+            ).fetchone()
+            store.save_outbound(segment_id, revision, builder.render_outbound(segment_id))
+            store.attest_source("second-source", segment_id, revision)
+            store.connection.execute(
+                "INSERT INTO source_map(segment_id,source_id,revision) VALUES (?,?,?)",
+                (segment_id, "second-source", revision),
+            )
+
+    class SourceReplaced(SimulatedNotebook):
+        async def list_sources(self):
+            return [
+                *await super().list_sources(),
+                {"id": "second-source", "title": "second.md", "ready": True},
+            ]
+
+        async def ask(self, question, source_ids=None):
+            assert set(source_ids) == {"owned-source", "second-source"}
+            with Store(db, existing=True) as store, store.connection:
+                store.connection.execute("DELETE FROM source_map WHERE source_id='second-source'")
+            return await super().ask(question, source_ids)
+
+    async with create_connected_server_and_client_session(
+        create_server(db, adapter=SourceReplaced())
+    ) as client:
+        result = decode(await client.call_tool("memory_ask", {"question": "Earlier decisions?"}))
+        assert result["error"]["code"] == "unverified_sources"
+        assert "answer" not in result
 
 
 async def test_mcp_missing_archive_never_creates_file(tmp_path):

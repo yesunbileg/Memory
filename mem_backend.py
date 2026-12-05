@@ -360,9 +360,11 @@ class Backend:
         )
 
         workspace = workspace_for(self.db)
+        # A custom browser user-data directory may be registered outside the
+        # default paths below. No match is not proof of an unpaired extension.
         result = {
-            "transport": "unpaired",
-            "state": "unpaired",
+            "transport": "unknown",
+            "state": "unknown",
             "port": None,
             "connection_file": None,
             "browsers": [],

@@ -503,6 +503,47 @@ def test_auto_publication_requires_explicit_opt_in(tmp_path, monkeypatch):
     assert kicked == [database]
 
 
+@pytest.mark.parametrize("preference", [None, False, True])
+def test_binding_wakes_backlog_only_if_already_opted_in(tmp_path, monkeypatch, preference):
+    from test_store import conversation
+
+    from ai_memory.cli import execute, parser
+    from ai_memory.store import Store
+
+    path = tmp_path / "archive.sqlite"
+    with Store(path) as store:
+        store.ingest(conversation())
+        if preference is not None:
+            store.set_setting("tui_auto_sync", preference)
+
+    wakes = []
+    monkeypatch.setattr(
+        "ai_memory.auto_publish.kick_sync",
+        lambda store: wakes.append((store.get_setting("notebook_id"), store.auto_sync_due())),
+    )
+    execute(parser().parse_args(["--db", str(path), "init", "--notebook-id", "synthetic"]))
+    assert wakes == ([("synthetic", 0)] if preference is True else [])
+
+
+def test_docs_recovery_cli_delegates_to_the_local_reader(tmp_path, monkeypatch):
+    from ai_memory import web_docs_publication
+    from ai_memory.cli import execute, parser
+    from ai_memory.store import Store
+
+    path = tmp_path / "archive.sqlite"
+    with Store(path):
+        pass
+    monkeypatch.setattr(
+        web_docs_publication,
+        "docs_recovery",
+        lambda store, segment: {"archive": store.path.name, "segment": segment},
+        raising=False,
+    )
+    assert execute(
+        parser().parse_args(["--db", str(path), "docs-recovery", "--segment-id", "SEG-001"])
+    ) == {"archive": "archive.sqlite", "segment": "SEG-001"}
+
+
 def test_connect_repair_is_explicit_and_native_only(tmp_path, monkeypatch):
     from ai_memory.cli import execute, parser
     from ai_memory.diagnostics import PublicInputError

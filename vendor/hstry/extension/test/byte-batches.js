@@ -232,8 +232,8 @@ nextWatermark = 1000;
 await run();
 assert.equal(
   status.chatgpt.lastErrorCode,
-  'archive_unavailable',
-  'partial/zero HTTP success acknowledgement is not full success',
+  'write_unconfirmed',
+  'partial/zero native acknowledgement cannot confirm a write',
 );
 assert.deepEqual(status.chatgpt.state, { watermark: 999 });
 ackOverride = null;

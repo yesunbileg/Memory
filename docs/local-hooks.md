@@ -36,6 +36,8 @@ python3 config/install_hooks.py --db "$PWD/data/conversations.sqlite" \
   --opencode-db "$HOME/.local/share/opencode/opencode.db"
 ```
 
+If setup reports an occupied plugin path during an upgrade, inspect the file it names. If it is your previous AI Memory bridge, move it out of the OpenCode plugins directory as a backup, rerun setup, then restart OpenCode. Setup never replaces a modified bridge or a custom plugin at that path; keep custom files and resolve the conflict separately.
+
 Restart OpenCode to load the integration. A `session.idle` event selects that native session ID from the configured database. Other sessions are not imported. For retrieval, register the [OpenCode MCP server](agent-instructions.md). Older JSON-only histories can still be imported manually. On OpenCode 2, `opencode debug paths` helps locate the database. To remove the event integration, remove only the installed `plugins/ai-memory.js` file at the path printed by setup, then restart OpenCode.
 
 ## Check a local capture

@@ -3,7 +3,8 @@
 Public health, authenticated connection checks, and hstry ``POST /ingest`` are exposed.
 Capture archives locally; publication runs after the packet commits.
 Receipts count accepted conversation records, partitioned into created, updated
-(actual stored revision change), and unchanged replay.
+(actual stored revision change), and unchanged replay. A nonzero
+capture_conflicts count separately reports conversations with tied alternates.
 """
 
 from __future__ import annotations
@@ -124,36 +125,28 @@ def save_packet(store: Store, packet: dict) -> dict:
     """A positive receipt is published only after the complete packet commits."""
     conversations = _normalize_packet(packet)
     expected = packet.get("archive_instance_id")
-    if expected is not None and expected != store.archive_instance_id():
-        raise ArchiveChanged("Archive changed")
-    created = updated = unchanged = 0
+    created = updated = unchanged = conflicts = 0
     with store.import_transaction():
+        if expected is not None and expected != store.archive_instance_id():
+            raise ArchiveChanged("Archive changed")
         for conversation in conversations:
-            previous = store.connection.execute(
-                "SELECT id,revision FROM conversations WHERE platform=? AND account=? AND external_id=?",
-                (
-                    conversation["platform"],
-                    conversation["account"],
-                    conversation["external_id"],
-                ),
-            ).fetchone()
-            key = store.ingest(conversation, reconcile_order=True)
-            if previous is None:
+            result = store.ingest_outcome(conversation, reconcile_order=True)
+            conflicts += result.capture_conflict
+            if result.created:
                 created += 1
+            elif result.updated:
+                updated += 1
             else:
-                revision = store.connection.execute(
-                    "SELECT revision FROM conversations WHERE id=?", (key,)
-                ).fetchone()[0]
-                if revision != previous["revision"]:
-                    updated += 1
-                else:
-                    unchanged += 1
-    return {
+                unchanged += 1
+    receipt = {
         "conversations": len(conversations),
         "created": created,
         "updated": updated,
         "unchanged": unchanged,
     }
+    if conflicts:
+        receipt["capture_conflicts"] = conflicts
+    return receipt
 
 
 def make_server(db_path: Path, token: str, port: int = 0) -> HTTPServer:

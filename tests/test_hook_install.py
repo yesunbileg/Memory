@@ -74,6 +74,9 @@ def test_refuses_conflicts_before_installing(tmp_path):
     plugin.write_text("my plugin")
     p = subprocess.run(cmd + ["--opencode-db", str(source)], env=env, capture_output=True)
     assert p.returncode != 0
+    assert str(plugin).encode() in p.stderr
+    assert b"previous AI Memory bridge" in p.stderr
+    assert b"move it out" in p.stderr
     assert plugin.read_text() == "my plugin"
     assert not (tmp_path / ".config/ai-memory/hooks.json").exists()
 

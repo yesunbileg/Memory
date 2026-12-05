@@ -17,11 +17,11 @@ from .diagnostics import failure_code
 from .notebook import NotebookLMError
 from .privacy import MASKING_POLICY, find_sensitive, redact_sensitive, snapshot_sha256
 from .private_io import write_private_text
-from .publication import observe_inventory
+from .publication import forget_inventory_omission, observe_inventory
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import Store, digest
-from .sync_activity import sync_activity
-from .web_docs_publication import DOCS_SETTING
+from .sync_activity import progress_fields, sync_activity
+from .web_docs_publication import DOCS_SETTING, docs_source_ownership, retain_docs_link_protection
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,13 @@ def republish(store, segment_id):
         if not row:
             raise ValueError("Select an active segment with a confirmed missing source")
         if store.get_setting(DOCS_SETTING):
+            missing = db.execute(
+                """SELECT p.source_id FROM google_docs_parts p JOIN source_receipts r USING(source_id)
+                   WHERE p.segment_id=? AND r.remote_state='missing'""",
+                (segment_id,),
+            ).fetchall()
+            for source in missing:
+                retain_docs_link_protection(store, source[0])
             db.execute(
                 """UPDATE google_docs_parts SET source_id=NULL,indexed_hash=NULL
                 WHERE segment_id=? AND source_id IN
@@ -67,6 +74,7 @@ def republish(store, segment_id):
                 (segment_id,),
             )
         db.execute("DELETE FROM source_map WHERE segment_id=?", (segment_id,))
+        forget_inventory_omission(db, segment_id)
         db.execute("UPDATE segments SET revision=revision+1 WHERE id=?", (segment_id,))
         db.execute(
             "UPDATE sync_jobs SET stage='pending',new_source_id=NULL,next_attempt=0,error=NULL WHERE segment_id=? AND stage='missing'",
@@ -86,7 +94,7 @@ class SyncEngine:
         adapter,
         output_dir: Path,
         *,
-        progress: Callable[[dict[str, str]], None] | None = None,
+        progress: Callable[[dict[str, str | int | float]], None] | None = None,
         docs_client=None,
     ):
         self.store, self.builder, self.adapter = store, builder, adapter
@@ -95,9 +103,35 @@ class SyncEngine:
         self._activity = None
         self.docs_client = docs_client
         self.docs_write_payload_bytes = 0
+        self._reset_progress()
+
+    def _reset_progress(self):
+        self._batch = None
+        self._batch_serial = 0
+        self._transfer_progress = {}
+        self._last_phase = ("prepare", None)
+
+    def _ack_payload(self, size, seconds, *, docs=False):
+        size_key, time_key = (
+            ("docs_write_bytes_acknowledged", "docs_write_seconds")
+            if docs
+            else ("upload_bytes_acknowledged", "upload_seconds")
+        )
+        sample = progress_fields({size_key: size, time_key: seconds})
+        if sample:
+            for key, value in sample.items():
+                self._transfer_progress[key] = self._transfer_progress.get(key, 0) + value
+            self._emit_progress(*self._last_phase)
+
+    def _ack_docs_payload(self, size, seconds):
+        self._ack_payload(size, seconds, docs=True)
 
     def _emit_progress(self, phase: str, segment_id: str | None = None) -> None:
-        event = {"phase": phase}
+        self._last_phase = phase, segment_id
+        event = {"phase": phase, **self._transfer_progress}
+        if self._batch is not None:
+            processed, total = self._batch
+            event.update(batch_id=self._batch_serial, tasks_processed=processed, tasks_total=total)
         if segment_id and re.fullmatch(r"SEG-[0-9]{3,}", segment_id):
             event["segment_id"] = segment_id
         if self._activity:
@@ -372,6 +406,23 @@ class SyncEngine:
                 self._write_snapshot(title, text)
 
     def _owns(self, source_id):
+        if not isinstance(source_id, str) or not source_id:
+            return False
+        provenance = docs_source_ownership(self.store, source_id)
+        if provenance is not None:
+            return provenance == "created"
+        if self._adopted(source_id):
+            return False
+        return self._has_registration(source_id)
+
+    def _adopted(self, source_id):
+        return bool(
+            self.store.connection.execute(
+                "SELECT 1 FROM checkpoints WHERE key=?", (f"source-adoption:{source_id}",)
+            ).fetchone()
+        )
+
+    def _has_registration(self, source_id):
         return bool(
             self.store.connection.execute(
                 """SELECT 1 FROM registered_sources WHERE source_id=?
@@ -429,7 +480,13 @@ class SyncEngine:
             db.execute("BEGIN IMMEDIATE")
             if self._pending_snapshot_changed(job["id"]):
                 raise SnapshotError("Pending segment changed before Google Docs publication")
-        publisher = DocsPublisher(self.store, self.adapter, self.docs_client, self._emit_progress)
+        publisher = DocsPublisher(
+            self.store,
+            self.adapter,
+            self.docs_client,
+            self._emit_progress,
+            on_write=self._ack_docs_payload,
+        )
         plan = self.store.get_setting(cold_archive.PLAN)
         quota_predecessors = list(old)
         if plan and segment in plan["children"]:
@@ -555,11 +612,17 @@ class SyncEngine:
             raise UploadUncertain("Could not prove exactly one upload; no retry or deletion")
         return matches[0]
 
-    def _record_registration(self, job, source_id, old_ids):
+    def _record_registration(self, job, source_id, old_ids, *, adopted=False):
         db = self.store.connection
         job.update(new_source_id=source_id, old_source_ids=json.dumps(old_ids))
         with db:
-            db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (source_id,))
+            if adopted:
+                db.execute(
+                    "INSERT OR IGNORE INTO checkpoints(key,value) VALUES(?, 'discovered')",
+                    (f"source-adoption:{source_id}",),
+                )
+            else:
+                db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (source_id,))
             db.execute(
                 """UPDATE sync_jobs SET stage='registered',new_source_id=?,old_source_ids=?,
                 failure_phase=NULL WHERE id=?""",
@@ -567,6 +630,8 @@ class SyncEngine:
             )
 
     async def _delete_verified(self, source_id):
+        if not self._owns(source_id):
+            raise SnapshotError("Source deletion requires verified ownership")
         try:
             await self.adapter.delete(source_id)
         except Exception as exc:
@@ -577,7 +642,7 @@ class SyncEngine:
                 "NotebookLM source removal is not yet confirmed.", "failed_source_cleanup"
             )
 
-    async def _upload_and_record(self, job, path, old_ids):
+    async def _upload_and_record(self, job, path, old_ids, payload_bytes):
         db = self.store.connection
         title = source_names.submitted_markdown_name(self.store, job)
         before = db.execute(
@@ -600,10 +665,12 @@ class SyncEngine:
 
         try:
             tracked = getattr(self.adapter, "upload_tracked", None)
+            started = time.monotonic()
             if tracked is None:
                 source_id = await self.adapter.upload(path, title)
             else:
                 source_id = await tracked(path, title, record_before_transfer)
+            elapsed = time.monotonic() - started
             if not new_registration(source_id) or (tracked and source_id != job["new_source_id"]):
                 raise UploadUncertain("Upload returned an unverified source identity")
         except Exception as exc:
@@ -630,10 +697,11 @@ class SyncEngine:
                     )
             raise
         self._record_registration(job, source_id, old_ids)
+        self._ack_payload(payload_bytes, elapsed)
 
-    async def _finish_registration_before_stopping(self, job, path, old_ids):
+    async def _finish_registration_before_stopping(self, job, path, old_ids, payload_bytes):
         # Keep the lock and adapter until the in-flight write has recorded its outcome.
-        operation = asyncio.create_task(self._upload_and_record(job, path, old_ids))
+        operation = asyncio.create_task(self._upload_and_record(job, path, old_ids, payload_bytes))
         try:
             await asyncio.shield(operation)
         except asyncio.CancelledError:
@@ -736,7 +804,7 @@ class SyncEngine:
                         new_id = await self._prove_uncertain_registration(
                             job, sources, text, excluded_ids
                         )
-                        self._record_registration(job, new_id, old)
+                        self._record_registration(job, new_id, old, adopted=True)
                     else:
                         # Account for foreign sources too, and reserve the 50th slot for replacement.
                         if len(sources) >= 50 and job["error"] in {
@@ -781,6 +849,8 @@ class SyncEngine:
                         with tempfile.TemporaryDirectory(prefix="ai-memory-stage-") as directory:
                             upload_path = Path(directory) / job["title"]
                             write_private_text(upload_path, text)
+                            # File size is the staged UTF-8 payload, not transport bytes.
+                            payload_bytes = upload_path.stat().st_size
                             with db:
                                 db.execute("BEGIN IMMEDIATE")
                                 if self._pending_snapshot_changed(job["id"]):
@@ -795,9 +865,13 @@ class SyncEngine:
                                     ),
                                 )
                             self._emit_progress("upload", job["segment_id"])
-                            await self._finish_registration_before_stopping(job, upload_path, old)
-            if not self._owns(job["new_source_id"]):
-                raise SnapshotError("No ownership receipt for the registered source")
+                            await self._finish_registration_before_stopping(
+                                job, upload_path, old, payload_bytes
+                            )
+            if not (
+                self._has_registration(job["new_source_id"]) or self._adopted(job["new_source_id"])
+            ):
+                raise SnapshotError("No confirmed registration or matching source evidence")
             if job["stage"] == "ready":
                 self._emit_progress("readiness", job["segment_id"])
                 inventory = await self.adapter.list_sources()
@@ -981,75 +1055,100 @@ class SyncEngine:
         jobs = db.execute("""SELECT * FROM sync_jobs j WHERE stage NOT IN ('done','superseded','missing') AND NOT EXISTS (SELECT 1 FROM sync_jobs hold WHERE hold.segment_id=j.segment_id AND hold.stage='missing')
             ORDER BY CASE WHEN stage IN ('uploading','uncertain','registered','processing','ready','cleanup') THEN 0
             WHEN EXISTS(SELECT 1 FROM segment_parents p WHERE p.segment_id=j.segment_id) THEN 1 ELSE 2 END,id""").fetchall()
+        if segment_ids is not None:
+            jobs = [job for job in jobs if job["segment_id"] in segment_ids]
+        if jobs:
+            self._batch_serial += 1
+            self._batch = [0, len(jobs)]
+            self._emit_progress("reconcile")
+        try:
+            return await self._drain_batch(result, changed, jobs)
+        finally:
+            self._batch = None
+
+    async def _drain_batch(self, result, changed, jobs):
+        db = self.store.connection
         for job in jobs:
-            job = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
-            if job is None or job["stage"] in ("done", "superseded", "missing"):
-                continue
-            if segment_ids is not None and job["segment_id"] not in segment_ids:
-                continue
-            if job["next_attempt"] > time.time() and not self._pending_snapshot_changed(job["id"]):
-                result["deferred"] += 1
-                continue
+            cancelled = False
             try:
-                if await self._process(job):
-                    result["completed"] += 1
-            except SpareSlotNeeded:
-                return "merge"
-            except Exception as exc:
-                if isinstance(exc, SnapshotError) and self._pending_snapshot_changed(job["id"]):
-                    changed.add(job["segment_id"])
+                job = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
+                if job is None or job["stage"] in ("done", "superseded", "missing"):
                     continue
-                kind = failure_code(exc)
-                if kind == "processing_failed":
-                    latest = db.execute(
-                        "SELECT new_source_id,stage FROM sync_jobs WHERE id=?", (job["id"],)
-                    ).fetchone()
-                    failed = latest["new_source_id"]
-                    mapped = db.execute(
-                        "SELECT 1 FROM source_map WHERE source_id=?", (failed,)
-                    ).fetchone()
-                    if (
-                        failed
-                        and self._owns(failed)
-                        and not mapped
-                        and latest["stage"] == "processing"
-                    ):
-                        try:
-                            self._emit_progress("cleanup", job["segment_id"])
-                            present = {s["id"] for s in await self.adapter.list_sources()}
-                            if failed in present:
-                                await self._delete_verified(failed)
-                            with db:
-                                db.execute(
-                                    "UPDATE sync_jobs SET stage='pending',new_source_id=NULL WHERE id=?",
-                                    (job["id"],),
-                                )
-                        except Exception:
-                            # Retry deletion next time; never discard a committed source.
-                            kind = "failed_source_cleanup"
-                next_attempt = time.time() + min(3600, 30 * 2 ** min(job["attempts"], 7))
-                with db:
-                    db.execute(
-                        """UPDATE sync_jobs SET attempts=attempts+1,next_attempt=?,error=? WHERE id=?""",
-                        (next_attempt, kind, job["id"]),
+                if job["next_attempt"] > time.time() and not self._pending_snapshot_changed(
+                    job["id"]
+                ):
+                    result["deferred"] += 1
+                    continue
+                try:
+                    if await self._process(job):
+                        result["completed"] += 1
+                except SpareSlotNeeded:
+                    return "merge"
+                except Exception as exc:
+                    if isinstance(exc, SnapshotError) and self._pending_snapshot_changed(job["id"]):
+                        changed.add(job["segment_id"])
+                        continue
+                    kind = failure_code(exc)
+                    if kind == "processing_failed":
+                        latest = db.execute(
+                            "SELECT new_source_id,stage FROM sync_jobs WHERE id=?", (job["id"],)
+                        ).fetchone()
+                        failed = latest["new_source_id"]
+                        mapped = db.execute(
+                            "SELECT 1 FROM source_map WHERE source_id=?", (failed,)
+                        ).fetchone()
+                        if (
+                            failed
+                            and self._owns(failed)
+                            and not mapped
+                            and latest["stage"] == "processing"
+                        ):
+                            try:
+                                self._emit_progress("cleanup", job["segment_id"])
+                                present = {s["id"] for s in await self.adapter.list_sources()}
+                                if failed in present:
+                                    await self._delete_verified(failed)
+                                with db:
+                                    db.execute(
+                                        "UPDATE sync_jobs SET stage='pending',new_source_id=NULL WHERE id=?",
+                                        (job["id"],),
+                                    )
+                            except Exception:
+                                # Retry deletion next time; never discard a committed source.
+                                kind = "failed_source_cleanup"
+                    next_attempt = time.time() + min(3600, 30 * 2 ** min(job["attempts"], 7))
+                    with db:
+                        db.execute(
+                            """UPDATE sync_jobs SET attempts=attempts+1,next_attempt=?,error=? WHERE id=?""",
+                            (next_attempt, kind, job["id"]),
+                        )
+                    failure = {
+                        "segment_id": job["segment_id"],
+                        "reason": kind,
+                        "attempts": job["attempts"] + 1,
+                        "next_attempt": next_attempt,
+                    }
+                    result["blocked"].append(failure)
+                    # The persisted deadline suppresses repeated scan messages, including restarts.
+                    logger.warning(
+                        "Sync %s: %s; retry at %.0f (attempt %s)",
+                        job["segment_id"],
+                        kind,
+                        next_attempt,
+                        failure["attempts"],
                     )
-                failure = {
-                    "segment_id": job["segment_id"],
-                    "reason": kind,
-                    "attempts": job["attempts"] + 1,
-                    "next_attempt": next_attempt,
-                }
-                result["blocked"].append(failure)
-                # The persisted deadline suppresses repeated scan messages, including restarts.
-                logger.warning(
-                    "Sync %s: %s; retry at %.0f (attempt %s)",
-                    job["segment_id"],
-                    kind,
-                    next_attempt,
-                    failure["attempts"],
-                )
-                if isinstance(exc, SourceQuota):
-                    return "blocked"
+                    if isinstance(exc, SourceQuota) or kind in {
+                        "auth_required",
+                        "docs_web_auth_required",
+                    }:
+                        return "blocked"
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                if not cancelled:
+                    self._batch[0] += 1
+                    self._emit_progress(*self._last_phase)
         return (
             "blocked"
             if any(
@@ -1168,6 +1267,7 @@ class SyncEngine:
         CLI callers acquire the lock before reading settings or constructing the
         adapter, then retain it across this await. Direct callers use run_once.
         """
+        self._reset_progress()
         with sync_activity(self.store.path, automatic=automatic) as self._activity:
             try:
                 with suppress(OSError):

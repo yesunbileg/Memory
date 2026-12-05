@@ -227,6 +227,9 @@ export function progressDetail(progress) {
 }
 
 export function friendlyError(error, code = null) {
+  if (code === 'write_unconfirmed')
+    return 'The archive did not confirm the last write. Check the archive, then retry manually.';
+  if (code === 'connection_timeout') return connectionPresentation({ code }).detail;
   if (code === 'sync_stopped') return 'Sync stopped.';
   if (code === 'interrupted') return 'Sync interrupted. Resuming from the last saved batch.';
   const text = String(error ?? 'Unknown sync error');
@@ -360,19 +363,22 @@ export function formatSyncBreakdown(entry) {
 export function statusForPairing(status, settings) {
   if (!settings.archiveId) return {};
   return Object.fromEntries(
-    Object.entries(status ?? {}).filter(([provider, entry]) => {
-      if (typeof entry?.captureScope !== 'string') return false;
+    Object.entries(status ?? {}).flatMap(([provider, entry]) => {
+      const connection = entry?.connection;
+      if (connection?.archiveId === settings.archiveId && connection.account === settings.account)
+        return [[provider, connection]];
+      if (typeof entry?.captureScope !== 'string') return [];
       try {
         const scope = JSON.parse(entry.captureScope);
-        return (
-          Array.isArray(scope) &&
+        return Array.isArray(scope) &&
           scope.length === 5 &&
           scope[0] === settings.archiveId &&
           scope[1] === provider &&
           scope[3] === settings.account
-        );
+          ? [[provider, entry]]
+          : [];
       } catch {
-        return false;
+        return [];
       }
     }),
   );
@@ -402,6 +408,9 @@ export function captureProgress(status, providers, since = 0) {
   const running = active.some((entry) => entry.running);
   const stopping = active.some((entry) => entry.stopRequested);
   const recovering = active.some((entry) => entry.progress?.phase === 'recovering');
+  const connecting = active.some(
+    (entry) => entry.running && entry.progress?.phase === 'connecting',
+  );
   const discovering = active.some(
     (entry) => entry.running && entry.progress?.phase === 'discovering',
   );
@@ -414,7 +423,11 @@ export function captureProgress(status, providers, since = 0) {
   const chatMax = !discovering && selected > 0 && accounts <= 1 ? selected : null;
   const max = accounts > 1 ? accounts : chatMax;
   let stage = 'Capturing selected chats…';
-  if (stopping) stage = 'Stopping sync…';
+  if (stopping)
+    stage = active.some((entry) => entry.writePending)
+      ? 'Stopping after the archive confirms the current write…'
+      : 'Stopping sync…';
+  else if (connecting) stage = 'Connecting to the local archive…';
   else if (recovering) stage = 'Sync interrupted. Resuming from the last saved batch…';
   else if (!running) stage = 'Next batch queued.';
   else if (waitAt && waitAt <= now) stage = 'Waiting for sync progress…';
@@ -454,8 +467,15 @@ export function captureOutcome(status, providers, since = 0) {
       totals[key] += entry.progress?.[key] ?? 0;
     totals.skipped += entry.selection?.skipped ?? 0;
     if (entry.lastErrorCode === 'sync_stopped') stopped = true;
-    else if (entry.lastErrorCode || entry.lastError || entry.selectionWarning) {
+    else if (
+      entry.lastErrorCode ||
+      entry.lastError ||
+      entry.selectionWarning ||
+      entry.progress?.captureConflicts
+    ) {
       const name = PROVIDERS[id]?.name ?? 'Website';
+      if (entry.progress?.captureConflicts)
+        problems.push(`Review alternate versions in the archive · ${name}`);
       const unavailable = entry.progress?.accountsUnavailable ?? 0;
       if (entry.lastErrorCode === 'not_logged_in') problems.push(`Sign in · ${name}`);
       else if (unavailable > 0) {
@@ -470,7 +490,8 @@ export function captureOutcome(status, providers, since = 0) {
             ? 'Incomplete chat list'
             : 'Unverified chats';
         problems.push(`${label} · ${name}`);
-      } else problems.push(`${name} · ${friendlyError('', entry.lastErrorCode)}`);
+      } else if (entry.lastErrorCode || entry.lastError)
+        problems.push(`${name} · ${friendlyError('', entry.lastErrorCode)}`);
     } else complete++;
   }
   if (missingTabCount) {
