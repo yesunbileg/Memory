@@ -226,3 +226,130 @@ def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
         os.close(master)
         if tty != -1:
             os.close(tty)
+
+
+@pytest.mark.parametrize("width", [54, 100])
+def test_snapshot_uses_real_chat_navigation_when_both_streams_are_tty(
+    tmp_path, rust_terminal, width
+):
+    archive = tmp_path / "private.sqlite"
+    bronze = tmp_path / "private-backup.sqlite"
+    with Store(archive) as store:
+        fixture = conversation()
+        example = fixture["messages"][0]
+        fixture["messages"] = [
+            {
+                **example,
+                "native_id": f"native-{seq}",
+                "sequence": seq,
+                "text": f"Synthetic body {seq:03}\x1b]52;c;AAAA\x07",
+            }
+            for seq in range(1, 52)
+        ]
+        store.ingest(fixture)
+        backup_archive(store, bronze)
+    before = bronze.read_bytes()
+    before_files = sorted(tmp_path.iterdir())
+    master, tty = pty.openpty()
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+    env = {"TERM": "dumb"}
+
+    def frame_until(signature):
+        data = bytearray()
+        deadline = time.monotonic() + 5
+        prompt = b"Type a key, then Enter."
+        while (
+            signature.encode() not in data or prompt not in data
+        ) and time.monotonic() < deadline:
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
+            try:
+                data.extend(os.read(master, 8192))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            assert len(data) <= 64 * 1024
+        text = data.decode()
+        assert signature in text and prompt in data, text
+        assert "\x1b" not in text and "\x07" not in text
+        assert "private-backup.sqlite" not in text
+        assert all(len(line) <= width for line in text.splitlines())
+        return text
+
+    try:
+        with subprocess.Popen(
+            [str(rust_terminal), "--snapshot", str(bronze)],
+            stdin=tty,
+            stdout=tty,
+            stderr=tty,
+            env=env,
+        ) as proc:
+            try:
+                os.close(tty)
+                tty = -1
+                list_screen = frame_until("Selection 1/1")
+                assert "Memory | archived chats" in list_screen
+                assert ("UTC" in list_screen) == (width == 100)
+                os.write(master, b"\n")
+                assert "Memory | archived messages" in frame_until("Synthetic body 001")
+                os.write(master, b"j\n")
+                frame_until("Synthetic body 002")
+                os.write(master, b"]\n")
+                frame_until("Synthetic body 051")
+                os.write(master, b"[\n")
+                frame_until("Synthetic body 001")
+                os.write(master, b"h\n")
+                assert "Synthetic body" not in frame_until("Selection 1/1")
+                os.write(master, b"q\n")
+                assert proc.wait(timeout=3) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        os.close(master)
+        if tty != -1:
+            os.close(tty)
+    assert before == bronze.read_bytes()
+    assert sorted(tmp_path.iterdir()) == before_files
+
+
+def test_snapshot_redirected_stdout_stays_metadata_only(tmp_path, rust_terminal):
+    backup, _ = make_backup(tmp_path)
+    master, tty = pty.openpty()
+    try:
+        result = subprocess.run(
+            [str(rust_terminal), "--snapshot", str(backup)],
+            stdin=tty,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        )
+    finally:
+        os.close(master)
+        os.close(tty)
+    assert "Memory | offline backup preview" in result.stdout
+    assert "SYNTHETIC_PRIVATE_BODY" not in result.stdout
+    assert result.stderr == ""
+
+
+def test_interactive_snapshot_rejects_live_wal_before_rendering(tmp_path, rust_terminal):
+    path = tmp_path / "private-active.sqlite"
+    with Store(path) as store:
+        store.ingest(conversation())
+        master, tty = pty.openpty()
+        try:
+            with subprocess.Popen(
+                [str(rust_terminal), "--snapshot", str(path)], stdin=tty, stdout=tty, stderr=tty
+            ) as proc:
+                try:
+                    assert proc.wait(timeout=3) == 1
+                    assert select.select([master], [], [], 3)[0]
+                    assert os.read(master, 4096).decode().strip() == "snapshot_required"
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            os.close(master)
+            os.close(tty)

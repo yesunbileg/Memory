@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+#[path = "catalog_views/live_show.rs"]
+mod live_show;
+
 #[path = "catalog_views/messages.rs"]
 mod messages;
 
@@ -163,6 +167,17 @@ fn conversation_page(db: &Connection, page: PageRequest<'_>) -> CatalogResult<Va
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode, id, archive, path] = args.as_slice() {
+        if mode == "--live-show" && archive == "--archive" && !path.is_empty() {
+            return match id.to_str() {
+                Some(id) => emit_live(inspect_live(Path::new(path), id)),
+                None => {
+                    eprintln!("invalid_arguments");
+                    ExitCode::from(2)
+                }
+            };
+        }
+    }
     let [flag, path, rest @ ..] = args.as_slice() else {
         eprintln!("invalid_arguments");
         return ExitCode::from(2);
@@ -189,6 +204,39 @@ fn main() -> ExitCode {
     match inspect(Path::new(path), view) {
         Ok(value) => {
             if writeln!(io::stdout().lock(), "{value}").is_err() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(code) => {
+            eprintln!("{code}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_live(path: &Path, id: &str) -> CatalogResult<Value> {
+    live_show::inspect(path, id)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inspect_live(_path: &Path, _id: &str) -> CatalogResult<Value> {
+    Err("live_show_platform_unavailable")
+}
+
+fn emit_live(result: CatalogResult<Value>) -> ExitCode {
+    match result {
+        Ok(value) => {
+            // Do not start producing stdout before complete validation and
+            // serialization. A failed pipe write is not a result receipt.
+            let Ok(mut output) = serde_json::to_vec(&value) else {
+                eprintln!("invalid_result");
+                return ExitCode::FAILURE;
+            };
+            output.push(b'\n');
+            if io::stdout().lock().write_all(&output).is_err() {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS

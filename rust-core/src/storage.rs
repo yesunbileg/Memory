@@ -349,5 +349,16 @@ pub fn detached_chronological_first_page(
     path: &Path,
     limit: usize,
 ) -> CatalogResult<ChronologicalPage> {
-    inspect_detached_snapshot(path, |tx| chronological_page(tx, limit))
+    inspect_detached_chronology(path, limit, |_, page| Ok(page))
+}
+
+/// Use one verified, closed backup transaction for metadata and related
+/// reads. The callback must not use this API for an active archive.
+#[doc(hidden)]
+pub fn inspect_detached_chronology<T>(
+    path: &Path,
+    limit: usize,
+    inspect: impl FnOnce(&Transaction<'_>, ChronologicalPage) -> CatalogResult<T>,
+) -> CatalogResult<T> {
+    inspect_detached_snapshot(path, |tx| inspect(tx, chronological_page(tx, limit)?))
 }
