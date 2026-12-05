@@ -106,6 +106,9 @@ def sync_progress_lines(activity: dict, *, show_batch: bool = True) -> list[str]
         done, total = activity.get("tasks_processed"), activity.get("tasks_total")
         if type(done) is int and type(total) is int and 0 <= done <= total and total > 0:
             lines.append(f"Багц · {done:,}/{total:,} боловсруулсан · {100 * done // total}%")
+            completed = activity.get("tasks_completed")
+            if type(completed) is int and 0 <= completed <= done:
+                lines.append(f"Дууссан · {completed:,}/{total:,}")
         elif activity.get("phase") == "upload":
             lines.append("Багцын нийт хэмжээ тодорхойгүй")
     measures = (
@@ -1518,7 +1521,7 @@ class Mem(App):
     .pfoot { height: 1; }
     .pfoot.stacked { layout: vertical; height: 2; }
     .pstatus { width: 1fr; height: 1; }
-    .ptransfer { width: 1fr; height: auto; max-height: 3; display: none; }
+    .ptransfer { width: 1fr; height: auto; max-height: 4; display: none; }
     .phints { width: auto; height: 1; }
     .phints > Hint { width: auto; margin-left: 2; }
 

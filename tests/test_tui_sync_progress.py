@@ -10,6 +10,7 @@ _INDEX = {
     "phase": "readiness",
     "segment_id": "SEG-001",
     "tasks_processed": 1,
+    "tasks_completed": 0,
     "tasks_total": 4,
     "upload_bytes_acknowledged": 8192,
     "upload_seconds": 2,
@@ -40,11 +41,17 @@ def test_rates_do_not_imply_known_percent_or_unsigned_ack():
         {"upload_bytes_acknowledged": 2**63, "upload_seconds": 1},
     ):
         assert sync_progress_lines({"phase": "readiness", **pairs}) == []
+    for impossible in (True, -1, 2, "1"):
+        assert sync_progress_lines(
+            {**_INDEX, "tasks_completed": impossible}
+        ) == sync_progress_lines(
+            {key: value for key, value in _INDEX.items() if key != "tasks_completed"}
+        )
     almost = {"tasks_processed": 999, "tasks_total": 1000}
     assert sync_progress_lines(almost)[0].endswith("99%")
 
 
-@pytest.mark.parametrize("size", [(140, 42), (54, 24)])
+@pytest.mark.parametrize("size", [(100, 24), (54, 24)])
 async def test_textual_job_and_background_transfer_progress(tmp_path, size):
     pytest.importorskip("textual")
     from mem import JobDialog, Mem
@@ -106,14 +113,16 @@ async def test_textual_job_and_background_transfer_progress(tmp_path, size):
         backend.ack.set()
         await until(pilot, lambda: "25%" in job_text())
         assert "индексжихийг хүлээж" in job_text()
+        assert "Дууссан · 0/4" in job_text()
         assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in job_text()
         assert "Docs · 2.0 KiB · дундаж 4.0 KiB/с" in job_text()
         assert "100%" not in job_text()
         await pilot.press("escape")
         metrics = app.q("#p-home .ptransfer")
-        await until(pilot, lambda: "25%" in metrics.render().plain and metrics.region.height >= 3)
+        await until(pilot, lambda: "25%" in metrics.render().plain and metrics.region.height >= 4)
         assert metrics.region.bottom <= size[1]
         assert "Docs · 2.0 KiB · дундаж 4.0 KiB/с" in metrics.render().plain
+        assert "Дууссан · 0/4" in metrics.render().plain
         backend.finish.set()
         await until(pilot, lambda: app.job.status == "done" and not metrics.display)
 

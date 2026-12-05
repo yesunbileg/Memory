@@ -63,7 +63,12 @@ async def test_markdown_progress_uses_confirmed_utf8_bytes_and_separate_index_ti
         assert events[0] == {"phase": "prepare"}
         assert sizes and events[-1]["upload_bytes_acknowledged"] == sizes[0]
         assert events[-1]["upload_seconds"] == 2.0
-        assert events[-1]["tasks_processed"] == events[-1]["tasks_total"] == 1
+        assert (
+            events[-1]["tasks_completed"]
+            == events[-1]["tasks_processed"]
+            == events[-1]["tasks_total"]
+            == 1
+        )
         assert {e["batch_id"] for e in events if "batch_id" in e} == {1}
         assert read_sync_activity(database) is None
 
@@ -238,3 +243,33 @@ with archive_lock(sys.argv[1]):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=5)
+
+
+async def test_batch_completion_excludes_errors_and_deferred_work(tmp_path):
+    class FixtureEngine(sync.SyncEngine):
+        async def _process(self, job):
+            if job["segment_id"] == "SEG-001":
+                return True
+            raise RuntimeError("synthetic blocked fixture")
+
+    events = []
+    with Store(tmp_path / "archive.sqlite") as store:
+        engine = FixtureEngine(
+            store, SegmentBuilder(store), None, tmp_path / "sync", progress=events.append
+        )
+        with store.connection as db:
+            for index in range(1, 4):
+                segment = f"SEG-{index:03}"
+                db.execute(
+                    "INSERT INTO segments(id,state,revision,created_at,content_hash) VALUES(?,'sealed',1,'2026-01-01','fixture')",
+                    (segment,),
+                )
+                db.execute(
+                    "INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt) VALUES(?,1,'opaque','pending',?)",
+                    (segment, time.time() + 1800 if index == 3 else 0),
+                )
+        result = {"completed": 0, "deferred": 0, "blocked": []}
+        await engine._drain_queue(result, set())
+        assert (result["completed"], result["deferred"], len(result["blocked"])) == (1, 1, 1)
+        assert events[-1]["tasks_total"] == events[-1]["tasks_processed"] == 3
+        assert events[-1]["tasks_completed"] == 1

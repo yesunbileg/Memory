@@ -178,24 +178,27 @@ def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
                     tty = -1
                     unacknowledged = wait_for("эхний баталгаажуулалт")
                     assert "66%" in unacknowledged and "KiB/с" not in unacknowledged
+                    assert "Дууссан" not in unacknowledged
                     publish(
                         {
                             "phase": "upload",
                             "batch_id": 1,
                             "tasks_processed": 2,
                             "tasks_total": 3,
+                            "tasks_completed": 1,
                             "upload_bytes_acknowledged": 8192,
                             "upload_seconds": 2,
                         }
                     )
                     upload = wait_for("4.0 KiB/с")
-                    assert "66%" in upload
+                    assert "66%" in upload and "Дууссан · 1/3" in upload
                     publish(
                         {
                             "phase": "readiness",
                             "batch_id": 1,
                             "tasks_processed": 2,
                             "tasks_total": 3,
+                            "tasks_completed": 1,
                             "upload_bytes_acknowledged": 8192,
                             "upload_seconds": 2,
                         }
@@ -203,7 +206,7 @@ def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
                     os.write(master, b"r\n")
                     readiness = wait_for("4.0 KiB/с")
                     assert "индекс" in readiness.casefold() and "66%" in readiness
-                    assert "100%" not in readiness
+                    assert "100%" not in readiness and "Дууссан · 1/3" in readiness
                     # A matching process start alone must not authorize a
                     # sidecar when that process does not own the archive lock.
                     original = json.loads(progress_path.read_bytes())

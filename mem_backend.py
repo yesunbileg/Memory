@@ -96,6 +96,7 @@ _RUST_PROGRESS_FIELDS = frozenset(
     {
         "phase",
         "tasks_processed",
+        "tasks_completed",
         "tasks_total",
         "upload_bytes_acknowledged",
         "docs_write_bytes_acknowledged",
@@ -123,6 +124,7 @@ def rust_progress_payload(activity: dict) -> dict:
         payload["phase"] = phase
     for name in (
         "tasks_processed",
+        "tasks_completed",
         "tasks_total",
         "upload_bytes_acknowledged",
         "docs_write_bytes_acknowledged",
@@ -184,7 +186,7 @@ class Backend:
             and type(value["version"]) is int
             and value["version"] == 1
             and type(value["metrics"]) is list
-            and len(value["metrics"]) <= 3
+            and len(value["metrics"]) <= 4
             and all(
                 type(line) is str
                 and len(line) <= 160

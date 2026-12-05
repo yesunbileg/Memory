@@ -34,18 +34,28 @@ pub fn render_progress(activity: &Value, compact: bool, show_batch: bool) -> Pro
         full.to_owned()
     };
 
-    let mut metrics = Vec::with_capacity(3);
+    let mut metrics = Vec::with_capacity(4);
     if show_batch {
         match (
             activity["tasks_processed"].as_u64(),
             activity["tasks_total"].as_u64(),
         ) {
-            (Some(done), Some(total)) if 0 < total && done <= total => metrics.push(format!(
-                "Багц · {}/{} боловсруулсан · {}%",
-                group_digits(done),
-                group_digits(total),
-                u128::from(done) * 100 / u128::from(total),
-            )),
+            (Some(done), Some(total)) if 0 < total && done <= total => {
+                metrics.push(format!(
+                    "Багц · {}/{} боловсруулсан · {}%",
+                    group_digits(done),
+                    group_digits(total),
+                    u128::from(done) * 100 / u128::from(total),
+                ));
+                if let Some(completed) = activity["tasks_completed"].as_u64().filter(|v| *v <= done)
+                {
+                    metrics.push(format!(
+                        "Дууссан · {}/{}",
+                        group_digits(completed),
+                        group_digits(total),
+                    ));
+                }
+            }
             _ if phase == "upload" => metrics.push("Багцын нийт хэмжээ тодорхойгүй".into()),
             _ => {}
         }

@@ -174,3 +174,21 @@ def test_missing_opt_in_formatter_stays_python_fallback(tmp_path):
     app = Mem(Backend(db=tmp_path / "archive.sqlite"))
     assert app.project_sync_progress(EVENT) == sync_progress_lines(EVENT) == EXPECTED
     assert not app._rust_progress_cache
+
+
+async def test_real_rust_progress_keeps_success_and_both_transfer_rates(
+    tmp_path, rust_progress_bin
+):
+    backend = Backend(db=tmp_path / "archive.sqlite", rust_progress_bin=rust_progress_bin)
+    event = {
+        **EVENT,
+        "tasks_completed": 0,
+        "docs_write_bytes_acknowledged": 2048,
+        "docs_write_seconds": 0.5,
+    }
+    assert await asyncio.to_thread(backend.render_rust_progress, event, show_batch=True) == [
+        EXPECTED[0],
+        "Дууссан · 0/4",
+        EXPECTED[1],
+        "Docs · 2.0 KiB · дундаж 4.0 KiB/с",
+    ]

@@ -137,8 +137,13 @@ class SyncEngine:
         self._last_phase = phase, segment_id
         event = {"phase": phase, **self._transfer_progress}
         if self._batch is not None:
-            processed, total = self._batch
-            event.update(batch_id=self._batch_serial, tasks_processed=processed, tasks_total=total)
+            processed, total, completed = self._batch
+            event.update(
+                batch_id=self._batch_serial,
+                tasks_processed=processed,
+                tasks_total=total,
+                tasks_completed=completed,
+            )
         if segment_id and re.fullmatch(r"SEG-[0-9]{3,}", segment_id):
             event["segment_id"] = segment_id
         if self._activity:
@@ -1146,7 +1151,7 @@ class SyncEngine:
             jobs = [job for job in jobs if job["segment_id"] in segment_ids]
         if jobs:
             self._batch_serial += 1
-            self._batch = [0, len(jobs)]
+            self._batch = [0, len(jobs), 0]
             self._emit_progress("reconcile")
         try:
             return await self._drain_batch(result, changed, jobs)
@@ -1177,6 +1182,7 @@ class SyncEngine:
                 try:
                     if await self._process(job):
                         result["completed"] += 1
+                        self._batch[2] += 1
                 except SpareSlotNeeded:
                     return "merge"
                 except Exception as exc:

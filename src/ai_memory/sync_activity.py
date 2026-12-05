@@ -32,6 +32,9 @@ def progress_fields(event):
         and total > 0
     ):
         result.update(batch_id=batch, tasks_processed=processed, tasks_total=total)
+        completed = event.get("tasks_completed")
+        if type(completed) is int and 0 <= completed <= processed:
+            result["tasks_completed"] = completed
     for size_key, time_key in (
         ("upload_bytes_acknowledged", "upload_seconds"),
         ("docs_write_bytes_acknowledged", "docs_write_seconds"),
