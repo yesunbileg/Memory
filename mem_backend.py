@@ -254,9 +254,12 @@ class Backend:
             current_segments,
             published_message_counts,
         )
-        from ai_memory.sync_activity import read_sync_activity
+        from ai_memory.rust_live_sync_clock import read_auto_due
+        from ai_memory.sync_activity import observed_archive_file_identity, read_sync_activity
 
+        file_identity = observed_archive_file_identity(self.db)
         with self._archive() as (conn, version):
+            data_version = conn.execute("PRAGMA main.data_version").fetchone()[0]
             view = self._view(conn)
             sync_activity = read_sync_activity(self.db)
             if version >= 2:
@@ -294,10 +297,24 @@ class Backend:
             instance = view.get_setting("archive_instance_id")
             notebook_id = view.get_setting("notebook_id")
             auto_sync_preference = view.get_setting("tui_auto_sync", False) is True
-            auto_sync_due = view.auto_sync_due()
             identity = view.get_setting("notebook_identity")
             if not isinstance(identity, dict) or identity.get("id") != notebook_id:
                 identity = {}
+            if not auto_sync_preference or not notebook_id:
+                auto_sync_due = None
+            else:
+                available, auto_sync_due = read_auto_due(self.db, file_identity)
+                if not available:
+                    auto_sync_due = view.auto_sync_due()
+                else:
+                    # The child opened its own committed read. Do not combine
+                    # two revisions if capture committed during either read.
+                    conn.rollback()
+                    if (
+                        conn.execute("PRAGMA main.data_version").fetchone()[0] != data_version
+                        or observed_archive_file_identity(self.db) != file_identity
+                    ):
+                        auto_sync_due = None  # the next refresh rechecks
         return {
             "chats": chats,
             "status": status,

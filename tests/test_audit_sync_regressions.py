@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from test_store import conversation
 from test_sync import Remote, make_retries_due
 
@@ -9,7 +11,13 @@ from ai_memory.sync import SyncEngine
 
 async def test_link_is_local_only_until_opt_in_and_manual_sync_still_works(tmp_path, monkeypatch):
     launched = []
-    monkeypatch.setattr(auto_publish.subprocess, "Popen", lambda *a, **kw: launched.append(a))
+    monkeypatch.setattr(
+        auto_publish,
+        "subprocess",
+        SimpleNamespace(
+            Popen=lambda *a, **kw: launched.append(a), DEVNULL=auto_publish.subprocess.DEVNULL
+        ),
+    )
     path = tmp_path / "archive.sqlite"
     with Store(path) as store:
         store.ingest(conversation())

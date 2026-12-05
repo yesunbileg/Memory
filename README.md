@@ -14,7 +14,25 @@ The [design](docs/superpowers/specs/2026-12-05-memory-rust-first-design.md) and
 [implementation plan](docs/superpowers/plans/2026-12-05-memory-rust-first.md)
 track the move to a Rust local core. The [experimental Rust catalog](rust-core/README.md)
 reads a detached portable backup. It does not replace the live archive, CLI,
-TUI, or sync paths, and Rust is not required for the existing installation.
+TUI, or provider transport.
+
+The checked Linux x86-64 CI artifact `ai-memory-native-wheel-linux-x86_64`
+includes the Rust scheduler. Install that wheel in place of the portable
+wheel to make the ordinary automatic capture/background/TUI sync gate read
+the live archive and decide in Rust, without a runtime flag. It reads one
+committed SQLite snapshot and never contacts a provider or authorizes an
+upload. The portable install, unsupported native reads and an active
+Google Docs cold-replacement plan use the existing Python clock. The same
+native reader also skips local segment preparation on an unchanged manual
+sync. Manual sync still checks remote inventory and recovery. For an editable Linux checkout (including the
+`mem` script), build and install the same clock next to the package:
+
+```sh
+cargo build --locked --release --manifest-path rust-core/Cargo.toml --bin memory-rust-sync-clock
+tmp="$(mktemp src/ai_memory/.sync-clock.XXXXXX)"
+install -m 755 rust-core/target/release/memory-rust-sync-clock "$tmp"
+mv -f -- "$tmp" src/ai_memory/memory-rust-sync-clock
+```
 
 On Linux x86-64, an independently pinned CI runtime TAR can be installed
 offline into a new directory under a private parent (owner only, mode 0700):
@@ -35,7 +53,7 @@ With an independently pinned **format v2** bundle on Linux x86-64, omit
 `--destination` to install the managed frontend. Then the ordinary
 `ai-memory show ID` uses Rust automatically **only** on existing owner-protected
 WAL archives with read-only database, WAL and SHM files. Normal writable
-archives, other commands, and unsupported cases retain their existing
+archives for `show` and unsupported cases retain their existing
 behavior. Do not change permissions on an active archive to force the fast path.
 
 To disable the managed frontend, rename

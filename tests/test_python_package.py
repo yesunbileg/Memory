@@ -12,7 +12,14 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_python_packages_contain_adapters_not_unrelated_workstation_files(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    for name in ("pyproject.toml", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", ".gitignore"):
+    for name in (
+        "pyproject.toml",
+        "hatch_build.py",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "README.md",
+        ".gitignore",
+    ):
         shutil.copyfile(ROOT / name, source / name)
     shutil.copytree(ROOT / "src", source / "src")
     shutil.copytree(ROOT / "vendor/hstry", source / "vendor/hstry")
@@ -38,7 +45,8 @@ def test_python_packages_contain_adapters_not_unrelated_workstation_files(tmp_pa
                 assert marker.encode() not in archive.extractfile(entry).read()
     with zipfile.ZipFile(next(dist.glob("*.whl"))) as wheel:
         names = set(wheel.namelist())
-        assert "ai_memory/cli.py" in names
+        assert {"ai_memory/cli.py", "ai_memory/sync_schedule.sql"} <= names
+        assert "hatch_build.py" not in names
         assert any(n.endswith(".dist-info/licenses/LICENSE") for n in names)
         for name in (
             "adapters/codex/adapter.ts",

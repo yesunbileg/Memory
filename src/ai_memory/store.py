@@ -789,6 +789,12 @@ class Store:
 
     def auto_sync_due(self) -> float | None:
         """Return immediate work or the earliest runnable retry for an opted-in archive."""
+        from .rust_live_sync_clock import live_auto_due
+
+        available, due = live_auto_due(self)
+        return due if available else self._auto_sync_due_python()
+
+    def _auto_sync_due_python(self) -> float | None:
         from . import cold_archive
         from .sync_schedule import queue_clock
         from .web_docs_publication import DOCS_SETTING

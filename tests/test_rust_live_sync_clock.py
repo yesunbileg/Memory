@@ -1,0 +1,245 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ai_memory.store import Store
+
+
+def test_installed_rust_decides_live_automatic_sync(tmp_path, monkeypatch):
+    from ai_memory import rust_live_sync_clock
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    if not configured:
+        pytest.skip("requires the built live sync clock")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("tui_auto_sync", True)
+        store.set_setting("notebook_id", "fixture-notebook")
+        legacy = store._auto_sync_due_python
+        cases = [
+            ("", None),
+            (
+                """INSERT INTO segments(id,state,revision,created_at,content_hash)
+                  VALUES('S','sealed',2,'2026-12-05','fixture')""",
+                0,
+            ),
+            (
+                """INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt)
+                 VALUES('S',1,'old.md','uncertain',1800),
+                       ('S',2,'new.md','pending',0)""",
+                1800,
+            ),
+            ("UPDATE sync_jobs SET stage='missing' WHERE revision=1", None),
+        ]
+        for sql, expected in cases:
+            if sql:
+                with store.connection:
+                    store.connection.execute(sql)
+            assert legacy() == expected
+            monkeypatch.setattr(
+                store,
+                "_auto_sync_due_python",
+                lambda: pytest.fail("ordinary decision fell back to Python"),
+            )
+            assert store.auto_sync_due() == expected
+        store.set_setting("tui_auto_sync", False)
+        assert store.auto_sync_due() is None
+
+
+def test_missing_native_binary_uses_existing_clock(tmp_path, monkeypatch):
+    from ai_memory import rust_live_sync_clock
+
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: tmp_path / "absent")
+    with Store(tmp_path / "archive.sqlite") as store:
+        assert store.auto_sync_due() is None
+
+
+def test_live_clock_is_installed_on_default_path(tmp_path):
+    from ai_memory.rust_live_sync_clock import _binary, live_auto_due
+
+    if not os.environ.get("AI_MEMORY_REQUIRE_BUNDLED_SYNC"):
+        pytest.skip("only run against the installed native wheel")
+    assert _binary().is_file()
+    with Store(tmp_path / "archive.sqlite") as store:
+        assert live_auto_due(store) == (True, None)
+        store.set_setting("tui_auto_sync", True)
+        store.set_setting("notebook_id", "fixture-notebook")
+        store.connection.execute(
+            """INSERT INTO segments(id,state,revision,created_at,content_hash)
+               VALUES('S','sealed',2,'2026-12-05','fixture')"""
+        )
+        # A separate reader must not decide from a different transaction.
+        assert live_auto_due(store) == (False, None)
+        store.connection.commit()
+        assert live_auto_due(store) == (True, 0)
+        assert store.auto_sync_due() == 0
+        # Ordinary installed CLI must defer before opening any provider.
+        with store.connection:
+            store.connection.execute(
+                """INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt)
+                   VALUES('S',2,'future.md','pending',253402300799)"""
+            )
+        cli = Path(sys.executable).with_name("ai-memory")
+        result = subprocess.run(
+            [cli, "--db", store.path, "sync", "--automatic"],
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        assert result.stdout == result.stderr == b""
+        assert store.get_setting("automatic_sync_started_at") is None
+
+
+def test_native_cache_observes_other_writer_and_cold_due(tmp_path, monkeypatch):
+    from ai_memory import cold_archive, rust_live_sync_clock
+    from ai_memory.web_docs_publication import enable_web_docs
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    if not configured:
+        pytest.skip("requires the built live sync clock")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+    path = tmp_path / "archive.sqlite"
+    with Store(path) as store, Store(path) as writer:
+        assert rust_live_sync_clock.live_auto_due(store) == (True, None)
+        writer.set_setting("notebook_id", "fixture-notebook")
+        writer.set_setting("tui_auto_sync", True)
+        writer.set_setting(cold_archive.ENABLED, True)
+        enable_web_docs(writer, 1)
+        writer.set_setting(cold_archive.NEXT_CHECK, 16000.25)
+        assert rust_live_sync_clock.live_auto_due(store) == (True, 16000.25)
+        assert store.auto_sync_due() == store._auto_sync_due_python() == 16000.25
+        writer.set_setting(cold_archive.PLAN, {"parents": ["OLD"], "children": ["NEW"]})
+        assert rust_live_sync_clock.live_auto_due(store) == (False, None)
+        assert store.auto_sync_due() == store._auto_sync_due_python()
+
+
+async def test_native_gate_wakes_one_real_worker_cycle_then_idles(tmp_path, monkeypatch):
+    from test_store import conversation
+    from test_sync import Remote
+
+    from ai_memory import rust_live_sync_clock
+    from ai_memory.cli import sync_archive
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    if not configured:
+        pytest.skip("requires the built live sync clock")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+
+    class ObservedRemote(Remote):
+        visits = 0
+
+        async def close(self):
+            self.visits += 1
+
+    remote = ObservedRemote()
+    monkeypatch.setattr("ai_memory.notebook.NotebookLMAdapter", lambda *_args: remote)
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("tui_auto_sync", True)
+        store.set_setting("notebook_id", "fixture-notebook")
+        dot = conversation(external_id="dot:test")
+        dot["platform"] = "chatgpt"
+        store.ingest(dot)
+        assert await sync_archive(store, automatic=True) == {"automatic": "idle"}
+        assert remote.visits == 0
+        store.ingest(conversation(external_id="publishable"))
+        assert (await sync_archive(store, automatic=True))["completed"] == 1
+        assert remote.visits == 1
+        assert await sync_archive(store, automatic=True) == {"automatic": "idle"}
+        assert remote.visits == 1
+        assert sum(op == "upload" for op, _ in remote.operations) == 1
+
+
+def test_tui_uses_native_clock_for_coherent_committed_snapshot(tmp_path, monkeypatch):
+    from test_store import conversation
+
+    from ai_memory import rust_live_sync_clock
+    from mem_backend import Backend
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    if not configured:
+        pytest.skip("requires the built live sync clock")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("tui_auto_sync", True)
+        store.set_setting("notebook_id", "fixture-notebook")
+        store.ingest(conversation())
+        monkeypatch.setattr(
+            Store,
+            "_auto_sync_due_python",
+            lambda self: pytest.fail("the coherent TUI snapshot repeated the Python decision"),
+        )
+        assert Backend(store.path).snapshot()["auto_sync_due"] == 0
+
+
+def test_tui_defers_a_native_answer_if_capture_changed_the_snapshot(tmp_path, monkeypatch):
+    from test_store import conversation
+
+    from ai_memory import rust_live_sync_clock
+    from mem_backend import Backend
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    if not configured:
+        pytest.skip("requires the built live sync clock")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+    read_auto_due = rust_live_sync_clock.read_auto_due
+    with Store(tmp_path / "archive.sqlite") as writer:
+        writer.set_setting("tui_auto_sync", True)
+        writer.set_setting("notebook_id", "fixture-notebook")
+        writer.ingest(conversation())
+
+        def concurrent_change(path, identity):
+            answer = read_auto_due(path, identity)
+            assert answer == (True, 0)
+            writer.set_setting("tui_auto_sync", False)
+            return answer
+
+        monkeypatch.setattr(rust_live_sync_clock, "read_auto_due", concurrent_change)
+        assert Backend(writer.path).snapshot()["auto_sync_due"] is None
+
+
+async def test_manual_sync_skips_local_rebuild_but_checks_remote_inventory(tmp_path, monkeypatch):
+    from test_store import conversation
+    from test_sync import Remote
+
+    from ai_memory import rust_live_sync_clock
+    from ai_memory.segments import SegmentBuilder
+    from ai_memory.sync import SyncEngine
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    if not configured:
+        pytest.skip("requires the built live sync clock")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+
+    class ObservedRemote(Remote):
+        inventories = 0
+
+        async def list_sources(self):
+            self.inventories += 1
+            return await super().list_sources()
+
+    remote = ObservedRemote()
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        local_builds = 0
+        original_build = builder.build
+
+        def build():
+            nonlocal local_builds
+            local_builds += 1
+            return original_build()
+
+        monkeypatch.setattr(builder, "build", build)
+        engine = SyncEngine(store, builder, remote, tmp_path / "exports")
+        assert (await engine.run_once())["completed"] == 1
+        assert local_builds == 1
+        first_inventories = remote.inventories
+        assert (await engine.run_once())["completed"] == 0
+        assert remote.inventories > first_inventories
+        assert local_builds == 1
+        store.ingest(conversation(external_id="new-work"))
+        assert (await engine.run_once())["completed"] == 1
+        assert local_builds == 2

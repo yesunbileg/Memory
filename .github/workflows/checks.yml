@@ -37,6 +37,7 @@ jobs:
           export AI_MEMORY_RUST_NATIVE_TEST_BIN="$PWD/rust-core/target/release/memory-rust-cli"
           export AI_MEMORY_RUST_MCP_TEST_BIN="$PWD/rust-core/target/release/memory-rust-mcp"
           export AI_MEMORY_RUST_TERMINAL_TEST_BIN="$PWD/rust-core/target/release/memory-rust-terminal"
+          export AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN="$PWD/rust-core/target/release/memory-rust-sync-clock"
           export AI_MEMORY_RUST_SYNC_TEST_BIN="$PWD/rust-core/target/release/memory-rust-sync-advisory"
           export AI_MEMORY_RUST_IMPORT_TEST_BIN="$PWD/rust-core/target/release/memory-rust-detached-import"
           export AI_MEMORY_RUST_PROGRESS_TEST_BIN="$PWD/rust-core/target/release/memory-rust-progress"
@@ -48,11 +49,26 @@ jobs:
             tests/test_archive_cli_writer_handoff.py tests/test_archive_writer_admission.py \
             tests/test_rust_sync_retry_live.py tests/test_rust_mcp_gateway.py \
             tests/test_tui_rust_progress.py tests/test_rust_native_default.py \
-            tests/test_rust_sync_holds.py
+            tests/test_rust_sync_holds.py tests/test_rust_live_sync_clock.py
+          AI_MEMORY_BUILD_SYNC_CLOCK="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN" uv build --wheel --out-dir "$RUNNER_TEMP/native-sync"
+          uv venv --python 3.12 "$RUNNER_TEMP/native-sync/testenv"
+          uv export --frozen --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/native-sync/requirements.txt"
+          uv pip sync --python "$RUNNER_TEMP/native-sync/testenv/bin/python" --require-hashes "$RUNNER_TEMP/native-sync/requirements.txt"
+          uv pip install --python "$RUNNER_TEMP/native-sync/testenv/bin/python" --no-deps "$RUNNER_TEMP"/native-sync/*.whl
+          cd "$RUNNER_TEMP/native-sync"
+          AI_MEMORY_REQUIRE_BUNDLED_SYNC=1 testenv/bin/python -m pytest \
+            "$GITHUB_WORKSPACE/tests/test_rust_live_sync_clock.py" -k installed_on_default_path
+          cd "$GITHUB_WORKSPACE"
           AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
             cargo test --locked --manifest-path rust-core/Cargo.toml --lib \
             ordinary_opencode_cli_reuses_rust_receipt_without_reparse -- --ignored
 
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: ai-memory-native-wheel-linux-x86_64
+          path: ${{ runner.temp }}/native-sync/*.whl
+          if-no-files-found: error
       - name: Stage verified Linux Rust executables
         run: |
           .venv/bin/python scripts/stage_rust_runtime.py \

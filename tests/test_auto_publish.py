@@ -15,7 +15,11 @@ def test_capture_starts_at_most_one_detached_publisher(tmp_path, monkeypatch):
         launched.append((argv, kwargs))
         inherited.append(os.dup(kwargs["pass_fds"][0]))
 
-    monkeypatch.setattr(auto_publish.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        auto_publish,
+        "subprocess",
+        SimpleNamespace(Popen=popen, DEVNULL=auto_publish.subprocess.DEVNULL),
+    )
     try:
         with Store(tmp_path / "archive.sqlite") as store:
             store.ingest(conversation())

@@ -489,7 +489,15 @@ def test_brave_notebook_setup_attaches_to_validated_id_and_initializes_archive(
             get_account_email=account,
         )
 
-    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(
+        notebook,
+        "subprocess",
+        SimpleNamespace(
+            run=run,
+            DEVNULL=notebook.subprocess.DEVNULL,
+            TimeoutExpired=notebook.subprocess.TimeoutExpired,
+        ),
+    )
     monkeypatch.setattr(notebook, "_stored_client", verified)
     assert not db.exists()
     result = notebook.setup_notebook_from_brave(

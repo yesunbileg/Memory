@@ -36,6 +36,8 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.hatch.build]
 include = [
     "/src/ai_memory/*.py",
+    "/src/ai_memory/sync_schedule.sql",
+    "/hatch_build.py",
     "/src/ai_memory/web_docs_driver.js",
     "/src/ai_memory/web_docs_background.cjs",
     "/vendor/hstry/adapters/codex/adapter.ts",
@@ -48,8 +50,13 @@ include = [
     "/vendor/hstry/PATCHES.md",
 ]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+
 [tool.hatch.build.targets.sdist]
 artifacts = ["/README.md", "/THIRD_PARTY_NOTICES.md"]
+
+[tool.hatch.build.targets.wheel]
+exclude = ["/hatch_build.py"]
 
 [tool.hatch.build.targets.wheel.sources]
 "src" = ""

@@ -24,6 +24,7 @@ from .privacy import (
 )
 from .private_io import write_private_text
 from .publication import forget_inventory_omission, observe_inventory
+from .rust_live_sync_clock import needs_local_preparation
 from .rust_sync_holds import upload_holds
 from .rust_sync_reconcile import MAX_CANDIDATES, Evidence, select_reconciliation
 from .rust_sync_retry import rust_retry
@@ -1533,9 +1534,12 @@ class SyncEngine:
         result = {"completed": 0, "deferred": 0, "blocked": []}
         self.docs_write_payload_bytes = 0
         hybrid = self.docs_client is not None and self.store.get_setting(cold_archive.ENABLED)
-        if hybrid:
-            cold_archive.stage_unassigned(self.builder)
-        self._build_segments(result)
+        if needs_local_preparation(self.store):
+            if hybrid:
+                cold_archive.stage_unassigned(self.builder)
+            self._build_segments(result)
+        else:
+            self._emit_progress("prepare")
         try:
             self._emit_progress("reconcile")
             result["blocked"].extend(await self._reconcile_mapped_sources())
