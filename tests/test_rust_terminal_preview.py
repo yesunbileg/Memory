@@ -117,3 +117,112 @@ def test_offline_default_has_no_demonstration_telemetry(tmp_path, rust_terminal)
     assert "Live sync is not shown offline." in rendered
     assert "DEMO ONLY" not in rendered and "KiB/с" not in rendered
     assert all(len(line) <= 32 for line in rendered.splitlines())
+
+
+@pytest.mark.parametrize("width", [54, 100])
+def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
+    tmp_path, rust_terminal, width
+):
+    import json
+
+    from ai_memory.sync_activity import _process_start, sync_activity
+
+    archive = tmp_path / "SYNTHETIC_PRIVATE_LIVE.sqlite"
+    archive.touch()
+    lock_path = Path(f"{archive}.sync.lock")
+    progress_path = Path(f"{archive}.sync-progress.json")
+    master, tty = pty.openpty()
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+
+    def wait_for(pattern):
+        data = bytearray()
+        deadline = time.monotonic() + 4
+        while pattern.encode() not in data and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    data.extend(os.read(master, 4096))
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                assert len(data) <= 16 * 1024
+        text = data.decode()
+        assert pattern in text, text
+        assert "SYNTHETIC_PRIVATE" not in text
+        assert all(len(line) <= width for line in text.splitlines())
+        return text
+
+    try:
+        with lock_path.open("wb") as lock, sync_activity(archive) as publish:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            publish(
+                {
+                    "phase": "upload",
+                    "batch_id": 1,
+                    "tasks_processed": 2,
+                    "tasks_total": 3,
+                }
+            )
+            with subprocess.Popen(
+                [str(rust_terminal), "--watch-sync", str(archive)],
+                stdin=tty,
+                stdout=tty,
+                stderr=tty,
+                env={"COLUMNS": str(width)},
+            ) as proc:
+                try:
+                    os.close(tty)
+                    tty = -1
+                    unacknowledged = wait_for("эхний баталгаажуулалт")
+                    assert "66%" in unacknowledged and "KiB/с" not in unacknowledged
+                    publish(
+                        {
+                            "phase": "upload",
+                            "batch_id": 1,
+                            "tasks_processed": 2,
+                            "tasks_total": 3,
+                            "upload_bytes_acknowledged": 8192,
+                            "upload_seconds": 2,
+                        }
+                    )
+                    upload = wait_for("4.0 KiB/с")
+                    assert "66%" in upload
+                    publish(
+                        {
+                            "phase": "readiness",
+                            "batch_id": 1,
+                            "tasks_processed": 2,
+                            "tasks_total": 3,
+                            "upload_bytes_acknowledged": 8192,
+                            "upload_seconds": 2,
+                        }
+                    )
+                    os.write(master, b"r\n")
+                    readiness = wait_for("4.0 KiB/с")
+                    assert "индекс" in readiness.casefold() and "66%" in readiness
+                    assert "100%" not in readiness
+                    # A matching process start alone must not authorize a
+                    # sidecar when that process does not own the archive lock.
+                    original = json.loads(progress_path.read_bytes())
+                    forged = {
+                        **original,
+                        "pid": proc.pid,
+                        "process_start": _process_start(proc.pid),
+                    }
+                    progress_path.write_text(json.dumps(forged), encoding="utf-8")
+                    os.write(master, b"r\n")
+                    unverified = wait_for("No verified active sync.")
+                    assert "66%" not in unverified and "KiB/с" not in unverified
+                    os.write(master, b"q\n")
+                    wait_for("Sync was not stopped.")
+                    assert proc.wait(timeout=3) == 0
+                    assert progress_path.exists()  # publisher still holds the lock
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        assert not progress_path.exists()
+        assert archive.read_bytes() == b""
+    finally:
+        os.close(master)
+        if tty != -1:
+            os.close(tty)

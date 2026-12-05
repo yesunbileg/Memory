@@ -124,3 +124,28 @@ This explicit mode keeps the same metadata-only default, `--include-body`
 option, and `next_after_sequence` cursor as the Rust binary. A request must
 choose both the closed backup and the absolute path to a trusted local
 binary. The existing `ai-memory show ID` behavior is unchanged.
+
+## Verified Linux staging bundle
+
+The Rust CI job builds the pinned release executables and runs its Rust/Python
+integration tests against those binaries. On pushes it stages the same bytes in
+`ai-memory-rust-runtime-linux-x86_64`, with a manifest for the commit, compiler,
+architecture, and exact executable hashes. This is a verification artifact,
+not an auto-installer or a default-runtime switch. It does not change the
+Python wheel or the browser extension.
+
+The Linux terminal can locally observe the existing publisher without opening
+the database:
+
+```sh
+memory-rust-terminal --watch-sync /path/to/archive.sqlite
+```
+
+The monitor shows only verified active publisher telemetry. Acknowledged speed
+does not indicate percent of bytes remaining; indexing is a separate phase.
+Pressing `q` and Enter closes the viewer, not the publisher.
+
+The detached Rust MCP process supports optional aggregate source eligibility
+with `--source-eligibility` alongside `--snapshot`. It reports counts for that
+closed snapshot; it does not confirm current remote state or contact a
+provider. The existing default tool list does not change.

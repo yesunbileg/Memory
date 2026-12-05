@@ -14,7 +14,11 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: memory-rust-terminal --snapshot PATH [--limit 1..100] [--width 32..120] [--demo-progress]";
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/sync_monitor.rs"]
+mod sync_monitor;
+
+const USAGE: &str = "Usage: memory-rust-terminal --snapshot PATH [--limit 1..100] [--width 32..120] [--demo-progress]\n       memory-rust-terminal --watch-sync ARCHIVE (Linux; read-only monitor)";
 
 struct Request {
     snapshot: PathBuf,
@@ -76,6 +80,19 @@ fn main() -> ExitCode {
     if args.len() == 1 && args[0] == "--help" {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if args.len() == 2 && args[0] == "--watch-sync" {
+        #[cfg(target_os = "linux")]
+        let result = sync_monitor::watch(std::path::Path::new(&args[1]));
+        #[cfg(not(target_os = "linux"))]
+        let result: Result<(), &str> = Err("watch_sync_requires_linux");
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let Some(request) = parse(args) else {
         eprintln!("invalid_arguments");

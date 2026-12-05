@@ -28,20 +28,33 @@ jobs:
           version: 0.13.5
       - name: Verify opt-in Rust CLI, MCP SDK and terminal PTY
         run: |
-          cargo build --locked --manifest-path rust-core/Cargo.toml
+          cargo build --locked --release --manifest-path rust-core/Cargo.toml
           uv sync --frozen --python 3.12
-          export AI_MEMORY_RUST_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-catalog"
-          export AI_MEMORY_RUST_MCP_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-mcp"
-          export AI_MEMORY_RUST_TERMINAL_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-terminal"
-          export AI_MEMORY_RUST_SYNC_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-sync-advisory"
-          export AI_MEMORY_RUST_IMPORT_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-detached-import"
-          export AI_MEMORY_RUST_PROGRESS_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-progress"
+          export AI_MEMORY_RUST_TEST_BIN="$PWD/rust-core/target/release/memory-rust-catalog"
+          export AI_MEMORY_RUST_MCP_TEST_BIN="$PWD/rust-core/target/release/memory-rust-mcp"
+          export AI_MEMORY_RUST_TERMINAL_TEST_BIN="$PWD/rust-core/target/release/memory-rust-terminal"
+          export AI_MEMORY_RUST_SYNC_TEST_BIN="$PWD/rust-core/target/release/memory-rust-sync-advisory"
+          export AI_MEMORY_RUST_IMPORT_TEST_BIN="$PWD/rust-core/target/release/memory-rust-detached-import"
+          export AI_MEMORY_RUST_PROGRESS_TEST_BIN="$PWD/rust-core/target/release/memory-rust-progress"
           .venv/bin/python -m pytest -q \
             tests/test_rust_catalog_cli_e2e.py tests/test_rust_mcp_snapshot_sdk.py \
             tests/test_rust_terminal_preview.py tests/test_rust_sync_plan_e2e.py \
             tests/test_rust_import_copy_e2e.py tests/test_rust_message_page_e2e.py \
             tests/test_rust_sync_retry_live.py tests/test_rust_mcp_gateway.py \
             tests/test_tui_rust_progress.py
+
+      - name: Stage verified Linux Rust executables
+        run: |
+          .venv/bin/python scripts/stage_rust_runtime.py \
+            --bin-dir rust-core/target/release \
+            --output "$RUNNER_TEMP/ai-memory-rust-runtime.tar" \
+            --commit "$(git rev-parse HEAD)" --rust-version "$(rustc --version)"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: ai-memory-rust-runtime-linux-x86_64
+          path: ${{ runner.temp }}/ai-memory-rust-runtime.tar
+          if-no-files-found: error
 
   rust-msrv:
     runs-on: ubuntu-latest

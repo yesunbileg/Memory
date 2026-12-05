@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! An opt-in MCP stdio server for counts from a closed Memory snapshot.
+//! An opt-in MCP stdio server for aggregate metadata from a closed Memory snapshot.
 //! Also provides a private bounded input gate for the Python MCP gateway.
 
 use memory_rust_catalog::{
@@ -16,6 +16,17 @@ use std::{
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const TOOL: &str = "memory_snapshot_counts";
+const SOURCE_TOOL: &str = "memory_snapshot_source_eligibility";
+
+#[path = "../mcp_source_eligibility.rs"]
+mod source_eligibility;
+
+struct Snapshot {
+    counts: CatalogCounts,
+    // None disables the tool; Some(None) fails closed for unreadable source state.
+    sources: Option<Option<Value>>,
+}
+
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_TOKEN: usize = 128;
 const MAX_GATE_REQUEST: usize = 8192;
@@ -115,33 +126,57 @@ fn tool_schema() -> Value {
     })
 }
 
-fn is_call(params: &Map<String, Value>) -> bool {
+fn source_schema() -> Value {
+    let count = json!({"type":"integer","minimum":0});
+    json!({
+        "name": SOURCE_TOOL,
+        "description": "Count source eligibility recorded in this closed Memory backup. Current means its local revision matches; stale means it does not or lacks a current content hash. No provider is contacted and current remote readiness is not verified.",
+        "annotations": {"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+        "inputSchema": {"type":"object","properties":{},"additionalProperties":false},
+        "outputSchema": {
+            "type":"object",
+            "properties":{
+                "schema_version":{"type":"integer","const":SCHEMA_VERSION},
+                "eligible_sources":count,
+                "current_sources":count,
+                "stale_sources":count
+            },
+            "required":["schema_version","eligible_sources","current_sources","stale_sources"],
+            "additionalProperties":false
+        },
+    })
+}
+
+fn is_call(params: &Map<String, Value>, tool: &str) -> bool {
     params
         .keys()
         .all(|key| matches!(key.as_str(), "name" | "arguments" | "_meta"))
-        && params.get("name").and_then(Value::as_str) == Some(TOOL)
+        && params.get("name").and_then(Value::as_str) == Some(tool)
         && params
             .get("arguments")
             .is_none_or(|v| v.as_object().is_some_and(Map::is_empty))
 }
 
-fn tool_result(data: CatalogCounts) -> Value {
-    let counts = json!({
+fn counts_result(data: CatalogCounts) -> Value {
+    tool_result(json!({
         "schema_version":data.schema_version,
         "conversations":data.conversations,
         "messages":data.messages,
         "active_segments":data.active_segments,
         "mapped_sources":data.mapped_sources,
         "pending_jobs":data.pending_jobs,
-    });
+    }))
+}
+
+fn tool_result(data: Value) -> Value {
     json!({
-        "content":[{"type":"text","text":counts.to_string()}],
-        "structuredContent":counts,
+        "content":[{"type":"text","text":data.to_string()}],
+        "structuredContent":data,
         "isError":false,
     })
 }
 
-fn dispatch(phase: &mut Phase, message: Value, data: CatalogCounts) -> Option<Value> {
+fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value> {
     let Some(obj) = message.as_object() else {
         return Some(error(&Value::Null, -32600, "Invalid Request"));
     };
@@ -196,8 +231,20 @@ fn dispatch(phase: &mut Phase, message: Value, data: CatalogCounts) -> Option<Va
         _ if *phase != Phase::Ready => {
             return Some(error(id, -32002, "Session not initialized"));
         }
-        "tools/list" if params.keys().all(|key| key == "_meta") => json!({"tools":[tool_schema()]}),
-        "tools/call" if is_call(params) => tool_result(data),
+        "tools/list" if params.keys().all(|key| key == "_meta") => {
+            let mut tools = vec![tool_schema()];
+            if data.sources.is_some() {
+                tools.push(source_schema());
+            }
+            json!({"tools":tools})
+        }
+        "tools/call" if is_call(params, TOOL) => counts_result(data.counts),
+        "tools/call" if is_call(params, SOURCE_TOOL) && data.sources.is_some() => {
+            let Some(Some(sources)) = &data.sources else {
+                return Some(error(id, -32603, "Snapshot source eligibility unavailable"));
+            };
+            tool_result(sources.clone())
+        }
         _ => return Some(error(id, -32602, "Invalid params")),
     };
     Some(response(id, result))
@@ -208,11 +255,7 @@ fn send(output: &mut impl Write, message: Value) -> io::Result<()> {
     output.flush()
 }
 
-fn serve(
-    mut input: impl BufRead,
-    mut output: impl Write,
-    counts: CatalogCounts,
-) -> io::Result<ExitCode> {
+fn serve(mut input: impl BufRead, mut output: impl Write, data: Snapshot) -> io::Result<ExitCode> {
     let mut bytes = Vec::new();
     let mut phase = Phase::New;
     loop {
@@ -224,7 +267,7 @@ fn serve(
             }
             Frame::Complete => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(request) => {
-                    if let Some(message) = dispatch(&mut phase, request, counts) {
+                    if let Some(message) = dispatch(&mut phase, request, &data) {
                         send(&mut output, message)?;
                     }
                 }
@@ -303,18 +346,27 @@ fn main() -> ExitCode {
         eprintln!("invalid_arguments");
         return ExitCode::from(2);
     };
-    if args.next().is_some() {
-        eprintln!("invalid_arguments");
-        return ExitCode::from(2);
-    }
-    let counts = match inspect_detached_snapshot(Path::new(&path), |tx| catalog_counts(tx)) {
+    let sources = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some(flag), None) if flag == "--source-eligibility" => true,
+        _ => {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        }
+    };
+    let snapshot = match inspect_detached_snapshot(Path::new(&path), |tx| {
+        Ok(Snapshot {
+            counts: catalog_counts(tx)?,
+            sources: sources.then(|| source_eligibility::counts(tx, SCHEMA_VERSION)),
+        })
+    }) {
         Ok(data) => data,
         Err(code) => {
             eprintln!("{code}");
             return ExitCode::FAILURE;
         }
     };
-    match serve(io::stdin().lock(), io::stdout().lock(), counts) {
+    match serve(io::stdin().lock(), io::stdout().lock(), snapshot) {
         Ok(code) => code,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(_) => {
