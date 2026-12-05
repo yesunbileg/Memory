@@ -75,6 +75,35 @@ const SAFE_FAILURES: &[&str] = &[
 ];
 const MAX_SYNC_ERRORS: usize = 128;
 
+fn safe_failure(reason: Option<&str>) -> &'static str {
+    SAFE_FAILURES
+        .iter()
+        .copied()
+        .find(|code| Some(*code) == reason)
+        .unwrap_or("operation_failed")
+}
+
+fn sync_preflight_errors(tx: &Transaction<'_>) -> Option<Vec<Value>> {
+    let Some(setting) = optional_setting(tx, "sync_preflight_errors")? else {
+        return Some(Vec::new());
+    };
+    let items = setting.as_array()?;
+    if items.len() > MAX_SYNC_ERRORS {
+        return None;
+    }
+    let mut output = Vec::new();
+    for item in items.iter().filter_map(Value::as_object) {
+        let reason = item.get("reason");
+        if reason.is_some_and(|v| v.is_array() || v.is_object()) {
+            // These are unhashable in Python's allowlist check. Do not turn an
+            // unsupported legacy archive error into apparently complete status.
+            return None;
+        }
+        output.push(json!({"reason":safe_failure(reason.and_then(Value::as_str))}));
+    }
+    Some(output)
+}
+
 fn sync_errors(tx: &Transaction<'_>) -> Option<Vec<Value>> {
     let mut stmt = tx
         .prepare(
@@ -116,10 +145,7 @@ fn sync_errors(tx: &Transaction<'_>) -> Option<Vec<Value>> {
         {
             return None;
         }
-        let reason = reason
-            .as_deref()
-            .filter(|value| SAFE_FAILURES.contains(value))
-            .unwrap_or("operation_failed");
+        let reason = safe_failure(reason.as_deref());
         output.push(json!({
             "segment_id":segment, "reason":reason, "attempts":attempts,
             "next_attempt":next_attempt, "stage":stage,
@@ -142,14 +168,14 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
     // Python reads this setting even when unbound. Validate the representation
     // without using the path, reading credentials, or returning the value.
     optional_setting(tx, "storage_path")?;
-    // Refuse rather than echo or elide unsupported archived diagnostics.
-    for key in ["import_failures", "sync_preflight_errors"] {
-        if optional_setting(tx, key)?
-            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-        {
-            return None;
-        }
+    // Import diagnostics may carry raw fields; do not echo or silently
+    // discard them. Sync preflight diagnostics expose only safe codes.
+    if optional_setting(tx, "import_failures")?
+        .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
     }
+    let preflight_errors = sync_preflight_errors(tx)?;
     let (pending_conversations, unassigned, conflicts): (i64, i64, i64) = tx
         .query_row(
             "SELECT
@@ -182,7 +208,7 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
         "unassigned_messages":unassigned,
         "pending_jobs":counts.pending_jobs,
         "sync_errors":errors,
-        "sync_preflight_errors":[],
+        "sync_preflight_errors":preflight_errors,
         "import_failures":[],
         "sync_status":if pending {"pending"} else {"no_sources"},
         "notebook_configured":false,

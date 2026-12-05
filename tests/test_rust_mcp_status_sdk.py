@@ -49,13 +49,23 @@ def packet(identifier):
     }
 
 
-@pytest.mark.parametrize("state", ["empty", "pending", "retry"])
+@pytest.mark.parametrize("state", ["empty", "pending", "retry", "preflight"])
 async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path, binary, state):
-    pending = state != "empty"
+    pending = state in ("pending", "retry")
     retry = state == "retry"
     snapshot = tmp_path / "SYNTHETIC_PRIVATE_BACKUP.sqlite"
     oracle = tmp_path / "python.sqlite"
     with Store(tmp_path / "owner.sqlite") as store:
+        if state == "preflight":
+            from ai_memory.diagnostics import SAFE_FAILURES
+
+            codes = sorted(SAFE_FAILURES)
+            store.set_setting(
+                "sync_preflight_errors",
+                ["SYNTHETIC_PRIVATE_IGNORED_SCALAR", None, ["SYNTHETIC_PRIVATE_IGNORED_LIST"]]
+                + [{"reason": code, "token": "SYNTHETIC_PRIVATE_FIELD"} for code in codes]
+                + [{"reason": "SYNTHETIC_PRIVATE_ERROR"}, {"reason": 3}, {}, {"reason": None}],
+            )
         if pending:
             db = store.connection
             first = store.ingest(packet("one"))
@@ -134,6 +144,10 @@ async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path,
                 *reasons[:-1],
                 "operation_failed",
             ]
+        if state == "preflight":
+            assert fields["sync_preflight_errors"] == [
+                {"reason": code} for code in [*codes, *(["operation_failed"] * 4)]
+            ]
         assert fields["unassigned_messages"] == int(pending)
         assert fields["sync_status"] == ("pending" if pending else "no_sources")
         args = {"path": "SYNTHETIC_PRIVATE_REQUEST"}
@@ -180,7 +194,9 @@ async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path,
     [
         "binding",
         "import_diagnostics",
-        "sync_diagnostics",
+        "invalid_preflight_container",
+        "invalid_preflight_reason",
+        "oversized_preflight_list",
         "malformed_storage",
         "unsafe_retry_id",
         "unsafe_retry_stage",
@@ -194,8 +210,12 @@ async def test_unproven_status_is_not_advertised_on_snapshot(tmp_path, binary, u
             store.set_setting("notebook_id", "SYNTHETIC_PRIVATE_NOTEBOOK")
         elif unsupported == "import_diagnostics":
             store.set_setting("import_failures", [{"message": "SYNTHETIC_PRIVATE"}])
-        elif unsupported == "sync_diagnostics":
-            store.set_setting("sync_preflight_errors", [{"reason": "SYNTHETIC_PRIVATE"}])
+        elif unsupported == "invalid_preflight_container":
+            store.set_setting("sync_preflight_errors", {"reason": "SYNTHETIC_PRIVATE"})
+        elif unsupported == "invalid_preflight_reason":
+            store.set_setting("sync_preflight_errors", [{"reason": ["SYNTHETIC_PRIVATE"]}])
+        elif unsupported == "oversized_preflight_list":
+            store.set_setting("sync_preflight_errors", [{"reason": "timeout"}] * 129)
         elif unsupported == "malformed_storage":
             store.connection.execute(
                 "INSERT INTO settings VALUES('storage_path','SYNTHETIC_PRIVATE_INVALID_JSON')"
