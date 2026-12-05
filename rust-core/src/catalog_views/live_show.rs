@@ -7,9 +7,8 @@
 //! no application writes, migrations, checkpoints, or journal-mode changes.
 
 use crate::CatalogResult;
-use memory_rust_catalog::show::live_show as project;
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
-use serde_json::Value;
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
+use rustix::fs::{Mode, OFlags, open};
 use std::{
     fs::{self, File, Metadata},
     io::{ErrorKind, Read},
@@ -92,11 +91,27 @@ fn private_file(path: &Path, uid: u32, missing: &'static str) -> CatalogResult<M
     Ok(stat)
 }
 
+fn protected_ancestors(parent: &Path, uid: u32) -> CatalogResult<()> {
+    // A writable non-sticky ancestor could replace a private child directory.
+    // Root/caller-owned sticky directories such as /tmp protect owned entries.
+    for path in parent.ancestors() {
+        let meta = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
+        if !meta.is_dir()
+            || (meta.uid() != 0 && meta.uid() != uid)
+            || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        {
+            return Err(UNPROTECTED);
+        }
+    }
+    Ok(())
+}
+
 fn archive(path: &Path, uid: u32) -> CatalogResult<Archive> {
     if !path.is_absolute() {
         return Err(UNPROTECTED);
     }
     let parent = path.parent().ok_or(UNPROTECTED)?;
+    protected_ancestors(parent, uid)?;
     let directory = fs::symlink_metadata(parent).map_err(|_| UNAVAILABLE)?;
     if !directory.is_dir()
         || directory.uid() != uid
@@ -127,7 +142,14 @@ fn archive(path: &Path, uid: u32) -> CatalogResult<Archive> {
 fn require_wal_header(path: &Path, expected: Identity) -> CatalogResult<()> {
     // The read handle is checked before reading even its header. SQLite's
     // later separate open uses SQLITE_OPEN_NOFOLLOW and is rechecked again.
-    let mut file = File::open(path).map_err(|_| UNAVAILABLE)?;
+    let mut file = File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| UNAVAILABLE)?,
+    );
     if Identity::from(&file.metadata().map_err(|_| UNAVAILABLE)?) != expected {
         return Err(CHANGED);
     }
@@ -158,10 +180,24 @@ fn sql_failure(error: rusqlite::Error) -> &'static str {
     }
 }
 
-pub fn inspect(path: &Path, id: &str) -> CatalogResult<Value> {
+pub fn inspect<T>(
+    path: &Path,
+    id: &str,
+    require_protected_files: bool,
+    project: impl FnOnce(&Transaction<'_>, &str) -> CatalogResult<T>,
+) -> CatalogResult<T> {
     let deadline = Instant::now() + READ_BUDGET;
     let uid = unprivileged_uid()?;
     let expected = archive(path, uid)?;
+    // A standalone front end has no trusted caller to hold its ordinary
+    // archive lease. Compile/probe only the no-write-permissions case.
+    if require_protected_files
+        && [expected.directory, expected.db, expected.wal, expected.shm]
+            .iter()
+            .any(|file| file.mode & 0o222 != 0)
+    {
+        return Err("live_show_owner_lease_required");
+    }
     require_wal_header(path, expected.db)?;
 
     // No CREATE, URI or immutable flags. SQLite retains normal WAL locking.

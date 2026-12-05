@@ -9,6 +9,7 @@ import struct
 import subprocess
 import termios
 import time
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ def make_backup(tmp_path):
     with Store(tmp_path / "live.sqlite") as store:
         c = conversation()
         c["title"] = "SYNTHETIC_PRIVATE_TITLE"
+        c["account"] = "SYNTHETIC_PRIVATE_ACCOUNT"
         c["created_at"] = "2026-01-01T08:00:00.123499+08:00"
         c["messages"][0]["text"] = "SYNTHETIC_PRIVATE_BODY"
         cid = store.ingest(c)
@@ -235,7 +237,10 @@ def test_snapshot_uses_real_chat_navigation_when_both_streams_are_tty(
     archive = tmp_path / "private.sqlite"
     bronze = tmp_path / "private-backup.sqlite"
     with Store(archive) as store:
-        fixture = conversation()
+        fixture = conversation(
+            title="Жинхэнэ гарчиг\x1b]52;c;AAAA\x07\u202e\nүргэлжлэл",
+            account="work-account\u009b31m",
+        )
         example = fixture["messages"][0]
         fixture["messages"] = [
             {
@@ -247,6 +252,23 @@ def test_snapshot_uses_real_chat_navigation_when_both_streams_are_tty(
             for seq in range(1, 52)
         ]
         store.ingest(fixture)
+        blank_id = store.ingest(
+            conversation(
+                external_id="missing-title",
+                platform="gemini",
+                account="other-account",
+                title="  ",
+                created_at="2026-01-01T00:00:00Z",
+            )
+        )
+        untitled_id = store.ingest(
+            conversation(
+                external_id="null-title",
+                account="wide-account-" + ("高" * 200),
+                title=None,
+                created_at="2025-01-01T00:00:00Z",
+            )
+        )
         backup_archive(store, bronze)
     before = bronze.read_bytes()
     before_files = sorted(tmp_path.iterdir())
@@ -272,9 +294,12 @@ def test_snapshot_uses_real_chat_navigation_when_both_streams_are_tty(
             assert len(data) <= 64 * 1024
         text = data.decode()
         assert signature in text and prompt in data, text
-        assert "\x1b" not in text and "\x07" not in text
+        assert not any(ch in text for ch in "\x1b\x07\x9b\u202e")
         assert "private-backup.sqlite" not in text
-        assert all(len(line) <= width for line in text.splitlines())
+        assert all(
+            sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in line) <= width
+            for line in text.splitlines()
+        )
         return text
 
     try:
@@ -288,11 +313,22 @@ def test_snapshot_uses_real_chat_navigation_when_both_streams_are_tty(
             try:
                 os.close(tty)
                 tty = -1
-                list_screen = frame_until("Selection 1/1")
+                list_screen = frame_until("Selection 1/3")
                 assert "Memory | archived chats" in list_screen
                 assert ("UTC" in list_screen) == (width == 100)
+                assert "Жинхэнэ гарчиг" in list_screen
+                assert "Codex" in list_screen and "work-account" in list_screen
+                assert blank_id in list_screen and untitled_id in list_screen
+                assert "wide-account-高" in list_screen and "…" in list_screen
+                assert "Gemini" in list_screen and "other-account" in list_screen
+                os.write(master, b"j\n")
+                assert f"> {blank_id}" in frame_until("Selection 2/3")
+                os.write(master, b"k\n")
+                frame_until("Selection 1/3")
                 os.write(master, b"\n")
-                assert "Memory | archived messages" in frame_until("Synthetic body 001")
+                reader = frame_until("Synthetic body 001")
+                assert "Memory | archived messages" in reader
+                assert "Жинхэнэ гарчиг" in reader and "work-account" in reader
                 os.write(master, b"j\n")
                 frame_until("Synthetic body 002")
                 os.write(master, b"]\n")
@@ -300,7 +336,7 @@ def test_snapshot_uses_real_chat_navigation_when_both_streams_are_tty(
                 os.write(master, b"[\n")
                 frame_until("Synthetic body 001")
                 os.write(master, b"h\n")
-                assert "Synthetic body" not in frame_until("Selection 1/1")
+                assert "Synthetic body" not in frame_until("Selection 1/3")
                 os.write(master, b"q\n")
                 assert proc.wait(timeout=3) == 0
             finally:
@@ -330,7 +366,7 @@ def test_snapshot_redirected_stdout_stays_metadata_only(tmp_path, rust_terminal)
         os.close(master)
         os.close(tty)
     assert "Memory | offline backup preview" in result.stdout
-    assert "SYNTHETIC_PRIVATE_BODY" not in result.stdout
+    assert "SYNTHETIC_PRIVATE" not in result.stdout
     assert result.stderr == ""
 
 

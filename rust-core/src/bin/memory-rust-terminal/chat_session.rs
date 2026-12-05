@@ -2,7 +2,7 @@
 
 use crate::{fallback_width, messages};
 use memory_rust_catalog::{
-    storage::inspect_detached_chronology,
+    storage::{ChronologicalPage, inspect_detached_chronology},
     terminal_chat::{ChatNavigator, Effect, Key, MAX_ITEMS, MessageRequest},
 };
 use rusqlite::Transaction;
@@ -22,6 +22,7 @@ pub fn interactive() -> bool {
 pub fn run(path: &Path, limit: usize, width: Option<usize>) -> Result<(), &'static str> {
     inspect_detached_chronology(path, limit.min(MAX_ITEMS), |tx, chats| {
         let mut navigator = ChatNavigator::new(&chats)?;
+        load_labels(tx, &chats, &mut navigator);
         let mut input = io::stdin().lock();
         let mut out = io::stdout().lock();
         let repaint = env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb");
@@ -62,6 +63,32 @@ pub fn run(path: &Path, limit: usize, width: Option<usize>) -> Result<(), &'stat
             }
         }
     })
+}
+
+fn load_labels(tx: &Transaction<'_>, chats: &ChronologicalPage, nav: &mut ChatNavigator) {
+    // Select only local display fields for the already-bounded chronology page.
+    // SQLite bounds the fields before materializing them in Rust; a missing or
+    // malformed projection falls back to the existing ID view.
+    let Ok(mut query) = tx.prepare(
+        "SELECT
+            CASE WHEN typeof(title)='text' THEN substr(title, 1, 256) ELSE '' END,
+            CASE WHEN typeof(platform)='text' THEN substr(platform, 1, 48) ELSE '' END,
+            CASE WHEN typeof(account)='text' THEN substr(account, 1, 96) ELSE '' END
+         FROM main.conversations WHERE id=?1",
+    ) else {
+        return;
+    };
+    for chat in &chats.items {
+        if let Ok((title, platform, account)) = query.query_row([&chat.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }) {
+            nav.set_labels(&chat.id, &title, &platform, &account);
+        }
+    }
 }
 
 fn load_page(tx: &Transaction<'_>, request: MessageRequest) -> Result<Value, &'static str> {

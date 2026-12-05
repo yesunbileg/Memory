@@ -218,7 +218,7 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 fn inspect_live(path: &Path, id: &str) -> CatalogResult<Value> {
-    live_show::inspect(path, id)
+    live_show::inspect(path, id, false, memory_rust_catalog::show::live_show)
 }
 
 #[cfg(not(target_os = "linux"))]

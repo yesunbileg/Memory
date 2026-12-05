@@ -57,6 +57,35 @@ struct ChatRow {
     id: String,
     epoch_seconds: f64,
     message_count: i64,
+    labels: Option<ChatLabels>,
+}
+
+struct ChatLabels {
+    title: String,
+    platform: String,
+    account: String,
+}
+
+impl ChatRow {
+    fn title(&self) -> &str {
+        self.labels
+            .as_ref()
+            .map(|labels| labels.title.as_str())
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    fn identity(&self) -> Option<String> {
+        let labels = self.labels.as_ref()?;
+        let mut parts = [labels.platform.as_str(), labels.account.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty());
+        let first = parts.next()?;
+        Some(match parts.next() {
+            Some(account) => format!("{first} · {account}"),
+            None => first.to_owned(),
+        })
+    }
 }
 
 struct Message {
@@ -111,6 +140,7 @@ impl ChatNavigator {
                 id: row.id.clone(),
                 epoch_seconds: row.epoch_seconds,
                 message_count: row.message_count,
+                labels: None,
             });
         }
         Ok(Self {
@@ -119,6 +149,27 @@ impl ChatNavigator {
             selected: 0,
             reader: None,
         })
+    }
+
+    /// Only annotate an item already present in the verified chronology page.
+    /// This is local display text, not an archive or transport serializer.
+    pub fn set_labels(&mut self, id: &str, title: &str, platform: &str, account: &str) {
+        let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id) else {
+            return;
+        };
+        let platform = match platform {
+            "chatgpt" => "ChatGPT",
+            "claude" => "Claude",
+            "codex" => "Codex",
+            "gemini" => "Gemini",
+            "opencode" => "OpenCode",
+            _ => platform,
+        };
+        chat.labels = Some(ChatLabels {
+            title: single_line(title, 256),
+            platform: single_line(platform, 48),
+            account: single_line(account, 96),
+        });
     }
 
     pub fn key(&mut self, key: Key) -> Option<Effect> {
@@ -220,7 +271,7 @@ impl ChatNavigator {
         let width = width.clamp(32, 120);
         let height = height.clamp(10, 80);
         if let Some(reader) = &self.reader {
-            return render_reader(reader, width, height);
+            return render_reader(reader, &self.chats[self.selected], width, height);
         }
         let mut lines = vec![
             "Memory | archived chats".to_owned(),
@@ -239,10 +290,12 @@ impl ChatNavigator {
                 self.selected + 1,
                 self.chats.len()
             ));
-            if width >= 72 {
+            let labeled = self.chats.iter().any(|chat| chat.labels.is_some());
+            if width >= 72 && !labeled {
                 lines.push("  Conversation        UTC                          Messages".into());
             }
-            let slots = height - lines.len();
+            let rows_per_chat = if labeled { 2 } else { 1 };
+            let slots = (height - lines.len()) / rows_per_chat;
             let start = self
                 .selected
                 .saturating_sub(slots / 2)
@@ -250,7 +303,22 @@ impl ChatNavigator {
             for (index, chat) in self.chats.iter().enumerate().skip(start).take(slots) {
                 let marker = if index == self.selected { ">" } else { " " };
                 let id = &chat.id;
-                if width >= 72 {
+                if labeled {
+                    lines.push(format!("{marker} {}", clip(chat.title(), width - 2)));
+                    let count = format!("{} messages", chat.message_count);
+                    let identity = chat.identity().unwrap_or_default();
+                    let mut detail = if width >= 72 {
+                        format!("UTC {} · {count}", utc_label(chat.epoch_seconds))
+                    } else {
+                        count
+                    };
+                    if !identity.is_empty() {
+                        // Keep a very long account from crowding out file metadata.
+                        let identity = clip(&identity, (width - 2).min(48));
+                        detail = format!("{identity} · {detail}");
+                    }
+                    lines.push(format!("  {}", clip(&detail, width - 2)));
+                } else if width >= 72 {
                     lines.push(format!(
                         "{marker} {id:<19} {:<28} {:>8}",
                         utc_label(chat.epoch_seconds),
@@ -375,12 +443,47 @@ fn sanitized(input: &str) -> (String, bool) {
     (text, chars.next().is_some())
 }
 
-fn render_reader(reader: &Reader, width: usize, height: usize) -> String {
+fn single_line(value: &str, max_chars: usize) -> String {
+    let bounded: String = value.chars().take(max_chars).collect();
+    sanitized(&bounded)
+        .0
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clip(value: &str, width: usize) -> String {
+    let cells = |ch: char| ch.width().unwrap_or(0);
+    if value.chars().map(cells).sum::<usize>() <= width {
+        return value.to_owned();
+    }
+    let mut remaining = width.saturating_sub(1);
+    let mut clipped: String = value
+        .chars()
+        .take_while(|&ch| {
+            let Some(left) = remaining.checked_sub(cells(ch)) else {
+                return false;
+            };
+            remaining = left;
+            true
+        })
+        .collect();
+    clipped.push('…');
+    clipped
+}
+
+fn render_reader(reader: &Reader, chat: &ChatRow, width: usize, height: usize) -> String {
     let mut lines = vec![
         "Memory | archived messages".to_owned(),
         "j/k: message  [/]: page  h: chats  q: quit".to_owned(),
         "u/d: scroll within message".to_owned(),
     ];
+    if chat.labels.is_some() {
+        lines.push(clip(chat.title(), width));
+        if let Some(identity) = chat.identity() {
+            lines.push(clip(&identity, width));
+        }
+    }
     if reader.pending.is_some() {
         lines.push("Loading archived messages...".into());
     } else if reader.failed {

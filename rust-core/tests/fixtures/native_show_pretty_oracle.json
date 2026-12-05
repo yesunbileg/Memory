@@ -1,0 +1,107 @@
+{
+  "id": "CG-3C59789A8817B689",
+  "external_id": "synthetic-thread-1",
+  "platform": "chatgpt",
+  "account": "synthetic-local",
+  "title": "Synthetic Монгол title",
+  "project": "Synthetic project",
+  "models": [
+    "Synthetic model",
+    "Синтетик model"
+  ],
+  "created_at": "2026-01-01T01:00:00Z",
+  "updated_at": "2026-02-01T13:15:00+02:00",
+  "source_url": "https://example.invalid/synthetic/1",
+  "revision": 3,
+  "synthetic_annotation": "Synthetic extra v3 column",
+  "messages": [
+    {
+      "id": "2d1a50f29425ab1c2157cee870420265fb4b60165f23d80cf9ab3ae2004c98d5",
+      "conversation_id": "CG-3C59789A8817B689",
+      "native_id": "synthetic-user",
+      "sequence": 1,
+      "role": "user",
+      "kind": "text",
+      "text": "Synthetic raw \n \"quoted\" <>& \u0000 unicode Хөвсгөл",
+      "timestamp": "2026-01-01T01:01:00Z",
+      "model": null,
+      "content_hash": "4343b8a2bce2e3538793d015f82ca8ab445c95c56c878841245bcc8b80008405",
+      "synthetic_rank": 9007199254740993
+    },
+    {
+      "id": "a9f497811531c8e9cbcc0a24975b0b27fd7d9884a77ec4f263571a8fc56bcd5a",
+      "conversation_id": "CG-3C59789A8817B689",
+      "native_id": "synthetic-assistant",
+      "sequence": 2,
+      "role": "assistant",
+      "kind": "thinking_summary",
+      "text": "Synthetic assistant visible summary",
+      "timestamp": "2026-01-01T01:02:00Z",
+      "model": "Synthetic model",
+      "content_hash": "c9f3a30fc1a46829ab45e46e26dd3cc4fcd5708cdff9af29eaf87c25d50dffa9",
+      "synthetic_rank": null
+    }
+  ],
+  "snapshot_conflicts": [
+    {
+      "title": "synthetic alternate B",
+      "project": "Synthetic project",
+      "created_at": "2026-01-01T01:00:00Z",
+      "updated_at": "2026-02-01T13:15:00+02:00",
+      "source_url": "https://example.invalid/synthetic/1",
+      "models": [
+        "Synthetic model",
+        "Синтетик model"
+      ],
+      "messages": [
+        {
+          "native_id": "synthetic-user",
+          "sequence": 1,
+          "role": "user",
+          "text": "synthetic alternate B",
+          "timestamp": "2026-01-01T01:01:00Z",
+          "updated_at": "2026-02-01T13:15:00+02:00"
+        },
+        {
+          "native_id": "synthetic-assistant",
+          "sequence": 2,
+          "role": "assistant",
+          "kind": "thinking_summary",
+          "text": "Synthetic assistant visible summary",
+          "timestamp": "2026-01-01T01:02:00Z",
+          "model": "Synthetic model"
+        }
+      ]
+    },
+    {
+      "title": "synthetic alternate A",
+      "project": "Synthetic project",
+      "created_at": "2026-01-01T01:00:00Z",
+      "updated_at": "2026-02-01T13:15:00+02:00",
+      "source_url": "https://example.invalid/synthetic/1",
+      "models": [
+        "Synthetic model",
+        "Синтетик model"
+      ],
+      "messages": [
+        {
+          "native_id": "synthetic-user",
+          "sequence": 1,
+          "role": "user",
+          "text": "synthetic alternate A",
+          "timestamp": "2026-01-01T01:01:00Z",
+          "updated_at": "2026-02-01T13:15:00+02:00"
+        },
+        {
+          "native_id": "synthetic-assistant",
+          "sequence": 2,
+          "role": "assistant",
+          "kind": "thinking_summary",
+          "text": "Synthetic assistant visible summary",
+          "timestamp": "2026-01-01T01:02:00Z",
+          "model": "Synthetic model"
+        }
+      ]
+    }
+  ]
+}
