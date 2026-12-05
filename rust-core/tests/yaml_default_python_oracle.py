@@ -55,6 +55,8 @@ CASES = {
     "dotless_i_with_hint_in_comment": '# paßword hints\napı_key:\n default: "toy phrase"',
     "unicode_kelvin_in_key": 'api_Key:\n default: "toy phrase"',
     "double_quoted_credential_mapping_key": '"api_key" : # comments\n default: "toy phrase"',
+    "space_before_bare_key_delimiter": 'service_api_key : # comment\n default: "toy phrase"',
+    "tab_before_bare_key_delimiter": "admin.password\t:\n example: 'toy phrase'",
     "single_quoted_credential_mapping_key": "'admin.password':\n example: 'fictional phrase only'",
     "quoted_public_sibling_keeps_default": "'password':\n default: '******'\n'public':\n default: 'title'",
     "mismatched_credential_mapping_quote": "'admin.password\":\n default: 'title'",
@@ -69,6 +71,8 @@ for ending in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "
 MATRIX = {
     "keys": [
         "password:",
+        "password : # comment",
+        "admin.password\t:",
         "db-ſecret: # comment",
         "123apİkey:",
         "apı_key:",

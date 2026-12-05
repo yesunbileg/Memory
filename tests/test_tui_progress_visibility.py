@@ -237,3 +237,66 @@ async def test_status_timer_ignores_partially_unmounted_prompt_during_shutdown(t
     app = ClosingMem(OfflineBackend(tmp_path / "unused.sqlite"))
     async with app.run_test(size=(100, 24)) as pilot:
         await pilot.pause()
+
+
+@pytest.mark.parametrize("width", [54, 100])
+async def test_background_status_fits_after_citation_sidebar_lays_out(tmp_path, width):
+    pytest.importorskip("textual")
+    from ai_memory.archive_lock import archive_lock
+    from ai_memory.store import Store
+    from ai_memory.sync_activity import sync_activity
+    from mem import Mem
+
+    archive = tmp_path / "archive.sqlite"
+    with Store(archive) as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+
+    class OfflineMem(Mem):
+        def poll_notebook(self):
+            pass
+
+        def poll_connection(self):
+            pass
+
+        def _tick(self):
+            # Verify the first laid-out render, not incidental repair by the timer.
+            pass
+
+    app = OfflineMem(Backend(archive))
+    async with app.run_test(size=(width, 24)) as pilot:
+        for _ in range(30):
+            if not app.archive_loading:
+                break
+            await pilot.pause(0.05)
+        assert not app.archive_loading
+        with archive_lock(archive), sync_activity(archive, automatic=True) as publish:
+            publish(
+                {
+                    "phase": "readiness",
+                    "segment_id": "SEG-001",
+                    "batch_id": 1,
+                    "tasks_processed": 2,
+                    "tasks_completed": 1,
+                    "tasks_total": 5,
+                    "upload_bytes_acknowledged": 8192,
+                    "upload_seconds": 2,
+                    "docs_write_bytes_acknowledged": 2048,
+                    "docs_write_seconds": 0,
+                }
+            )
+            assert await app.refresh_archive(force=True)
+            app.ask_messages.append(
+                {"sources": [Citation("A saved excerpt", "dummy", 1, passage="Local excerpt.")]}
+            )
+            app.q("#home").remove_class("empty")
+            for prompt in app.prompts:
+                prompt.refresh_meta()
+            app.refresh_all()
+            await pilot.pause()
+            update = app.screen._compositor.render_full_update()
+            cells = "\n".join("".join(strip.text for strip in line) for line in update.strips)
+            assert "индексжихийг хүлээж" in cells or "Индекс хүлээж байна" in cells, cells
+            assert "Багц · 2/5 боловсруулсан · 40%" in cells
+            assert "Дууссан · 1/5" in cells
+            assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in cells
+            assert "Docs · 2.0 KiB" in cells and "Docs · 2.0 KiB · дундаж" not in cells

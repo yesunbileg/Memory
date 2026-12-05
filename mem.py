@@ -1130,15 +1130,20 @@ class Prompt(Vertical):
         job = app.job
         active_job = job is not None and job.status in ("running", "stopping")
         active = active_job or bool(app.sync_activity)
-        crowded = app.size.width < 54 and self.query_one(".source-hint").display
+        has_source_hint = self.query_one(".source-hint").display
+        crowded = app.size.width < 54 and has_source_hint
         st.display = not crowded or active
         self.query_one(".pfoot").set_class(crowded and active, "stacked")
 
         def phase_label(progress: dict, reserved: int = 0) -> str:
             full = _sync_phase_label(progress)
-            # The citation sidebar and shortcut hints can leave little room even
-            # in a wide terminal. Keep the state visible before the segment ID.
-            if app.size.width < 75 or Text(full).cell_len + reserved > st.size.width:
+            # Sidebar and shortcut hints change during layout. Keep the phase
+            # visible from the first render, even if st.size is still stale.
+            if (
+                has_source_hint
+                or app.size.width < 75
+                or Text(full).cell_len + reserved > st.size.width
+            ):
                 return _sync_phase_label(progress, compact=True)
             return full
 

@@ -58,8 +58,13 @@ fn crossed_synthetic_yaml_shapes_match_the_production_oracle() {
 }
 
 #[test]
-fn quoted_credential_mapping_defaults_are_held_but_siblings_still_pass() {
-    for key in [r#""api_key""#, "'admin.password'"] {
+fn credential_mapping_defaults_are_held_but_siblings_still_pass() {
+    for key in [
+        r#""api_key""#,
+        "'admin.password'",
+        "service_api_key ",
+        "admin.password  ",
+    ] {
         let unsafe_value = format!("{key}:\n  default: 'fictional phrase only'\n");
         assert_eq!(has_unmasked_yaml_default(&unsafe_value), Ok(true), "{key}");
         let safe_sibling = format!("{key}:\n  default: '******'\npublic:\n  default: 'title'\n");

@@ -117,8 +117,10 @@ def test_quoted_guard_retains_nested_parent_and_exits_the_credential_scope():
     assert not has_unmasked_yaml_default(parent + 'label:\n  default: "a public title"')
 
 
-@pytest.mark.parametrize("key", ['"api_key"', "'admin.password'"])
-async def test_quoted_credential_mapping_defaults_do_not_leave_archive(tmp_path, key):
+@pytest.mark.parametrize(
+    "key", ['"api_key"', "'admin.password'", "service_api_key ", "admin.password  "]
+)
+async def test_credential_mapping_defaults_do_not_leave_archive(tmp_path, key):
     remote = Remote()
     with Store(tmp_path / "archive.sqlite") as store:
         entry = conversation()

@@ -222,6 +222,12 @@ class MemoryApplication:
             store.get_setting("notebook_login_profile"),
         )
 
+    def _current_binding(self, store):
+        with store.read_snapshot():
+            return self._connection_key(
+                store, store.get_setting("notebook_id"), store.get_setting("storage_path")
+            )
+
     @asynccontextmanager
     async def notebook(self, store):
         notebook_id = store.get_setting("notebook_id")
@@ -286,17 +292,26 @@ class MemoryApplication:
 
     async def status(self):
         with Store(self.db_path, existing=True) as store:
-            notebook = {"configured": bool(store.get_setting("notebook_id")), "connected": False}
+            binding = self._current_binding(store)
+            notebook = {"configured": bool(binding[0]), "connected": False}
             async with self.notebook(store) as remote:
                 if remote:
                     try:
                         inventory = await remote.list_sources()
-                        observe_inventory(store, inventory)
-                        notebook.update(
-                            connected=True,
-                            sources=len(inventory),
-                            ready_sources=sum(bool(s.get("ready")) for s in inventory),
-                        )
+                        if self._current_binding(store) != binding:
+                            notebook.update(
+                                _error(
+                                    "unverified_sources",
+                                    "NotebookLM login changed during the inventory check; retry.",
+                                )
+                            )
+                        else:
+                            observe_inventory(store, inventory)
+                            notebook.update(
+                                connected=True,
+                                sources=len(inventory),
+                                ready_sources=sum(bool(s.get("ready")) for s in inventory),
+                            )
                     except NotebookLMError as exc:
                         notebook.update(_safe_remote_error(exc))
                     except Exception:
@@ -338,6 +353,7 @@ class MemoryApplication:
 
     async def _retrieve(self, question, *, interactive=False):
         with Store(self.db_path, existing=True) as store:
+            binding = self._current_binding(store)
             frozen = allowed_sources(store)
             eligible = frozen
 
@@ -349,6 +365,12 @@ class MemoryApplication:
             def failed(code, message):
                 return finish(_error(code, message))
 
+            def changed_binding():
+                return failed(
+                    "unverified_sources",
+                    "NotebookLM login changed during the query; the earlier result was withheld.",
+                )
+
             async with self.notebook(store) as remote:
                 if not remote:
                     return failed("not_configured", "Configure a notebook with ai-memory init.")
@@ -358,7 +380,12 @@ class MemoryApplication:
                     )
                 try:
                     trace("inventory_start")
-                    observe_inventory(store, await remote.list_sources())
+                    inventory = await remote.list_sources()
+                    # Account/login can change during an SDK await even with
+                    # identical source IDs and local receipt revisions.
+                    if self._current_binding(store) != binding:
+                        return changed_binding()
+                    observe_inventory(store, inventory)
                     trace("inventory_ready")
                     eligible = allowed_sources(store)
                     frozen = _still_allowed(frozen, eligible)
@@ -375,6 +402,8 @@ class MemoryApplication:
                     trace("sdk_query_start")
                     result = await query(mask_for_upload(question), source_ids=list(frozen))
                     trace("sdk_query_ready")
+                    if self._current_binding(store) != binding:
+                        return changed_binding()
                     answer = result.get("answer")
                     references = result.get("references")
                     eligible = allowed_sources(store)

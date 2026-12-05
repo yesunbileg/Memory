@@ -711,7 +711,7 @@ def _requires_mask(text: str, span: tuple[int, int]) -> bool:
 # A publication stopgap, not a new masking-policy epoch. Previously certified
 # local bytes stay unchanged; known residuals may not leave the machine.
 _YAML_CREDENTIAL_KEY = re.compile(
-    r"[\w.-]*(?:password|secret|api[_-]?key):[ \t]*(?:#.*)?", re.IGNORECASE
+    r"[\w.-]*(?:password|secret|api[_-]?key)[ \t]*:[ \t]*(?:#.*)?", re.IGNORECASE
 )
 _YAML_QUOTED_CREDENTIAL_KEY = re.compile(
     r"""(?P<quote>["'])[\w.-]*(?:password|secret|api[_-]?key)(?P=quote)[ 	]*:[ 	]*(?:#.*)?""",

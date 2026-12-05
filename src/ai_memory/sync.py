@@ -856,6 +856,12 @@ class SyncEngine:
                     (f"source-adoption:{source_id}",),
                 )
             else:
+                if job["new_source_id"] is None:
+                    # Legacy adapters return their ID after transfer. Never
+                    # attest an identity previously reserved by another job.
+                    db.execute("BEGIN IMMEDIATE")
+                    if self._source_id_reserved(source_id):
+                        raise UploadUncertain("Returned source identity is already reserved")
                 db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (source_id,))
                 db.execute(
                     """UPDATE sync_jobs SET stage='registered',new_source_id=?,old_source_ids=?,
@@ -889,9 +895,14 @@ class SyncEngine:
             return isinstance(source_id, str) and bool(source_id) and source_id not in prior_ids
 
         def record_before_transfer(source_id):
-            if not new_registration(source_id):
+            if not new_registration(source_id) or job["new_source_id"] is not None:
                 raise UploadUncertain("File registration did not return a new source identity")
             with db:
+                db.execute("BEGIN IMMEDIATE")
+                if self._source_id_reserved(source_id):
+                    # Inventory can temporarily omit an earlier registration.
+                    # Its durable local ownership must stop transfer anyway.
+                    raise UploadUncertain("File registration returned an already reserved identity")
                 db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (source_id,))
                 db.execute(
                     "UPDATE sync_jobs SET new_source_id=? WHERE id=?", (source_id, job["id"])
@@ -908,12 +919,18 @@ class SyncEngine:
             elapsed = time.monotonic() - started
             if not new_registration(source_id) or (tracked and source_id != job["new_source_id"]):
                 raise UploadUncertain("Upload returned an unverified source identity")
+            self._record_registration(job, source_id, old_ids)
         except Exception as exc:
             # notebooklm-py carries registration IDs on partial upload failures.
             partial = job["new_source_id"] or getattr(exc, "source_id", None)
             definitely_not_sent = getattr(exc, "definitely_not_sent", False)
             with db:
-                if new_registration(partial):
+                db.execute("BEGIN IMMEDIATE")
+                reserved_elsewhere = isinstance(partial, str) and (
+                    partial != job["new_source_id"]
+                    and (partial in prior_ids or self._source_id_reserved(partial))
+                )
+                if new_registration(partial) and not reserved_elsewhere:
                     db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (partial,))
                     db.execute(
                         """UPDATE sync_jobs SET new_source_id=?,stage='processing',failure_phase=?,error=?
@@ -928,10 +945,14 @@ class SyncEngine:
                 else:
                     db.execute(
                         "UPDATE sync_jobs SET stage=? WHERE id=?",
-                        ("pending" if definitely_not_sent else "uncertain", job["id"]),
+                        (
+                            "pending"
+                            if definitely_not_sent and not reserved_elsewhere
+                            else "uncertain",
+                            job["id"],
+                        ),
                     )
             raise
-        self._record_registration(job, source_id, old_ids)
         self._ack_payload(payload_bytes, elapsed)
 
     async def _finish_registration_before_stopping(self, job, path, old_ids, payload_bytes):

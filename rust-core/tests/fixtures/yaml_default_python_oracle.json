@@ -217,6 +217,16 @@
       true
     ],
     [
+      "space_before_bare_key_delimiter",
+      "service_api_key : # comment\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "tab_before_bare_key_delimiter",
+      "admin.password\t:\n example: 'toy phrase'",
+      true
+    ],
+    [
       "single_quoted_credential_mapping_key",
       "'admin.password':\n example: 'fictional phrase only'",
       true
@@ -295,6 +305,8 @@
   "matrix": {
     "keys": [
       "password:",
+      "password : # comment",
+      "admin.password\t:",
       "db-\u017fecret: # comment",
       "123ap\u0130key:",
       "ap\u0131_key:",
@@ -360,8 +372,8 @@
       "\u2028",
       "\u2029"
     ],
-    "cases": 10725,
-    "holds": 1452,
-    "outcomes_sha256": "89458ff19415a854cc0f01ac726591b62f74b2ed28d04f5f76b66bc170662ee0"
+    "cases": 12375,
+    "holds": 1914,
+    "outcomes_sha256": "e6bc4474290d3478039b0c78fc186743e37bed8bb144460cb306fe4f7174098c"
   }
 }
