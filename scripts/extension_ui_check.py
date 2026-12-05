@@ -18,6 +18,9 @@ ORIGIN = "http://127.0.0.1:17771"
 BRIDGE = """() => {
   const data = {}, listeners = [];
   const supported = !location.search.includes('unsupported');
+  const dot = location.search.includes('dot-room');
+  const archiveId = 'a'.repeat(32);
+  if(dot) data.settings = {archiveId,nativeHost:'org.ai_memory.archive_'+archiveId};
   let mode = false;
   window.qaMessages=[];
   window.qaPageCommands=[];
@@ -28,12 +31,16 @@ BRIDGE = """() => {
       getManifest:()=>({version:'fixture'}),
       sendMessage:async m=>{
         qaMessages.push(m.type);
-        if(m.type==='checkApi') return {ok:false,code:'missing_token'};
+        if(m.type==='checkApi') return dot ? {ok:true,archiveId} : {ok:false,code:'missing_token'};
+        if(m.type==='syncDotRoom' && dot) {
+          if(Object.keys(m).join(',') !== 'type') throw Error('Unexpected Dot message data');
+          return {ok:true,created:1,updated:0,unchanged:0,omitted:1};
+        }
         return {ok:false};
       }
     },
     tabs:{
-      query:async()=>[{id:17,url:supported?'https://chatgpt.com/':'https://example.org/'}],
+      query:async()=>[{id:17,url:dot?'https://chatgpt.com/dots/'+'b'.repeat(64)+'~'+'c'.repeat(32):supported?'https://chatgpt.com/':'https://example.org/'}],
       sendMessage:async(id,m,target)=>{
         if(id!==17 || !supported || target?.frameId!==0) throw Error('Unsupported tab or frame');
         qaPageCommands.push(m.type);
@@ -143,6 +150,18 @@ async def verify(output, executable):
             await expect(mode).to_be_disabled()
             await expect(mode).to_have_attribute("aria-pressed", "false")
             assert await page.evaluate("qaPageCommands") == []
+            await expect(page.locator("#dot-sync-panel")).to_be_hidden()
+            await page.goto(ORIGIN + "/popup.html?dot-room")
+            capture = page.get_by_role("button", name="Sync this Dot chat", exact=True)
+            await expect(capture).to_be_visible()
+            await expect(capture).to_have_attribute("aria-disabled", "false")
+            assert not await page.evaluate("qaMessages.includes('syncDotRoom')")
+            await capture.press("Enter")
+            await expect(page.locator("#dot-sync-status")).to_contain_text(
+                "1 created, 0 updated, 0 unchanged, 1 omitted"
+            )
+            assert await page.evaluate("qaMessages.filter(x=>x==='syncDotRoom').length") == 1
+            assert_layout(await page.evaluate(f"({LAYOUT})(document)"))
             assert len(context.pages) == 1
             assert not errors, errors
             print(

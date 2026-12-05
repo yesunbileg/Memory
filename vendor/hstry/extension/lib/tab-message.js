@@ -13,12 +13,12 @@ async function recover(context) {
   const routes = globalThis.aiMemoryPageRoutes;
   const current = await chrome.tabs.get(tabId);
   const actual = routes.pageContext(current?.url);
-  if (
-    !actual ||
-    current.discarded ||
-    (context.provider && actual.provider !== context.provider) ||
-    (Object.hasOwn(context, 'slot') && actual.slot !== context.slot)
-  ) {
+  const matches = context.dotRoom
+    ? routes.dotRoomId(current?.url) === context.dotRoom
+    : actual &&
+      (!context.provider || actual.provider === context.provider) &&
+      (!Object.hasOwn(context, 'slot') || actual.slot === context.slot);
+  if (!matches || current.discarded) {
     throw Error('Provider tab changed');
   }
   await chrome.scripting.executeScript({
@@ -42,7 +42,13 @@ export async function sendProviderMessage(context, message, signal) {
   } catch (error) {
     signal?.throwIfAborted();
     if (!missingReceiver(error)) throw error;
-    const key = JSON.stringify([tabId, documentId, context.provider, context.slot]);
+    const key = JSON.stringify([
+      tabId,
+      documentId,
+      context.provider,
+      context.slot,
+      context.dotRoom,
+    ]);
     let task = recovering.get(key);
     if (!task) {
       task = recover(context).finally(() => recovering.delete(key));

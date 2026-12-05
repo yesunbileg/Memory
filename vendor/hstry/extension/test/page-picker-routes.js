@@ -113,3 +113,30 @@ test('Gemini Gem chat routes preserve account slot and native chat identity', ()
   assert.equal(routes.pageContext(base + '/gem/coding-partner'), null);
   assert.equal(routes.pageContext(base + '/gem/coding-partner/not-a-chat'), null);
 });
+
+test('Dot room sync reads the explicit active room without entering ordinary ChatGPT list mode', () => {
+  const id = 'a'.repeat(64) + '~' + 'b'.repeat(32);
+  for (const url of [
+    home + 'dots/' + id,
+    home + 'dots/' + id.replace('~', '%7E') + '/',
+    home + 'dots?id=' + id,
+  ]) {
+    assert.equal(routes.dotRoomId(url), id);
+    assert.equal(routes.pageContext(url), null);
+  }
+  for (const url of [
+    undefined,
+    home + 'dots',
+    home + 'dots/' + id + '/extra',
+    home + 'dots/' + id.toUpperCase(),
+    home + 'dots/' + id + '?id=' + id,
+    home + 'dots?id=' + id + '&id=' + id,
+    home + 'dots?id=missing',
+    home + 'dots/' + id + '#room',
+    home + 'dots/' + id.replace('~', '%2F'),
+    'https://chatgpt.com.other.invalid/dots/' + id,
+    'https://user@chatgpt.com/dots/' + id,
+    'http://chatgpt.com/dots/' + id,
+  ])
+    assert.equal(routes.dotRoomId(url), null, url);
+});

@@ -19,12 +19,15 @@ from pathlib import Path
 
 from .connection import archive_identity, receiver_proof
 from .normalization import normalize_conversation
-from .store import Store
+from .store import DOT_EXTERNAL_PREFIX, Store
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_CONVERSATIONS = 100
+DOT_WEB_ADAPTER = "dot-web"
+_DOT_ROOM_ID = re.compile(r"[0-9a-f]{64}~[0-9a-f]{32}")
 _PLATFORMS = {
     "chatgpt-web": "chatgpt",
+    DOT_WEB_ADAPTER: "chatgpt",
     "claude-web": "claude",
     "gemini": "gemini",
     "gemini-web": "gemini",
@@ -33,7 +36,11 @@ _EXTENSION_ORIGIN = re.compile(
     r"(?:chrome-extension://[a-p]{32}|moz-extension://[0-9a-fA-F-]{36})\Z"
 )
 _CAPTURE_ACCOUNT_PREFIX = "browser-principal-v1:"
-_CAPTURE_ACCOUNT_FIELDS = {"chatgpt-web": "accountId", "claude-web": "orgId"}
+_CAPTURE_ACCOUNT_FIELDS = {
+    "chatgpt-web": "accountId",
+    DOT_WEB_ADAPTER: "accountId",
+    "claude-web": "orgId",
+}
 
 
 def _normalize_packet(packet: object) -> list[dict]:
@@ -45,6 +52,9 @@ def _normalize_packet(packet: object) -> list[dict]:
     source = packet.get("source")
     if not isinstance(source, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", source):
         raise ValueError("invalid source")
+    dot = adapter == DOT_WEB_ADAPTER
+    if dot != (source == DOT_WEB_ADAPTER):
+        raise ValueError("invalid Dot source")
     conversations = packet.get("conversations")
     if not isinstance(conversations, list) or len(conversations) > MAX_CONVERSATIONS:
         raise ValueError("invalid conversation list")
@@ -58,6 +68,18 @@ def _normalize_packet(packet: object) -> list[dict]:
         metadata = raw.get("metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError("invalid conversation metadata")
+        external_id = raw.get("externalId")
+        namespaced = isinstance(external_id, str) and external_id.startswith(DOT_EXTERNAL_PREFIX)
+        if dot:
+            room_id = external_id[len(DOT_EXTERNAL_PREFIX) :] if namespaced else ""
+            if (
+                not _DOT_ROOM_ID.fullmatch(room_id)
+                or metadata.get("url") != f"https://chatgpt.com/dots/{room_id}"
+                or "capturePrincipal" not in metadata
+            ):
+                raise ValueError("invalid Dot identity")
+        elif _PLATFORMS[adapter] == "chatgpt" and namespaced:
+            raise ValueError("reserved Dot conversation namespace")
         account = (
             metadata.get("accountId")
             or metadata.get("orgId")
@@ -111,6 +133,10 @@ def _normalize_packet(packet: object) -> list[dict]:
         # lossless UTF-8 text.
         json.dumps(conversation, ensure_ascii=False).encode("utf-8")
         ids = [message["native_id"] for message in conversation["messages"]]
+        if dot and any(
+            native_id.startswith("derived:") or len(native_id) > 256 for native_id in ids
+        ):
+            raise ValueError("Dot capture requires stable native message IDs")
         if len(set(ids)) != len(ids):
             raise ValueError("duplicate message IDs")
         result.append(conversation)

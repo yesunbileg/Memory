@@ -16,7 +16,7 @@ class Element {
     this.dataset = {};
     this.events = {};
     this.hidden = /\bhidden\b/.test(attrs);
-    this.disabled = /\bdisabled\b/.test(attrs);
+    this.disabled = /\sdisabled(?:[\s=>])/.test(attrs);
     this.attributes = Object.fromEntries(
       [...attrs.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, key, value]) => [key, value]),
     );
@@ -574,4 +574,89 @@ test('the popup groups missing sign-in tabs and shows only nonzero sync totals',
   await changed({ status: { newValue: data.status } }, 'local');
   assert.equal(get('notice-label').textContent, 'Done');
   assert.equal(get('notice-actions').textContent, '');
+});
+
+const dotRoom = 'https://chatgpt.com/dots/' + 'a'.repeat(64) + '%7E' + 'b'.repeat(32) + '/';
+const syntheticDotCounts = { ok: true, created: 1, updated: 2, unchanged: 3, omitted: 4 };
+
+test('Dot chat capture is manual, local-only, and keeps keyboard focus during the request', async () => {
+  let finish, requested;
+  const receipt = new Promise((resolve) => (finish = resolve));
+  const started = new Promise((resolve) => (requested = resolve));
+  const { get, calls } = await popup({
+    tab: { id: 23, url: dotRoom },
+    workerReply: (message) => {
+      if (message.type !== 'syncDotRoom') return { ok: true };
+      requested();
+      return receipt;
+    },
+  });
+  const button = get('dot-sync');
+  assert.equal(get('dot-sync-panel').hidden, false);
+  assert.equal(get('dot-sync-status').getAttribute('role'), 'status');
+  assert.deepEqual(calls, [{ type: 'checkApi' }], 'opening the popup never captures');
+  button.focus();
+  const action = button.fire('click');
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+  assert.match(get('dot-sync-status').textContent, /Syncing this Dot chat/);
+  await button.fire('click');
+  await started;
+  assert.equal(calls.filter((m) => m.type === 'syncDotRoom').length, 1);
+  assert.deepEqual(calls[1], { type: 'syncDotRoom' });
+  finish(syntheticDotCounts);
+  await action;
+  assert.equal(document.activeElement, button);
+  assert.equal(button.getAttribute('aria-busy'), 'false');
+  assert.equal(
+    get('dot-sync-status').textContent,
+    'Local archive: 1 created, 2 updated, 3 unchanged, 4 omitted.',
+  );
+});
+
+test('Dot chat capture skips other tabs and presents a fixed error instead of response text', async () => {
+  const { get, calls, fixture } = await popup({
+    tab: { id: 23, url: dotRoom },
+    workerReply: (message) =>
+      message.type === 'syncDotRoom'
+        ? { ...syntheticDotCounts, omitted: 'SYNTHETIC_PRIVATE' }
+        : { ok: true },
+  });
+  assert.equal(get('dot-sync-panel').hidden, false);
+  await get('dot-sync').fire('click');
+  assert.match(get('dot-sync-status').textContent, /Could not sync this Dot chat/);
+  assert.doesNotMatch(get('dot-sync-status').textContent, /SYNTHETIC_PRIVATE/);
+  fixture.tab = { id: 24, url: 'https://chatgpt.com/c/' + 'b'.repeat(32) };
+  await get('dot-sync').fire('click');
+  assert.equal(calls.filter((m) => m.type === 'syncDotRoom').length, 1);
+  assert.equal(get('dot-sync-panel').hidden, true);
+  const unmatched = await popup({
+    tab: { id: 25, url: 'https://chatgpt.com/dots/' },
+    workerReply: () => ({ ok: true }),
+  });
+  assert.equal(unmatched.get('dot-sync-panel').hidden, true);
+  assert.deepEqual(unmatched.calls, [{ type: 'checkApi' }]);
+});
+
+test('Dot chat capture does not display a prior receipt on another active room', async () => {
+  let finish, requested;
+  const receipt = new Promise((resolve) => (finish = resolve));
+  const started = new Promise((resolve) => (requested = resolve));
+  const { get, fixture } = await popup({
+    tab: { id: 23, url: dotRoom },
+    workerReply(message) {
+      if (message.type !== 'syncDotRoom') return { ok: true };
+      requested();
+      return receipt;
+    },
+  });
+  get('dot-sync').focus();
+  const action = get('dot-sync').fire('click');
+  await started;
+  fixture.tab = { id: 23, url: dotRoom.replace('b'.repeat(32), 'c'.repeat(32)) };
+  finish(syntheticDotCounts);
+  await action;
+  assert.equal(get('dot-sync-panel').hidden, false);
+  assert.equal(get('dot-sync-status').textContent, '');
+  assert.equal(document.activeElement, get('dot-sync'));
+  assert.equal(get('dot-sync').getAttribute('aria-busy'), 'false');
 });

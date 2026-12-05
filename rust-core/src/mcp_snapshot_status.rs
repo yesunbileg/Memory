@@ -176,11 +176,18 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
         return None;
     }
     let preflight_errors = sync_preflight_errors(tx)?;
+    // Store's LOCAL_ONLY_DOT_SQL excludes Dot history from publication work,
+    // but overall archive totals still count every local message and chat.
     let (pending_conversations, unassigned, conflicts): (i64, i64, i64) = tx
         .query_row(
-            "SELECT
-             (SELECT count(*) FROM (SELECT conversation_id FROM main.messages GROUP BY conversation_id)),
-             (SELECT count(*) FROM main.messages m WHERE NOT EXISTS(
+            "WITH publishable_messages(id, conversation_id) AS NOT MATERIALIZED (
+                 SELECT m.id,m.conversation_id FROM main.messages m
+                 JOIN main.conversations c ON c.id=m.conversation_id
+                 WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
+             )
+             SELECT
+             (SELECT count(*) FROM (SELECT conversation_id FROM publishable_messages GROUP BY conversation_id)),
+             (SELECT count(*) FROM publishable_messages m WHERE NOT EXISTS(
                  SELECT 1 FROM main.segment_messages sm JOIN main.segments s ON s.id=sm.segment_id
                  WHERE sm.message_id=m.id AND s.state!='retired')),
              (SELECT count(*) FROM main.checkpoints WHERE key GLOB 'capture-conflict:*')",

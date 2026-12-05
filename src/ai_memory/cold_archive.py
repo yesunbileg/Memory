@@ -3,6 +3,8 @@
 import json
 from collections import defaultdict
 
+from .store import LOCAL_ONLY_DOT_SQL
+
 ENABLED = "cold_archive_enabled"
 PLAN = "cold_archive_plan"
 NEXT_CHECK = "cold_archive_next_check"
@@ -96,7 +98,7 @@ def stage_unassigned(builder):
             return
         rows = db.execute(
             f"""SELECT m.id,m.conversation_id,m.text FROM messages m JOIN conversations c ON c.id=m.conversation_id
-            WHERE {_AGE} AND NOT EXISTS (
+            WHERE NOT {LOCAL_ONLY_DOT_SQL} AND {_AGE} AND NOT EXISTS (
                 SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
                 WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid""",
             (f"-{IDLE_DAYS} days",),
@@ -119,7 +121,8 @@ def _stage_group(builder, parents, replaced, free):
             f"""SELECT DISTINCT m.rowid,m.id,m.conversation_id,m.text,({_AGE}) AS cold
             FROM segment_messages sm JOIN messages m ON sm.message_id=m.id
             JOIN conversations c ON c.id=m.conversation_id
-            WHERE sm.segment_id IN (SELECT value FROM json_each(?)) ORDER BY m.rowid""",
+            WHERE NOT {LOCAL_ONLY_DOT_SQL}
+              AND sm.segment_id IN (SELECT value FROM json_each(?)) ORDER BY m.rowid""",
             (f"-{IDLE_DAYS} days", json.dumps(parents)),
         ).fetchall()
         cold = _partition(
@@ -183,6 +186,7 @@ def stage_replacement(builder, inventory):
                     FROM segments s JOIN segment_messages sm ON s.id=sm.segment_id
                     JOIN messages m ON m.id=sm.message_id JOIN conversations c ON c.id=m.conversation_id
                     WHERE s.state IN ('sealed','open')
+                    AND NOT {LOCAL_ONLY_DOT_SQL}
                     AND NOT EXISTS (SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id
                         AND j.stage NOT IN ('done','superseded'))
                 )

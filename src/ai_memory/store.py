@@ -17,6 +17,14 @@ from .archive_lock import archive_lock
 from .diagnostics import SAFE_FAILURES, PublicInputError
 from .sync_activity import observed_archive_file_identity
 
+# Accepted only by the verified Dot browser ingest adapter. Use the exact
+# namespace in every publication path; local read/backup totals keep these rows.
+DOT_EXTERNAL_PREFIX = "dot:"
+LOCAL_ONLY_DOT_SQL = "(c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')"
+LOCAL_ONLY_DOT_SEGMENTS_SQL = f"""SELECT DISTINCT sm.segment_id FROM main.segment_messages sm
+    JOIN main.messages m ON m.id=sm.message_id
+    JOIN main.conversations c ON c.id=m.conversation_id WHERE {LOCAL_ONLY_DOT_SQL}"""
+
 
 def digest(value) -> str:
     return hashlib.sha256(
@@ -822,7 +830,9 @@ class Store:
             published = published_message_counts(self, sources)
         ready = waiting = 0
         for chat_id, total in db.execute(
-            "SELECT conversation_id,count(*) FROM messages GROUP BY conversation_id",
+            f"""SELECT m.conversation_id,count(*) FROM messages m
+            JOIN conversations c ON c.id=m.conversation_id
+            WHERE NOT {LOCAL_ONLY_DOT_SQL} GROUP BY m.conversation_id""",
         ):
             if published.get(chat_id, 0) == total:
                 ready += 1
@@ -830,9 +840,11 @@ class Store:
                 waiting += 1
         pending = count("""SELECT COUNT(*) FROM segments s LEFT JOIN source_map sm ON s.id=sm.segment_id
             WHERE s.state!='retired' AND (sm.source_id IS NULL OR sm.revision!=s.revision OR s.content_hash='')""")
-        unassigned = count("""SELECT COUNT(*) FROM messages m
-            WHERE NOT EXISTS(SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
-            WHERE sm.message_id=m.id AND s.state!='retired')""")
+        unassigned = count(f"""SELECT COUNT(*) FROM messages m
+            JOIN conversations c ON c.id=m.conversation_id
+            WHERE NOT {LOCAL_ONLY_DOT_SQL}
+            AND NOT EXISTS(SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
+                WHERE sm.message_id=m.id AND s.state!='retired')""")
         cleanup = count("SELECT COUNT(*) FROM sync_jobs WHERE stage NOT IN ('done','superseded')")
         sync_errors = [
             {

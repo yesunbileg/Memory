@@ -2,7 +2,10 @@
 
 import { scopeFor, nonempty } from './popup-scope.js';
 import { bulkPageSelection, pageSelection, forgetPageTab } from './page-selection.js';
-import { NotLoggedInError, RateLimitedError } from './lib/common.js';
+import { NotLoggedInError, RateLimitedError, fetchJson } from './lib/common.js';
+import { sessionPrincipal } from './chatgpt-sync-list.js';
+import { getChatGPTSession } from './providers/chatgpt.js';
+import { fetchDotConversation } from './providers/dot.js';
 import { PROVIDERS } from './providers/index.js';
 import { normalizeSettings, updateLocalSettings } from './ui.js';
 import {
@@ -388,6 +391,9 @@ async function checkApi() {
 }
 
 const LOCAL_ERRORS = {
+  dot_room_unavailable: 'Open a Dot conversation in the active ChatGPT tab and retry.',
+  dot_history_unavailable: 'Could not verify Dot history. No unverified history was saved.',
+  already_syncing: 'This browser is already syncing a Dot chat.',
   storage_unavailable: 'Browser storage could not save capture progress. Free space and retry.',
   missing_token: 'Set up the local connection in AI Memory Settings first.',
   unauthorized: 'The local AI Memory host does not allow this extension.',
@@ -892,6 +898,110 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+async function currentDotRoom() {
+  const [tab] = (await chrome.tabs.query({ active: true, currentWindow: true })) ?? [];
+  const id = globalThis.aiMemoryPageRoutes.dotRoomId(tab?.url);
+  if (!id || tab.discarded || !Number.isInteger(tab.id) || tab.id < 0)
+    throw localError('dot_room_unavailable');
+  return { tabId: tab.id, dotRoom: id, provider: 'chatgpt' };
+}
+
+async function syncDotRoom() {
+  const initialStop = stopEpoch;
+  await startupReady;
+  if (activeProviders.has('dot')) throw localError('already_syncing');
+  if (initialStop !== stopEpoch) throw localError('sync_stopped');
+  const owner = new AbortController();
+  const { signal } = owner;
+  activeProviders.set('dot', owner);
+  try {
+    const context = await currentDotRoom();
+    const settings = await getSettings();
+    const epoch = observeSettings(settings);
+    const connection = await checkConnection(settings, { signal });
+    if (!connection.ok) return connection;
+    const session = await getChatGPTSession(context, signal);
+    const principal = sessionPrincipal(session);
+    const requireRoom = async () => {
+      signal.throwIfAborted();
+      const current = await currentDotRoom();
+      if (current.tabId !== context.tabId || current.dotRoom !== context.dotRoom)
+        throw localError('dot_room_unavailable');
+    };
+    const guard = async () => {
+      await requireRoom();
+      const latest = sessionPrincipal(await getChatGPTSession(context, signal));
+      if (latest.userId !== principal.userId || latest.accountId !== principal.accountId)
+        throw localError('selection_changed');
+      await requireRoom();
+      if (observeSettings(await getSettings()) !== epoch) throw localError('selection_changed');
+      signal.throwIfAborted();
+    };
+    const read = async (path) => {
+      await requireRoom();
+      const url = new URL(path, 'https://chatgpt.com');
+      const details = url.pathname === `/backend-api/tbo/${encodeURIComponent(context.dotRoom)}`;
+      const room = /^\/backend-api\/messaging\/rooms\/[^/]+(\/messages)?$/.exec(url.pathname);
+      const keys = [...url.searchParams.keys()];
+      const allowedQuery = room?.[1]
+        ? url.searchParams.get('limit') === '32' &&
+          keys.length === new Set(keys).size &&
+          keys.every((key) => key === 'limit' || key === 'before')
+        : keys.length === 0;
+      if (
+        url.origin !== 'https://chatgpt.com' ||
+        url.username ||
+        url.password ||
+        url.hash ||
+        !(details || room) ||
+        !allowedQuery
+      )
+        throw localError('dot_history_unavailable');
+      return fetchJson(
+        url.href,
+        {
+          headers: {
+            Authorization: `Bearer ${session.accessToken}`,
+            'X-Authorization': `Bearer ${session.accessToken}`,
+            'chatgpt-account-id': principal.accountId,
+          },
+          cache: 'no-store',
+          credentials: 'omit',
+          redirect: 'error',
+          signal,
+        },
+        { retries: 1 },
+      );
+    };
+    const { conversation, omitted } = await fetchDotConversation({
+      id: context.dotRoom,
+      ...principal,
+      read,
+    });
+    await guard();
+    let result = { created: 0, updated: 0, unchanged: 0 };
+    if (conversation) {
+      const push = makePush(
+        settings,
+        (receipt) => {
+          result = {
+            created: receipt.created,
+            updated: receipt.updated,
+            unchanged: receipt.unchanged,
+          };
+        },
+        guard,
+        connection.archiveId,
+      );
+      const receipt = await push('dot-web', 'dot-web', [conversation]);
+      if (receipt.accepted !== 1) throw localError('body_too_large');
+    }
+    return { ok: true, ...result, omitted };
+  } finally {
+    if (activeProviders.get('dot') === owner) activeProviders.delete('dot');
+  }
+}
+
 function popupSender(sender) {
   return (
     typeof chrome.runtime.id === 'string' &&
@@ -965,6 +1075,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(respond)
       .catch(() => respond({ ok: false, error: 'AI Memory could not start syncing. Try again.' }));
   };
+  if (message?.type === 'syncDotRoom') {
+    syncDotRoom().then(sendResponse, (error) => {
+      const failure = safeSyncFailure(error);
+      sendResponse({
+        ok: false,
+        ...(failure.code === 'provider_error'
+          ? { code: 'dot_history_unavailable', error: LOCAL_ERRORS.dot_history_unavailable }
+          : failure),
+      });
+    });
+    return true;
+  }
   if (message?.type === 'syncNow') {
     start('manual');
     return true;

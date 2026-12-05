@@ -63,6 +63,27 @@
       return null;
     return { provider: 'gemini', slot: match?.[1] ?? slots[0] ?? null };
   }
+  const dotIdPattern = /^[a-f0-9]{64}~[a-f0-9]{32}$/;
+  function dotRoomId(value) {
+    if (typeof value !== 'string') return null;
+    const url = parsed(value);
+    if (!url || url.origin !== 'https://chatgpt.com' || url.hash) return null;
+    let id;
+    if (/^\/dots\/?$/.test(url.pathname)) {
+      const keys = [...url.searchParams.keys()];
+      if (keys.length !== 1 || keys[0] !== 'id') return null;
+      id = url.searchParams.get('id');
+    } else {
+      const match = /^\/dots\/([^/]+)\/?$/.exec(url.pathname);
+      if (!match || url.search) return null;
+      try {
+        id = decodeURIComponent(match[1]);
+      } catch {
+        return null;
+      }
+    }
+    return dotIdPattern.test(id) ? id : null;
+  }
   const pageContext = (url) => info(parsed(url));
   function rowFromHref(href, pageUrl) {
     if (typeof href !== 'string' || !href.trim() || /^[?#]/.test(href.trim())) return null;
@@ -100,5 +121,10 @@
       ? { kind: 'project', id: id.toLowerCase() }
       : null;
   }
-  globalThis.aiMemoryPageRoutes = Object.freeze({ pageContext, rowFromHref, projectButton });
+  globalThis.aiMemoryPageRoutes = Object.freeze({
+    pageContext,
+    rowFromHref,
+    projectButton,
+    dotRoomId,
+  });
 })();

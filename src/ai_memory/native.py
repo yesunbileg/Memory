@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .archive_files import workspace_for
 from .diagnostics import PublicInputError
-from .ingest import MAX_BODY_BYTES, ArchiveChanged, save_packet
+from .ingest import DOT_WEB_ADAPTER, MAX_BODY_BYTES, ArchiveChanged, save_packet
 from .store import Store
 
 _BROWSER_DIRECTORIES = {
@@ -282,7 +282,7 @@ def _handle(args, stream):
         if store.get_setting("archive_instance_id") != args.archive_id:
             return {"error": "archive_changed"}
         result = save_packet(store, packet)
-        if result["created"] or result["updated"]:
+        if packet.get("adapter") != DOT_WEB_ADAPTER and (result["created"] or result["updated"]):
             from .auto_publish import kick_sync
 
             kick_sync(store)

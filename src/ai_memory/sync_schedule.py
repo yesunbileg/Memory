@@ -4,6 +4,7 @@ import json
 
 from . import cold_archive
 from .privacy import MASKING_POLICY
+from .store import LOCAL_ONLY_DOT_SEGMENTS_SQL, LOCAL_ONLY_DOT_SQL
 
 _HISTORICAL = """(j.stage='superseded' AND j.failure_phase='google_docs_cutover'
     AND j.new_source_id IS NULL)"""
@@ -29,10 +30,14 @@ WITH RECURSIVE
         SELECT e.child FROM edges e JOIN held h ON e.parent=h.id
     ), missing(id) AS (
         SELECT DISTINCT j.segment_id FROM main.sync_jobs j WHERE j.stage='missing'
+    ), local_only(id) AS (
+        {LOCAL_ONLY_DOT_SEGMENTS_SQL}
     )
 SELECT
     EXISTS(SELECT 1 FROM main.messages m
-        WHERE NOT EXISTS(SELECT 1 FROM main.segment_messages sm
+        JOIN main.conversations c ON c.id=m.conversation_id
+        WHERE NOT {LOCAL_ONLY_DOT_SQL}
+          AND NOT EXISTS(SELECT 1 FROM main.segment_messages sm
             JOIN main.segments s ON s.id=sm.segment_id
             WHERE sm.message_id=m.id AND s.state!='retired'))
     OR EXISTS(
@@ -40,6 +45,7 @@ SELECT
         WHERE s.state!='retired'
           AND NOT EXISTS(SELECT 1 FROM missing x WHERE x.id=s.id)
           AND NOT EXISTS(SELECT 1 FROM held x WHERE x.id=s.id)
+          AND NOT EXISTS(SELECT 1 FROM local_only x WHERE x.id=s.id)
           AND (
               (s.id NOT IN (SELECT value FROM json_each(?3))
                AND (s.content_hash='' OR (
@@ -52,6 +58,7 @@ SELECT
     (SELECT min(j.next_attempt) FROM main.sync_jobs j
         WHERE j.stage NOT IN ('done','superseded','missing')
           AND NOT EXISTS(SELECT 1 FROM missing x WHERE x.id=j.segment_id)
+          AND NOT EXISTS(SELECT 1 FROM local_only x WHERE x.id=j.segment_id)
           AND (j.stage NOT IN ('pending','blocked')
                OR NOT EXISTS(SELECT 1 FROM held x WHERE x.id=j.segment_id))),
     EXISTS(SELECT 1 FROM main.sync_jobs j WHERE {_HISTORICAL})

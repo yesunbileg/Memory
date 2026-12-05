@@ -27,7 +27,7 @@ from .publication import forget_inventory_omission, observe_inventory
 from .rust_sync_holds import upload_holds
 from .rust_sync_retry import rust_retry
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
-from .store import Store, digest
+from .store import LOCAL_ONLY_DOT_SEGMENTS_SQL, Store, digest
 from .sync_activity import progress_fields, sync_activity
 from .sync_schedule import read_hold_roots
 from .web_docs_publication import DOCS_SETTING, docs_source_ownership, retain_docs_link_protection
@@ -394,12 +394,24 @@ class SyncEngine:
             held.update(plan["children"])
         return held
 
+    def _local_only_dot_segments(self):
+        return {row[0] for row in self.store.connection.execute(LOCAL_ONLY_DOT_SEGMENTS_SQL)}
+
+    def _contains_local_only_dot(self, segment_id):
+        return bool(
+            self.store.connection.execute(
+                f"SELECT 1 FROM ({LOCAL_ONLY_DOT_SEGMENTS_SQL}) WHERE segment_id=?",
+                (segment_id,),
+            ).fetchone()
+        )
+
     def _dispatch_upload_holds(self, *, native=True, cutover_only=False):
         """Fence new sends while any earlier attempt could already be remote."""
         db = self.store.connection
         roots = read_hold_roots(db, cutover_only=cutover_only)
+        local_only = set() if cutover_only else self._local_only_dot_segments()
         if not roots:
-            return roots
+            return local_only
         edges = set(
             tuple(row) for row in db.execute("SELECT parent_id,segment_id FROM segment_parents")
         )
@@ -408,7 +420,7 @@ class SyncEngine:
             edges.update(
                 (parent, child) for parent in plan["parents"] for child in plan["children"]
             )
-        return upload_holds(roots, edges, native=native)
+        return upload_holds(roots, edges, native=native) | local_only
 
     def _migrate_mapped_sources(self, held):
         """Schedule a replacement when an older archive mapped an unredacted source."""
@@ -469,12 +481,17 @@ class SyncEngine:
     def _enqueue(self, *, segment_ids=None):
         db = self.store.connection
         if segment_ids is None:
-            self._migrate_mapped_sources(self._legacy_upload_holds())
+            self._migrate_mapped_sources(
+                self._legacy_upload_holds() | self._local_only_dot_segments()
+            )
         with db:
             db.execute("BEGIN IMMEDIATE")
             # An identified attempt may need an already-staged successor to
             # receive cleanup ownership. Preparing it is not permission to send.
-            held = self._legacy_upload_holds(include_identified=False)
+            held = (
+                self._legacy_upload_holds(include_identified=False)
+                | self._local_only_dot_segments()
+            )
             plan = self.store.get_setting(cold_archive.PLAN)
             parents = set(plan["parents"]) if plan else set()
             for row in db.execute("""SELECT s.* FROM segments s LEFT JOIN source_map sm ON s.id=sm.segment_id
@@ -560,6 +577,8 @@ class SyncEngine:
 
         db = self.store.connection
         segment, revision = job["segment_id"], job["revision"]
+        if self._contains_local_only_dot(segment):
+            return None
         snapshot = db.execute(
             """SELECT snapshot,sha256,masking_policy FROM outbound_revisions
             WHERE segment_id=? AND revision=?""",
@@ -847,6 +866,8 @@ class SyncEngine:
     async def _process(self, job) -> bool:
         db = self.store.connection
         job = dict(job)
+        if self._contains_local_only_dot(job["segment_id"]):
+            return False
         entered_stage = job["stage"]
         path = self.output_dir / job["title"]
         current = db.execute(
@@ -1201,6 +1222,16 @@ class SyncEngine:
             try:
                 job = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
                 if job is None or job["stage"] in ("done", "superseded", "missing"):
+                    continue
+                if self._contains_local_only_dot(job["segment_id"]):
+                    result["blocked"].append(
+                        {
+                            "segment_id": job["segment_id"],
+                            "reason": "SnapshotError",
+                            "detail": "Segment contains local-only Dot content; stored data retained.",
+                        }
+                    )
+                    result["deferred"] += 1
                     continue
                 if job["segment_id"] in held and job["stage"] in ("pending", "blocked"):
                     # An earlier job in this batch may just have proved an old

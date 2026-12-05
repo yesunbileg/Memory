@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from . import cold_archive
 from .privacy import MASKING_POLICY, find_sensitive, redact_sensitive
 from .revisions import receipt_marker
-from .store import Store, digest
+from .store import LOCAL_ONLY_DOT_SQL, Store, digest
 
 
 class CapacityError(RuntimeError):
@@ -159,9 +159,11 @@ class SegmentBuilder:
             f"# {segment_id}",
             "",
         ]
+        remote_only = f"AND NOT {LOCAL_ONLY_DOT_SQL}" if outbound else ""
         rows = db.execute(
-            """SELECT m.* FROM segment_messages sm JOIN messages m ON m.id=sm.message_id
-            WHERE sm.segment_id=? ORDER BY sm.position""",
+            f"""SELECT m.* FROM segment_messages sm JOIN messages m ON m.id=sm.message_id
+            JOIN conversations c ON c.id=m.conversation_id
+            WHERE sm.segment_id=? {remote_only} ORDER BY sm.position""",
             (segment_id,),
         ).fetchall()
         # A backfilled earlier message can occupy a later arrival slot. Use
@@ -312,9 +314,11 @@ class SegmentBuilder:
                         "UPDATE segments SET state='sealed' WHERE id=? AND state='open'", (row[0],)
                     )
                 self.blocked.append({"reason": "CapacityError", "segment_id": row[0]})
-        pending = db.execute("""SELECT m.id,m.conversation_id FROM messages m WHERE NOT EXISTS(
-            SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
-            WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid""").fetchall()
+        pending = db.execute(f"""SELECT m.id,m.conversation_id FROM messages m
+            JOIN conversations c ON c.id=m.conversation_id
+            WHERE NOT {LOCAL_ONLY_DOT_SQL} AND NOT EXISTS(
+                SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
+                WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid""").fetchall()
         for row in pending:
             try:
                 changed.extend(self._build(row["id"]))
@@ -349,9 +353,10 @@ class SegmentBuilder:
         budget_exhausted = False
         with db:
             pending = db.execute(
-                """SELECT m.* FROM messages m
-                WHERE (? IS NULL OR m.id=?) AND NOT EXISTS(SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
-                WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid""",
+                f"""SELECT m.* FROM messages m JOIN conversations c ON c.id=m.conversation_id
+                WHERE NOT {LOCAL_ONLY_DOT_SQL} AND (? IS NULL OR m.id=?)
+                AND NOT EXISTS(SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
+                    WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid""",
                 (only_message_id, only_message_id),
             ).fetchall()
             # Validate before assigning anything: an oversized message is always retained locally.

@@ -37,6 +37,21 @@
         </button>
         <progress id="sync-progress" aria-label="Local sync progress" hidden></progress>
         <p id="schedule" class="muted" hidden></p>
+        <div id="dot-sync-panel" hidden>
+          <button
+            id="dot-sync"
+            type="button"
+            aria-describedby="dot-sync-scope"
+            aria-disabled="true"
+            aria-busy="false"
+          >
+            Sync this Dot chat
+          </button>
+          <p id="dot-sync-scope" class="muted">
+            Saves to the connected local archive. No file to upload, schedule, or cloud publishing.
+          </p>
+          <p id="dot-sync-status" role="status" aria-atomic="true"></p>
+        </div>
         <div id="notice" role="status" aria-atomic="true">
           <p id="last-sync" class="muted"></p>
           <strong id="notice-label"></strong><span id="notice-counts"></span>

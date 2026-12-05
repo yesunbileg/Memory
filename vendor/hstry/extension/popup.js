@@ -41,6 +41,9 @@ let syncPending = false,
   notice = '',
   writes = Promise.resolve();
 let progressTimer;
+let dotPage = null;
+let dotPending = false;
+let dotNotice = '';
 const syncDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 const rescanRows = Object.fromEntries(
@@ -236,6 +239,7 @@ function summary() {
   };
   for (const [id, text] of Object.entries(lines)) setText(id, text);
   renderBulk();
+  renderDotSync();
 }
 async function readStorage() {
   const ticket = ++storageTicket;
@@ -446,6 +450,96 @@ async function activePage() {
 }
 
 const sameTab = (a, b) => a?.tabId === b?.tabId && a?.url === b?.url;
+
+function dotContext(page) {
+  const room = globalThis.aiMemoryPageRoutes.dotRoomId?.(page?.url);
+  return room && page ? { tabId: page.tabId, room } : null;
+}
+const sameDot = (a, b) => a?.tabId === b?.tabId && a?.room === b?.room;
+
+function setDotPage(next) {
+  const losingFocus = dotPage && !next && document.activeElement === el('dot-sync');
+  if (!sameDot(dotPage, next)) dotNotice = '';
+  dotPage = next;
+  renderDotSync();
+  if (losingFocus) el('settings').focus();
+}
+
+function renderDotSync() {
+  el('dot-sync-panel').hidden = !dotPage;
+  const button = el('dot-sync');
+  button.setAttribute('aria-disabled', String(!dotPage || !connected || dotPending));
+  button.setAttribute('aria-busy', String(dotPending));
+  setText(
+    'dot-sync-status',
+    dotPending
+      ? 'Syncing this Dot chat to the local archive…'
+      : dotNotice || (dotPage && !connected ? 'Connect the local archive first.' : ''),
+  );
+}
+
+const dotError = 'Could not sync this Dot chat. Check the local connection and try again.';
+function dotFailure(code) {
+  if (code === 'dot_room_unavailable') return 'Open the Dot chat you want to sync, then try again.';
+  if (code === 'dot_history_unavailable')
+    return 'Could not read this Dot chat. Confirm you are signed in to ChatGPT and try again.';
+  if (code === 'already_syncing') return 'A local sync is already running. Wait, then try again.';
+  if (code === 'dot_empty') return 'No messages were available to save to the local archive.';
+  if (
+    [
+      'offline',
+      'missing_token',
+      'legacy_pairing',
+      'archive_changed',
+      'incompatible_server',
+      'unauthorized',
+      'archive_unavailable',
+      'connection_timeout',
+      'write_unconfirmed',
+      'rate_limited',
+      'not_logged_in',
+      'network_error',
+    ].includes(code)
+  ) {
+    return friendlyError('', code);
+  }
+  return dotError;
+}
+async function requestDotSync() {
+  if (!dotPage || !connected || dotPending) return;
+  const expected = dotPage;
+  dotPending = true;
+  dotNotice = '';
+  renderDotSync();
+  try {
+    const page = dotContext(await activePage());
+    if (!sameDot(page, expected)) {
+      setDotPage(page);
+      return;
+    }
+    if (!sameDot(dotPage, expected) || !connected) return;
+    const result = await send({ type: 'syncDotRoom' });
+    if (!sameDot(dotPage, expected)) return;
+    const current = dotContext(await activePage());
+    if (!sameDot(current, expected)) {
+      setDotPage(current);
+      return;
+    }
+    const counts = ['created', 'updated', 'unchanged', 'omitted'].map((key) => result?.[key]);
+    if (result?.ok === true && counts.every((value) => Number.isSafeInteger(value) && value >= 0)) {
+      const [created, updated, unchanged, omitted] = counts;
+      dotNotice = `Local archive: ${created} created, ${updated} updated, ${unchanged} unchanged, ${omitted} omitted.`;
+    } else {
+      dotNotice = result?.ok === false ? dotFailure(result.code) : dotError;
+    }
+  } catch {
+    if (sameDot(dotPage, expected)) dotNotice = dotError;
+  } finally {
+    dotPending = false;
+    renderDotSync();
+  }
+}
+el('dot-sync').addEventListener('click', requestDotSync);
 function setBulkPage(page) {
   const next = globalThis.aiMemoryPageRoutes.pageContext(page?.url) ? page : null;
   if (!sameTab(next, bulkPage)) {
@@ -666,6 +760,7 @@ async function updateListMode(toggle = false) {
   el('mode-status').textContent = hint;
   modeBusy = false;
   setBulkPage(page);
+  setDotPage(dotContext(page));
 }
 el('list-mode').addEventListener('click', () => updateListMode(true));
 

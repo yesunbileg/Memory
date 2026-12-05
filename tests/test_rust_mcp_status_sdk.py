@@ -49,13 +49,19 @@ def packet(identifier):
     }
 
 
-@pytest.mark.parametrize("state", ["empty", "pending", "retry", "preflight"])
+@pytest.mark.parametrize("state", ["empty", "pending", "retry", "preflight", "dot_only", "mixed_dot"])
 async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path, binary, state):
-    pending = state in ("pending", "retry")
+    pending = state in ("pending", "retry", "mixed_dot")
+    has_dot = state in ("dot_only", "mixed_dot")
     retry = state == "retry"
     snapshot = tmp_path / "SYNTHETIC_PRIVATE_BACKUP.sqlite"
     oracle = tmp_path / "python.sqlite"
     with Store(tmp_path / "owner.sqlite") as store:
+        if has_dot:
+            fixture_id = "dot:" + "a" * 64 + "~" + "b" * 32
+            store.ingest(packet(fixture_id))
+            if state == "mixed_dot":
+                store.ingest({**packet(fixture_id), "platform": "claude"})
         if state == "preflight":
             from ai_memory.diagnostics import SAFE_FAILURES
 
@@ -148,7 +154,13 @@ async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path,
             assert fields["sync_preflight_errors"] == [
                 {"reason": code} for code in [*codes, *(["operation_failed"] * 4)]
             ]
-        assert fields["unassigned_messages"] == int(pending)
+        assert fields["unassigned_messages"] == int(pending) + int(state == "mixed_dot")
+        if has_dot:
+            assert fields["conversations"] == fields["messages"] == (4 if pending else 1)
+            assert fields["pending_conversations"] == (3 if pending else 0)
+            assert fixture_id not in str(result.structuredContent)
+            if not pending:
+                assert fields["next_actions"] == ["Configure the notebook with ai-memory init."]
         assert fields["sync_status"] == ("pending" if pending else "no_sources")
         args = {"path": "SYNTHETIC_PRIVATE_REQUEST"}
         error = await rs.call_tool(actual.name, args)

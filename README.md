@@ -211,6 +211,17 @@ Open a signed-in ChatGPT, Claude or Gemini tab and turn on **List mode** in **AI
 | Uncheck an item or turn off List mode | Unchecking removes that explicit selection. Turning the mode off hides the controls without changing the list. Neither action deletes archived content. |
 | Enable the provider and click **Sync now** | Fetches the saved items into the paired **local SQLite archive**. Scheduled capture uses the same saved list when enabled. The archive's own sync setting controls automatic publication to NotebookLM. |
 
+**Dot chat:** Open the intended signed-in Dot room on `chatgpt.com`, then choose
+**Sync this Dot chat** in the paired AI Memory extension popup. The extension
+reads the active room through ChatGPT's signed-in API, not a rendered-page
+scrape, and writes visible text to local SQLite without a download or manual
+import. Repeat to pick up new or edited messages; source message IDs prevent
+duplicate copies on replay. This action does not turn on a schedule or publish
+Dot history to Google Docs or NotebookLM. Attachments, widgets, and call
+transcripts are not copied; the result reports messages with omitted content.
+If the account, room, archive pairing, or pagination cannot be verified,
+Memory stops rather than importing unverified history.
+
 Existing selections keep their account and workspace restrictions on upgrade. In Brave, keep a signed-in provider tab open for each container you want to sync. You can select different chats or projects on each account, then click **Sync now** once. The extension looks for matching signed-in tabs across browser windows and reports when a saved account needs a tab. The popup shows accounts checked, chats checked and chats saved while capture runs. A provider switch alone does not authorize capture. If the account or item cannot be verified, it cannot be added. Sync reports incomplete provider listings rather than treating them as a complete project. An empty list captures nothing.
 
 After the archive acknowledges a ChatGPT or Claude chat, later runs can skip its message body when the provider reports the same update time. New selections, missing update times, and updates from the last five minutes still get checked. **Settings → Sync activity and rescan → Rescan** rereads the saved selection for that provider.

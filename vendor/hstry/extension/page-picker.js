@@ -704,7 +704,7 @@
     if (m?.type === 'GET_CHATGPT_TAB_SESSION') {
       if (
         !workerSender(sender) ||
-        !routes.pageContext(location.href) ||
+        (!routes.pageContext(location.href) && !routes.dotRoomId(location.href)) ||
         location.origin !== 'https://chatgpt.com'
       )
         return;
