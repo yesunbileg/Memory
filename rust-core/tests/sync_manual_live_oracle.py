@@ -19,6 +19,7 @@ NAMES = (
     "unverified_map", "stale_fallback", "docs_fallback", "cold_plan_fallback",
     "pending_ambiguous_inventory", "held_current_successor", "held_descendant",
     "held_descendant_unrelated_due", "historical_docs_hold",
+    "dot_only", "dot_mixed_covered", "dot_legacy_mixed_job", "adopted_predecessor",
 )
 
 
@@ -34,6 +35,17 @@ def populate(store, name):
             store.set_setting("cold_archive_plan", {"children": ["staged"], "parents": []})
         return
 
+    if name.startswith("dot_"):
+        with db:
+            db.execute("""INSERT INTO conversations
+                (id,external_id,platform,account,title,models)
+                VALUES('CG-AABBCCDDEEFF0011','dot:synthetic','chatgpt','fixture','Local chat','[]')""")
+            db.execute("""INSERT INTO messages
+                (id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+                VALUES('dot-m','CG-AABBCCDDEEFF0011','dot-m',1,'user','text','fixture','fixture')""")
+        if name == "dot_only":
+            return
+
     with db:
         db.execute("""INSERT INTO conversations
             (id,external_id,platform,account,title,models)
@@ -47,7 +59,14 @@ def populate(store, name):
             VALUES('SEG-001','sealed',1,'2025-01-01','fixture')""")
         db.execute("INSERT INTO segment_messages VALUES('SEG-001','m',1)")
 
-    if name in {"covered", "missing", "restored", "restored_cleanup", "unverified_map", "stale_fallback"}:
+    if name == "dot_legacy_mixed_job":
+        with db:
+            db.execute("INSERT INTO segment_messages VALUES('SEG-001','dot-m',2)")
+            db.execute("""INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt)
+                VALUES('SEG-001',1,'legacy mixed fixture','pending',0)""")
+        return
+
+    if name in {"covered", "dot_mixed_covered", "missing", "restored", "restored_cleanup", "unverified_map", "stale_fallback"}:
         store.save_outbound("SEG-001", 1, "Synthetic fixture publication")
         with db, patch("time.time", return_value=NOW):
             if name != "unverified_map":
@@ -63,6 +82,17 @@ def populate(store, name):
                 observe_inventory(store, [])
             if name in {"restored", "restored_cleanup"}:
                 observe_inventory(store, [{"id": "fixture-source", "ready": True}])
+        return
+
+    if name == "adopted_predecessor":
+        store.save_outbound("SEG-001", 1, "Synthetic older snapshot")
+        with db:
+            db.execute("UPDATE segments SET revision=2 WHERE id='SEG-001'")
+            db.execute("""INSERT INTO checkpoints VALUES('source-adoption:old', 'true')""")
+            db.execute("""INSERT INTO sync_jobs
+                (segment_id,revision,title,stage,next_attempt,new_source_id)
+                VALUES('SEG-001',1,'known older publication','registered',1800,'old'),
+                      ('SEG-001',2,'successor','pending',0,NULL)""")
         return
 
     if name.startswith("held_") or name == "historical_docs_hold":

@@ -60,15 +60,24 @@ fn comment(input: &str) -> Option<(&str, usize)> {
     None
 }
 
-fn value_range(line: &str) -> Option<Range<usize>> {
+fn value_range(line: &str, comments: bool) -> Option<Range<usize>> {
     // ^ is anchored only after LF; its \s* may consume other Unicode
     // whitespace and CR at the start, but the remainder cannot cross CR/LF.
     let trimmed = line.trim_start_matches(python_whitespace);
+    let statement_possible = matches!(trimmed.as_bytes().first(), Some(b'a' | b'A' | b'c' | b'C'));
+    if !comments && !statement_possible {
+        return None;
+    }
     let body = trimmed
         .split_once('\r')
         .map_or(trimmed, |(before, _)| before);
     // The first alternative wins, even if a later SQL comment also matches.
-    let (value, bytes) = statement(body).or_else(|| comment(body))?;
+    let (value, bytes) = (if statement_possible {
+        statement(body)
+    } else {
+        None
+    })
+    .or_else(|| if comments { comment(body) } else { None })?;
     let start = line.len() - trimmed.len() + body.len() - value.len();
     Some(start..start + bytes)
 }
@@ -77,9 +86,12 @@ pub(super) fn spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanErro
     // Every matching statement/comment necessarily satisfies the Python hint:
     // its literal ASCII-case/long-s PASSWORD plus CREATE, ALTER or --.
     let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        if let Some(range) = value_range(body) {
+    // Neither CREATE/ALTER nor the literal comment marker has a Unicode
+    // prefix ambiguity under Python re.IGNORECASE. Leave password spellings
+    // (including long s) to the exact parser.
+    let comments = text.contains("--");
+    for line in text.split('\n') {
+        if let Some(range) = value_range(line, comments) {
             add(
                 out,
                 Category::SqlPassword,
@@ -87,7 +99,25 @@ pub(super) fn spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanErro
                 offset + range.end,
             )?;
         }
-        offset += line.len();
+        // split excludes the LF separator; the final offset is unused.
+        offset += line.len() + 1;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::value_range;
+
+    #[test]
+    fn branch_guards_leave_password_parsing_to_the_exact_matcher() {
+        let statement = "  ALTER USER Ж WITH PaſsWord example";
+        let found = value_range(statement, false).unwrap();
+        assert_eq!(&statement[found], "example");
+        let comment = "Монгол -- temporary PASSWORD жишээ";
+        assert!(value_range(comment, false).is_none());
+        let found = value_range(comment, true).unwrap();
+        assert_eq!(&comment[found], "жишээ");
+        assert!(value_range("Кирилл ALTER USER Ж WITH PASSWORD fixture", false).is_none());
+    }
 }

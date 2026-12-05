@@ -276,3 +276,44 @@ async def test_unproven_status_is_not_advertised_on_snapshot(tmp_path, binary, u
         with pytest.raises(McpError, match="Invalid params") as denied:
             await rust.call_tool("memory_ask", {"question": "SYNTHETIC_PRIVATE_PROMPT"})
         assert "SYNTHETIC_PRIVATE" not in str(denied.value)
+
+
+async def test_snapshot_counts_do_not_substitute_for_configured_local_status(tmp_path, binary):
+    import subprocess
+
+    archive = tmp_path / "owner.sqlite"
+    snapshot = tmp_path / "closed.sqlite"
+    with Store(archive) as store:
+        store.ingest(packet("dot:" + "a" * 64 + "~" + "b" * 32))
+        store.ingest({**packet("ordinary"), "platform": "claude"})
+        store.set_setting("notebook_id", "SYNTHETIC_PRIVATE_NOTEBOOK")
+        backup_archive(store, snapshot)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "ai_memory", "--db", archive, "status"],
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    local = json.loads(result.stdout)
+    assert local["notebook_configured"] is True
+    assert local["messages"] == 2
+    assert local["pending_conversations"] == 1
+    assert local["unassigned_messages"] == 1
+    assert local["sync_status"] == "pending"
+    assert "notebook" not in local  # The live MCP response adds this envelope.
+
+    rust = StdioServerParameters(
+        command=binary, args=["--snapshot", str(snapshot), "--source-eligibility"]
+    )
+    async with asyncio.timeout(15), AsyncExitStack() as stack:
+        rs = await client(stack, rust)
+        assert {tool.name for tool in (await rs.list_tools()).tools} == {
+            "memory_snapshot_counts",
+            "memory_snapshot_source_eligibility",
+        }
+        counts = await rs.call_tool("memory_snapshot_counts", {})
+        assert counts.isError is False
+        assert counts.structuredContent["messages"] == local["messages"]
+        assert "pending_conversations" not in counts.structuredContent
+        assert "notebook_configured" not in counts.structuredContent

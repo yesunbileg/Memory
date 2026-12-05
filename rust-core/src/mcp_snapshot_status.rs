@@ -179,19 +179,28 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
     let preflight_errors = sync_preflight_errors(tx)?;
     // Store's LOCAL_ONLY_DOT_SQL excludes Dot history from publication work,
     // but overall archive totals still count every local message and chat.
+    // A conversation-level index probe counts publishable chats without a
+    // message sweep. When none has messages, CASE also skips membership work.
     let (pending_conversations, unassigned, conflicts): (i64, i64, i64) = tx
         .query_row(
-            "WITH publishable_messages(id, conversation_id) AS NOT MATERIALIZED (
-                 SELECT m.id,m.conversation_id FROM main.messages m
+            "WITH pending(total) AS MATERIALIZED (
+                 SELECT count(*) FROM main.conversations c
+                 WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
+                     AND EXISTS (SELECT 1 FROM main.messages m WHERE m.conversation_id=c.id)
+             )
+             SELECT pending.total,
+             CASE WHEN pending.total = 0 THEN 0 ELSE (
+                 SELECT count(*) FROM main.messages m
                  JOIN main.conversations c ON c.id=m.conversation_id
                  WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
-             )
-             SELECT
-             (SELECT count(*) FROM (SELECT conversation_id FROM publishable_messages GROUP BY conversation_id)),
-             (SELECT count(*) FROM publishable_messages m WHERE NOT EXISTS(
-                 SELECT 1 FROM main.segment_messages sm JOIN main.segments s ON s.id=sm.segment_id
-                 WHERE sm.message_id=m.id AND s.state!='retired')),
-             (SELECT count(*) FROM main.checkpoints WHERE key GLOB 'capture-conflict:*')",
+                     AND NOT EXISTS (
+                         SELECT 1 FROM main.segment_messages sm
+                         JOIN main.segments s ON s.id=sm.segment_id
+                         WHERE sm.message_id=m.id AND s.state!='retired'
+                     )
+             ) END,
+             (SELECT count(*) FROM main.checkpoints WHERE key GLOB 'capture-conflict:*')
+             FROM pending",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -223,4 +232,51 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
         "notebook":{"configured":false,"connected":false},
         "next_actions":actions,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn all_local_history_does_not_scan_messages_for_publication_status() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../tests/fixtures/import_writer_v3.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO conversations(id,external_id,platform,account,models)
+             VALUES('local','dot:fixture','chatgpt','synthetic','[]');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO messages(id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+             SELECT 'm'||i,'local','n'||i,i,'user','text','fixture','digest' FROM n;",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        let counts = memory_rust_catalog::catalog_counts(&tx).unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let observed = callbacks.clone();
+        tx.progress_handler(
+            100,
+            Some(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        );
+        let status = snapshot(&tx, counts).unwrap();
+        assert_eq!(status["conversations"], 1);
+        assert_eq!(status["messages"], 10000);
+        assert_eq!(status["unassigned_messages"], 0);
+        assert_eq!(status["pending_conversations"], 0);
+        assert_eq!(status["sync_status"], "no_sources");
+        let steps = callbacks.load(Ordering::Relaxed) * 100;
+        assert!(
+            steps < 2_000,
+            "local-only status used at least {steps} VM steps"
+        );
+    }
 }

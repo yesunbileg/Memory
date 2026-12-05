@@ -98,9 +98,29 @@ def docs_recovery(store, segment_id=None):
     if not store.get_setting(DOCS_SETTING):
         return {"docs_recovery": pending}
     rows = store.connection.execute(
-        """SELECT p.* FROM google_docs_parts p JOIN segments s ON s.id=p.segment_id
-           WHERE s.state!='retired' AND (p.creating=1 OR p.linking=1)
-             AND (? IS NULL OR p.segment_id=?) ORDER BY p.segment_id,p.part""",
+        """WITH recovery AS (
+               SELECT p.segment_id,p.part,p.document_id,p.creating,p.linking,
+                   CASE
+                     WHEN j.key IS NULL THEN NULL
+                     WHEN NOT json_valid(j.value) THEN 'journal_unreadable'
+                     WHEN json_type(j.value)!='object' OR json_type(j.value,'$.text') IS NOT 'text'
+                         THEN 'journal_unreadable'
+                     WHEN json_type(j.value,'$.pending') IS NOT NULL THEN
+                         CASE WHEN json_type(j.value,'$.pending')='object'
+                                   AND json_type(j.value,'$.pending.id')='text'
+                                   AND json_type(j.value,'$.pending.text')='text'
+                                   AND json_type(j.value,'$.repair') IS NULL
+                              THEN 'write_unconfirmed' ELSE 'journal_unreadable' END
+                     WHEN json_type(j.value,'$.repair') IS NOT NULL THEN
+                         CASE WHEN json_type(j.value,'$.repair')='true'
+                              THEN 'repair_unconfirmed' ELSE 'journal_unreadable' END
+                   END AS journal_state
+               FROM google_docs_parts p JOIN segments s ON s.id=p.segment_id
+               LEFT JOIN checkpoints j ON j.key='docs-web:' || p.document_id
+               WHERE s.state!='retired' AND (? IS NULL OR p.segment_id=?)
+           )
+           SELECT * FROM recovery WHERE creating=1 OR linking=1 OR journal_state IS NOT NULL
+           ORDER BY segment_id,part""",
         (segment_id, segment_id),
     ).fetchall()
     for row in rows:
@@ -127,13 +147,26 @@ def docs_recovery(store, segment_id=None):
                 "if Drive confirms no such Doc exists, you can create one blank Doc with that exact title "
                 "and then run sync. Do not create another copy if the outcome is still unclear.",
             )
+        elif row["journal_state"] is not None:
+            state = row["journal_state"]
+            if state == "journal_unreadable":
+                next_step = (
+                    "Retain the local archive and existing Doc for review. "
+                    "Do not recreate the document or clear its journal."
+                )
+            else:
+                next_step = (
+                    "Run sync to verify the existing Doc against the retained write. "
+                    "Do not recreate or relink it while the write is unconfirmed."
+                )
+            operation.update(state=state, next_step=next_step)
         elif row["creating"]:
             operation.update(
                 state="title_unconfirmed",
                 document_id=document_id,
                 next_step="Run sync to verify the existing document title, without creating another Doc.",
             )
-        else:
+        elif row["linking"]:
             operation.update(
                 state="link_uncertain",
                 document_id=document_id,

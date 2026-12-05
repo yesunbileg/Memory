@@ -423,12 +423,15 @@ pub fn read_manual_local(
              )
              SELECT
                  (SELECT count(*) FROM main.messages m
-                    WHERE NOT EXISTS(SELECT 1 FROM main.segment_messages sm
+                    JOIN main.conversations c ON c.id=m.conversation_id
+                    WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
+                      AND NOT EXISTS(SELECT 1 FROM main.segment_messages sm
                        JOIN main.segments s ON s.id=sm.segment_id
                        WHERE sm.message_id=m.id AND s.state!='retired')),
-                 (SELECT count(*) FROM (
-                    SELECT DISTINCT m.conversation_id FROM main.messages m
-                    WHERE NOT EXISTS(SELECT 1 FROM covered c WHERE c.message_id=m.id))),
+                 (SELECT count(*) FROM main.conversations c
+                    WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
+                      AND EXISTS(SELECT 1 FROM main.messages m WHERE m.conversation_id=c.id
+                          AND NOT EXISTS(SELECT 1 FROM covered p WHERE p.message_id=m.id))),
                  (SELECT count(*) FROM main.segments s LEFT JOIN main.source_map m ON m.segment_id=s.id
                     WHERE s.state!='retired'
                       AND (m.source_id IS NULL OR m.revision!=s.revision OR s.content_hash='')),
@@ -443,57 +446,13 @@ pub fn read_manual_local(
         return Err("manual_sync_requires_python");
     }
 
-    // Same local publication facts as sync_schedule.py. In particular,
-    // a newly queued successor cannot wake the route while its predecessor
-    // may already be remote, but the predecessor's own retry remains due.
-    let (jobs, missing, in_flight, unknown, retry, immediate, historical) = tx
+    // Use the same queue clock as the normal native automatic reader and
+    // Python, but without the opt-in/binding gate. Its predicates already
+    // account for local-only segments and the durable adoption/lineage fence.
+    let (immediate, retry, historical) = tx
         .query_row(
-            "WITH RECURSIVE held(id) AS (
-                 SELECT j.segment_id FROM main.sync_jobs j
-                   WHERE j.stage IN ('uploading','uncertain')
-                       OR (j.stage='processing' AND j.failure_phase='finalize_uncertain')
-                       OR (j.stage='superseded' AND j.failure_phase='google_docs_cutover'
-                           AND j.new_source_id IS NULL)
-                       OR (j.stage IN ('processing','registered','ready') AND NOT EXISTS (
-                           SELECT 1 FROM main.outbound_revisions o
-                           WHERE o.segment_id=j.segment_id AND o.revision=j.revision
-                             AND o.masking_policy=?1))
-                 UNION
-                 SELECT p.segment_id FROM main.segment_parents p JOIN held h ON p.parent_id=h.id
-             ), missing(id) AS (
-                 SELECT DISTINCT segment_id FROM main.sync_jobs WHERE stage='missing'
-             )
-             SELECT
-                 (SELECT count(*) FROM main.sync_jobs WHERE stage NOT IN ('done','superseded')),
-                 EXISTS(SELECT 1 FROM missing),
-                 EXISTS(SELECT 1 FROM main.sync_jobs
-                   WHERE stage NOT IN ('done','superseded','missing')
-                     AND (stage IN ('uploading','uncertain','registered','processing','ready','cleanup')
-                       OR new_source_id IS NOT NULL OR prior_source_ids IS NOT NULL)),
-                 EXISTS(SELECT 1 FROM main.sync_jobs
-                   WHERE stage NOT IN ('pending','blocked','uploading','uncertain','registered',
-                                      'processing','ready','cleanup','done','superseded','missing')),
-                 (SELECT min(j.next_attempt) FROM main.sync_jobs j
-                  WHERE j.stage NOT IN ('done','superseded','missing')
-                    AND NOT EXISTS(SELECT 1 FROM missing h WHERE h.id=j.segment_id)
-                    AND (j.stage NOT IN ('pending','blocked')
-                         OR NOT EXISTS(SELECT 1 FROM held h WHERE h.id=j.segment_id))),
-                 EXISTS(SELECT 1 FROM main.segments s LEFT JOIN main.source_map m ON m.segment_id=s.id
-                    WHERE s.state!='retired'
-                      AND NOT EXISTS(SELECT 1 FROM missing h WHERE h.id=s.id)
-                      AND NOT EXISTS(SELECT 1 FROM held h WHERE h.id=s.id)
-                      AND (s.content_hash='' OR (
-                         (m.source_id IS NULL OR m.revision!=s.revision)
-                         AND NOT EXISTS(SELECT 1 FROM main.sync_jobs j
-                           WHERE j.segment_id=s.id AND j.revision=s.revision)
-                      ) OR (
-                         m.revision=s.revision AND NOT EXISTS(SELECT 1 FROM main.source_receipts r
-                             WHERE r.source_id=m.source_id AND r.masking_policy=?1)
-                      ))),
-                 EXISTS(SELECT 1 FROM main.sync_jobs
-                    WHERE stage='superseded' AND failure_phase='google_docs_cutover'
-                      AND new_source_id IS NULL)",
-            params![masking_policy],
+            include_str!("../../src/ai_memory/sync_schedule.sql"),
+            params![masking_policy, "{}", "[]"],
             |r| {
                 let epoch = |n: f64| {
                     if (0.0..=253_402_300_799.0).contains(&n) {
@@ -502,18 +461,32 @@ pub fn read_manual_local(
                         Schedule::Unknown
                     }
                 };
-                let retry = match r.get_ref(4)? {
+                let retry = match r.get_ref(1)? {
                     ValueRef::Null => Schedule::None,
                     ValueRef::Integer(n) => epoch(n as f64),
                     ValueRef::Real(n) => epoch(n),
                     _ => Schedule::Unknown,
                 };
-                Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, retry,
-                    r.get::<_, bool>(5)?, r.get::<_, bool>(6)?))
+                Ok((r.get::<_, bool>(0)?, retry, r.get::<_, bool>(2)?))
             },
         )
         .map_err(|_| "archive_unavailable")?;
-    let immediate = immediate || unassigned > 0;
+    let (jobs, missing, in_flight, unknown) = tx
+        .query_row(
+            "SELECT
+                 (SELECT count(*) FROM main.sync_jobs WHERE stage NOT IN ('done','superseded')),
+                 EXISTS(SELECT 1 FROM main.sync_jobs WHERE stage='missing'),
+                 EXISTS(SELECT 1 FROM main.sync_jobs
+                   WHERE stage NOT IN ('done','superseded','missing')
+                     AND (stage IN ('uploading','uncertain','registered','processing','ready','cleanup')
+                       OR new_source_id IS NOT NULL OR prior_source_ids IS NOT NULL)),
+                 EXISTS(SELECT 1 FROM main.sync_jobs
+                   WHERE stage NOT IN ('pending','blocked','uploading','uncertain','registered',
+                                      'processing','ready','cleanup','done','superseded','missing'))",
+            [],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+        )
+        .map_err(|_| "archive_unavailable")?;
     let recovery = if unknown {
         Recovery::Unknown
     } else if in_flight || historical {

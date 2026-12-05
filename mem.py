@@ -1473,6 +1473,7 @@ class Job:
     notes: list[Text] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic)
     automatic: bool = False
+    progress_generation: int | None = None
 
 
 class SearchInput(Input):
@@ -1724,6 +1725,13 @@ class Mem(App):
 
     def _clear_archive(self) -> None:
         self.archive_generation += 1
+        if self.job and self.job.progress_generation is not None:
+            # The previous child may still be settling a provider mutation.
+            # Keep its job occupied, but do not show its counters on this archive.
+            for step in self.job.steps:
+                step.progress = {}
+            if self.job.steps:
+                self.job.steps[-1].detail = "Архив солигдсон"
         self.workers.cancel_group(self, "reader")
         self.workers.cancel_group(self, "answers")
         if isinstance(self.screen, ChatDialog):
@@ -3299,6 +3307,8 @@ class Mem(App):
         initializing = False
 
         def show_phase(event: dict) -> None:
+            if job.progress_generation != self.archive_generation:
+                return
             remote_step.progress = event
             remote_step.detail = _sync_phase_label(event)
 
@@ -3335,6 +3345,7 @@ class Mem(App):
                 result = await self.backend.call(kind)
             else:
                 operation = "auto-sync" if job.automatic else "sync"
+                job.progress_generation = generation
                 result = await self.backend.call(operation, on_progress=show_phase)
                 if result.get("automatic") in {"idle", "busy", "stopped"}:
                     remote_step.state = "skip"

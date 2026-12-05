@@ -19,6 +19,8 @@ class Mirror:
             return {"status": "ready" if digest == known else "changed", "hash": digest}
         if action == "prepare":
             return {"status": "ready" if digest == known else "conflict"}
+        if action == "close":
+            return {}
         assert action == "check"
         return {"hash": digest, "revision": len(self.writes)}
 
@@ -98,3 +100,71 @@ async def test_mirror_refuses_a_base_with_unverified_identity(tmp_path):
             await journal.sync_mirror("SQLite text")
         assert error.value.code == "docs_web_uncertain"
         assert remote.writes == []
+
+
+@pytest.mark.parametrize("remote_state", ["before", "after", "unrelated"])
+async def test_new_revision_reconciles_older_pending_write_without_replaying_it(
+    tmp_path, remote_state
+):
+    before = "previous approved text 🧭\n"
+    after = "older pending text 🦦\n"
+    latest = "new approved text 🐎\n"
+    archive = tmp_path / "archive.sqlite"
+    pending = {"text": before, "pending": {"id": "stale-nonce", "text": after}}
+    remote = Mirror({"before": before, "after": after, "unrelated": "other text"}[remote_state])
+
+    with Store(archive) as store:
+        DocumentJournal(store, remote, "document")._save(pending)
+
+    with Store(archive, existing=True) as store:
+        journal = DocumentJournal(store, remote, "document")
+        if remote_state != "after":
+            with pytest.raises(DocsWebError) as error:
+                await journal.sync_mirror(latest)
+            assert error.value.code == "docs_web_uncertain"
+            assert journal._load() == pending
+            assert not remote.writes
+        else:
+            assert await journal.sync_mirror(latest) > 0
+            assert remote.text == latest
+            assert len(remote.writes) == 1
+            assert journal._load() == {"text": latest}
+
+
+@pytest.mark.parametrize("revision", [None, -1, True, "7", 1.5])
+async def test_older_ack_needs_an_exact_server_revision(tmp_path, revision):
+    after = "older pending text"
+    remote = Mirror(after)
+
+    async def check(action, *, id):
+        assert action == "check"
+        return {"revision": revision, "hash": snapshot_sha256(after)}
+
+    remote.call = check
+    pending = {"text": "", "pending": {"id": "stale-nonce", "text": after}}
+    with Store(tmp_path / "archive.sqlite") as store:
+        journal = DocumentJournal(store, remote, "document")
+        journal._save(pending)
+        with pytest.raises(DocsWebError) as error:
+            await journal.sync("latest text")
+        assert error.value.code == "docs_web_uncertain"
+        assert journal._load() == pending
+        assert not remote.writes
+
+
+async def test_observed_old_ack_does_not_bypass_rechecked_approval(tmp_path):
+    after = "older pending text"
+    remote = Mirror(after)
+    pending = {"text": "", "pending": {"id": "stale-nonce", "text": after}}
+
+    def approval_revoked():
+        raise DocsWebError("docs_web_conflict")
+
+    with Store(tmp_path / "archive.sqlite") as store:
+        journal = DocumentJournal(store, remote, "document", before_mutation=approval_revoked)
+        journal._save(pending)
+        with pytest.raises(DocsWebError) as error:
+            await journal.sync("new approved text")
+        assert error.value.code == "docs_web_conflict"
+        assert journal._load() == pending
+        assert not remote.writes

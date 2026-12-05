@@ -196,3 +196,47 @@ async def test_automatic_publisher_stops_on_docs_reauthentication(tmp_path, monk
         with auto_publish._lock(store.path, ".publish-worker.lock") as owner:
             await auto_publish._publish(store, os.dup(owner))
         assert calls == [True]
+
+
+@pytest.mark.parametrize(
+    ("journal", "state"),
+    [
+        (
+            '{"text":"local private fixture","pending":{"id":"private-nonce","text":"private target"}}',
+            "write_unconfirmed",
+        ),
+        ('{"text":"local private fixture","repair":true}', "repair_unconfirmed"),
+        ('{"text":"private malformed fixture",', "journal_unreadable"),
+        ('{"text":"private target","pending":null}', "journal_unreadable"),
+        ('{"text":"private target","pending":{"text":"private target"}}', "journal_unreadable"),
+        ('{"text":"private target","repair":false}', "journal_unreadable"),
+        (
+            '{"text":"private target","repair":true,"pending":{"id":"private nonce","text":"private target"}}',
+            "journal_unreadable",
+        ),
+    ],
+)
+@pytest.mark.parametrize("linking", [0, 1])
+def test_docs_recovery_reports_write_state_without_reading_provider_or_echoing_model(
+    tmp_path, journal, state, linking
+):
+    docs, remote = FindableDocs(), Notebook()
+    with Store(tmp_path / "memory.sqlite") as store:
+        sid, _ = prepare(tmp_path, store, remote, docs)
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO google_docs_parts(segment_id,part,document_id,source_id,linking) "
+                "VALUES (?,0,'synthetic-doc','synthetic-source',?)",
+                (sid, linking),
+            )
+            store.connection.execute(
+                "INSERT INTO checkpoints VALUES('docs-web:synthetic-doc',?)", (journal,)
+            )
+        before = tuple(store.connection.iterdump())
+        (row,) = docs_recovery(store, sid)["docs_recovery"]
+        assert row["state"] == state and row["part"] == 1 and row["segment_id"] == sid
+        assert "private" not in str(row)
+        assert "attach this same Doc" not in row["next_step"]
+        assert docs_recovery(store, "unrelated") == {"docs_recovery": []}
+        assert tuple(store.connection.iterdump()) == before
+        assert not docs.documents and not remote.sources

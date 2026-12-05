@@ -125,6 +125,26 @@ class DocumentJournal:
         if type(remote.get("revision")) is not int or remote["revision"] < 0:
             raise DocsWebError("docs_web_uncertain")
 
+    async def _observe_superseded_write(self, record):
+        """Only observe the old model; the new approval cannot resend its write."""
+        after = record["pending"]["text"]
+        # Preserve the publication hold even on the observation-only route.
+        reject_unmasked_yaml_default(after)
+        remote = await self.provider.call("check", id=self.document_id)
+        if (
+            remote.get("hash") != snapshot_sha256(after)
+            or type(remote.get("revision")) is not int
+            or remote["revision"] < 0
+        ):
+            raise DocsWebError("docs_web_uncertain")
+        # Drop the editor session holding the previous nonce before planning
+        # the newly approved write. This does not mutate the document.
+        await self.provider.call("close", id=self.document_id)
+        self._check_mutation()
+        if self._load() != record:
+            raise DocsWebError("docs_web_uncertain")
+        self._save({"text": after})
+
     async def sync(self, text):
         self.write_payload_bytes = 0
         self.repaired = False
@@ -134,7 +154,12 @@ class DocumentJournal:
         if "repair" in record:
             raise DocsWebError("docs_web_uncertain")
         if "pending" in record:
-            await self._send(record, recovering=True)
+            # A large document may still be on its first bounded edit. Its
+            # exact next target, not the final document, authorizes recovery.
+            if record["pending"]["text"] == _next_target(record["text"], text):
+                await self._send(record, recovering=True)
+            else:
+                await self._observe_superseded_write(record)
             record = self._load()
         while record["text"] != text:
             # Opening the document first keeps a closed browser from creating an uncertain write.

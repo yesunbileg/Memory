@@ -92,3 +92,99 @@ async def test_indexing_progress_reaches_terminal_cells(width, request):
         finally:
             backend.release.set()
             await until(pilot, lambda: app.job is None or app.job.status != "running")
+
+
+@pytest.mark.parametrize("width", [54, 100])
+async def test_foreground_sync_progress_cannot_follow_replaced_archive(tmp_path, width):
+    pytest.importorskip("textual")
+    from test_store import conversation
+
+    from ai_memory.store import Store
+    from mem import JobDialog, Mem
+
+    path = tmp_path / "archive.sqlite"
+    replacement = tmp_path / "replacement.sqlite"
+    for archive, label in ((path, "old"), (replacement, "new")):
+        with Store(archive) as store:
+            store.ingest(conversation(external_id=label))
+
+    class PausedSync(Backend):
+        callback = None
+
+        def __init__(self):
+            super().__init__(path)
+            self.release = asyncio.Event()
+
+        async def call(self, operation, question="", *, on_progress=None):
+            assert operation == "sync"
+            self.callback = on_progress
+            on_progress(
+                {
+                    "phase": "readiness",
+                    "tasks_processed": 2,
+                    "tasks_total": 5,
+                    "tasks_completed": 1,
+                    "upload_bytes_acknowledged": 8192,
+                    "upload_seconds": 2,
+                }
+            )
+            await self.release.wait()
+            return {"completed": 1}
+
+    class OfflineMem(Mem):
+        def poll_notebook(self):
+            pass
+
+        def poll_connection(self):
+            pass
+
+    backend = PausedSync()
+    app = OfflineMem(backend)
+
+    def cells():
+        update = app.screen._compositor.render_full_update()
+        return "\n".join("".join(strip.text for strip in line) for line in update.strips)
+
+    async def until(pilot, condition):
+        for _ in range(30):
+            await pilot.pause(0.05)
+            if condition():
+                return
+        assert condition()
+
+    async with app.run_test(size=(width, 24)) as pilot:
+        try:
+            await until(pilot, lambda: not app.archive_loading)
+            app.start_job("sync")
+            await until(pilot, lambda: "8.0 KiB" in cells())
+            generation = app.archive_generation
+            replacement.replace(path)
+            assert await app.refresh_archive(force=True)
+            assert app.archive_generation > generation
+            # Let the old transport settle; do not start another.
+            assert app.job.status == "running"
+            assert not app.job.steps[-1].progress
+            # A final callback from the old worker must not relabel the new archive.
+            backend.callback(
+                {
+                    "phase": "upload",
+                    "tasks_processed": 4,
+                    "tasks_total": 5,
+                    "tasks_completed": 3,
+                    "upload_bytes_acknowledged": 16384,
+                    "upload_seconds": 2,
+                }
+            )
+            assert not app.job.steps[-1].progress
+            for view in ("modal", "footer"):
+                await pilot.pause(0.15)
+                assert "KiB" not in cells()
+                assert "Багц" not in cells()
+                assert "Архив солигдсон" in cells()
+                if view == "modal":
+                    assert isinstance(app.screen, JobDialog)
+                    await pilot.press("escape")
+        finally:
+            backend.release.set()
+            await until(pilot, lambda: app.job.status != "running")
+        assert app.job.error_code == "archive_changed"
