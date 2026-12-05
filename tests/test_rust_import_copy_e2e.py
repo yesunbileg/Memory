@@ -135,7 +135,11 @@ def test_rust_copy_preflights_no_clobber_and_never_publishes_partial(tmp_path, w
     assert not list(tmp_path.glob(".memory-detached-import-*"))
 
 
-def test_bad_subprocess_reply_cannot_publish_output(tmp_path):
+@pytest.mark.parametrize(
+    "counts",
+    [{"inserted": 2, "exact_replays": 0}, {"inserted": 0, "exact_replays": 0, "appended": 2}],
+)
+def test_bad_subprocess_reply_cannot_publish_output(tmp_path, counts):
     archive = tmp_path / "source.sqlite"
     snapshot = tmp_path / "closed.sqlite"
     with Store(archive) as store:
@@ -143,10 +147,8 @@ def test_bad_subprocess_reply_cannot_publish_output(tmp_path):
     records = tmp_path / "records.json"
     records.write_text(json.dumps(json.loads(ORACLE.read_text())["input"]))
     fake = tmp_path / "synthetic-writer"
-    fake.write_text(
-        "#!/bin/sh\ncat >/dev/null\n"
-        """printf '%s\\n' '{"protocol_version":1,"inserted":2,"exact_replays":0}'\n"""
-    )
+    receipt = json.dumps({"protocol_version": 1, **counts})
+    fake.write_text("#!/bin/sh\ncat >/dev/null\n" f"printf '%s\\n' '{receipt}'\n")
     fake.chmod(0o700)
     output = tmp_path / "must-not-publish.sqlite"
     result = run_cli(tmp_path, snapshot, records, output, fake)
@@ -195,3 +197,80 @@ def test_raw_and_canonical_packets_produce_identical_rows_and_rollback(tmp_path,
         assert json.loads(result.stdout)["error"]["code"] == "requires_reconciliation"
         assert not out.exists() and not list(tmp_path.glob(".memory-detached-import-*"))
     assert sources_before == [p.read_bytes() for p in outputs]
+
+
+def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writer):
+    initial = json.loads(ORACLE.read_text())["input"][0]
+    extended = json.loads(json.dumps(initial))
+    extended["messages"].append({
+        "native_id": "new/өгүүлбэр",
+        "sequence": len(initial["messages"]) + 1,
+        "role": "user",
+        "kind": "text",
+        "text": "Exact extension 🦀\r\n",
+        "timestamp": "2025-01-01T00:00:10.123Z",
+        "updated_at": "2025-01-01T00:00:10.123Z",
+    })
+    source = tmp_path / "closed.sqlite"
+    with Store(tmp_path / "python.sqlite") as store:
+        conversation_id = store.ingest(initial, reconcile_order=True)
+        backup_archive(store, source)
+        store.ingest(extended, reconcile_order=True)
+        expected = store.get_conversation(conversation_id)
+        oracle = tmp_path / "python-append.sqlite"
+        backup_archive(store, oracle)
+
+    records = tmp_path / "append.json"
+    records.write_text(json.dumps([extended], ensure_ascii=False))
+    before = source.read_bytes()
+    output = tmp_path / "extended.sqlite"
+    result = run_cli(tmp_path, source, records, output, writer)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout) == {
+        "created_copy": True, "inserted": 0, "exact_replays": 0, "appended": 1,
+    }
+    assert source.read_bytes() == before
+    assert state(output) == state(oracle)
+    assert expected["revision"] == 2
+    assert expected["messages"][-1]["text"] == "Exact extension 🦀\r\n"
+    assert state(source)[1] == sorted(
+        [row for row in state(output)[1] if row[3] < len(extended["messages"])]
+    )
+    replay = tmp_path / "replay-extended.sqlite"
+    result = run_cli(tmp_path, output, records, replay, writer)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout) == {
+        "created_copy": True, "inserted": 0, "exact_replays": 1,
+    }
+    assert state(replay) == state(output)
+    shown = subprocess.run(
+        [
+            sys.executable, "-m", "ai_memory", "--db", str(replay),
+            "show", conversation_id,
+        ],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT)))},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    assert shown.returncode == 0 and not shown.stderr
+    assert json.loads(shown.stdout) == expected
+
+    # A shorter snapshot, a modified prefix and metadata changes are outside
+    # this slice and must not silently become replays or partially publish.
+    unsupported = [initial] + [json.loads(json.dumps(extended)) for _ in range(3)]
+    for idx, mutated in enumerate(unsupported):
+        if idx == 1:
+            mutated["messages"][0]["text"] += "edited"
+        if idx == 2:
+            mutated["messages"][0]["updated_at"] = "2030-01-01T00:00:00.000Z"
+        if idx == 3:
+            mutated["title"] = "changed"
+        records.write_text(json.dumps([mutated], ensure_ascii=False))
+        refused = tmp_path / f"refused-{idx}.sqlite"
+        result = run_cli(tmp_path, output, records, refused, writer)
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert json.loads(result.stdout)["error"]["code"] == "requires_reconciliation"
+        assert not refused.exists()
+    assert not (tmp_path / "DEFAULT_ARCHIVE_MUST_NOT_OPEN.sqlite").exists()

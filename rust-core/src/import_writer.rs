@@ -27,6 +27,7 @@ pub enum DetachedImportError {
 pub struct DetachedImportSummary {
     pub inserted: usize,
     pub exact_replays: usize,
+    pub appended: usize,
 }
 
 type Result<T> = std::result::Result<T, DetachedImportError>;
@@ -140,11 +141,11 @@ fn version<'a>(
     .find(|clock| !clock.is_empty())
 }
 
-fn conversation_match(
+fn matched_conversation_revision(
     tx: &Transaction<'_>,
     c: &PreparedConversation<'_>,
     models: &str,
-) -> Result<Option<bool>> {
+) -> Result<Option<i64>> {
     let mut statement = tx
         .prepare_cached(
             "SELECT id, external_id, platform, account, title, project,
@@ -174,12 +175,15 @@ fn conversation_match(
             Some(models),
         ],
     )
-    .map_err(storage)?
-        && row.get::<_, i64>(10).map_err(storage)? == 1;
-    Ok(Some(same && rows.next().map_err(storage)?.is_none()))
+    .map_err(storage)?;
+    let revision: i64 = row.get(10).map_err(storage)?;
+    if !same || revision < 1 || rows.next().map_err(storage)?.is_some() {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    Ok(Some(revision))
 }
 
-fn messages_match(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Result<bool> {
+fn matched_prefix_len(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Result<usize> {
     // A complete row, order, and stored source clock must match, not only a
     // digest. This cannot turn an existing changed transcript into a replay.
     let mut query = tx
@@ -192,9 +196,9 @@ fn messages_match(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Result<
         )
         .map_err(storage)?;
     let mut rows = query.query([&c.id]).map_err(storage)?;
-    for m in &c.messages {
+    for (idx, m) in c.messages.iter().enumerate() {
         let Some(row) = rows.next().map_err(storage)? else {
-            return Ok(false);
+            return Ok(idx);
         };
         if !all_text(
             row,
@@ -213,10 +217,13 @@ fn messages_match(tx: &Transaction<'_>, c: &PreparedConversation<'_>) -> Result<
         .map_err(storage)?
             || row.get::<_, i64>(9).map_err(storage)? != m.sequence
         {
-            return Ok(false);
+            return Err(DetachedImportError::RequiresReconciliation);
         }
     }
-    Ok(rows.next().map_err(storage)?.is_none())
+    if rows.next().map_err(storage)?.is_some() {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    Ok(c.messages.len())
 }
 
 fn require_no_alternate(tx: &Transaction<'_>, id: &str) -> Result<()> {
@@ -235,7 +242,11 @@ fn require_no_alternate(tx: &Transaction<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn insert(tx: &Transaction<'_>, c: &PreparedConversation<'_>, models: &str) -> Result<()> {
+fn insert_conversation(
+    tx: &Transaction<'_>,
+    c: &PreparedConversation<'_>,
+    models: &str,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO main.conversations
          (id,external_id,platform,account,title,project,created_at,updated_at,source_url,models,revision)
@@ -245,6 +256,14 @@ fn insert(tx: &Transaction<'_>, c: &PreparedConversation<'_>, models: &str) -> R
             c.created_at, c.updated_at, c.source_url, models,
         ],
     ).map_err(storage)?;
+    Ok(())
+}
+
+fn insert_message_suffix(
+    tx: &Transaction<'_>,
+    c: &PreparedConversation<'_>,
+    start: usize,
+) -> Result<()> {
     let mut dangling = tx
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.checkpoints WHERE key=?1)")
         .map_err(storage)?;
@@ -258,7 +277,7 @@ fn insert(tx: &Transaction<'_>, c: &PreparedConversation<'_>, models: &str) -> R
     let mut checkpoints = tx
         .prepare_cached("INSERT INTO main.checkpoints (key,value) VALUES (?1,?2)")
         .map_err(storage)?;
-    for m in &c.messages {
+    for m in &c.messages[start..] {
         let key = format!("message-version:{}", m.id);
         if dangling
             .query_row([&key], |r| r.get::<_, bool>(0))
@@ -315,11 +334,27 @@ fn apply_prepared(
     for c in conversations {
         require_no_alternate(tx, &c.id)?;
         let models = model_bytes(&c.models);
-        match conversation_match(tx, c, &models)? {
-            Some(true) if messages_match(tx, c)? => summary.exact_replays += 1,
-            Some(_) => return Err(DetachedImportError::RequiresReconciliation),
+        match matched_conversation_revision(tx, c, &models)? {
+            Some(revision) => {
+                let prefix = matched_prefix_len(tx, c)?;
+                if prefix == c.messages.len() {
+                    summary.exact_replays += 1;
+                } else {
+                    let next = revision
+                        .checked_add(1)
+                        .ok_or(DetachedImportError::RequiresReconciliation)?;
+                    insert_message_suffix(tx, c, prefix)?;
+                    tx.execute(
+                        "UPDATE main.conversations SET revision=?1 WHERE id=?2",
+                        params![next, c.id],
+                    )
+                    .map_err(storage)?;
+                    summary.appended += 1;
+                }
+            }
             None => {
-                insert(tx, c, &models)?;
+                insert_conversation(tx, c, &models)?;
+                insert_message_suffix(tx, c, 0)?;
                 summary.inserted += 1;
             }
         }
@@ -327,8 +362,8 @@ fn apply_prepared(
     Ok(summary)
 }
 
-/// Atomically import already normalized, alias-free insert or exact replay
-/// records into a trusted, private *detached* Memory v3 archive.
+/// Atomically import already normalized, alias-free insert, exact replay,
+/// or exact-prefix append records into a trusted, private *detached* Memory v3 archive.
 ///
 /// The caller owns the closed copy and must open it with normal SQLite
 /// locking, read-write, DELETE journaling, synchronous FULL or EXTRA,
@@ -337,9 +372,11 @@ fn apply_prepared(
 /// The helper does not accept a database path, initialize/migrate anything,
 /// touch publication state, or send external/production receipts.
 ///
-/// An existing conversation must be untouched revision 1 with exactly the
-/// same complete rows and version checkpoints. Any edit/new turn/alternate
-/// requires the established stateful owner and aborts the entire packet.
+/// An existing conversation must have exactly matching metadata and the incoming
+/// transcript must contain every stored message and version checkpoint as an
+/// unchanged, dense prefix. A nonempty suffix inserts new rows and advances the
+/// local revision once. Edits, truncated snapshots, changed metadata or versions,
+/// conflicting identities and alternates abort the entire packet.
 /// Neither a failed/unsupported call nor a commit-unconfirmed outcome is a
 /// receipt or permission to fall back to a second writer on the same archive.
 pub fn apply_detached_import(

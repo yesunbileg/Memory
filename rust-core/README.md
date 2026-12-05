@@ -149,3 +149,21 @@ The detached Rust MCP process supports optional aggregate source eligibility
 with `--source-eligibility` alongside `--snapshot`. It reports counts for that
 closed snapshot; it does not confirm current remote state or contact a
 provider. The existing default tool list does not change.
+
+## Exact-prefix append on a detached copy
+
+The existing local `ai-memory rust-import-copy` workflow also accepts an
+alias-free normalized transcript whose conversation metadata, every prior
+message, and every prior message-version checkpoint exactly match the current
+archive. The input must include the full existing prefix and use dense
+sequence numbers. New suffix rows and their checkpoints are inserted and the
+conversation revision advances once in the same transaction. The CLI reports
+an `appended` count when at least one conversation was extended; it omits that
+field otherwise. The source backup is unchanged, and an exact retry on another
+copy does not advance the revision.
+
+Metadata edits (including changed conversation timestamps), truncated or
+reordered snapshots, changed prefix versions, alternate captures, and
+published or segmented state remain unsupported. Use this only with a closed,
+private backup and a new output, not a live archive or the normal collector.
+This does not transfer live writer ownership or establish search-index parity.

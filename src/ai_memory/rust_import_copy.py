@@ -165,6 +165,17 @@ def _guard_output(path):
         raise _BridgeError("copy_destination_exists")
 
 
+def _progress(conn):
+    # A successful append must advance an existing conversation's revision.
+    # Verify that claimed progress even when the row count does not change.
+    rows = conn.execute(
+        "SELECT count(*), coalesce(sum(revision), 0) FROM main.conversations"
+    ).fetchone()
+    if any(type(value) is not int for value in rows):
+        raise _BridgeError("output_unverified")
+    return rows
+
+
 def _stage(source, before, stage):
     with closing(_connect_snapshot(source)) as archived:
         archived.execute("PRAGMA query_only=ON;")
@@ -189,22 +200,27 @@ def _stage(source, before, stage):
         store = Store.__new__(Store)
         store.connection = copy
         _detach_restored_archive(store)
-        return copy.execute("SELECT count(*) FROM conversations").fetchone()[0]
+        return _progress(copy)
 
 
 def _receipt(raw, total):
     try:
         result = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+        required = {"protocol_version", "inserted", "exact_replays"}
         if (
             type(result) is not dict
-            or result.keys() != {"protocol_version", "inserted", "exact_replays"}
+            or not required <= result.keys() <= (required | {"appended"})
             or type(result["protocol_version"]) is not int
             or result["protocol_version"] != 1
             or any(
                 type(result[key]) is not int or not 0 <= result[key] <= total
                 for key in ("inserted", "exact_replays")
             )
-            or result["inserted"] + result["exact_replays"] != total
+            or (
+                "appended" in result
+                and (type(result["appended"]) is not int or not 1 <= result["appended"] <= total)
+            )
+            or result["inserted"] + result["exact_replays"] + result.get("appended", 0) != total
         ):
             raise ValueError
         return result
@@ -223,7 +239,7 @@ def _verify(stage, identity, expected):
         if (
             candidate.execute("PRAGMA quick_check").fetchall() != [("ok",)]
             or candidate.execute("PRAGMA foreign_key_check").fetchone() is not None
-            or candidate.execute("SELECT count(*) FROM conversations").fetchone()[0] != expected
+            or _progress(candidate) != expected
         ):
             raise _BridgeError("output_unverified")
         disconnected = candidate.execute("""SELECT
@@ -275,7 +291,14 @@ def import_copy(source: Path, records: Path, output: Path, binary: Path) -> dict
                 ),
                 records_total,
             )
-            _verify(stage, identity, previous + reply["inserted"])
+            _verify(
+                stage,
+                identity,
+                (
+                    previous[0] + reply["inserted"],
+                    previous[1] + reply["inserted"] + reply.get("appended", 0),
+                ),
+            )
             _guard_output(output)
             try:
                 os.link(stage, output, follow_symlinks=False)
@@ -293,6 +316,7 @@ def import_copy(source: Path, records: Path, output: Path, binary: Path) -> dict
             "created_copy": True,
             "inserted": reply["inserted"],
             "exact_replays": reply["exact_replays"],
+            **({"appended": reply["appended"]} if "appended" in reply else {}),
         }
     except _BridgeError as exc:
         return _safe_error(exc.args[0])

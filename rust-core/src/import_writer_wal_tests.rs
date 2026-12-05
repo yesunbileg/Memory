@@ -230,14 +230,16 @@ fn real_normalized_insert_and_exact_replay_commit_with_source_receipt() {
         wal_packet(&tx, &records[1..]),
         Ok(Summary {
             inserted: 1,
-            exact_replays: 0
+            exact_replays: 0,
+            appended: 0,
         }),
     );
     assert_eq!(
         wal_packet(&tx, &records),
         Ok(Summary {
             inserted: 0,
-            exact_replays: 2
+            exact_replays: 2,
+            appended: 0,
         }),
     );
     tx.execute(

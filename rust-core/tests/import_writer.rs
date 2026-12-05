@@ -105,7 +105,8 @@ fn commits_actual_python_v3_rows_and_replays_without_drift() {
         apply_detached_import(&mut c, &input),
         Ok(Summary {
             inserted: 2,
-            exact_replays: 0
+            exact_replays: 0,
+            appended: 0,
         })
     );
     assert_eq!(dump(&c), oracle);
@@ -118,7 +119,8 @@ fn commits_actual_python_v3_rows_and_replays_without_drift() {
         apply_detached_import(&mut c, &input),
         Ok(Summary {
             inserted: 0,
-            exact_replays: 2
+            exact_replays: 2,
+            appended: 0,
         })
     );
     assert_eq!(fs::read(archive.path()).unwrap(), after);
@@ -145,7 +147,8 @@ fn first_insert_in_packet_rolls_back_on_tied_edit_or_existing_different_row() {
         apply_detached_import(&mut c, &input[..1]),
         Ok(Summary {
             inserted: 1,
-            exact_replays: 0
+            exact_replays: 0,
+            appended: 0,
         })
     );
     let before = dump(&c);
@@ -161,7 +164,8 @@ fn first_insert_in_packet_rolls_back_on_tied_edit_or_existing_different_row() {
         apply_detached_import(&mut c, &input[1..]),
         Ok(Summary {
             inserted: 1,
-            exact_replays: 0
+            exact_replays: 0,
+            appended: 0,
         })
     );
 }
@@ -274,4 +278,60 @@ fn does_not_overwrite_dangling_version_checkpoint() {
     );
     assert_eq!(count(&c, "conversations"), 0);
     assert_eq!(count(&c, "checkpoints"), 1);
+}
+
+#[test]
+fn failed_later_record_rolls_back_appended_turn_revision_and_checkpoint() {
+    let (input, _) = entries();
+    let (archive, mut c) = Archive::create();
+    apply_detached_import(&mut c, &input).unwrap();
+    let original = dump(&c);
+    let original_bytes = fs::read(archive.path()).unwrap();
+    let mut extended = input[0].clone();
+    let messages = extended["messages"].as_array_mut().unwrap();
+    let sequence = messages.len() + 1;
+    messages.push(json!({
+        "native_id": "append/new-turn",
+        "sequence": sequence,
+        "role": "user",
+        "text": "Synthetic exact suffix",
+        "updated_at": "2025-01-01T00:01:00.000Z"
+    }));
+    let mut conflict = input[1].clone();
+    conflict["messages"][0]["text"] = json!("unresolved competing snapshot");
+    let writes = c.total_changes();
+    assert_eq!(
+        apply_detached_import(&mut c, &[extended.clone(), conflict]),
+        Err(Error::RequiresReconciliation)
+    );
+    assert_eq!(c.total_changes() - writes, 3); // turn, clock, and revision
+    assert_eq!(dump(&c), original);
+    assert_eq!(fs::read(archive.path()).unwrap(), original_bytes);
+    assert!(!archive.has_sidecars());
+
+    drop(c);
+    let mut reopened = Connection::open(archive.path()).unwrap();
+    reopened
+        .execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;",
+        )
+        .unwrap();
+    assert_eq!(dump(&reopened), original);
+    assert_eq!(
+        apply_detached_import(&mut reopened, &[extended]),
+        Ok(Summary {
+            inserted: 0,
+            exact_replays: 0,
+            appended: 1,
+        })
+    );
+    assert_eq!(
+        count(&reopened, "checkpoints"),
+        original["checkpoints"].as_array().unwrap().len() as i64 + 1
+    );
+    assert_eq!(
+        count(&reopened, "messages"),
+        original["messages"].as_array().unwrap().len() as i64 + 1
+    );
+    assert!(!archive.has_sidecars());
 }

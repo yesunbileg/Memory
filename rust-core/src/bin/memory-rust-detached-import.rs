@@ -225,11 +225,15 @@ fn run() -> Result<Value> {
     let summary = apply_detached_import(&mut db, &conversations).map_err(import_error)?;
     db.close().map_err(|_| "commit_unconfirmed")?;
     stage.recheck()?;
-    Ok(json!({
-        "protocol_version":PROTOCOL_VERSION,
-        "inserted":summary.inserted,
-        "exact_replays":summary.exact_replays,
-    }))
+    let mut receipt = json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "inserted": summary.inserted,
+        "exact_replays": summary.exact_replays,
+    });
+    if summary.appended > 0 {
+        receipt["appended"] = json!(summary.appended);
+    }
+    Ok(receipt)
 }
 
 fn main() -> ExitCode {
