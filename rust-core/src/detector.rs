@@ -18,6 +18,7 @@ pub enum Category {
     ProviderToken,
     Webhook,
     PrivateKeyPayload,
+    CredentialQuery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +220,51 @@ fn webhook_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> 
     Ok(())
 }
 
+fn query_key_end(input: &str) -> Option<usize> {
+    const KEYS: [&[u8]; 5] = [b"token", b"access_token", b"auth_token", b"api_key", b"sig"];
+    for key in KEYS {
+        let mut letters = input.char_indices();
+        let key_matches = key.iter().all(|&wanted| {
+            letters.next().is_some_and(|(_, ch)| {
+                ch.eq_ignore_ascii_case(&char::from(wanted))
+                    // Python re.IGNORECASE extends these ASCII letters.
+                    || matches!((wanted, ch), (b'i', 'İ' | 'ı') | (b'k', 'K') | (b's', 'ſ'))
+            })
+        });
+        if let (true, Some((equals, '='))) = (key_matches, letters.next()) {
+            return Some(equals + 1);
+        }
+    }
+    None
+}
+
+fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    let mut cursor = 0;
+    while let Some(delimiter) = text[cursor..].find(['?', '&']) {
+        cursor += delimiter + 1;
+        let Some(key_end) = query_key_end(&text[cursor..]) else {
+            continue;
+        };
+        let start = cursor + key_end;
+        let end = text[start..]
+            .find(|ch: char| {
+                // Python's Unicode \s also includes these four ASCII separators.
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '\u{001c}'..='\u{001f}' | '&' | '<' | '>' | '"' | '\'' | '`'
+                    )
+            })
+            .map_or(text.len(), |offset| start + offset);
+        if start < end {
+            add(out, Category::CredentialQuery, start, end)?;
+            // Like Python finditer, do not search again inside a matched value.
+            cursor = end;
+        }
+    }
+    Ok(())
+}
+
 fn pem_label(text: &str, label_start: usize) -> Option<(&str, usize)> {
     let b = text.as_bytes();
     let mut cursor = label_start;
@@ -283,9 +329,10 @@ fn pem_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
     Ok(())
 }
 
-/// Advisory match locations for three explicit classes. Unsupported classes
-/// (including assignments, cookies, JWTs, queries and entropy) always require
-/// Python. Resource-limit errors also offer no advisory candidates.
+/// Advisory raw match locations for explicit classes. Python must still apply
+/// policy exceptions (for example placeholders), all unsupported classes
+/// (including assignments, cookies, JWTs and entropy), and final verification.
+/// Resource-limit errors offer no advisory candidates.
 pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     if text.len() > MAX_INPUT_BYTES {
         return Err(ScanError::InputTooLarge);
@@ -293,6 +340,7 @@ pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     let mut candidates = Vec::new();
     provider_spans(text, &mut candidates)?;
     webhook_spans(text, &mut candidates)?;
+    credential_query_spans(text, &mut candidates)?;
     pem_spans(text, &mut candidates)?;
     candidates.sort_unstable_by_key(|item| (item.bytes.start, item.bytes.end, item.category));
     Ok(PartialScan { candidates })

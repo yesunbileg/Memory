@@ -1,7 +1,11 @@
 # Memory Rust-first migration plan
 
 **Spec:** [Memory Rust-first migration](../specs/2026-12-05-memory-rust-first-design.md).
-**Baseline:** b8fe496. **Status:** draft. Phase 0 is an optional detached probe; no production migration or default change from this phase.
+**Execution baseline:** `f845986`. **Status:** in progress on `main`.
+
+**Release goal:** the normal `ai-memory`, sync, MCP and terminal workflows use Rust by default wherever feasible. A separate binary, optional flag, or parity fixture is evidence, not completion. The browser extension is unchanged. Keep Google authentication or NotebookLM transport in a thin existing-language adapter only when functionality requires it or equivalent direct Rust is demonstrably slower.
+
+**First privacy checkpoint:** Rust now recognizes credential query value spans alongside its existing advisory classes. Python still owns policy filtering, complete masking, and the final publication gate. Do not enable a new policy epoch or rewrite any outbound snapshot from this checkpoint. Rehearse migration with private copies; do not send or replay uncertain jobs. Continue with SQLite ownership, sync decisions, and normal MCP/TUI routing only as their gates pass.
 
 ## Execution order and gates
 

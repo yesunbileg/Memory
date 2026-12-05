@@ -157,3 +157,33 @@ fn empty_or_unsupported_detection_is_never_clearance_and_bounds_are_closed() {
     // Calling the advisory scanner has not changed the source string.
     assert_eq!(text.len(), 25_000 * 19);
 }
+
+#[test]
+fn credential_query_spans_match_only_values_and_preserve_utf8_boundaries() {
+    let mut text = String::from("Markdown demo: ");
+    let mut expected = Vec::new();
+    for (prefix, value, stop) in [
+        ("?ToKeN=", "утга🙂", "\u{2003}"),
+        ("&ACCESS_TOKEN=", "fixture=demo?auth_token=nested", "&"),
+        ("&auth_token=", "example_1", "<"),
+        ("?APİ_KEY=", "example_2", "\u{001c}"),
+        ("?ſıG=", "example_3", "\x60"),
+        ("?sig=", "example_4", "\r\n"),
+        ("?sig=", "example;fragment/#", "'"),
+    ] {
+        text.push_str(prefix);
+        let start = text.len();
+        text.push_str(value);
+        expected.push(start..text.len());
+        text.push_str(stop);
+    }
+    text.push_str(" ?token= &signature=benign &auth_tokenized=benign ?token=<>");
+    check(
+        &text,
+        Category::CredentialQuery,
+        expected
+            .into_iter()
+            .map(|span| (span.start, span.end))
+            .collect(),
+    );
+}
