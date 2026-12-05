@@ -159,3 +159,27 @@ fn retry_mode_preserves_float_bits_and_refuses_nonarithmetic_input() {
         "invalid_request",
     );
 }
+
+#[test]
+fn manual_access_gate_preserves_only_a_coherent_pending_local_retry() {
+    let mut value = request();
+    value["mode"] = json!("manual");
+    value["auto_due"] = json!(9999);
+    value["manual_due"] = json!(1040);
+    value["pending_jobs"] = json!(1);
+    value["unassigned_messages"] = json!(0);
+    let result = advisory(value.clone());
+    assert_eq!(result["action"], "unknown");
+    assert_eq!(result["reason"], "notebook_access_unknown");
+    assert_eq!(result["local_need"], "pending");
+    assert_eq!(result["next_at"], 1040.0);
+
+    value["unassigned_messages"] = json!(1);
+    assert!(advisory(value.clone())["next_at"].is_null());
+    value["unassigned_messages"] = json!(0);
+    value["pending_jobs"] = json!(0);
+    assert!(advisory(value.clone())["next_at"].is_null());
+    value["pending_jobs"] = json!(1);
+    value["manual_due"] = json!(1000);
+    assert!(advisory(value)["next_at"].is_null());
+}

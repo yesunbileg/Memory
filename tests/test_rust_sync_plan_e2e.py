@@ -125,3 +125,40 @@ def test_python_command_never_accepts_a_due_or_private_adviser_response(tmp_path
     assert result.returncode == 1 and not result.stderr
     assert json.loads(result.stdout)["error"]["code"] == "rust_invalid_response"
     assert "NEVER_ECHO" not in result.stdout
+
+
+async def test_manual_plan_preserves_python_deferral_without_proving_access(tmp_path, adviser):
+    import time
+
+    from test_sync import Remote
+
+    from ai_memory.segments import SegmentBuilder
+    from ai_memory.sync import SyncEngine
+
+    snapshot = tmp_path / "SYNTHETIC_DEFERRED_BACKUP.sqlite"
+    deadline = int(time.time()) + 3600
+    remote = Remote()
+    remote.fail_upload = True
+    with Store(tmp_path / "SYNTHETIC_FIXTURE.sqlite") as store:
+        store.set_setting("notebook_id", "SYNTHETIC_GROUP")
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), remote, tmp_path / "sync")
+        assert (await engine.run_once())["blocked"]
+        with store.connection:
+            store.connection.execute("UPDATE sync_jobs SET next_attempt=?", (deadline,))
+        operations = list(remote.operations)
+        repeat = await engine.run_once()
+        assert repeat["deferred"] == 1 and repeat["completed"] == 0
+        assert remote.operations == operations
+        backup_archive(store, snapshot)
+
+    before = snapshot.read_bytes()
+    result = run_plan(tmp_path, snapshot, adviser, "manual")
+    assert result.returncode == 0 and not result.stderr
+    assert "SYNTHETIC" not in result.stdout
+    decision = json.loads(result.stdout)
+    assert decision["advisory_only"] is True and decision["local_need"] == "pending"
+    assert (decision["action"], decision["reason"]) == ("unknown", "notebook_access_unknown")
+    assert decision["next_at"] == deadline
+    assert snapshot.read_bytes() == before
+    assert not list(tmp_path.glob("SYNTHETIC_DEFERRED_BACKUP.sqlite-*"))

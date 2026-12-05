@@ -248,15 +248,31 @@ pub fn decide(input: Input) -> Result<Decision, &'static str> {
         return result(Action::Unknown, Reason::LocalStateUnverified);
     }
 
+    // A persisted local retry date still explains a queued manual job when
+    // remote access is unknown or blocked. Keep the access action/reason;
+    // this timestamp is not proof of readiness, a new timer, or permission.
+    let manual_retry_at = match input.manual_schedule {
+        Schedule::At(time)
+            if input.mode == Mode::Manual
+                && local_need == Need::Pending
+                && local.unassigned_messages == 0
+                && local.pending_jobs > 0
+                && time > input.now =>
+        {
+            Some(time)
+        }
+        _ => None,
+    };
     let gate = |access, reason| {
-        result(
+        Ok(make(
             if access == Access::Unknown {
                 Action::Unknown
             } else {
                 Action::Blocked
             },
             reason,
-        )
+            manual_retry_at,
+        ))
     };
     if input.notebook != Access::Verified {
         return gate(input.notebook, Reason::NotebookAccess(input.notebook));
