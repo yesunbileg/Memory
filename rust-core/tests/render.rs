@@ -25,6 +25,7 @@ fn failure_and_residue_are_closed_and_lines_match_python_splitlines() {
     assert_eq!(masked.as_str(), "public\r\n**********safe\rfinal");
     for bad in [
         std::iter::once(0..999).collect(),
+        std::iter::once(999..999).collect(),
         vec![Range { start: 3, end: 2 }],
     ] {
         let masked = mask_for_upload(input, |_| Ok(bad), detector_result_clear);
@@ -254,4 +255,55 @@ fn structural_conversation_ids_must_be_owner_generated() {
             "raw structural context accepts pass-through external identifiers"
         );
     }
+}
+
+#[test]
+fn empty_plan_checks_the_original_slice_before_copying() {
+    let original = "Монгол 😀\r\nbefore\u{85}after\u{2028}last".to_owned();
+    let mut checks = 0;
+    let masked = mask_for_upload(
+        &original,
+        |text| {
+            assert!(std::ptr::eq(text, original.as_str()));
+            Ok(vec![])
+        },
+        |text| {
+            checks += 1;
+            assert_eq!(text, original);
+            assert!(std::ptr::eq(text, original.as_str()));
+            Ok(false)
+        },
+    );
+    assert_eq!(checks, 1);
+    assert_eq!(masked.as_str(), original);
+    drop(original);
+    assert_eq!(
+        masked.as_str(),
+        "Монгол 😀\r\nbefore\u{85}after\u{2028}last"
+    );
+}
+
+#[test]
+fn empty_plan_still_requires_residual_check_and_masks_its_finding() {
+    let original = "public\r\nfixture-tag 😀\u{2028}safe";
+    let mut calls = Vec::new();
+    let masked = mask_for_upload(
+        original,
+        |_| Ok(vec![]),
+        |text| {
+            calls.push(text.to_owned());
+            Ok(text.contains("fixture-tag"))
+        },
+    );
+    assert_eq!(
+        calls,
+        [
+            original,
+            "public\r\n",
+            "fixture-tag 😀\u{2028}",
+            "safe",
+            "public\r\n**************safe",
+        ]
+    );
+    assert_eq!(masked.as_str(), "public\r\n**************safe");
 }

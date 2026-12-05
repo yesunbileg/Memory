@@ -230,7 +230,10 @@ fn job_hold(row: &Row<'_>, key: &[u8; 32]) -> rusqlite::Result<Option<&'static s
             "---\nschema: {schema}\nsegment_id: {segment}\nmasking_policy: 3\narchive_receipt: {receipt}\n"
         );
         snapshot.starts_with(prefix.as_bytes())
-    }) {
+    }) || std::str::from_utf8(snapshot).is_err()
+    {
+        // Retained outbound Markdown is serialized as UTF-8. A matching owner
+        // marker and stored digest are not enough to prove a decodable copy.
         return Ok(missing);
     }
     Ok(None)

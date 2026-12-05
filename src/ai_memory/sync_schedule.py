@@ -11,9 +11,10 @@ _HISTORICAL = """(j.stage='superseded' AND j.failure_phase='google_docs_cutover'
 _UNRESOLVED = """(
     j.stage IN ('uploading','uncertain')
     OR (j.stage='processing' AND j.failure_phase='finalize_uncertain')
-    OR (j.stage IN ('processing','registered','ready') AND NOT EXISTS (
-        SELECT 1 FROM main.outbound_revisions o
-        WHERE o.segment_id=j.segment_id AND o.revision=j.revision AND o.masking_policy=?1
+    OR (j.stage IN ('processing','registered','ready') AND (
+        EXISTS (SELECT 1 FROM main.checkpoints c WHERE c.key='source-adoption:' || j.new_source_id)
+        OR NOT EXISTS (SELECT 1 FROM main.outbound_revisions o
+            WHERE o.segment_id=j.segment_id AND o.revision=j.revision AND o.masking_policy=?1)
     ))
 )"""
 

@@ -832,8 +832,9 @@ class SyncEngine:
                 if self._source_id_reserved(source_id):
                     raise UploadUncertain("Source identity already has local ownership evidence")
                 changed = db.execute(
-                    """UPDATE sync_jobs SET stage='registered',new_source_id=?,old_source_ids=?,
-                       failure_phase=NULL WHERE id=? AND stage IN ('uploading','uncertain')
+                    """UPDATE sync_jobs SET stage='processing',new_source_id=?,old_source_ids=?,
+                       failure_phase='finalize_uncertain'
+                       WHERE id=? AND stage IN ('uploading','uncertain')
                          AND new_source_id IS NULL AND prior_source_ids IS ? AND title=?""",
                     (source_id, previous_sources, job["id"], job["prior_source_ids"], job["title"]),
                 ).rowcount
@@ -978,10 +979,14 @@ class SyncEngine:
     def _release_missing_upload(self, job):
         db = self.store.connection
         source_id = job["new_source_id"]
+        if source_id and self._adopted(source_id):
+            # Keep the same fence for an adoption persisted by an older release.
+            return
         with db:
             db.execute(
                 """UPDATE sync_jobs SET stage='pending',new_source_id=NULL,failure_phase=NULL
-                   WHERE id=? AND new_source_id=? AND stage IN ('registered','processing','ready')
+                   WHERE id=? AND new_source_id=? AND stage IN ('registered','processing')
+                   AND failure_phase IS NOT 'finalize_uncertain'
                    AND NOT EXISTS (SELECT 1 FROM source_receipts WHERE source_id=?
                                    UNION ALL SELECT 1 FROM source_map WHERE source_id=?)""",
                 (job["id"], source_id, source_id, source_id),
@@ -1032,6 +1037,17 @@ class SyncEngine:
             if job is None:
                 return False
         if job["stage"] != "cleanup":
+            # Registration can survive a crash or ambiguous finalize even
+            # though body transfer has not returned. An inventory omission
+            # does not make that earlier send safe to repeat.
+            finalize_uncertain = bool(
+                job["new_source_id"]
+                and (
+                    job["stage"] in {"uploading", "uncertain", "ready"}
+                    or job["failure_phase"] == "finalize_uncertain"
+                    or self._adopted(job["new_source_id"])
+                )
+            )
             if job["stage"] not in {"registered", "processing", "ready"}:
                 # No local text leaves the machine until every byte (including metadata) passes.
                 if not path.exists():
@@ -1072,6 +1088,7 @@ class SyncEngine:
                             job, sources, text, excluded_ids
                         )
                         self._record_registration(job, new_id, old, adopted=True)
+                        finalize_uncertain = True
                     else:
                         # Account for foreign sources too, and reserve the 50th slot for replacement.
                         if len(sources) >= 50 and job["error"] in {
@@ -1151,7 +1168,8 @@ class SyncEngine:
                     (source for source in inventory if source["id"] == job["new_source_id"]), None
                 )
                 if observed is None:
-                    self._release_missing_upload(job)
+                    # Earlier readiness was positive evidence. A later inventory
+                    # omission alone does not authorize the same upload again.
                     raise NotebookLMError("NotebookLM source is missing.", "remote_missing")
                 ready = observed.get("ready") is True
             else:
@@ -1159,24 +1177,32 @@ class SyncEngine:
             if not ready:
                 with db:
                     db.execute(
-                        "UPDATE sync_jobs SET stage='processing',failure_phase='readiness' WHERE id=?",
-                        (job["id"],),
+                        "UPDATE sync_jobs SET stage='processing',failure_phase=? WHERE id=?",
+                        ("finalize_uncertain" if finalize_uncertain else "readiness", job["id"]),
                     )
                 self._emit_progress("readiness", job["segment_id"])
                 try:
                     await self.adapter.wait_ready(job["new_source_id"])
                 except NotebookLMError as error:
-                    if error.code == "remote_missing" and all(
-                        source["id"] != job["new_source_id"]
-                        for source in await self.adapter.list_sources()
+                    if (
+                        error.code == "remote_missing"
+                        and not finalize_uncertain
+                        and all(
+                            source["id"] != job["new_source_id"]
+                            for source in await self.adapter.list_sources()
+                        )
                     ):
                         self._release_missing_upload(job)
                     raise
-                with db:
-                    db.execute(
-                        "UPDATE sync_jobs SET stage='ready',error=NULL WHERE id=?", (job["id"],)
-                    )
-            # This transaction makes restart pick cleanup, never a second upload.
+                if not finalize_uncertain:
+                    # Preserve the ordinary acknowledged-readiness checkpoint.
+                    with db:
+                        db.execute(
+                            "UPDATE sync_jobs SET stage='ready',error=NULL,failure_phase=NULL WHERE id=?",
+                            (job["id"],),
+                        )
+            # For a previously ambiguous send, keep the fence until the
+            # readiness proof and mapping commit together.
             with db:
                 if current["revision"] != job["revision"] or current["state"] == "retired":
                     if not self._carry_old_sources(
@@ -1185,7 +1211,7 @@ class SyncEngine:
                     ):
                         raise SnapshotError("Replacement cleanup pending")
                     db.execute(
-                        "UPDATE sync_jobs SET stage='superseded',error=NULL WHERE id=?",
+                        "UPDATE sync_jobs SET stage='superseded',error=NULL,failure_phase=NULL WHERE id=?",
                         (job["id"],),
                     )
                     return False
@@ -1195,7 +1221,8 @@ class SyncEngine:
                     (job["segment_id"], job["new_source_id"], job["revision"]),
                 )
                 db.execute(
-                    "UPDATE sync_jobs SET stage='cleanup',error=NULL WHERE id=?", (job["id"],)
+                    "UPDATE sync_jobs SET stage='cleanup',error=NULL,failure_phase=NULL WHERE id=?",
+                    (job["id"],),
                 )
         self._emit_progress("cleanup", job["segment_id"])
         old_ids = json.loads(job["old_source_ids"])
@@ -1410,7 +1437,8 @@ class SyncEngine:
                     kind = failure_code(exc)
                     if kind == "processing_failed":
                         latest = db.execute(
-                            "SELECT new_source_id,stage FROM sync_jobs WHERE id=?", (job["id"],)
+                            "SELECT new_source_id,stage,failure_phase FROM sync_jobs WHERE id=?",
+                            (job["id"],),
                         ).fetchone()
                         failed = latest["new_source_id"]
                         mapped = db.execute(
@@ -1422,19 +1450,28 @@ class SyncEngine:
                             and not mapped
                             and latest["stage"] == "processing"
                         ):
-                            try:
-                                self._emit_progress("cleanup", job["segment_id"])
-                                present = {s["id"] for s in await self.adapter.list_sources()}
-                                if failed in present:
-                                    await self._delete_verified(failed)
-                                with db:
-                                    db.execute(
-                                        "UPDATE sync_jobs SET stage='pending',new_source_id=NULL WHERE id=?",
-                                        (job["id"],),
-                                    )
-                            except Exception:
-                                # Retry deletion next time; never discard a committed source.
-                                kind = "failed_source_cleanup"
+                            if latest["failure_phase"] == "finalize_uncertain":
+                                # The provider's delete RPC can return normally
+                                # for an unknown source, so absence after it
+                                # cannot resolve an ambiguous send.
+                                kind = "UploadUncertain"
+                            else:
+                                try:
+                                    self._emit_progress("cleanup", job["segment_id"])
+                                    present = {
+                                        source["id"] for source in await self.adapter.list_sources()
+                                    }
+                                    if failed in present:
+                                        await self._delete_verified(failed)
+                                    with db:
+                                        db.execute(
+                                            """UPDATE sync_jobs SET stage='pending',new_source_id=NULL,
+                                               failure_phase=NULL WHERE id=?""",
+                                            (job["id"],),
+                                        )
+                                except Exception:
+                                    # Retry cleanup without discarding a committed source.
+                                    kind = "failed_source_cleanup"
                     # The optional child computes only scheduling arithmetic.
                     # No provider operation or persisted stage is replayed here.
                     failed_at = time.time()

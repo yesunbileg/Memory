@@ -5,6 +5,7 @@
 //! SQL membership/metadata snapshot selection, timezone conversion, receipts,
 //! and revision writes remain in Python. No API in this module reads files or transmits.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -120,9 +121,16 @@ pub fn mask_for_upload(
         if text.len() > MAX_FIELD_BYTES {
             return Err(OracleFailure);
         }
-        let masked = apply_spans(text, spans(text)?)?;
+        let plan = spans(text)?;
+        // An empty plan needs no character-index scan. The independent
+        // residual detector must still inspect the original bytes first.
+        let masked = if plan.is_empty() {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(apply_spans(text, plan)?)
+        };
         if !finds_secret(&masked)? {
-            return Ok(masked);
+            return Ok(masked.into_owned());
         }
         let mut fallback = String::with_capacity(masked.len());
         visit_lines(&masked, |line| {

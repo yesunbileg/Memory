@@ -219,6 +219,20 @@ class Backend:
                         "Архивын SQLite хувилбар тохирохгүй байна.",
                         code="archive_incompatible",
                     )
+                if writable:
+                    from ai_memory.diagnostics import PublicInputError
+                    from ai_memory.store import _validate_archive
+
+                    # Validate through Store's existing admission check under
+                    # the same writer reservation that will persist the toggle.
+                    # Do not initialize or migrate the selected database here.
+                    try:
+                        _validate_archive(conn)
+                    except PublicInputError:
+                        raise BackendError(
+                            "Архивын SQLite бүтэц тохирохгүй байна.",
+                            code="archive_incompatible",
+                        ) from None
                 yield conn, version
         except sqlite3.Error as exc:
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (

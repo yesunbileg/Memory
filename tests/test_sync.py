@@ -421,6 +421,7 @@ async def test_terminal_partial_upload_can_recover_without_deleting_old_source(t
                 self.partial_id = sid
                 error = NotebookLMError("partial upload failed")
                 error.source_id = sid
+                error.definitely_not_sent = True
                 raise error
             return sid
 
@@ -2155,3 +2156,227 @@ def test_immutable_snapshot_handles_destination_created_before_publish(
     assert created == [target.stat().st_ino]
     assert target.read_bytes() == existing
     assert list(output.iterdir()) == [target]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["timeout-after-finalize", "crash-after-registration"])
+@pytest.mark.parametrize("absent_status", ["remote_missing", "processing_failed"])
+@pytest.mark.parametrize("map_crash", [False, True])
+async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omissions(
+    tmp_path, monkeypatch, interruption, absent_status, map_crash
+):
+    from ai_memory.notebook import NotebookLMError
+
+    class InterruptedUpload(BaseException):
+        pass
+
+    class TemporarilyInvisibleRemote(Remote):
+        invisible = True
+        target = None
+
+        async def list_sources(self):
+            return [
+                source
+                for source in await super().list_sources()
+                if not self.invisible or source["id"] != self.target
+            ]
+
+        async def upload_tracked(self, path, title, on_registered):
+            source_id = await super().upload(path, title)
+            on_registered(source_id)
+            if self.target is None:
+                self.target = source_id
+                if interruption == "crash-after-registration":
+                    raise InterruptedUpload
+                raise TimeoutError("synthetic lost finalize response")
+            return source_id
+
+        async def wait_ready(self, source_id):
+            if self.invisible and source_id == self.target:
+                raise NotebookLMError("synthetic transient absence", absent_status)
+            await super().wait_ready(source_id)
+
+    remote = TemporarilyInvisibleRemote()
+    db_path = tmp_path / "archive"
+    output = tmp_path / "sync"
+    with Store(db_path) as store:
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), remote, output)
+        if interruption == "crash-after-registration":
+            with pytest.raises(InterruptedUpload):
+                await engine.run_once()
+        else:
+            assert (await engine.run_once())["completed"] == 0
+        before = tuple(
+            store.connection.execute(
+                "SELECT title,sha256,snapshot FROM outbound_revisions JOIN sync_jobs "
+                "USING(segment_id,revision)"
+            ).fetchone()
+        )
+
+    expected_operations = ["upload"]
+    if map_crash:
+        # A positive poll indexed the original bytes, but persisted mapping
+        # and attestation still need to survive a crash together.
+        remote.invisible = False
+        with Store(db_path, existing=True) as store, monkeypatch.context() as patch:
+            make_retries_due(store)
+            attest_source = store.attest_source
+
+            def crash_after_attestation(*args):
+                attest_source(*args)
+                raise InterruptedUpload
+
+            patch.setattr(store, "attest_source", crash_after_attestation)
+            with pytest.raises(InterruptedUpload):
+                await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
+            assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+            assert not store.connection.execute("SELECT 1 FROM source_receipts").fetchone()
+        remote.invisible = True
+        expected_operations.append("ready")
+
+    held = []
+    for _ in range(2):
+        with Store(db_path, existing=True) as store:
+            make_retries_due(store)
+            engine = SyncEngine(store, SegmentBuilder(store), remote, output)
+            result = await engine.run_once()
+            assert result["completed"] == 0
+            assert engine._dispatch_upload_holds(native=False) == {"SEG-001"}
+            held.append(
+                tuple(
+                    store.connection.execute(
+                        "SELECT stage,failure_phase,new_source_id,prior_source_ids FROM sync_jobs"
+                    ).fetchone()
+                )
+            )
+    assert [operation[0] for operation in remote.operations] == expected_operations
+    assert held == [("processing", "finalize_uncertain", remote.target, "[]")] * 2
+    assert (output / before[0]).read_bytes() == before[2]
+
+    remote.invisible = False
+    with Store(db_path, existing=True) as store:
+        make_retries_due(store)
+        assert (await SyncEngine(store, SegmentBuilder(store), remote, output).run_once())[
+            "completed"
+        ] == 1
+        assert store.connection.execute("SELECT source_id FROM source_map").fetchone()[0] == (
+            remote.target
+        )
+        assert (
+            tuple(
+                store.connection.execute(
+                    "SELECT title,sha256,snapshot FROM outbound_revisions JOIN sync_jobs "
+                    "USING(segment_id,revision)"
+                ).fetchone()
+            )
+            == before
+        )
+    assert [operation[0] for operation in remote.operations] == [*expected_operations, "ready"]
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_terminal_failure_must_not_delete_or_reupload_visible_source(tmp_path):
+    from ai_memory.notebook import NotebookLMError
+
+    class FailedRegisteredRemote(Remote):
+        target = None
+
+        async def upload_tracked(self, path, title, on_registered):
+            source_id = await super().upload(path, title)
+            on_registered(source_id)
+            if self.target is None:
+                self.target = source_id
+                raise TimeoutError("synthetic lost finalize response")
+            return source_id
+
+        async def wait_ready(self, source_id):
+            if source_id == self.target:
+                raise NotebookLMError("synthetic terminal failure", "processing_failed")
+            await super().wait_ready(source_id)
+
+    remote = FailedRegisteredRemote()
+    db_path = tmp_path / "archive"
+    output = tmp_path / "sync"
+    with Store(db_path) as store:
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), remote, output)
+        assert (await engine.run_once())["completed"] == 0
+    for _ in range(2):
+        with Store(db_path, existing=True) as store:
+            make_retries_due(store)
+            result = await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
+            assert result["completed"] == 0
+            assert result["blocked"][0]["reason"] == "UploadUncertain"
+            assert tuple(
+                store.connection.execute(
+                    "SELECT stage,new_source_id,failure_phase FROM sync_jobs"
+                ).fetchone()
+            ) == ("processing", remote.target, "finalize_uncertain")
+    assert [operation[0] for operation in remote.operations] == ["upload"]
+    assert set(remote.sources) == {remote.target}
+
+
+@pytest.mark.asyncio
+async def test_exact_adoption_must_not_reupload_if_initial_readiness_is_temporarily_missing(
+    tmp_path,
+):
+    from ai_memory.notebook import NotebookLMError
+
+    class AdoptionThenOmission(Remote):
+        missing = False
+        recovered = False
+
+        async def list_sources(self):
+            entries = await super().list_sources()
+            return [entry for entry in entries if not (self.missing and entry["id"] == "source-1")]
+
+        async def wait_ready(self, source_id):
+            if source_id == "source-1" and not self.recovered:
+                self.missing = True
+                raise NotebookLMError("synthetic transient omission", "remote_missing")
+            return await super().wait_ready(source_id)
+
+    remote = AdoptionThenOmission()
+    remote.lose_response = True
+    db = tmp_path / "archive"
+    out = tmp_path / "md"
+    with Store(db) as store:
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), remote, out)
+        assert (await engine.run_once())["completed"] == 0
+        assert tuple(
+            store.connection.execute("SELECT stage,new_source_id FROM sync_jobs").fetchone()
+        ) == ("uncertain", None)
+    with Store(db, existing=True) as store:
+        make_retries_due(store)
+        result = await SyncEngine(store, SegmentBuilder(store), remote, out).run_once()
+        assert result["completed"] == 0
+        assert (
+            store.connection.execute(
+                "SELECT value FROM checkpoints WHERE key='source-adoption:source-1'"
+            ).fetchone()
+            is not None
+        )
+    with Store(db, existing=True) as store:
+        make_retries_due(store)
+        await SyncEngine(store, SegmentBuilder(store), remote, out).run_once()
+    assert [kind for kind, _ in remote.operations].count("upload") == 1
+    assert set(remote.sources) == {"source-1"}
+    with Store(db, existing=True) as store:
+        assert tuple(
+            store.connection.execute(
+                "SELECT stage,new_source_id,failure_phase FROM sync_jobs"
+            ).fetchone()
+        ) == ("processing", "source-1", "finalize_uncertain")
+
+    remote.recovered = True
+    remote.missing = False
+    with Store(db, existing=True) as store:
+        make_retries_due(store)
+        result = await SyncEngine(store, SegmentBuilder(store), remote, out).run_once()
+        assert result["completed"] == 1
+        assert store.connection.execute("SELECT source_id FROM source_map").fetchone()[0] == (
+            "source-1"
+        )
+    assert [kind for kind, _ in remote.operations] == ["upload", "ready"]

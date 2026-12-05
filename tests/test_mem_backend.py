@@ -319,3 +319,41 @@ async def test_sync_worker_exit_cannot_be_reported_as_success(
     else:
         with pytest.raises(BackendError):
             await backend.call("sync")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_auto_sync_rejects_non_memory_database_without_mutation(tmp_path, enabled):
+    from mem_backend import BackendError
+
+    path = tmp_path / "unrelated.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            PRAGMA user_version=3;
+            CREATE TABLE conversations(id TEXT PRIMARY KEY);
+            CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO settings VALUES('tui_auto_sync','"unrelated setting"');
+            """)
+    before = path.read_bytes()
+    with pytest.raises(BackendError) as error:
+        Backend(path).set_auto_sync(enabled)
+    assert error.value.code == "archive_incompatible"
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_auto_sync_admits_legacy_memory_without_migrating_it(tmp_path):
+    from ai_memory.store import SCHEMA
+
+    path = tmp_path / "archive.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript(SCHEMA)
+        schema = db.execute("SELECT * FROM sqlite_schema ORDER BY name").fetchall()
+        journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+    backend = Backend(path)
+    for enabled, value in ((True, "true"), (False, "false")):
+        backend.set_auto_sync(enabled)
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert db.execute("PRAGMA journal_mode").fetchone()[0] == journal_mode
+            assert db.execute("SELECT * FROM sqlite_schema ORDER BY name").fetchall() == schema
+            assert db.execute("SELECT * FROM settings").fetchall() == [("tui_auto_sync", value)]

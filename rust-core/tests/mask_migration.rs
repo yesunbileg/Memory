@@ -200,3 +200,38 @@ fn migration_preview_stays_read_only_across_dispatch_crash_and_reopen() {
     drop(db);
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn invalid_utf8_is_not_a_policy_migration_candidate() {
+    use sha2::{Digest, Sha256};
+
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SEED).unwrap();
+    let mut snapshot: Vec<u8> = db
+        .query_row("SELECT snapshot FROM outbound_revisions", [], |r| r.get(0))
+        .unwrap();
+    // Keep the owner marker and other provenance in sync. Legitimate outbound
+    // Markdown still cannot have been written with this malformed encoding.
+    snapshot.push(0xff);
+    let sha = format!("{:x}", Sha256::digest(&snapshot));
+    db.execute(
+        "UPDATE outbound_revisions SET snapshot=?1,sha256=?2",
+        rusqlite::params![snapshot, sha],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE sync_jobs SET title=?1",
+        [format!("SEG-001-r1-{}.md", &sha[..16])],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
+        .unwrap();
+    let tx = db.transaction().unwrap();
+    tx.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .unwrap();
+    let plan = plan_v4_preview(&tx);
+    assert_eq!(plan.candidates, 0);
+    assert_eq!(plan.holds, ["missing_v3_provenance"]);
+}

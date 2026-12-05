@@ -24,7 +24,9 @@ committed SQLite snapshot and never contacts a provider or authorizes an
 upload. The portable install, unsupported native reads and an active
 Google Docs cold-replacement plan use the existing Python clock. The same
 native reader also skips local segment preparation on an unchanged manual
-sync. Manual sync still checks remote inventory and recovery. For an editable Linux checkout (including the
+sync. It skips scanning for unassigned messages when all chats are local-only
+Dot chats. Manual sync still checks remote inventory and
+recovery. For an editable Linux checkout (including the
 `mem` script), build and install the same clock next to the package:
 
 ```sh

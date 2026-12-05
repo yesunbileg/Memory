@@ -362,3 +362,17 @@ def test_restored_history_cannot_prove_content_was_never_sent(candidate, tmp_pat
         result = preview(restored, tmp_path)
         assert result.candidates == 0
         assert result.holds == ("restored_history_requires_review",)
+
+
+def test_invalid_utf8_is_not_a_policy_migration_candidate(candidate, tmp_path):
+    with candidate.connection as db:
+        segment, revision, snapshot = db.execute(
+            "SELECT segment_id,revision,snapshot FROM outbound_revisions"
+        ).fetchone()
+        snapshot += b"\xff"
+        sha = hashlib.sha256(snapshot).hexdigest()
+        db.execute("UPDATE outbound_revisions SET snapshot=?,sha256=?", (snapshot, sha))
+        db.execute("UPDATE sync_jobs SET title=?", (f"{segment}-r{revision}-{sha[:16]}.md",))
+    result = preview(candidate, tmp_path)
+    assert result.candidates == 0
+    assert result.holds == ("missing_v3_provenance",)

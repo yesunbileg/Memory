@@ -11,15 +11,19 @@ use serde_json::Value;
 const QUERY: &str = include_str!("../../../src/ai_memory/sync_schedule.sql");
 
 // Same dirty/unassigned conditions as SegmentBuilder. Recovery and remote
-// inventory are separate from local rendering and must still run.
+// inventory are separate from local rendering and must still run. As in the
+// automatic clock, CASE skips the message scan when every chat is local-only.
 const PREPARE: &str = "
 SELECT EXISTS(SELECT 1 FROM main.segments WHERE state!='retired' AND content_hash='')
-    OR EXISTS(SELECT 1 FROM main.messages m
+    OR CASE WHEN EXISTS(SELECT 1 FROM main.conversations c
+        WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:'))
+    THEN EXISTS(SELECT 1 FROM main.messages m
         WHERE NOT EXISTS(SELECT 1 FROM main.segment_messages sm
             WHERE sm.message_id=m.id AND sm.segment_id IN (
                 SELECT s.id FROM main.segments s WHERE s.state!='retired'))
           AND EXISTS(SELECT 1 FROM main.conversations c WHERE c.id=m.conversation_id
             AND NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')))
+    ELSE 0 END
 ";
 
 enum Answer {
@@ -129,4 +133,47 @@ fn main() -> ExitCode {
         _ => return ExitCode::FAILURE,
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PREPARE;
+    use rusqlite::Connection;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn prepare_does_not_sweep_local_only_message_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/import_writer_v3.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO conversations(id,external_id,platform,account,models)
+               VALUES('local','dot:fixture','chatgpt','synthetic','[]');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+               INSERT INTO messages(id,conversation_id,native_id,sequence,role,kind,text,content_hash)
+               SELECT 'm'||i,'local','n'||i,i,'user','text','fixture','digest' FROM n;",
+        )
+        .unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let observed = callbacks.clone();
+        db.progress_handler(
+            100,
+            Some(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        );
+        assert!(
+            !db.query_row(PREPARE, [], |row| row.get::<_, bool>(0))
+                .unwrap()
+        );
+        let steps = callbacks.load(Ordering::Relaxed) * 100;
+        assert!(
+            steps < 2_000,
+            "local-only preparation used at least {steps} VM steps"
+        );
+    }
 }

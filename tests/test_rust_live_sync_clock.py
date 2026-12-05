@@ -315,3 +315,33 @@ async def test_manual_sync_skips_local_rebuild_but_checks_remote_inventory(tmp_p
         store.ingest(conversation(external_id="new-work"))
         assert (await engine.run_once())["completed"] == 1
         assert local_builds == 2
+
+
+@pytest.mark.parametrize("stage", ["registered", "processing", "ready"])
+def test_older_exact_adoption_holds_successor_until_mapping(tmp_path, monkeypatch, stage):
+    from ai_memory import rust_live_sync_clock
+    from ai_memory.sync_schedule import read_hold_roots
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("tui_auto_sync", True)
+        store.set_setting("notebook_id", "fixture-notebook")
+        with store.connection as db:
+            db.execute(
+                """INSERT INTO segments(id,state,revision,created_at,content_hash)
+                   VALUES('S','sealed',2,'2026-12-05','fixture')"""
+            )
+            db.execute("""INSERT INTO outbound_revisions VALUES('S',1,3,'fixture',X'11')""")
+            db.execute(
+                """INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt,
+                                         new_source_id,failure_phase)
+                   VALUES('S',1,'old.md',?,1800,'original','readiness'),
+                         ('S',2,'new.md','pending',0,NULL,NULL)""",
+                (stage,),
+            )
+            db.execute("INSERT INTO checkpoints VALUES('source-adoption:original','discovered')")
+        assert read_hold_roots(store.connection) == {"S"}
+        assert store._auto_sync_due_python() == 1800
+        if configured:
+            monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+            assert rust_live_sync_clock.live_auto_due(store) == (True, 1800)

@@ -121,7 +121,13 @@ async def test_unresolved_current_policy_attempt_keeps_new_revision_held(tmp_pat
 
 
 async def test_crash_after_readiness_resumes_without_duplicate(tmp_path):
-    remote = Remote()
+    class IntermittentInventory(Remote):
+        omit_source = False
+
+        async def list_sources(self):
+            return [] if self.omit_source else await super().list_sources()
+
+    remote = IntermittentInventory()
     with Store(tmp_path / "db") as store:
         store.ingest(conversation())
         # An aborted mapping transaction simulates a stop after provider readiness.
@@ -135,8 +141,15 @@ async def test_crash_after_readiness_resumes_without_duplicate(tmp_path):
         with store.connection:
             store.connection.execute("DROP TRIGGER interrupt_map")
             store.connection.execute("UPDATE sync_jobs SET next_attempt=0")
+        remote.omit_source = True
+        result = await engine.run_once()
+        assert result["completed"] == 0
+        assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "ready"
+        assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+        remote.omit_source = False
+        make_retries_due(store)
         assert not (await engine.run_once())["blocked"]
-        assert len([op for op in remote.operations if op[0] == "upload"]) == 1
+        assert [op[0] for op in remote.operations] == ["upload", "ready"]
         assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "done"
 
 

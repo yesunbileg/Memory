@@ -227,6 +227,12 @@ def _job_hold(row, secret):
         for schema in (1, 2)
     ):
         return "missing_v3_provenance"
+    # Retained outbound Markdown is serialized as UTF-8. The header and
+    # stored digest alone do not establish that the whole copy is decodable.
+    try:
+        snapshot.decode("utf-8")
+    except UnicodeDecodeError:
+        return "missing_v3_provenance"
     return None
 
 
