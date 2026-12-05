@@ -18,6 +18,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const TOOL: &str = "memory_snapshot_counts";
 const SOURCE_TOOL: &str = "memory_snapshot_source_eligibility";
 
+#[path = "../mcp_snapshot_status.rs"]
+mod snapshot_status;
 #[path = "../mcp_source_eligibility.rs"]
 mod source_eligibility;
 
@@ -25,6 +27,7 @@ struct Snapshot {
     counts: CatalogCounts,
     // None disables the tool; Some(None) fails closed for unreadable source state.
     sources: Option<Option<Value>>,
+    status: Option<Value>,
 }
 
 const MAX_FRAME: usize = 64 * 1024;
@@ -147,11 +150,15 @@ fn source_schema() -> Value {
     })
 }
 
-fn is_call(params: &Map<String, Value>, tool: &str) -> bool {
+fn names_call(params: &Map<String, Value>, tool: &str) -> bool {
     params
         .keys()
         .all(|key| matches!(key.as_str(), "name" | "arguments" | "_meta"))
         && params.get("name").and_then(Value::as_str) == Some(tool)
+}
+
+fn is_call(params: &Map<String, Value>, tool: &str) -> bool {
+    names_call(params, tool)
         && params
             .get("arguments")
             .is_none_or(|v| v.as_object().is_some_and(Map::is_empty))
@@ -169,10 +176,11 @@ fn counts_result(data: CatalogCounts) -> Value {
 }
 
 fn tool_result(data: Value) -> Value {
+    let is_error = data.get("error").is_some();
     json!({
         "content":[{"type":"text","text":data.to_string()}],
         "structuredContent":data,
-        "isError":false,
+        "isError":is_error,
     })
 }
 
@@ -236,6 +244,9 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
             if data.sources.is_some() {
                 tools.push(source_schema());
             }
+            if data.status.is_some() {
+                tools.push(snapshot_status::schema());
+            }
             json!({"tools":tools})
         }
         "tools/call" if is_call(params, TOOL) => counts_result(data.counts),
@@ -244,6 +255,18 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
                 return Some(error(id, -32603, "Snapshot source eligibility unavailable"));
             };
             tool_result(sources.clone())
+        }
+        "tools/call" if names_call(params, snapshot_status::TOOL) && data.status.is_some() => {
+            let no_args = json!({});
+            let arguments = params.get("arguments").unwrap_or(&no_args);
+            if !arguments.is_object() {
+                return Some(error(id, -32602, "Invalid params"));
+            }
+            let status = match mcp_input::validate(snapshot_status::TOOL, arguments) {
+                Ok(_) => data.status.clone().expect("checked above"),
+                Err(error) => json!({"error":{"code":error.code,"message":error.message}}),
+            };
+            tool_result(status)
         }
         _ => return Some(error(id, -32602, "Invalid params")),
     };
@@ -355,9 +378,17 @@ fn main() -> ExitCode {
         }
     };
     let snapshot = match inspect_detached_snapshot(Path::new(&path), |tx| {
+        let counts = catalog_counts(tx)?;
+        let sources = sources.then(|| source_eligibility::counts(tx, SCHEMA_VERSION));
+        let status = if matches!(sources, Some(Some(_))) {
+            snapshot_status::snapshot(tx, counts)
+        } else {
+            None
+        };
         Ok(Snapshot {
-            counts: catalog_counts(tx)?,
-            sources: sources.then(|| source_eligibility::counts(tx, SCHEMA_VERSION)),
+            counts,
+            sources,
+            status,
         })
     }) {
         Ok(data) => data,
