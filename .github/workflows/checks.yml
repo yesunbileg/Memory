@@ -26,6 +26,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: 0.13.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Verify opt-in Rust CLI, MCP SDK and terminal PTY
         run: |
           cargo build --locked --release --manifest-path rust-core/Cargo.toml
@@ -44,6 +47,9 @@ jobs:
             tests/test_archive_cli_writer_handoff.py \
             tests/test_rust_sync_retry_live.py tests/test_rust_mcp_gateway.py \
             tests/test_tui_rust_progress.py
+          AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --lib \
+            ordinary_opencode_cli_reuses_rust_receipt_without_reparse -- --ignored
 
       - name: Stage verified Linux Rust executables
         run: |

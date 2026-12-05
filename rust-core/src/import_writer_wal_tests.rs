@@ -453,3 +453,6 @@ fn crash_child() {
     tx.rollback().unwrap();
     panic!("synthetic crash child was not stopped");
 }
+
+#[path = "opencode_receipt_rehearsal.rs"]
+mod opencode_receipt_rehearsal;
