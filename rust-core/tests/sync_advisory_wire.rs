@@ -125,3 +125,37 @@ fn exact_request_limit_accepts_whitespace_but_a_hidden_extra_byte_fails() {
     request.push(b' ');
     rejected(&request, &[], "request_too_large");
 }
+
+#[test]
+fn retry_mode_preserves_float_bits_and_refuses_nonarithmetic_input() {
+    let mode = &["--retry-receipt"];
+    let now = 1_756_303_408.193_887_f64;
+    for (attempts, delay) in [(0, 30.0), (6, 1920.0), (7, 3600.0), (35, 3600.0)] {
+        let request = json!({"version":1,"now_bits":now.to_bits(),"attempts":attempts});
+        let result = wire(request.to_string().as_bytes(), mode);
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            json!({"version":1,"attempts":attempts+1,"next_bits":(now+delay).to_bits()})
+        );
+    }
+    for (bits, attempts, error) in [
+        (f64::NAN.to_bits(), 1, "invalid_sync_clock"),
+        (now.to_bits(), -1, "invalid_sync_attempts"),
+        (now.to_bits(), i64::MAX, "invalid_sync_attempts"),
+    ] {
+        let input = json!({"version":1,"now_bits":bits,"attempts":attempts});
+        rejected(input.to_string().as_bytes(), mode, error);
+    }
+    rejected(
+        br#"{"version":1,"now_bits":0,"attempts":2,"attempts":3}"#,
+        mode,
+        "invalid_request",
+    );
+    rejected(
+        br#"{"version":1,"now_bits":0,"attempts":2,"secret":"PRIVATE"}"#,
+        mode,
+        "invalid_request",
+    );
+}

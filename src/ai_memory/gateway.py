@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -19,6 +20,7 @@ from .notebook import (
 from .privacy import snapshot_sha256
 from .publication import allowed_sources, observe_inventory
 from .query_trace import query_trace, trace
+from .rust_catalog import _BridgeError, _run_local_rust, _unique_keys
 from .segments import compact_message_heading, mask_for_upload, message_heading, outbound_schema
 from .store import Store
 
@@ -539,11 +541,76 @@ def _tools():
     ]
 
 
+def _rust_input_request(name, arguments):
+    """Encode only shape and character classes, never submitted values."""
+    if type(arguments) is not dict:
+        return None
+    if name == "memory_status":
+        projected = {"invalid": None} if arguments else {}
+    elif name in ("memory_ask", GOALS_TOOL):
+        key = "question" if name == "memory_ask" else "topic"
+        if set(arguments) != {key}:
+            projected = {"invalid": None}
+        else:
+            value = arguments[key]
+            if isinstance(value, str):
+                # Length is a Python code-point count. Map all Python
+                # whitespace to ASCII space to preserve strip() semantics.
+                value = (
+                    "x" * (MAX_QUESTION_LENGTH + 1)
+                    if len(value) > MAX_QUESTION_LENGTH
+                    else "".join(" " if char.isspace() else "x" for char in value)
+                )
+            else:
+                value = None
+            projected = {key: value}
+    else:
+        return None
+    return json.dumps({"version": 1, "tool": name, "arguments": projected}).encode("ascii")
+
+
+def _rust_input_error(binary, name, arguments):
+    if binary is None or (request := _rust_input_request(name, arguments)) is None:
+        return None
+    try:
+        raw = _run_local_rust(
+            [str(binary), "--validate-input-v1"],
+            request=request,
+            request_limit=8192,
+            child_errors={"invalid_request"},
+        )
+        result = json.loads(raw, object_pairs_hook=_unique_keys)
+    except (_BridgeError, ValueError, RecursionError):
+        return None
+    if (
+        type(result) is not dict
+        or result.keys() != {"version", "decision"}
+        or type(result["version"]) is not int
+        or result["version"] != 1
+    ):
+        return None
+    decision = result["decision"]
+    if name == "memory_status" and decision == "invalid_arguments":
+        return _error("invalid_arguments", "memory_status takes no arguments.")
+    if name == GOALS_TOOL and decision == "topic_too_long":
+        return _error("invalid_question", "Topic is too long for the retrieval question.")
+    if name in ("memory_ask", GOALS_TOOL) and decision == "invalid_question":
+        label = "topic" if name == GOALS_TOOL else "question"
+        return _error(
+            "invalid_question", f"Provide a {label} of 1 to {MAX_QUESTION_LENGTH} characters."
+        )
+    return None
+
+
 def create_server(db_path: Path, adapter: MemoryNotebook | None = None) -> Server:
     from mcp import types
     from mcp.server.lowlevel import Server
 
     tools = _tools()
+    # Explicit local opt-in only. Neither the archive nor provider credentials
+    # can configure or be sent to the validator.
+    validator = Path(os.environ.get("AI_MEMORY_RUST_MCP_VALIDATOR", ""))
+    validator = validator if validator.is_absolute() else None
     app = MemoryApplication(db_path, adapter, reuse_connection=True)
 
     @asynccontextmanager
@@ -569,7 +636,13 @@ def create_server(db_path: Path, adapter: MemoryNotebook | None = None) -> Serve
     async def call_tool(name, arguments):
         with query_trace():
             try:
-                result = await app.call(name, arguments)
+                result = (
+                    await asyncio.to_thread(_rust_input_error, validator, name, arguments)
+                    if validator is not None
+                    else None
+                )
+                if result is None:
+                    result = await app.call(name, arguments)
             except Exception:
                 result = _error(
                     "archive_error", "Archive unavailable. Check the configured path and retry."

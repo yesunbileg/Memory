@@ -90,6 +90,8 @@ def _run_local_rust(
     request: bytes | None = None,
     error_json: bool = False,
     request_limit: int = select.PIPE_BUF,
+    response_limit: int = _MAX_STDOUT,
+    timeout: float = _TIMEOUT,
 ) -> bytes:
     if request is not None and len(request) > request_limit:
         raise _BridgeError("rust_invalid_request")
@@ -115,10 +117,10 @@ def _run_local_rust(
                 else:
                     os.set_blocking(stdin.fileno(), False)
                     sel.register(stdin, selectors.EVENT_WRITE)
-            sel.register(stdout, selectors.EVENT_READ, (_MAX_STDOUT, bytearray()))
+            sel.register(stdout, selectors.EVENT_READ, (response_limit, bytearray()))
             sel.register(stderr, selectors.EVENT_READ, (_MAX_STDERR, bytearray()))
             out, err = (sel.get_key(stream).data[1] for stream in (stdout, stderr))
-            deadline = time.monotonic() + _TIMEOUT
+            deadline = time.monotonic() + timeout
             while sel.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

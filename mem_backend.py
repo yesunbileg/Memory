@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import signal
@@ -89,8 +90,60 @@ def _use_repo(repo: Path) -> None:
         sys.path.insert(0, str(source))
 
 
+_RUST_PROGRESS_FIELDS = frozenset(
+    {
+        "phase",
+        "tasks_processed",
+        "tasks_total",
+        "upload_bytes_acknowledged",
+        "docs_write_bytes_acknowledged",
+        "upload_seconds",
+        "docs_write_seconds",
+    }
+)
+
+
+def rust_progress_keys(activity: dict) -> frozenset[str]:
+    return _RUST_PROGRESS_FIELDS.intersection(activity)
+
+
+def rust_progress_payload(activity: dict) -> dict:
+    """Only local, bounded presentation scalars may enter the optional formatter."""
+    payload = {}
+    phase = activity.get("phase")
+    if isinstance(phase, str) and phase in (
+        "prepare",
+        "reconcile",
+        "upload",
+        "readiness",
+        "cleanup",
+    ):
+        payload["phase"] = phase
+    for name in (
+        "tasks_processed",
+        "tasks_total",
+        "upload_bytes_acknowledged",
+        "docs_write_bytes_acknowledged",
+    ):
+        value = activity.get(name)
+        if type(value) is int and 0 <= value <= 2**63 - 1:
+            payload[name] = value
+    for name in ("upload_seconds", "docs_write_seconds"):
+        value = activity.get(name)
+        if type(value) in (float, int) and 0 < value <= 2**63 - 1 and math.isfinite(value):
+            payload[name] = value
+    return payload
+
+
 class Backend:
-    def __init__(self, db: Path | str | None = None, repo: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        db: Path | str | None = None,
+        repo: Path | str | None = None,
+        *,
+        rust_progress_bin: Path | None = None,
+    ) -> None:
+        self.rust_progress_bin = rust_progress_bin
         self.repo = (
             Path(repo or os.environ.get("AI_MEMORY_REPO") or DEFAULT_REPO).expanduser().resolve()
         )
@@ -98,6 +151,49 @@ class Backend:
         self.db = Path(db or os.environ.get("AI_MEMORY_DB") or default).expanduser().resolve()
         self._coverage_cache = {}
         _use_repo(self.repo)
+
+    def render_rust_progress(self, activity: dict, *, show_batch: bool) -> list[str] | None:
+        try:
+            from ai_memory.rust_catalog import _BridgeError, _run_local_rust
+        except ImportError:
+            return None
+
+        binary = self.rust_progress_bin
+        if (
+            binary is None
+            or not binary.is_absolute()
+            or not binary.is_file()
+            or not os.access(binary, os.X_OK)
+        ):
+            return None
+        request = json.dumps(rust_progress_payload(activity), allow_nan=False).encode()
+        try:
+            raw = _run_local_rust(
+                [str(binary), "--show-batch" if show_batch else "--hide-batch"],
+                child_errors=set(),
+                request=request,
+            )
+            value = json.loads(raw)
+        except (_BridgeError, ValueError, RecursionError):
+            return None
+        if not (
+            type(value) is dict
+            and set(value) == {"version", "metrics"}
+            and type(value["version"]) is int
+            and value["version"] == 1
+            and type(value["metrics"]) is list
+            and len(value["metrics"]) <= 3
+            and all(
+                type(line) is str
+                and len(line) <= 160
+                and display_text(line) == line
+                and "\n" not in line
+                and "\t" not in line
+                for line in value["metrics"]
+            )
+        ):
+            return None
+        return value["metrics"]
 
     @contextmanager
     def _archive(self, *, writable: bool = False):

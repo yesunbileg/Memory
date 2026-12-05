@@ -106,3 +106,16 @@ citation, a remote eligibility check, a live TUI migration, or a benchmark
 of existing Python paths. It refuses live WAL databases. The release and
 Python wheels still do not ship/install a native binary; local Cargo install
 on Linux is the supported experimental build path.
+
+The existing `ai-memory show` command can also use that installed reader
+without opening its usual `--db`:
+
+```sh
+ai-memory show CX-0123456789ABCDEF --snapshot /private/closed.sqlite \
+  --rust-bin "$HOME/.local/bin/memory-rust-catalog" --limit 10
+```
+
+This explicit mode keeps the same metadata-only default, `--include-body`
+option, and `next_after_sequence` cursor as the Rust binary. A request must
+choose both the closed backup and the absolute path to a trusted local
+binary. The existing `ai-memory show ID` behavior is unchanged.

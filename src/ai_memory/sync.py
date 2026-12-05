@@ -18,6 +18,7 @@ from .notebook import NotebookLMError
 from .privacy import MASKING_POLICY, find_sensitive, redact_sensitive, snapshot_sha256
 from .private_io import write_private_text
 from .publication import forget_inventory_omission, observe_inventory
+from .rust_sync_retry import rust_retry
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import Store, digest
 from .sync_activity import progress_fields, sync_activity
@@ -1116,7 +1117,16 @@ class SyncEngine:
                             except Exception:
                                 # Retry deletion next time; never discard a committed source.
                                 kind = "failed_source_cleanup"
-                    next_attempt = time.time() + min(3600, 30 * 2 ** min(job["attempts"], 7))
+                    # The optional child computes only scheduling arithmetic.
+                    # No provider operation or persisted stage is replayed here.
+                    failed_at = time.time()
+                    previous_attempts = job["attempts"]
+                    receipt = rust_retry(failed_at, previous_attempts)
+                    if receipt is None:
+                        attempts = previous_attempts + 1
+                        next_attempt = failed_at + min(3600, 30 * 2 ** min(previous_attempts, 7))
+                    else:
+                        attempts, next_attempt = receipt
                     with db:
                         db.execute(
                             """UPDATE sync_jobs SET attempts=attempts+1,next_attempt=?,error=? WHERE id=?""",
@@ -1125,7 +1135,7 @@ class SyncEngine:
                     failure = {
                         "segment_id": job["segment_id"],
                         "reason": kind,
-                        "attempts": job["attempts"] + 1,
+                        "attempts": attempts,
                         "next_attempt": next_attempt,
                     }
                     result["blocked"].append(failure)

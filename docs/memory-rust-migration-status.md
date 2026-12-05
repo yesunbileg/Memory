@@ -202,3 +202,37 @@ The trusted Rust subprocess writes only in staging; no original archive,
 record file, or existing output is modified. It cannot send a browser
 receipt, network request or automatic publication. Existing capture and
 import entry points are not routed through Rust.
+
+## Opt-in Rust inside existing app commands
+
+The Python package still works without Rust, and no executable is discovered
+or enabled by default. Build from a reviewed checkout into a private prefix:
+
+```sh
+cargo install --locked --path rust-core --root "$HOME/.local"
+```
+
+Use explicit trusted binary paths:
+
+- `ai-memory show ID --snapshot /private/closed.sqlite --rust-bin "$HOME/.local/bin/memory-rust-catalog"`
+  pages a closed v3 backup without opening the normal archive. Text is omitted
+  unless `--include-body` is requested. Existing unpaged `show ID` is unchanged.
+- `uv run mem.py --rust-progress-bin "$HOME/.local/bin/memory-rust-progress"`
+  opts the existing TUI progress displays into cached local Rust rendering.
+- Set `AI_MEMORY_RUST_SYNC_RETRY_BIN` to the absolute
+  `memory-rust-sync-advisory` path to opt into Rust retry arithmetic. The engine
+  falls back to the Python arithmetic on a helper failure; it never repeats
+  an upload because of that failure.
+- Set `AI_MEMORY_RUST_MCP_VALIDATOR` to the absolute `memory-rust-mcp` path
+  for Rust input-shape checking inside `ai-memory mcp`. The subprocess does
+  not see question text. Python still decides eligible sources and citations.
+
+These routes do not replace the live writer, Google adapters, Textual shell,
+or Python privacy and publishing authority. Process launch and IPC are
+included in application latency; no speed claim is made for the opt-in hooks.
+
+The owner-safe live ranking prototype was not enabled: interleaved synthetic
+10,000-chat tests with the same outputs measured 25.57 ms median in Python
+and 34.23 ms through the Rust child, including metadata transfer. The native
+closed-backup reader is a different path and does not have this row-transfer
+cost.

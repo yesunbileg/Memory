@@ -125,6 +125,13 @@ def parser():
     sub.add_parser("check", help="Check NotebookLM connectivity via memory_status")
     show = sub.add_parser("show", help="Read the original conversation by archive ID")
     show.add_argument("conversation_id")
+    show.add_argument("--snapshot", type=Path, help="Page a closed v3 backup via Rust (not --db)")
+    show.add_argument("--rust-bin", type=Path, help="Absolute path to a trusted local Rust catalog")
+    show.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100")
+    show.add_argument("--after-sequence", type=int)
+    show.add_argument(
+        "--include-body", action="store_true", help="Include message text in Rust pages"
+    )
     serve = sub.add_parser(
         "serve", help="Authenticated loopback ingest for the hstry browser extension"
     )
@@ -303,6 +310,25 @@ def _preflight_errors(result):
 
 
 def execute(args, *, progress=None):
+    if args.command == "show" and (
+        any(
+            getattr(args, key, None) is not None
+            for key in ("snapshot", "rust_bin", "limit", "after_sequence")
+        )
+        or getattr(args, "include_body", False)
+    ):
+        from .rust_show import backup_message_page
+
+        if args.snapshot is None or args.rust_bin is None:
+            raise PublicInputError("Rust message paging requires both --snapshot and --rust-bin.")
+        return backup_message_page(
+            args.snapshot,
+            args.rust_bin,
+            args.conversation_id,
+            limit=50 if args.limit is None else args.limit,
+            after=0 if args.after_sequence is None else args.after_sequence,
+            include_body=args.include_body,
+        )
     if args.command == "rust-import-copy":
         from .rust_import_copy import import_copy
 

@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 
 //! An opt-in MCP stdio server for counts from a closed Memory snapshot.
-//! This is intentionally not the production Python MCP retrieval server.
+//! Also provides a private bounded input gate for the Python MCP gateway.
 
 use memory_rust_catalog::{
-    CatalogCounts, SCHEMA_VERSION, catalog_counts, storage::inspect_detached_snapshot,
+    CatalogCounts, SCHEMA_VERSION, catalog_counts, mcp_input, storage::inspect_detached_snapshot,
 };
 use serde_json::{Map, Value, json};
 use std::{
     env,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     path::Path,
     process::ExitCode,
 };
@@ -18,6 +18,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const TOOL: &str = "memory_snapshot_counts";
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_TOKEN: usize = 128;
+const MAX_GATE_REQUEST: usize = 8192;
 
 #[derive(PartialEq, Eq)]
 enum Phase {
@@ -233,10 +234,68 @@ fn serve(
     }
 }
 
+// The Python gateway sends only the input shape and code-point/whitespace
+// pattern. This is not an MCP tool or a receipt that authorizes retrieval.
+fn validate_request(mut input: impl Read) -> Option<Value> {
+    let mut request = Vec::new();
+    (&mut input)
+        .take((MAX_GATE_REQUEST + 1) as u64)
+        .read_to_end(&mut request)
+        .ok()?;
+    if request.len() > MAX_GATE_REQUEST {
+        return None;
+    }
+    let payload = serde_json::from_slice::<Value>(&request).ok()?;
+    let obj = payload.as_object()?;
+    if obj.len() != 3 || obj.get("version")?.as_u64()? != 1 {
+        return None;
+    }
+    let tool = obj.get("tool")?.as_str()?;
+    if !matches!(
+        tool,
+        "memory_status" | "memory_ask" | "memory_ask_all_goals_requirements"
+    ) {
+        return None;
+    }
+    let args = obj.get("arguments")?;
+    let entries = args.as_object()?;
+    if entries.len() > 1
+        || entries.iter().any(|(key, val)| {
+            !matches!(key.as_str(), "question" | "topic" | "invalid")
+                || !(val.is_null()
+                    || val.as_str().is_some_and(|text| {
+                        text.len() <= 4001 && text.bytes().all(|byte| matches!(byte, b' ' | b'x'))
+                    }))
+        })
+    {
+        return None;
+    }
+    let decision = match mcp_input::validate(tool, args) {
+        Ok(_) => "accept",
+        Err(e) if e.message == "Topic is too long for the retrieval question." => "topic_too_long",
+        Err(e) => e.code,
+    };
+    Some(json!({"version":1,"decision":decision}))
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let Some(path) = args
-        .next()
+    let mode = args.next();
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--validate-input-v1")
+        && args.next().is_none()
+    {
+        if let Some(response) = validate_request(io::stdin().lock()) {
+            return match send(&mut io::stdout().lock(), response) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        eprintln!("invalid_request");
+        return ExitCode::from(2);
+    }
+    let Some(path) = mode
         .filter(|arg| arg == "--snapshot")
         .and_then(|_| args.next())
         .filter(|arg| !arg.is_empty())

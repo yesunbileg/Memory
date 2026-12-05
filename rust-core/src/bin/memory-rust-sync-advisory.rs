@@ -5,7 +5,8 @@ use memory_rust_catalog::sync_decision::{
     Access, Action, Archive, Binding, Decision, Docs, Input, Local, LocalStatus, Mode, Need,
     Reason, Recovery, Schedule, decide,
 };
-use serde_json::{Value, json};
+use memory_rust_catalog::sync_queue::retry;
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -15,9 +16,8 @@ const MAX_REQUEST: usize = 4096;
 const INVALID: &str = "invalid_request";
 type WireResult<T> = Result<T, &'static str>;
 
-fn request(data: &[u8]) -> WireResult<Input> {
-    let dto: Value = serde_json::from_slice(data).map_err(|_| INVALID)?;
-    let dto = dto.as_object().ok_or(INVALID)?;
+fn object_request(data: &[u8]) -> WireResult<Map<String, Value>> {
+    let dto: Map<String, Value> = serde_json::from_slice(data).map_err(|_| INVALID)?;
     let text = std::str::from_utf8(data).map_err(|_| INVALID)?;
     // The v1 vocabulary consists entirely of literal ASCII keys/enum strings.
     // Refuse escapes and duplicate member names before interpreting any facts.
@@ -31,6 +31,11 @@ fn request(data: &[u8]) -> WireResult<Input> {
             return Err(INVALID);
         }
     }
+    Ok(dto)
+}
+
+fn request(data: &[u8]) -> WireResult<Input> {
+    let dto = object_request(data)?;
     // All 17 keys are required; optional values are explicitly null/unknown.
     if dto.len() != 17 {
         return Err(INVALID);
@@ -175,10 +180,31 @@ fn response(decision: Decision) -> WireResult<Value> {
     }))
 }
 
-fn run() -> WireResult<()> {
-    if std::env::args_os().len() != 1 {
-        return Err("invalid_arguments");
+fn retry_receipt(data: &[u8]) -> WireResult<Value> {
+    let dto = object_request(data)?;
+    if dto.len() != 3 {
+        return Err(INVALID);
     }
+    if dto.get("version").and_then(Value::as_u64) != Some(VERSION) {
+        return Err("unsupported_version");
+    }
+    let bits = dto.get("now_bits").and_then(Value::as_u64).ok_or(INVALID)?;
+    let attempts = dto.get("attempts").and_then(Value::as_i64).ok_or(INVALID)?;
+    let receipt = retry(f64::from_bits(bits), attempts)?;
+    Ok(json!({
+        "version": VERSION,
+        "attempts": receipt.attempts,
+        "next_bits": receipt.next_attempt.to_bits(),
+    }))
+}
+
+fn run() -> WireResult<()> {
+    let mut args = std::env::args_os().skip(1);
+    let retry_mode = match args.next() {
+        None => false,
+        Some(option) if option == "--retry-receipt" && args.next().is_none() => true,
+        _ => return Err("invalid_arguments"),
+    };
     let mut data = Vec::new();
     io::stdin()
         .lock()
@@ -188,7 +214,11 @@ fn run() -> WireResult<()> {
     if data.len() > MAX_REQUEST {
         return Err("request_too_large");
     }
-    let result = response(decide(request(&data)?)?)?;
+    let result = if retry_mode {
+        retry_receipt(&data)?
+    } else {
+        response(decide(request(&data)?)?)?
+    };
     let mut out = io::stdout().lock();
     writeln!(out, "{result}").map_err(|_| "wire_io_error")?;
     out.flush().map_err(|_| "wire_io_error")

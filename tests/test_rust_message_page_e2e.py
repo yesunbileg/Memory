@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -121,3 +122,90 @@ def test_encoded_byte_budget_has_a_lossless_cursor(tmp_path, catalog):
     next_page = run(catalog, backup, "--messages", cid, "--after-sequence", 1, "--include-body")
     assert next_page.returncode == 0
     assert [m["text"] for m in json.loads(next_page.stdout)["items"]] == [second]
+
+
+def cli(*args):
+    return subprocess.run(
+        [sys.executable, "-m", "ai_memory", *map(str, args)],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        timeout=20,
+    )
+
+
+def test_show_rust_bridge_matches_binary_and_leaves_default_db_untouched(tmp_path, catalog):
+    live, snapshot, absent = [tmp_path / name for name in ("live.sqlite", "closed.sqlite", "no.db")]
+    with Store(live) as store:
+        cid = store.ingest(conversation("SYNTHETIC_PRIVATE 😀\r\n\x00", "a" * 100_000))
+        backup_archive(store, snapshot)
+    before = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    options = ["--snapshot", snapshot, "--rust-bin", catalog]
+    meta = cli("--db", absent, "show", cid, *options, "--limit", 1)
+    assert meta.returncode == 0, meta.stderr
+    assert not meta.stderr and b"SYNTHETIC_PRIVATE" not in meta.stdout
+    assert json.loads(meta.stdout) == json.loads(
+        run(catalog, snapshot, "--messages", cid, "--limit", 1).stdout
+    )
+    page = cli("--db", absent, "show", cid, *options, "--after-sequence", 1, "--include-body")
+    assert page.returncode == 0 and not page.stderr
+    assert json.loads(page.stdout)["items"][0]["text"] == "a" * 100_000
+    assert not absent.exists() and not list(tmp_path.glob(snapshot.name + "-*"))
+    assert hashlib.sha256(snapshot.read_bytes()).hexdigest() == before
+    legacy = cli("--db", live, "show", cid)
+    assert legacy.returncode == 0 and json.loads(legacy.stdout)["messages"][0]["text"].startswith(
+        "SYNTHETIC_PRIVATE"
+    )
+
+
+def test_show_rust_bridge_fails_closed_and_scrubs_child(tmp_path, catalog):
+    live = tmp_path / "SYNTHETIC_PRIVATE.sqlite"
+    snapshot = tmp_path / "closed.sqlite"
+    with Store(live) as store:
+        cid = store.ingest(conversation("one"))
+        backup_archive(store, snapshot)
+        report = cli("show", cid, "--snapshot", live, "--rust-bin", catalog, "--include-body")
+    assert (
+        report.returncode == 1 and json.loads(report.stdout)["error"]["code"] == "snapshot_required"
+    )
+    assert b"SYNTHETIC_PRIVATE" not in report.stdout + report.stderr
+    fake = tmp_path / "private-binary"
+    fake.write_text("#!/bin/sh\nprintf '%s' SYNTHETIC_PRIVATE >&2\nexit 1\n")
+    fake.chmod(0o700)
+    report = cli("show", cid, "--snapshot", snapshot, "--rust-bin", fake)
+    assert (
+        report.returncode == 1
+        and json.loads(report.stdout)["error"]["code"] == "rust_process_failed"
+    )
+    assert b"SYNTHETIC_PRIVATE" not in report.stdout + report.stderr
+
+
+def test_show_declines_unexpected_private_fields_from_child(tmp_path):
+    live, snapshot = tmp_path / "live.sqlite", tmp_path / "closed.sqlite"
+    with Store(live) as store:
+        cid = store.ingest(conversation("one"))
+        backup_archive(store, snapshot)
+    fake = tmp_path / "malformed-response"
+    packet = json.dumps(
+        {
+            "schema_version": 3,
+            "page_version": 1,
+            "conversation_id": cid,
+            "includes_body": False,
+            "items": [
+                {
+                    "id": "a" * 64,
+                    "sequence": 1,
+                    "role": "user",
+                    "kind": "text",
+                    "text": "SYNTHETIC_PRIVATE",
+                }
+            ],
+            "next_after_sequence": None,
+        }
+    )
+    fake.write_text("#!/bin/sh\nprintf '%s' '" + packet + "'\n")
+    fake.chmod(0o700)
+    report = cli("show", cid, "--snapshot", snapshot, "--rust-bin", fake)
+    assert report.returncode == 1
+    assert json.loads(report.stdout)["error"]["code"] == "rust_invalid_response"
+    assert b"SYNTHETIC_PRIVATE" not in report.stdout + report.stderr

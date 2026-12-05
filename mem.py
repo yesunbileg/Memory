@@ -30,7 +30,7 @@ from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, ContentSwitcher, Input, Static
 
-from mem_backend import Backend, BackendError, Citation
+from mem_backend import Backend, BackendError, Citation, rust_progress_keys, rust_progress_payload
 from mem_flow import FlowCanvas
 
 
@@ -682,7 +682,9 @@ class JobDialog(ModalScreen):
                 rows.extend((left, Text.assemble("  ", right)))
             else:
                 rows.append(lr(left, right, w))
-            for metric in sync_progress_lines(s.progress, show_batch=s.state == "running"):
+            for metric in self.app.project_sync_progress(
+                s.progress, show_batch=s.state == "running"
+            ):
                 rows.append(tx(f"  {metric}", BLUE))
         if job.notes:
             rows.append(Text(""))
@@ -1119,7 +1121,7 @@ class Prompt(Vertical):
             )
             label = detail or f"{job.title} · {done}/{len(job.steps)}"
             if step:
-                metrics = sync_progress_lines(step.progress)
+                metrics = app.project_sync_progress(step.progress)
             if job.status == "stopping":
                 label = "Зогсоож байна…"
                 metrics = []
@@ -1131,7 +1133,7 @@ class Prompt(Vertical):
             )
         elif app.sync_activity:
             st.update(tx(_sync_phase_label(app.sync_activity, compact=app.size.width < 75), BLUE))
-            metrics = sync_progress_lines(app.sync_activity)
+            metrics = app.project_sync_progress(app.sync_activity)
         else:
             st.update(tx(app.archive_state, MUTED))
         transfer.display = bool(metrics)
@@ -1625,6 +1627,9 @@ class Mem(App):
         self.account_counts: dict[str, int] = {}
         self.archive_status: dict[str, Any] = {}
         self.sync_activity: dict[str, Any] = {}
+        self._rust_progress_cache: dict[tuple, list[str]] = {}
+        self._rust_progress_busy = False
+        self._rust_progress_unavailable = False
         self.connection_status: dict[str, Any] = {}
         self.notebook_status: dict[str, Any] = {}
         self.notebook_check_busy = False
@@ -1914,6 +1919,47 @@ class Mem(App):
             label = f"mem {self.display_version}" if self.display_version else "mem"
             yield Static(tx(label, MUTED), id="sb-ver")
         yield self.popup
+
+    def project_sync_progress(self, activity: dict, *, show_batch: bool = True) -> list[str]:
+        """Use cached verified Rust metrics; never block UI or open another archive."""
+        if (
+            not activity
+            or self._rust_progress_unavailable
+            or not getattr(self.backend, "rust_progress_bin", None)
+        ):
+            return sync_progress_lines(activity, show_batch=show_batch)
+        payload = rust_progress_payload(activity)
+        # Unrecognized presentation values must use the existing Python view.
+        key = (tuple(payload.items()), show_batch)
+        eligible = len(payload) == len(rust_progress_keys(activity))
+        cached = self._rust_progress_cache.get(key)
+        if cached is not None and eligible:
+            return cached
+        expected = sync_progress_lines(activity, show_batch=show_batch)
+        if not self._rust_progress_busy and eligible:
+            self._rust_progress_busy = True
+            self.run_worker(
+                self._fill_rust_progress(key, payload, show_batch, expected),
+                group="rust-progress",
+                exit_on_error=False,
+            )
+        return expected
+
+    async def _fill_rust_progress(
+        self, key: tuple, payload: dict, show_batch: bool, expected: list[str]
+    ) -> None:
+        try:
+            rendered = await asyncio.to_thread(
+                self.backend.render_rust_progress, payload, show_batch=show_batch
+            )
+            if rendered != expected:
+                self._rust_progress_unavailable = True
+                return
+            if len(self._rust_progress_cache) >= 24:
+                self._rust_progress_cache.pop(next(iter(self._rust_progress_cache)))
+            self._rust_progress_cache[key] = rendered
+        finally:
+            self._rust_progress_busy = False
 
     def on_mount(self) -> None:
         self.refresh_all()
@@ -3456,9 +3502,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="mem", description="AI Memory terminal client")
     parser.add_argument("--db", help="Path to the AI Memory SQLite archive")
     parser.add_argument("--repo", help="Path to the local AI Memory repository")
+    parser.add_argument(
+        "--rust-progress-bin",
+        type=Path,
+        help="Optional absolute path to a trusted installed memory-rust-progress",
+    )
     args = parser.parse_args()
     try:
-        backend = Backend(db=args.db, repo=args.repo)
+        backend = Backend(db=args.db, repo=args.repo, rust_progress_bin=args.rust_progress_bin)
     except BackendError as error:
         parser.exit(1, f"mem: {error}\n")
     Mem(backend).run()
