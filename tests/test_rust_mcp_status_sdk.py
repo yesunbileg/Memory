@@ -49,8 +49,10 @@ def packet(identifier):
     }
 
 
-@pytest.mark.parametrize("pending", [False, True])
-async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path, binary, pending):
+@pytest.mark.parametrize("state", ["empty", "pending", "retry"])
+async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path, binary, state):
+    pending = state != "empty"
+    retry = state == "retry"
     snapshot = tmp_path / "SYNTHETIC_PRIVATE_BACKUP.sqlite"
     oracle = tmp_path / "python.sqlite"
     with Store(tmp_path / "owner.sqlite") as store:
@@ -72,6 +74,23 @@ async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path,
                 "INSERT INTO sync_jobs(segment_id,revision,title,stage) VALUES ('SYNTHETIC_PRIVATE_SEG',2,'opaque','missing')"
             )
             db.execute("INSERT INTO checkpoints VALUES ('capture-conflict:test','{}')")
+            if retry:
+                from ai_memory.diagnostics import SAFE_FAILURES
+
+                reasons = sorted(SAFE_FAILURES) + ["SYNTHETIC_PRIVATE_ERROR"]
+                for index, reason in enumerate(reasons, 100):
+                    segment = f"SEG-{index}"
+                    db.execute(
+                        "INSERT INTO segments(id,state,revision,created_at) VALUES(?, 'sealed', 1, '2026-01-01')",
+                        (segment,),
+                    )
+                    sha = store.save_outbound(segment, 1, "synthetic fixture")
+                    db.execute(
+                        """INSERT INTO sync_jobs(
+                          segment_id,revision,title,stage,error,attempts,next_attempt
+                        ) VALUES(?,1,?,'blocked',?,2,?)""",
+                        (segment, f"{segment}-r1-{sha[:16]}.md", reason, index / 10),
+                    )
             db.commit()
         backup_archive(store, snapshot)
     shutil.copyfile(snapshot, oracle)
@@ -109,7 +128,12 @@ async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path,
         fields = result.structuredContent
         assert fields["last_verified_remote"] == {"managed_sources": [], "eligible_sources": 0}
         assert fields["notebook"] == {"configured": False, "connected": False}
-        assert fields["pending_jobs"] == int(pending)
+        assert fields["pending_jobs"] == int(pending) + (len(reasons) if retry else 0)
+        if retry:
+            assert [item["reason"] for item in fields["sync_errors"]] == [
+                *reasons[:-1],
+                "operation_failed",
+            ]
         assert fields["unassigned_messages"] == int(pending)
         assert fields["sync_status"] == ("pending" if pending else "no_sources")
         args = {"path": "SYNTHETIC_PRIVATE_REQUEST"}
@@ -152,7 +176,16 @@ async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path,
 
 
 @pytest.mark.parametrize(
-    "unsupported", ["binding", "import_diagnostics", "sync_diagnostics", "malformed_storage"]
+    "unsupported",
+    [
+        "binding",
+        "import_diagnostics",
+        "sync_diagnostics",
+        "malformed_storage",
+        "unsafe_retry_id",
+        "unsafe_retry_stage",
+        "oversized_retry_list",
+    ],
 )
 async def test_unproven_status_is_not_advertised_on_snapshot(tmp_path, binary, unsupported):
     snapshot = tmp_path / "closed.sqlite"
@@ -163,11 +196,37 @@ async def test_unproven_status_is_not_advertised_on_snapshot(tmp_path, binary, u
             store.set_setting("import_failures", [{"message": "SYNTHETIC_PRIVATE"}])
         elif unsupported == "sync_diagnostics":
             store.set_setting("sync_preflight_errors", [{"reason": "SYNTHETIC_PRIVATE"}])
-        else:
+        elif unsupported == "malformed_storage":
             store.connection.execute(
                 "INSERT INTO settings VALUES('storage_path','SYNTHETIC_PRIVATE_INVALID_JSON')"
             )
             store.connection.commit()
+        else:
+            db = store.connection
+            jobs = 129 if unsupported == "oversized_retry_list" else 1
+            for index in range(jobs):
+                segment = (
+                    "SYNTHETIC_PRIVATE_ID"
+                    if unsupported == "unsafe_retry_id"
+                    else f"SEG-{index:03}"
+                )
+                stage = (
+                    "SYNTHETIC_PRIVATE_STAGE" if unsupported == "unsafe_retry_stage" else "missing"
+                )
+                db.execute(
+                    "INSERT INTO segments(id,state,revision,created_at) VALUES(?, 'sealed', 1, '2026-01-01')",
+                    (segment,),
+                )
+                sha = (
+                    store.save_outbound(segment, 1, "synthetic fixture")
+                    if stage != "missing"
+                    else None
+                )
+                db.execute(
+                    "INSERT INTO sync_jobs(segment_id,revision,title,stage,error) VALUES(?,1,?,?,'timeout')",
+                    (segment, f"{segment}-r1-{sha[:16] if sha else 'missing'}.md", stage),
+                )
+            db.commit()
         backup_archive(store, snapshot)
     rust = StdioServerParameters(
         command=binary, args=["--snapshot", str(snapshot), "--source-eligibility"]

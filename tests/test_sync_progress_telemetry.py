@@ -1,4 +1,7 @@
 import json
+import selectors
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,3 +200,41 @@ def test_publisher_telemetry_is_bound_to_archive_inode(tmp_path):
         assert state["phase"] == "readiness"
         assert not any(key.startswith("archive_") for key in state)
     assert archive.read_bytes() == b"new fixture"
+
+
+def test_another_process_holding_lock_does_not_revive_old_sync_telemetry(tmp_path):
+    archive = tmp_path / "archive.sqlite"
+    archive.touch()
+    sidecar = Path(f"{archive}.sync-progress.json")
+    with archive_lock(archive), sync_activity(archive) as publish:
+        publish({"phase": "upload", "upload_bytes_acknowledged": 8192, "upload_seconds": 2})
+        previous = sidecar.read_bytes()
+        assert read_sync_activity(archive)["phase"] == "upload"
+
+    # Simulate the old record surviving cleanup while the old process is still
+    # alive and a distinct operation acquires the same archive lock.
+    sidecar.write_bytes(previous)
+    assert read_sync_activity(archive) is None
+    script = """
+import sys
+from ai_memory.archive_lock import archive_lock
+with archive_lock(sys.argv[1]):
+    print("locked", flush=True)
+    sys.stdin.read(1)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(archive)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=5)
+            assert child.stdout.readline().strip() == "locked"
+            assert read_sync_activity(archive) is None
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)

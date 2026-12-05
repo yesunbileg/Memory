@@ -1,6 +1,5 @@
 """Observe an active archive sync across processes without exposing chat content."""
 
-import fcntl
 import json
 import math
 import os
@@ -8,6 +7,7 @@ import re
 import stat
 import time
 from contextlib import contextmanager
+from itertools import islice
 from pathlib import Path
 
 from .private_io import write_private_text
@@ -78,22 +78,40 @@ def _process_start(pid):
         return None
 
 
-def _locked(db_path):
-    path = Path(f"{db_path}.sync.lock")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError:
+def _owns_lock(archive, pid):
+    # Mere contention can be from an unrelated operation after the publisher
+    # released its lock. Match the exact Linux flock owner and lock inode.
+    lock_path = Path(f"{archive}.sync.lock")
+    metadata = lock_path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(metadata.st_mode):
         return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-    finally:
-        os.close(fd)
+    expected = (os.major(metadata.st_dev), os.minor(metadata.st_dev), metadata.st_ino)
+    with os.scandir(f"/proc/{pid}/fdinfo") as entries:
+        for entry in islice(entries, 256):
+            try:
+                with open(entry.path, "rb") as info:
+                    record = info.read(4097)
+            except OSError:
+                continue
+            if len(record) > 4096:
+                continue
+            for line in record.splitlines():
+                fields = line.split()
+                if (
+                    len(fields) != 9
+                    or fields[0] != b"lock:"
+                    or fields[2:6] != [b"FLOCK", b"ADVISORY", b"WRITE", str(pid).encode()]
+                    or fields[7:] != [b"0", b"EOF"]
+                ):
+                    continue
+                try:
+                    major, minor, inode = fields[6].split(b":")
+                    observed = (int(major, 16), int(minor, 16), int(inode, 10))
+                except ValueError:
+                    continue
+                if observed == expected:
+                    return _current_stamp(lock_path) == _stamp(metadata)
+    return False
 
 
 def read_sync_activity(db_path):
@@ -126,7 +144,8 @@ def read_sync_activity(db_path):
                 segment is not None
                 and (not isinstance(segment, str) or not _SEGMENT.fullmatch(segment))
             )
-            or not _locked(archive)
+            or not _owns_lock(archive, pid)
+            or _process_start(pid) != start
             or _current_stamp(archive) != identity
         ):
             return None

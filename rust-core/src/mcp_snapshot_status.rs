@@ -42,6 +42,92 @@ pub(super) fn schema() -> Value {
     })
 }
 
+// This intentionally mirrors diagnostics.SAFE_FAILURES. The official SDK
+// differential fixture exercises every Python code and an unknown value.
+const SAFE_FAILURES: &[&str] = &[
+    "auth_required",
+    "rate_limited",
+    "processing_failed",
+    "not_ready",
+    "timeout",
+    "network_error",
+    "upload_registration_unavailable",
+    "upload_registration_failed",
+    "notebooklm_error",
+    "failed_source_cleanup",
+    "SensitiveData",
+    "SnapshotError",
+    "UploadUncertain",
+    "remote_missing",
+    "SourceQuota",
+    "ConnectionError",
+    "TimeoutError",
+    "CapacityError",
+    "docs_web_unavailable",
+    "docs_web_brave_required",
+    "docs_web_auth_required",
+    "docs_web_uncertain",
+    "docs_web_not_sent",
+    "docs_web_conflict",
+    "docs_web_create_uncertain",
+    "docs_web_title_unconfirmed",
+    "docs_web_link_uncertain",
+];
+const MAX_SYNC_ERRORS: usize = 128;
+
+fn sync_errors(tx: &Transaction<'_>) -> Option<Vec<Value>> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT CASE WHEN length(CAST(segment_id AS BLOB)) <= 36 THEN segment_id END,
+                    CASE WHEN length(CAST(error AS BLOB)) <= 64 THEN error END,
+                    attempts, next_attempt,
+                    CASE WHEN length(CAST(stage AS BLOB)) <= 16 THEN stage END
+             FROM main.sync_jobs WHERE error IS NOT NULL AND stage NOT IN ('done','superseded')
+             ORDER BY next_attempt,segment_id LIMIT ?1",
+        )
+        .ok()?;
+    let mut rows = stmt.query([MAX_SYNC_ERRORS + 1]).ok()?;
+    let mut output = Vec::new();
+    while let Some(row) = rows.next().ok()? {
+        if output.len() == MAX_SYNC_ERRORS {
+            return None; // Do not report an apparently complete, truncated status.
+        }
+        let segment: String = row.get(0).ok()?;
+        let reason = row.get::<_, Option<String>>(1).ok()?;
+        let attempts: i64 = row.get(2).ok()?;
+        let next_attempt: f64 = row.get(3).ok()?;
+        let stage: String = row.get(4).ok()?;
+        if !segment.strip_prefix("SEG-").is_some_and(|digits| {
+            (3..=32).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        }) || !matches!(
+            stage.as_str(),
+            "pending"
+                | "blocked"
+                | "uploading"
+                | "uncertain"
+                | "registered"
+                | "processing"
+                | "ready"
+                | "cleanup"
+                | "missing"
+        ) || attempts < 0
+            || !next_attempt.is_finite()
+            || next_attempt < 0.0
+        {
+            return None;
+        }
+        let reason = reason
+            .as_deref()
+            .filter(|value| SAFE_FAILURES.contains(value))
+            .unwrap_or("operation_failed");
+        output.push(json!({
+            "segment_id":segment, "reason":reason, "attempts":attempts,
+            "next_attempt":next_attempt, "stage":stage,
+        }));
+    }
+    Some(output)
+}
+
 pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Value> {
     if counts.mapped_sources != 0
         || ["notebook_id", "docs_web_session"]
@@ -64,22 +150,19 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
             return None;
         }
     }
-    let (pending_conversations, unassigned, conflicts, errors): (i64, i64, i64, bool) = tx
+    let (pending_conversations, unassigned, conflicts): (i64, i64, i64) = tx
         .query_row(
             "SELECT
              (SELECT count(*) FROM (SELECT conversation_id FROM main.messages GROUP BY conversation_id)),
              (SELECT count(*) FROM main.messages m WHERE NOT EXISTS(
                  SELECT 1 FROM main.segment_messages sm JOIN main.segments s ON s.id=sm.segment_id
                  WHERE sm.message_id=m.id AND s.state!='retired')),
-             (SELECT count(*) FROM main.checkpoints WHERE key GLOB 'capture-conflict:*'),
-             EXISTS(SELECT 1 FROM main.sync_jobs WHERE error IS NOT NULL AND stage NOT IN ('done','superseded'))",
+             (SELECT count(*) FROM main.checkpoints WHERE key GLOB 'capture-conflict:*')",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .ok()?;
-    if errors {
-        return None;
-    }
+    let errors = sync_errors(tx)?;
     let pending =
         counts.active_segments != 0 || pending_conversations != 0 || counts.pending_jobs != 0;
     let mut actions = vec!["Configure the notebook with ai-memory init."];
@@ -98,7 +181,7 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
         "pending_segments":counts.active_segments,
         "unassigned_messages":unassigned,
         "pending_jobs":counts.pending_jobs,
-        "sync_errors":[],
+        "sync_errors":errors,
         "sync_preflight_errors":[],
         "import_failures":[],
         "sync_status":if pending {"pending"} else {"no_sources"},
