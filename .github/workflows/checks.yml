@@ -36,7 +36,6 @@ jobs:
           export AI_MEMORY_RUST_SYNC_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-sync-advisory"
           export AI_MEMORY_RUST_IMPORT_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-detached-import"
           export AI_MEMORY_RUST_PROGRESS_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-progress"
-          uv pip install --python .venv/bin/python textual==8.2.8
           .venv/bin/python -m pytest -q \
             tests/test_rust_catalog_cli_e2e.py tests/test_rust_mcp_snapshot_sdk.py \
             tests/test_rust_terminal_preview.py tests/test_rust_sync_plan_e2e.py \
