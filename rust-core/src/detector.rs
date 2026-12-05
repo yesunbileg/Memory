@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 mod python312_word_ranges;
+mod yaml_guard;
+
+pub use yaml_guard::has_unmasked_yaml_default;
 
 pub const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CANDIDATES: usize = 10_000;

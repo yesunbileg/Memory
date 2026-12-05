@@ -1,0 +1,344 @@
+{
+  "casefold_projection_sha256": "24374468a3e18211eeddaf8eea58fdadccbccc9213afcba3e1312bf9efe919d0",
+  "cases": [
+    [
+      "quoted_password_default",
+      "db_password:\n  default: \"toy example phrase\"",
+      true
+    ],
+    [
+      "quoted_secret_example",
+      "db.secret:\n example: 'toy phrase'",
+      true
+    ],
+    [
+      "quoted_api_key_uppercase",
+      "SERVICE-API-KEY:\n DEFAULT:\t\"fixture\" # comment",
+      true
+    ],
+    [
+      "nested_credential",
+      "safe:\n db.secret:\n  config:\n   default: \"toy phrase\"",
+      true
+    ],
+    [
+      "same_indent",
+      "password:\n default: \"******\"\nexample: \"toy phrase\"",
+      false
+    ],
+    [
+      "tab_equals_space_indent",
+      " password:\n\tdefault: \"toy phrase\"",
+      false
+    ],
+    [
+      "tab_increases_indent",
+      " password:\n\t default: \"toy phrase\"",
+      true
+    ],
+    [
+      "comment_does_not_pop_scope",
+      "password:\n# ignored comment\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "unrelated_unindent_pops_scope",
+      "password:\nlabel:\n default: \"toy phrase\"",
+      false
+    ],
+    [
+      "parent_survives_inner_scope",
+      "password:\n  secret:\n   # ignored\n  default: \"toy phrase\"",
+      true
+    ],
+    [
+      "safe_noncredential_parent",
+      "theme:\n default: \"toy phrase\"",
+      false
+    ],
+    [
+      "nonempty_parent_value",
+      "password: other\n default: \"toy phrase\"",
+      false
+    ],
+    [
+      "parent_comment",
+      "password:\t # comment: \"this does not count\"\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "parent_is_a_word_not_key_syntax",
+      "`password`:\n default: \"toy phrase\"",
+      false
+    ],
+    [
+      "empty_value",
+      "password:\n example: ''",
+      false
+    ],
+    [
+      "masked_value",
+      "password:\n default: \"******\" # comment",
+      false
+    ],
+    [
+      "reserved_short_value_has_no_context_exemption",
+      "password:\n example: \"test\" # fixture",
+      true
+    ],
+    [
+      "documentation_phrase_does_not_exempt",
+      "password:\n default: \"toy fixture phrase\"",
+      true
+    ],
+    [
+      "placeholder_env",
+      "secret:\n default: \"YOUR_API_KEY_HERE\"",
+      false
+    ],
+    [
+      "placeholder_unicode_re_case",
+      "secret:\n default: \"your_\u0130\u017f\u212a\u0131_here\"",
+      false
+    ],
+    [
+      "placeholder_angle",
+      "password:\n default: \"<insert token>\"",
+      false
+    ],
+    [
+      "empty_angle_is_value",
+      "password:\n default: \"<>\"",
+      true
+    ],
+    [
+      "nested_angle_is_value",
+      "password:\n default: \"<one<two>>\"",
+      true
+    ],
+    [
+      "literal_escaped_quotes",
+      "password:\n default: \"a\\\"payload\" # trailing",
+      true
+    ],
+    [
+      "literal_single_doubling",
+      "password:\n default: 'a''payload' # trailing",
+      true
+    ],
+    [
+      "unterminated_double",
+      "password:\n default: \"a\\\"",
+      false
+    ],
+    [
+      "unterminated_single",
+      "password:\n default: 'a''",
+      false
+    ],
+    [
+      "extra_quote",
+      "password:\n default: 'toy phrase''' extra",
+      false
+    ],
+    [
+      "noncomment_trailing_text",
+      "password:\n default: \"toy phrase\" trailing",
+      false
+    ],
+    [
+      "colon_inside_value",
+      "password:\n example: \"toy: value\"",
+      true
+    ],
+    [
+      "raw_double_escape_is_not_masked",
+      "password:\n default: \"\\*\"",
+      true
+    ],
+    [
+      "inline_literal_not_subkey",
+      "password: \"toy phrase\"",
+      false
+    ],
+    [
+      "unquoted_default_not_this_gate",
+      "password:\n default: toy phrase",
+      false
+    ],
+    [
+      "nonascii_horizontal_separator",
+      "password:\n\u00a0default: \"toy phrase\"",
+      false
+    ],
+    [
+      "combining_prefix_nonword",
+      "\u0915\u093f\u092aassword:\n default: \"toy phrase\"",
+      false
+    ],
+    [
+      "unicode_letter_prefix",
+      "\ud801\udc00password:\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "casefold_password_sharp_s_is_not_regex_match",
+      "pa\u00dfword:\n default: \"toy phrase\"",
+      false
+    ],
+    [
+      "long_s_key",
+      "\u017fecret:\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "dotted_i_provides_api_hint",
+      "ap\u0130_key:\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "dotless_i_lacks_prefilter_hint",
+      "ap\u0131_key:\n default: \"toy phrase\"",
+      false
+    ],
+    [
+      "dotless_i_with_hint_in_comment",
+      "# pa\u00dfword hints\nap\u0131_key:\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "unicode_kelvin_in_key",
+      "api_\u212aey:\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "combined_docs_shape",
+      "public:\n title: \"safe\"\nPASSWORD:\n example: \"Your-value-here\"\n",
+      false
+    ],
+    [
+      "line_separator_0a",
+      "password:\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_0d0a",
+      "password:\r\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_0d",
+      "password:\r default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_0b",
+      "password:\u000b default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_0c",
+      "password:\f default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_1c",
+      "password:\u001c default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_1d",
+      "password:\u001d default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_1e",
+      "password:\u001e default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_c285",
+      "password:\u0085 default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_e280a8",
+      "password:\u2028 default: \"toy phrase\"",
+      true
+    ],
+    [
+      "line_separator_e280a9",
+      "password:\u2029 default: \"toy phrase\"",
+      true
+    ]
+  ],
+  "matrix": {
+    "keys": [
+      "password:",
+      "db-\u017fecret: # comment",
+      "123ap\u0130key:",
+      "ap\u0131_key:",
+      "pa\u00dfword:",
+      "pass-word:",
+      "file_password: other",
+      "\ud83e\uddf1password:",
+      "SECRET:\t",
+      "ap\u0131key:"
+    ],
+    "indents": [
+      [
+        "",
+        " "
+      ],
+      [
+        " ",
+        "\t"
+      ],
+      [
+        " ",
+        "\t "
+      ],
+      [
+        "\t",
+        "\t\t"
+      ],
+      [
+        " ",
+        ""
+      ]
+    ],
+    "clauses": [
+      "default: \"toy phrase\"",
+      "EXAMPLE: 'a''b'",
+      "Default: 'your-key-here'",
+      "default: \"<use sample>\"",
+      "default: \"*****\"",
+      "example: \"fixture\"",
+      "DEFAULT: \"x\" # api",
+      "default: \"x\" trailing",
+      "default \"x\"",
+      "default:\t\"x\" ",
+      "default: \"a\\\"b\" ",
+      "default: 'a'' ",
+      "example: null",
+      "default: ''",
+      "default: \"YOUR__KEY_HERE\""
+    ],
+    "line_endings": [
+      "\n",
+      "\r\n",
+      "\r",
+      "\u000b",
+      "\f",
+      "\u001c",
+      "\u001d",
+      "\u001e",
+      "\u0085",
+      "\u2028",
+      "\u2029"
+    ],
+    "cases": 8250,
+    "holds": 990,
+    "outcomes_sha256": "0966d881d672d512678298c0e04dc95d7a828c755b6b169a7e4f2da09659a78e"
+  }
+}
