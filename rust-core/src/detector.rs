@@ -1,0 +1,299 @@
+//! Experimental Python masking-policy-3 advisory; never an upload gate.
+//!
+//! Covers only named explicit regex/PEM categories. Python's full recognizer
+//! and post-mask verifier remain required, even when this reports nothing.
+//! Results contain only category labels and byte coordinates, not matched text.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+pub const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CANDIDATES: usize = 10_000;
+const MAX_PEM_ENDS: usize = 10_000;
+
+/// Exact implemented portion of Python's policy. Do not extend the caller's
+/// interpretation when this enum grows: there is no clean/authorized verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    ProviderToken,
+    Webhook,
+    PrivateKeyPayload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanError {
+    InputTooLarge,
+    TooManyCandidates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    category: Category,
+    bytes: Range<usize>,
+}
+
+impl Candidate {
+    pub fn category(&self) -> Category {
+        self.category
+    }
+
+    /// Offsets into the original immutable UTF-8 input, not character positions.
+    pub fn byte_range(&self) -> Range<usize> {
+        self.bytes.clone()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PartialScan {
+    candidates: Vec<Candidate>,
+}
+
+impl PartialScan {
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
+    pub fn requires_python_verification(&self) -> bool {
+        true
+    }
+}
+
+fn add(
+    candidates: &mut Vec<Candidate>,
+    category: Category,
+    start: usize,
+    end: usize,
+) -> Result<(), ScanError> {
+    if candidates.len() >= MAX_CANDIDATES {
+        return Err(ScanError::TooManyCandidates);
+    }
+    candidates.push(Candidate {
+        category,
+        bytes: start..end,
+    });
+    Ok(())
+}
+
+fn alphanumeric(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+fn token_char(b: u8) -> bool {
+    alphanumeric(b) || matches!(b, b'_' | b'-')
+}
+
+fn consume(b: &[u8], from: usize, accepts: impl Fn(u8) -> bool) -> usize {
+    from + b[from..]
+        .iter()
+        .copied()
+        .take_while(|&ch| accepts(ch))
+        .count()
+}
+
+fn prefixed(
+    b: &[u8],
+    prefix: &[u8],
+    at_least: usize,
+    accepts: impl Fn(u8) -> bool,
+) -> Option<usize> {
+    if !b.starts_with(prefix) {
+        return None;
+    }
+    let end = consume(b, prefix.len(), accepts);
+    (end - prefix.len() >= at_least).then_some(end)
+}
+
+fn provider_end(b: &[u8]) -> Option<usize> {
+    match b.first().copied()? {
+        b's' => prefixed(b, b"sk_live_", 10, alphanumeric)
+            .or_else(|| prefixed(b, b"sk_test_", 10, alphanumeric))
+            .or_else(|| prefixed(b, b"sk-", 20, token_char)),
+        b'r' => prefixed(b, b"rk_live_", 10, alphanumeric)
+            .or_else(|| prefixed(b, b"rk_test_", 10, alphanumeric)),
+        b'w' => prefixed(b, b"whsec_", 10, alphanumeric),
+        b'x' if b.starts_with(b"xox")
+            && b.get(3).is_some_and(|ch| b"abcdprs".contains(ch))
+            && b.get(4) == Some(&b'-') =>
+        {
+            let end = consume(b, 5, |ch| alphanumeric(ch) || ch == b'-');
+            (end >= 15).then_some(end)
+        }
+        b'A' => prefixed(b, b"AIza", 10, token_char).or_else(|| {
+            if !b.starts_with(b"AKIA") {
+                return None;
+            }
+            let key = b.get(4..20)?;
+            key.iter()
+                .all(|ch| ch.is_ascii_digit() || ch.is_ascii_uppercase())
+                .then_some(20)
+        }),
+        b'y' => prefixed(b, b"ya29.", 10, token_char),
+        b'S' if b.starts_with(b"SG.") => {
+            let middle = consume(b, 3, token_char);
+            if middle < 15 || b.get(middle) != Some(&b'.') {
+                return None;
+            }
+            let end = consume(b, middle + 1, token_char);
+            (end - middle > 16).then_some(end)
+        }
+        b'h' => prefixed(b, b"hvs.", 20, token_char),
+        b'g' => prefixed(b, b"github_pat_", 10, |ch| alphanumeric(ch) || ch == b'_')
+            .or_else(|| prefixed(b, b"glpat-", 10, token_char))
+            .or_else(|| {
+                if !b.starts_with(b"gh")
+                    || !b.get(2).is_some_and(|ch| b"pousr".contains(ch))
+                    || b.get(3) != Some(&b'_')
+                {
+                    return None;
+                }
+                let end = consume(b, 4, alphanumeric);
+                (end >= 24).then_some(end)
+            }),
+        b'n' => prefixed(b, b"npm_", 10, alphanumeric),
+        b'0'..=b'9' => {
+            let digits = consume(b, 0, |ch| ch.is_ascii_digit());
+            if !(8..=12).contains(&digits) {
+                return None;
+            }
+            prefixed(&b[digits..], b":AA", 24, token_char).map(|end| digits + end)
+        }
+        _ => None,
+    }
+}
+
+fn provider_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    let b = text.as_bytes();
+    let mut cursor = 0;
+    while cursor < b.len() {
+        let boundary = cursor == 0 || !token_char(b[cursor - 1]);
+        if let Some(bytes) = boundary.then(|| provider_end(&b[cursor..])).flatten() {
+            let end = cursor + bytes;
+            if b.get(end).is_none_or(|&ch| !token_char(ch)) {
+                add(out, Category::ProviderToken, cursor, end)?;
+                cursor = end;
+                continue;
+            }
+        }
+        cursor += 1;
+    }
+    Ok(())
+}
+
+fn webhook_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    const SLACK: &[u8] = b"https://hooks.slack.com/services/";
+    const DISCORD: [&[u8]; 2] = [
+        b"https://discord.com/api/webhooks/",
+        b"https://discordapp.com/api/webhooks/",
+    ];
+    let mut search_from = 0;
+    for (start, _) in text.match_indices("https://") {
+        if start < search_from {
+            continue;
+        }
+        let b = &text.as_bytes()[start..];
+        let path = if b.starts_with(SLACK) {
+            let group = consume(b, SLACK.len(), alphanumeric);
+            if group == SLACK.len() || b.get(group) != Some(&b'/') {
+                continue;
+            }
+            let channel = consume(b, group + 1, alphanumeric);
+            if channel == group + 1 || b.get(channel) != Some(&b'/') {
+                continue;
+            }
+            channel + 1
+        } else if let Some(host) = DISCORD.iter().find(|p| b.starts_with(p)) {
+            let id = consume(b, host.len(), |ch| ch.is_ascii_digit());
+            if id == host.len() || b.get(id) != Some(&b'/') {
+                continue;
+            }
+            id + 1
+        } else {
+            continue;
+        };
+        let end = consume(b, path, token_char);
+        if end > path {
+            search_from = start + end;
+            add(out, Category::Webhook, start, search_from)?;
+        }
+    }
+    Ok(())
+}
+
+fn pem_label(text: &str, label_start: usize) -> Option<(&str, usize)> {
+    let b = text.as_bytes();
+    let mut cursor = label_start;
+    loop {
+        for suffix in [b"PRIVATE KEY-----".as_slice(), b"PRIVATE KEY BLOCK-----"] {
+            if b[cursor..].starts_with(suffix) {
+                let end = cursor + suffix.len();
+                return Some((&text[label_start..end - 5], end));
+            }
+        }
+        let word_end = consume(b, cursor, |ch| {
+            ch.is_ascii_uppercase() || ch.is_ascii_digit()
+        });
+        if cursor == word_end || b.get(word_end) != Some(&b' ') {
+            return None;
+        }
+        cursor = word_end + 1;
+    }
+}
+
+fn pem_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    const END: &str = "-----END ";
+    const BEGIN: &str = "-----BEGIN ";
+    let mut ends: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut count = 0;
+    // Index end markers once. Searching each remainder independently can scan
+    // unbounded quadratic work for many nested, distinct labels.
+    for (begin, _) in text.match_indices(END) {
+        if let Some((label, _)) = pem_label(text, begin + END.len()) {
+            if count >= MAX_PEM_ENDS {
+                return Err(ScanError::TooManyCandidates);
+            }
+            count += 1;
+            ends.entry(label).or_default().push(begin);
+        }
+    }
+    let mut search_from = 0;
+    for (begin, _) in text.match_indices(BEGIN) {
+        if begin < search_from {
+            continue;
+        }
+        if let Some((label, end)) = pem_label(text, begin + BEGIN.len()) {
+            // Python's begin regex uses nonoverlapping finditer matches.
+            search_from = end;
+            let close = ends
+                .get(label)
+                .and_then(|offsets| offsets.get(offsets.partition_point(|&at| at < end)));
+            match close.copied() {
+                Some(close) if close > end => {
+                    add(out, Category::PrivateKeyPayload, end, close)?;
+                }
+                Some(_) => {}
+                None => {
+                    // Python includes the initial marker for an unterminated
+                    // private-key block and ignores later candidate markers.
+                    add(out, Category::PrivateKeyPayload, begin, text.len())?;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Advisory match locations for three explicit classes. Unsupported classes
+/// (including assignments, cookies, JWTs, queries and entropy) always require
+/// Python. Resource-limit errors also offer no advisory candidates.
+pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut candidates = Vec::new();
+    provider_spans(text, &mut candidates)?;
+    webhook_spans(text, &mut candidates)?;
+    pem_spans(text, &mut candidates)?;
+    candidates.sort_unstable_by_key(|item| (item.bytes.start, item.bytes.end, item.category));
+    Ok(PartialScan { candidates })
+}

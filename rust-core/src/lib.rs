@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod detector;
 pub mod import;
 pub mod mcp_input;
 pub mod render;
 pub mod storage;
+pub mod sync_decision;
 pub mod sync_queue;
 pub mod tui_progress;
 

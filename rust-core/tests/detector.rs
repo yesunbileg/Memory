@@ -1,0 +1,159 @@
+use memory_rust_catalog::detector::{Category, MAX_INPUT_BYTES, ScanError, scan_explicit};
+
+fn check(text: &str, category: Category, expected: Vec<(usize, usize)>) {
+    let report = scan_explicit(text).unwrap();
+    let got: Vec<_> = report
+        .candidates()
+        .iter()
+        .filter(|span| span.category() == category)
+        .map(|span| {
+            let span = span.byte_range();
+            assert!(text.is_char_boundary(span.start) && text.is_char_boundary(span.end));
+            (span.start, span.end)
+        })
+        .collect();
+    assert_eq!(got, expected);
+    assert!(report.requires_python_verification());
+}
+
+#[test]
+fn provider_patterns_match_python_lengths_boundaries_and_case() {
+    let matches = [
+        "sk_live_AAAAAAAAAA",
+        "sk_test_zzzzzzzzzz",
+        "sk-AAAAAAAAAAAAAAAAAAAA",
+        "rk_live_AAAAAAAAAA",
+        "rk_test_zzzzzzzzzz",
+        "whsec_AAAAAAAAAA",
+        "xoxp-AAAAA-AAAA",
+        "xoxr-aaaaaaaaaa",
+        "AIzaAAAAAAAAAA",
+        "ya29.AAAAAAAAAA",
+        "SG.AAAAAAAAAAAA.AAAAAAAAAAAAAAAA",
+        "hvs.AAAAAAAAAAAAAAAAAAAA",
+        "12345678:AAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "123456789012:AAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "github_pat_AAAAAAAAAA",
+        "glpat-AAAAAAAAAA",
+        "npm_AAAAAAAAAA",
+        "ghp_AAAAAAAAAAAAAAAAAAAA",
+        "ghu_AAAAAAAAAAAAAAAAAAAA",
+        "AKIAAAAAAAAAAAAAAAAA",
+    ];
+    let misses = [
+        "xsk_live_AAAAAAAAAA",
+        "sk_live_AAAAAAAAAA_",
+        "SK_live_AAAAAAAAAA",
+        "sk_live_AAAAAAAAA",
+        "xoxz-aaaaaaaaaa",
+        "AIzaAAAAAAAAA",
+        "SG.AAAAAAAAAAA.AAAAAAAAAAAAAAAA",
+        "1234567:AAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "1234567890123:AAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AKIAAAAAAAAAAAAAAAAAA",
+        "AKIAaaaaaaaaaaaaaaaa",
+        "AKIAAAAAAAAAAAAAAAAa",
+    ];
+    let mut text = String::from("Mongolian үсэг\r\n");
+    let mut expected = Vec::new();
+    for token in matches {
+        text.push_str("😀[");
+        let start = text.len();
+        text.push_str(token);
+        expected.push((start, text.len()));
+        text.push_str("]Ж\r\n");
+    }
+    for token in misses {
+        text.push_str(token);
+        text.push('\n');
+    }
+    check(&text, Category::ProviderToken, expected);
+    // Unlike Python's Unicode \b, the token regex uses an ASCII negative lookaround.
+    let surrounded = "Жsk_live_AAAAAAAAAAЖ";
+    check(
+        surrounded,
+        Category::ProviderToken,
+        vec![(2, surrounded.len() - 2)],
+    );
+}
+
+#[test]
+fn webhook_spans_cover_only_the_complete_python_match() {
+    let fixtures = [
+        "https://hooks.slack.com/services/TEST/EXAMPLE/ZZ-0_",
+        "https://discord.com/api/webhooks/42/demo-value",
+        "https://discordapp.com/api/webhooks/8/_fixture_",
+    ];
+    let mut text = String::from("HTTPS://discord.com/api/webhooks/42/NOT-A-MATCH ¶ ");
+    let mut expected = Vec::new();
+    for value in fixtures {
+        let start = text.len();
+        text.push_str(value);
+        expected.push((start, text.len()));
+        text.push_str("?other=ignored\r\n");
+    }
+    text.push_str("https://discord.com/api/webhooks/not_numeric/fixture");
+    check(&text, Category::Webhook, expected);
+}
+
+#[test]
+fn webhook_prefix_consumed_by_previous_match_does_not_overlap() {
+    let consumed = "https://hooks.slack.com/services/AA/BB/fixturehttps";
+    let text = format!("{consumed}://discord.com/api/webhooks/2/fixture");
+    check(&text, Category::Webhook, vec![(0, consumed.len())]);
+}
+
+#[test]
+fn pem_spans_match_python_payload_and_unterminated_fallback() {
+    let before = "Ж\r\n-----BEGIN ED25519 TEST PRIVATE KEY BLOCK-----";
+    let payload = "\r\nnot-a-real-key🙂\n";
+    let after = "-----END ED25519 TEST PRIVATE KEY BLOCK-----\n";
+    let broken = "-----BEGIN RSA PRIVATE KEY-----\r\nнема";
+    let text = format!("{before}{payload}{after}{broken}");
+    let start = before.len();
+    check(
+        &text,
+        Category::PrivateKeyPayload,
+        vec![
+            (start, start + payload.len()),
+            (text.len() - broken.len(), text.len()),
+        ],
+    );
+
+    let empty = "-----BEGIN PRIVATE KEY----------END PRIVATE KEY-----";
+    check(empty, Category::PrivateKeyPayload, vec![]);
+}
+
+#[test]
+fn pem_shared_delimiter_does_not_create_overlapping_begin_matches() {
+    let begin = "-----BEGIN PRIVATE KEY-----";
+    let payload = "BEGIN RSA PRIVATE KEY-----
+fixture
+";
+    let close = "-----END PRIVATE KEY-----";
+    let text = format!("{begin}{payload}{close}");
+    check(
+        &text,
+        Category::PrivateKeyPayload,
+        vec![(begin.len(), begin.len() + payload.len())],
+    );
+}
+
+#[test]
+fn empty_or_unsupported_detection_is_never_clearance_and_bounds_are_closed() {
+    let text = "user_password=\"synthetic-only\"";
+    let report = scan_explicit(text).unwrap();
+    assert!(report.candidates().is_empty());
+    assert!(report.requires_python_verification());
+    assert_eq!(
+        scan_explicit(&"A".repeat(MAX_INPUT_BYTES + 1)).unwrap_err(),
+        ScanError::InputTooLarge
+    );
+    let text = "sk_live_AAAAAAAAAA\n".repeat(25_000);
+    assert_eq!(
+        scan_explicit(&text).unwrap_err(),
+        ScanError::TooManyCandidates
+    );
+    // Calling the advisory scanner has not changed the source string.
+    assert_eq!(text.len(), 25_000 * 19);
+}

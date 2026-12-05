@@ -66,3 +66,47 @@ publication readiness, or a search result. This endpoint does not support
 chronological continuation or timestamps outside its documented profile;
 errors are reported, not retried through a different backend. Existing CLI,
 TUI, MCP and capture paths keep their previous defaults.
+
+## Sync decision advisory
+
+The Rust `sync_decision` module combines validated local queue facts and a
+separately verified provider preflight into a typed result. It performs no
+I/O and cannot start the worker, create a source, retry an ambiguous upload,
+or delete anything. Python still owns scheduling, credentials, account
+binding, persistent state transitions, and provider calls. Existing behavior
+does not consult this module.
+
+The next observable slice is an explicit `sync-plan` dry run, not a change to
+`sync` or the automatic worker. An adapter should read active binding
+presence, opt-in, the status/queue projection, holds and local schedule from
+one pinned read-only snapshot. It must not open an archive with a constructor
+that can initialize or migrate it, fetch remote inventory, refresh Google
+auth, start background work, or emit raw binding or credential values.
+Report provider/Docs access as unknown unless separately verified against the
+current archive, notebook and account with a defined freshness window. A
+recorded login path or an old preflight result is not proof of permission.
+
+Separate a locally due queue from the automatic worker's debounce and actual
+scheduling. Preserve manual vs. automatic semantics: a future automatic
+retry is not due; a missing-source hold is reconciliation, not a new upload;
+an uncertain or existing attempt must be inspected, not retried
+automatically. Only an explicit execution path can recheck current archive
+state and authorize any operation. A “due” advisory never grants permission.
+
+The dry-run adapter must first replay synthetic cases for disabled/unbound
+automatic sync, pending and clean archives, bounded retry deadlines,
+missing-only holds mixed with runnable work, ambiguous operations, unknown
+or stale preflight, Docs requirements, and archive changes during a read.
+Compare SQLite content/sidecars, provider call and spawn counts before and
+after: no write, network, or worker action belongs to this route.
+
+## Partial credential span detector
+
+The Rust detector recognizes the current provider-token, Slack/Discord
+webhook, and complete or malformed PEM span patterns on bounded text.
+Its spans are immutable byte offsets. A partial scan is **not** a clean
+result, even when it finds zero spans. Python's full detector and outbound
+verification are still authoritative; no production code changes its
+masking or publication behavior. Google cookies/JWT boundaries,
+generic/quoted credentials, URLs/commands, localized assignments and entropy
+are not covered by this slice.
