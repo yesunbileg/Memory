@@ -4,6 +4,7 @@ pub mod detector;
 pub mod import;
 pub mod import_writer;
 pub mod mcp_input;
+pub mod partition;
 pub mod render;
 pub mod show;
 pub mod storage;
