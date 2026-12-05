@@ -162,11 +162,11 @@ FULL/EXTRA, enforce foreign keys, and disable trusted schema. Live WAL,
 archives with provider binding/segments/jobs/receipts and unusual trigger
 or table setups are out of scope.
 
-This pilot can only insert alias-free, dense-sequence records or recognize
-an unchanged revision-1 replay with exact row and checkpoint parity. Any
-new turn or edit to an existing conversation, tied alternate, or conflicting
-state requires reconciliation by the existing owner and rolls back the
-packet. The returned counts are local transaction results, not browser
+This pilot inserts alias-free, dense-sequence records, recognizes exact
+replays, and can append a strict message suffix to an unchanged existing
+prefix. Replays and supported appends preserve Python row and checkpoint
+parity. An edited prefix, tied alternate, or conflicting state requires
+reconciliation by the existing owner and rolls back the packet. The returned counts are local transaction results, not browser
 capture or publishing receipts. A failed commit is explicitly unconfirmed;
 never replay that result using another writer. End-to-end production use
 requires explicit single-writer handoff, schema/recovery parity, backup and
@@ -193,9 +193,9 @@ are not input. For example:
 [{"platform":"chatgpt","account":"local","external_id":"example-1","title":"Example","models":[],"messages":[{"native_id":"first","sequence":1,"role":"user","kind":"text","text":"Сайн байна уу"}]}]
 ```
 
-Each packet must consist only of fresh insertions or byte-equivalent
-revision-1 replays. Edits, alternate captures and unsupported IDs/aliases
-are rejected as a group, with no automatic fallback. Python creates a private
+Each packet must consist only of fresh insertions, byte-equivalent
+replays, or supported strict suffix appends. Unsupported edits, alternate
+captures and IDs/aliases are rejected as a group, with no automatic fallback. Python creates a private
 temporary copy and removes the old binding from the copy, rekeys identity,
 checks the resulting database, and publishes by atomic no-overwrite link.
 The trusted Rust subprocess writes only in staging; no original archive,

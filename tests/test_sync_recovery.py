@@ -176,24 +176,22 @@ async def test_missing_unpublished_source_respects_route_recovery_evidence(tmp_p
         assert (await engine.run_once())["blocked"]
         assert not allowed_sources(store)
         make_retries_due(store)
-        if use_docs:
-            # Even SourceNotFound and an empty list may refer to a link that
-            # is temporarily invisible. Do not recreate its recorded Drive link.
-            result = await engine.run_once()
-            assert [row["reason"] for row in result["blocked"]] == ["remote_missing"]
-            assert not allowed_sources(store) and not remote.sources
-            assert (
-                store.connection.execute("SELECT source_id FROM google_docs_parts").fetchone()[0]
-                == remote.missing
-            )
-            remote.sources[remote.missing] = remote.retained_source
-            make_retries_due(store)
-            assert not (await engine.run_once())["blocked"]
-            assert set(allowed_sources(store)) == {remote.missing}
-        else:
-            # Keep the separate acknowledged Markdown recovery behavior.
-            assert not (await engine.run_once())["blocked"]
-            assert len(allowed_sources(store)) == 1
+        # SourceNotFound with an empty list cannot distinguish a lost source
+        # from a temporarily invisible acknowledged registration. Keep the
+        # original ID on both routes instead of creating a second source.
+        result = await engine.run_once()
+        assert [row["reason"] for row in result["blocked"]] == ["remote_missing"]
+        assert not allowed_sources(store) and not remote.sources
+        original = (
+            "SELECT source_id FROM google_docs_parts"
+            if use_docs
+            else "SELECT new_source_id FROM sync_jobs"
+        )
+        assert store.connection.execute(original).fetchone()[0] == remote.missing
+        remote.sources[remote.missing] = remote.retained_source
+        make_retries_due(store)
+        assert not (await engine.run_once())["blocked"]
+        assert set(allowed_sources(store)) == {remote.missing}
         assert not any(action == "delete" for action, _ in remote.operations)
 
 

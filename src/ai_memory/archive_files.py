@@ -19,6 +19,15 @@ def workspace_for(path):
     return db.with_name(db.name + ".files")
 
 
+def _require_no_sqlite_sidecars(path):
+    # SQLite may inspect these files when the published basename is reopened.
+    # They belong to earlier work, not to this fully validated copy.
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists() or sidecar.is_symlink():
+            raise PublicInputError("Destination has an existing SQLite sidecar; select a new path")
+
+
 def _publish_database(connection, destination, *, inspect_copy=None):
     """Check a complete private copy before making its destination visible."""
     path = Path(destination).expanduser().absolute()
@@ -38,6 +47,7 @@ def _publish_database(connection, destination, *, inspect_copy=None):
         result = inspect_copy(temporary) if inspect_copy else path
         with temporary.open("rb") as file:
             os.fsync(file.fileno())
+        _require_no_sqlite_sidecars(path)
         try:
             os.link(temporary, path)
         except FileExistsError:
@@ -247,6 +257,7 @@ def restore_archive(destination, backup):
     path = Path(destination).expanduser().absolute()
     if path.exists() or path.is_symlink() or workspace_for(path).exists():
         raise PublicInputError("Restore requires a new archive path and workspace")
+    _require_no_sqlite_sidecars(path)
     source = Path(backup).expanduser().resolve()
     if not source.is_file():
         raise PublicInputError("Backup does not exist")

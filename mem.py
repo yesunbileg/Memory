@@ -2035,6 +2035,9 @@ class Mem(App):
             pass
 
     def _tick(self) -> None:
+        # Timers can still fire while Textual is unmounting the prompt widgets.
+        if self._exit or not self.is_running:
+            return
         self.spin += 1
         active_job = self.job and self.job.status in ("running", "stopping")
         if not isinstance(self.screen, ModalScreen) and (active_job or self.spin % 12 == 0):

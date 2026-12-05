@@ -115,3 +115,18 @@ def test_quoted_guard_retains_nested_parent_and_exits_the_credential_scope():
     parent = 'service_password:\n  nested_api_key:\n    default: "********"\n'
     assert has_unmasked_yaml_default(parent + '  example: "synthetic phrase only"')
     assert not has_unmasked_yaml_default(parent + 'label:\n  default: "a public title"')
+
+
+@pytest.mark.parametrize("key", ['"api_key"', "'admin.password'"])
+async def test_quoted_credential_mapping_defaults_do_not_leave_archive(tmp_path, key):
+    remote = Remote()
+    with Store(tmp_path / "archive.sqlite") as store:
+        entry = conversation()
+        entry["messages"][0]["text"] = f"{key}:\n  default: '{_SAMPLE}'\n"
+        cid = store.ingest(entry)
+        (row,) = preview(store, cid)["segments"]
+        assert row["blocked"] and row["text"] is None
+        result = await SyncEngine(store, SegmentBuilder(store), remote, tmp_path / "out").run_once()
+        assert result["completed"] == 0
+        assert {failure["reason"] for failure in result["blocked"]} == {"SensitiveData"}
+        assert remote.operations == []

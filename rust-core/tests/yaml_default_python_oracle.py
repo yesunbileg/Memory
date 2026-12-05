@@ -54,6 +54,10 @@ CASES = {
     "dotless_i_lacks_prefilter_hint": 'apı_key:\n default: "toy phrase"',
     "dotless_i_with_hint_in_comment": '# paßword hints\napı_key:\n default: "toy phrase"',
     "unicode_kelvin_in_key": 'api_Key:\n default: "toy phrase"',
+    "double_quoted_credential_mapping_key": '"api_key" : # comments\n default: "toy phrase"',
+    "single_quoted_credential_mapping_key": "'admin.password':\n example: 'fictional phrase only'",
+    "quoted_public_sibling_keeps_default": "'password':\n default: '******'\n'public':\n default: 'title'",
+    "mismatched_credential_mapping_quote": "'admin.password\":\n default: 'title'",
     "combined_docs_shape": 'public:\n title: "safe"\nPASSWORD:\n example: "Your-value-here"\n',
 }
 for ending in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
@@ -74,6 +78,9 @@ MATRIX = {
         "🧱password:",
         "SECRET:\t",
         "apıkey:",
+        "'admin.password':",
+        '"API_KEY" : # comment',
+        "\"admin.password':",
     ],
     "indents": [["", " "], [" ", "\t"], [" ", "\t "], ["\t", "\t\t"], [" ", ""]],
     "clauses": [

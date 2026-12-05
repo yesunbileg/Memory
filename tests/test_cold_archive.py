@@ -145,3 +145,65 @@ async def test_automatic_archival_can_run_while_an_unrelated_docs_job_is_delayed
         assert store.get_setting(cold_archive.PLAN) is None
         store.set_setting("tui_auto_sync", True)
         assert store.auto_sync_due() > time.time()
+
+
+async def test_cold_cleanup_needs_positive_drive_identity_for_nonkeeper(tmp_path):
+    class SparseColdInventory(Notebook):
+        inspect_children = False
+
+        async def list_sources(self):
+            inventory = await super().list_sources()
+            plan = store.get_setting(cold_archive.PLAN)
+            if self.inspect_children and plan and "cleanup" in plan:
+                for row in inventory:
+                    if row["id"] == "drive-document-3":
+                        assert row["drive_document_id"] == "document-3"
+                        row.pop("drive_document_id")
+            return inventory
+
+    with Store(tmp_path / "db") as store:
+        store.set_setting("notebook_id", "synthetic")
+        enable_web_docs(store, 1)
+        builder = SegmentBuilder(store)
+        archive = store.connection
+        ids = [ingest(store, f"cold-{n}", 31) for n in range(3)]
+        ids.append(ingest(store, "active", 5))
+        with archive:
+            for group in ((ids[0],), (ids[1],), (ids[2], ids[3])):
+                segment = builder._new("sealed")
+                for position, chat in enumerate(group):
+                    archive.execute(
+                        """INSERT INTO segment_messages SELECT ?,id,? FROM messages
+                        WHERE conversation_id=?""",
+                        (segment, position, chat),
+                    )
+                builder._refresh(segment)
+
+        remote, docs = SparseColdInventory(), Docs()
+        engine = SyncEngine(store, builder, remote, tmp_path / "snapshots", docs_client=docs)
+        assert (await engine.run_once())["blocked"] == []
+        old = set(remote.sources)
+        assert len(old) == 3
+
+        store.set_setting(cold_archive.ENABLED, True)
+        remote.inspect_children = True
+        with archive_lock(store.path):
+            result = await engine._run_once_locked(archive_only=True)
+        assert old <= set(remote.sources), "an unproven non-keeper must not replace old sources"
+        assert not any(op[0] == "delete" for op in remote.operations)
+        assert [row["reason"] for row in result["blocked"]] == ["docs_web_link_uncertain"]
+        assert "cleanup" in store.get_setting(cold_archive.PLAN)
+        assert remote.sources["drive-document-3"]["ready"] is True
+        uploads = sum(op[0] == "upload" for op in remote.operations)
+        writes = len(docs.writes)
+
+        remote.inspect_children = False
+        make_retries_due(store)
+        restarted = SyncEngine(store, builder, remote, tmp_path / "snapshots", docs_client=docs)
+        with archive_lock(store.path):
+            assert (await restarted._run_once_locked(archive_only=True))["blocked"] == []
+        assert store.get_setting(cold_archive.PLAN) is None
+        assert len(remote.sources) == 2
+        assert old.isdisjoint(remote.sources)
+        assert sum(op[0] == "upload" for op in remote.operations) == uploads
+        assert len(docs.writes) == writes

@@ -986,22 +986,6 @@ class SyncEngine:
         if not row[0]:
             raise OutboundSnapshotConflict(job["segment_id"])
 
-    def _release_missing_upload(self, job):
-        db = self.store.connection
-        source_id = job["new_source_id"]
-        if source_id and self._adopted(source_id):
-            # Keep the same fence for an adoption persisted by an older release.
-            return
-        with db:
-            db.execute(
-                """UPDATE sync_jobs SET stage='pending',new_source_id=NULL,failure_phase=NULL
-                   WHERE id=? AND new_source_id=? AND stage IN ('registered','processing')
-                   AND failure_phase IS NOT 'finalize_uncertain'
-                   AND NOT EXISTS (SELECT 1 FROM source_receipts WHERE source_id=?
-                                   UNION ALL SELECT 1 FROM source_map WHERE source_id=?)""",
-                (job["id"], source_id, source_id, source_id),
-            )
-
     async def _process(self, job) -> bool:
         db = self.store.connection
         job = dict(job)
@@ -1192,19 +1176,11 @@ class SyncEngine:
                         ("finalize_uncertain" if finalize_uncertain else "readiness", job["id"]),
                     )
                 self._emit_progress("readiness", job["segment_id"])
-                try:
-                    await self.adapter.wait_ready(job["new_source_id"])
-                except NotebookLMError as error:
-                    if (
-                        error.code == "remote_missing"
-                        and not finalize_uncertain
-                        and all(
-                            source["id"] != job["new_source_id"]
-                            for source in await self.adapter.list_sources()
-                        )
-                    ):
-                        self._release_missing_upload(job)
-                    raise
+                # Readiness 404s and concurrent inventory omissions are not
+                # proof an acknowledged upload never landed. Keep its exact
+                # registration across retries; explicit terminal failures are
+                # reconciled separately by the batch.
+                await self.adapter.wait_ready(job["new_source_id"])
                 if not finalize_uncertain:
                     # Preserve the ordinary acknowledged-readiness checkpoint.
                     with db:
@@ -1339,16 +1315,30 @@ class SyncEngine:
         # A known link may be usable for retrieval with sparse inventory.
         # Deleting an owned predecessor demands positive replacement identity.
         if any(
-            sources[source_id].get("drive_document_id") != part["document_id"]
-            for source_id, part in docs_parts.items()
-        ) and any(
             old_id in sources and old_id not in replacement_ids and self._owns(old_id)
             for old_id in old_ids
         ):
-            raise NotebookLMError(
-                "Replacement identity unverified; predecessors retained",
-                "docs_web_link_uncertain",
+            expected_links = (
+                (source_id, part["document_id"]) for source_id, part in docs_parts.items()
             )
+            if finishing_archive and self.store.get_setting(DOCS_SETTING):
+                # For hybrid compaction, retirement belongs to the whole plan,
+                # not just the keeper. Check every verified Docs replacement,
+                # including all parts of non-keeper children.
+                expected_links = db.execute(
+                    """SELECT source_id,document_id FROM google_docs_parts
+                    WHERE source_id IN (SELECT value FROM json_each(?))""",
+                    (json.dumps(replacement_ids),),
+                )
+            if any(
+                not document_id
+                or sources.get(source_id, {}).get("drive_document_id") != document_id
+                for source_id, document_id in expected_links
+            ):
+                raise NotebookLMError(
+                    "Replacement identity unverified; predecessors retained",
+                    "docs_web_link_uncertain",
+                )
         with db:
             submitted = source_names.submitted_markdown_name(self.store, job)
             actual = sources.get(job["new_source_id"], {}).get("title")

@@ -526,3 +526,30 @@ def test_portable_backup_and_restore_reject_undecodable_pending_snapshot(tmp_pat
     assert not destination.exists()
     assert not workspace_for(destination).exists()
     assert prior.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("operation", ["backup", "restore"])
+def test_portable_archive_preserves_preexisting_destination_sidecar(tmp_path, operation, suffix):
+    from ai_memory.archive_files import backup_archive, restore_archive, workspace_for
+    from ai_memory.diagnostics import PublicInputError
+
+    source = tmp_path / "source.db"
+    portable = tmp_path / "portable.db"
+    destination = tmp_path / "new.db"
+    sidecar = destination.with_name(destination.name + suffix)
+    sidecar.write_bytes(b"previous local sidecar")
+    with Store(source) as store:
+        store.ingest(conversation())
+        backup_archive(store, portable)
+        original = portable.read_bytes()
+        with pytest.raises(PublicInputError, match="SQLite sidecar"):
+            if operation == "backup":
+                backup_archive(store, destination)
+            else:
+                restore_archive(destination, portable)
+
+    assert sidecar.read_bytes() == b"previous local sidecar"
+    assert not destination.exists()
+    assert not workspace_for(destination).exists()
+    assert portable.read_bytes() == original

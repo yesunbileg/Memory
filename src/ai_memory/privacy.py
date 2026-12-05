@@ -713,6 +713,10 @@ def _requires_mask(text: str, span: tuple[int, int]) -> bool:
 _YAML_CREDENTIAL_KEY = re.compile(
     r"[\w.-]*(?:password|secret|api[_-]?key):[ \t]*(?:#.*)?", re.IGNORECASE
 )
+_YAML_QUOTED_CREDENTIAL_KEY = re.compile(
+    r"""(?P<quote>["'])[\w.-]*(?:password|secret|api[_-]?key)(?P=quote)[ 	]*:[ 	]*(?:#.*)?""",
+    re.IGNORECASE,
+)
 _YAML_QUOTED_DEFAULT = re.compile(
     r"(?:default|example)[ \t]*:[ \t]*"
     r"""(?:"(?P<double>(?:\\[^\r\n]|[^"\\\r\n])*)"|'(?P<single>(?:''|[^'\r\n])*)')"""
@@ -726,7 +730,7 @@ class SensitiveData(RuntimeError):
 
 
 def has_unmasked_yaml_default(text: str) -> bool:
-    """Detect residual quoted defaults/examples under bare credential keys."""
+    """Detect residual quoted defaults/examples under simple credential keys."""
     folded = text.casefold()
     if not ("default" in folded or "example" in folded) or not any(
         hint in folded for hint in ("password", "secret", "api")
@@ -744,7 +748,10 @@ def has_unmasked_yaml_default(text: str) -> bool:
             value = match["double"] if match["double"] is not None else match["single"]
             if _requires_mask(value, (0, len(value))):
                 return True
-        if _YAML_CREDENTIAL_KEY.fullmatch(content):
+        key_pattern = (
+            _YAML_QUOTED_CREDENTIAL_KEY if content[0] in ("'", '"') else _YAML_CREDENTIAL_KEY
+        )
+        if key_pattern.fullmatch(content):
             credential_indents.append(width)
     return False
 

@@ -212,6 +212,26 @@
       true
     ],
     [
+      "double_quoted_credential_mapping_key",
+      "\"api_key\" : # comments\n default: \"toy phrase\"",
+      true
+    ],
+    [
+      "single_quoted_credential_mapping_key",
+      "'admin.password':\n example: 'fictional phrase only'",
+      true
+    ],
+    [
+      "quoted_public_sibling_keeps_default",
+      "'password':\n default: '******'\n'public':\n default: 'title'",
+      false
+    ],
+    [
+      "mismatched_credential_mapping_quote",
+      "'admin.password\":\n default: 'title'",
+      false
+    ],
+    [
       "combined_docs_shape",
       "public:\n title: \"safe\"\nPASSWORD:\n example: \"Your-value-here\"\n",
       false
@@ -283,7 +303,10 @@
       "file_password: other",
       "\ud83e\uddf1password:",
       "SECRET:\t",
-      "ap\u0131key:"
+      "ap\u0131key:",
+      "'admin.password':",
+      "\"API_KEY\" : # comment",
+      "\"admin.password':"
     ],
     "indents": [
       [
@@ -337,8 +360,8 @@
       "\u2028",
       "\u2029"
     ],
-    "cases": 8250,
-    "holds": 990,
-    "outcomes_sha256": "0966d881d672d512678298c0e04dc95d7a828c755b6b169a7e4f2da09659a78e"
+    "cases": 10725,
+    "holds": 1452,
+    "outcomes_sha256": "89458ff19415a854cc0f01ac726591b62f74b2ed28d04f5f76b66bc170662ee0"
   }
 }

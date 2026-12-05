@@ -196,3 +196,44 @@ async def test_foreground_sync_progress_cannot_follow_replaced_archive(tmp_path,
             backend.release.set()
             await until(pilot, lambda: app.job.status != "running")
         assert app.job.error_code == "archive_changed"
+
+
+async def test_status_timer_ignores_partially_unmounted_prompt_during_shutdown(tmp_path):
+    pytest.importorskip("textual")
+    from mem import Mem
+
+    class OfflineBackend(Backend):
+        def snapshot(self):
+            return {
+                "chats": [],
+                "status": {"notebook_configured": True},
+                "auto_sync_preference": False,
+                "connection": {},
+            }
+
+        def background_sync_timer_active(self):
+            return False
+
+    class ClosingMem(Mem):
+        def poll_notebook(self):
+            pass
+
+        def poll_connection(self):
+            pass
+
+        async def _close_all(self):
+            try:
+                prompt = self.prompts[0]
+                assert not self.is_running
+                await prompt.query_one(".ptransfer").remove()
+                assert prompt.query_one(".pstatus")
+                assert not list(prompt.query(".ptransfer"))
+                self.spin = 11
+                self._tick()
+                assert self.spin == 11
+            finally:
+                await super()._close_all()
+
+    app = ClosingMem(OfflineBackend(tmp_path / "unused.sqlite"))
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()

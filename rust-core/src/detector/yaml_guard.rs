@@ -36,6 +36,17 @@ fn credential_key(line: &str) -> bool {
     let Some((key, tail)) = line.split_once(':') else {
         return false;
     };
+    let key = if let Some(quote @ ('\'' | '"')) = key.chars().next() {
+        let Some(unquoted) = key[1..]
+            .trim_end_matches(horizontal_space)
+            .strip_suffix(quote)
+        else {
+            return false;
+        };
+        unquoted
+    } else {
+        key
+    };
     benign_tail(tail)
         && SUFFIXES.iter().any(|suffix| {
             let mut key = key.chars().rev();
