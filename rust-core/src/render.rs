@@ -2,7 +2,7 @@
 //!
 //! Credential recognition and residual verification remain the responsibility of the
 //! production masking oracle. A span plan is not a detector or an upload authorization.
-//! SQL membership/metadata snapshot selection, heading/timezone policy, receipts,
+//! SQL membership/metadata snapshot selection, timezone conversion, receipts,
 //! and revision writes remain in Python. No API in this module reads files or transmits.
 
 use std::collections::HashMap;
@@ -159,6 +159,67 @@ pub enum OutboundSchema {
     V2,
 }
 
+/// Owner-normalized Asia/Ulaanbaatar wall time. UTC offset conversion and
+/// tzdata (including historical daylight saving) stay with the owner.
+#[derive(Clone, Copy)]
+pub struct CompactClock {
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+}
+
+/// Prepare a schema-2 message heading with Python SegmentBuilder's labels,
+/// including its exact fallback for an unknown role, provider or kind.
+/// The heading still goes through the same required field-masking oracle.
+pub fn compact_message_heading(
+    role: &str,
+    platform: &str,
+    kind: &str,
+    clock: Option<CompactClock>,
+    spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
+    finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
+) -> Result<MaskedText, RenderError> {
+    let speaker = if role == "user" {
+        "User"
+    } else {
+        match platform {
+            "chatgpt" => "ChatGPT",
+            "claude" => "Claude",
+            "gemini" => "Gemini",
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            _ => "Assistant",
+        }
+    };
+    let kind = match kind {
+        "progress" => " Progress",
+        "thinking_summary" => " Thinking",
+        _ => "",
+    };
+    let heading = if let Some(CompactClock {
+        month,
+        day,
+        hour,
+        minute,
+    }) = clock
+    {
+        let days = match month {
+            2 => 29,
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => return Err(RenderError::InvalidStructure),
+        };
+        if !(1..=days).contains(&day) || hour > 23 || minute > 59 {
+            return Err(RenderError::InvalidStructure);
+        }
+        format!("### {speaker}{kind} | {month:02}-{day:02} {hour:02}:{minute:02}")
+    } else {
+        format!("### {speaker}{kind}")
+    };
+    Ok(mask_for_upload(&heading, spans, finds_secret))
+}
+
 pub struct ConversationMeta {
     /// Structural local ID, not an external account or provider identifier.
     pub id: String,
@@ -172,7 +233,7 @@ pub struct ConversationMeta {
 pub struct OutboundMessage {
     pub conversation_id: String,
     pub sequence: u64,
-    /// Already selected (schema, provider/timezone, roles/kinds) by the owner.
+    /// Checked owner heading; schema-2 callers may use compact_message_heading.
     pub heading: MaskedText,
     pub body: MaskedText,
 }
