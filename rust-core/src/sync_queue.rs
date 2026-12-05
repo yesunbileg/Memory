@@ -143,3 +143,52 @@ pub fn retry(now: f64, previous_attempts: i64) -> Result<Retry, &'static str> {
         next_attempt,
     })
 }
+
+pub const MAX_HOLD_ROOTS: usize = 1024;
+pub const MAX_HOLD_EDGES: usize = 2048;
+
+/// Compute the transitive publication fence from a coherent, bounded local
+/// queue projection. The worker owns all facts and may only use this to block
+/// new sends. A cycle cannot remove a hold or cause unbounded traversal.
+pub fn hold_lineages<'a>(
+    roots: &[&'a str],
+    edges: &[(&'a str, &'a str)],
+) -> Result<Vec<&'a str>, &'static str> {
+    use std::collections::{HashMap, HashSet};
+    if roots.len() > MAX_HOLD_ROOTS || edges.len() > MAX_HOLD_EDGES {
+        return Err("sync_hold_limit");
+    }
+    let valid_id = |id: &str| {
+        id.len() <= 24
+            && id.strip_prefix("SEG-").is_some_and(|suffix| {
+                suffix.len() >= 3 && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    };
+    let mut children = HashMap::<&str, Vec<&str>>::new();
+    for &(parent, child) in edges {
+        if !valid_id(parent) || !valid_id(child) {
+            return Err("invalid_sync_segment");
+        }
+        children.entry(parent).or_default().push(child);
+    }
+    let mut visited = HashSet::new();
+    let mut pending = Vec::new();
+    for &root in roots {
+        if !valid_id(root) {
+            return Err("invalid_sync_segment");
+        }
+        if visited.insert(root) {
+            pending.push(root);
+        }
+    }
+    while let Some(parent) = pending.pop() {
+        for &child in children.get(parent).into_iter().flatten() {
+            if visited.insert(child) {
+                pending.push(child);
+            }
+        }
+    }
+    let mut result: Vec<_> = visited.into_iter().collect();
+    result.sort_unstable();
+    Ok(result)
+}

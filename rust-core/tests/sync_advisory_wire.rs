@@ -183,3 +183,35 @@ fn manual_access_gate_preserves_only_a_coherent_pending_local_retry() {
     value["manual_due"] = json!(1000);
     assert!(advisory(value)["next_at"].is_null());
 }
+
+#[test]
+fn publication_hold_is_transitive_bounded_and_provider_free() {
+    let result = wire(
+        br#"{"version":1,"roots":["SEG-001"],"edges":[
+            ["SEG-003","SEG-001"],["SEG-001","SEG-002"],["SEG-002","SEG-003"],
+            ["SEG-004","SEG-005"]]}"#,
+        &["--upload-holds"],
+    );
+    assert!(result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        json!({"version":1,"held":["SEG-001", "SEG-002", "SEG-003"]})
+    );
+    rejected(
+        br#"{"version":1,"roots":["private-text"],"edges":[]}"#,
+        &["--upload-holds"],
+        "invalid_sync_segment",
+    );
+    rejected(
+        br#"{"version":1,"roots":["SEG-001"],"edges":[],"roots":[]}"#,
+        &["--upload-holds"],
+        "invalid_request",
+    );
+    rejected(
+        json!({"version":1,"roots":["SEG-001"],"edges":vec![["SEG-001","SEG-002"];2049]})
+            .to_string()
+            .as_bytes(),
+        &["--upload-holds"],
+        "sync_hold_limit",
+    );
+}

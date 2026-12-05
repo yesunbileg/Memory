@@ -1761,3 +1761,120 @@ async def test_sync_does_not_label_replacement_archive_with_open_store_telemetry
             result = await engine.run_once()
 
     assert result == {"store_messages": 1, "visible_activity": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_due", [True, False])
+@pytest.mark.parametrize("planner", ["python", "native", "invalid"])
+async def test_new_revision_waits_for_current_policy_uncertain_upload(
+    tmp_path, monkeypatch, hold_due, planner
+):
+    import json
+    import os
+
+    from ai_memory import rust_sync_holds
+
+    flag = "AI_MEMORY_RUST_SYNC_RETRY_BIN"
+    seen = []
+    monkeypatch.delenv(flag, raising=False)
+    if planner == "native":
+        raw = os.environ.get("AI_MEMORY_RUST_SYNC_TEST_BIN")
+        if not raw:
+            pytest.skip("Set AI_MEMORY_RUST_SYNC_TEST_BIN to use the real worker")
+        monkeypatch.setenv(flag, raw)
+    elif planner == "invalid":
+        binary = tmp_path / "invalid-sync-binary"
+        binary.write_text("#!/bin/sh\nexit 2\n")
+        binary.chmod(0o700)
+        monkeypatch.setenv(flag, str(binary))
+
+    child = rust_sync_holds._run_local_rust
+
+    def observe(argv, **kwargs):
+        assert argv[1:] == ["--upload-holds"]
+        request = json.loads(kwargs["request"])
+        assert request == {"version": 1, "roots": ["SEG-001"], "edges": []}
+        seen.append(request)
+        return child(argv, **kwargs)
+
+    monkeypatch.setattr(rust_sync_holds, "_run_local_rust", observe)
+    db_path = tmp_path / "db"
+    output = tmp_path / "md"
+    remote = Remote()
+    data = conversation()
+    remote.lose_response = True
+    with Store(db_path) as store:
+        store.ingest(data)
+        result = await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
+        assert not result["completed"]
+        old = store.connection.execute("SELECT * FROM sync_jobs").fetchone()
+        assert old["stage"] == "uncertain"
+        assert store.connection.execute("SELECT 1 FROM outbound_revisions").fetchone()
+        witness_id = next(iter(remote.sources))
+        witness = remote.sources.pop(witness_id)
+        # Actual capture edits a conversation while the first send is unresolved.
+        data["messages"][0]["text"] = "Different newer revision"
+        store.ingest(data)
+
+    with Store(db_path, existing=True) as store:
+        if hold_due:
+            make_retries_due(store)
+        else:
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE sync_jobs SET next_attempt=? WHERE id=?",
+                    (time.time() + 3600, old["id"]),
+                )
+        result = await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
+        assert result["completed"] == 0
+        assert [kind for kind, _ in remote.operations] == ["upload"]
+        assert len(store.connection.execute("SELECT id FROM sync_jobs").fetchall()) == 2
+
+        # Exact recovery of the older revision unblocks the real successor.
+        remote.sources[witness_id] = witness
+        make_retries_due(store)
+        result = await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
+        assert result["completed"] == 1
+        assert [kind for kind, _ in remote.operations].count("upload") == 2
+        assert [
+            row[0] for row in store.connection.execute("SELECT stage FROM sync_jobs ORDER BY id")
+        ] == ["superseded", "done"]
+    assert bool(seen) == (planner != "python")
+
+
+@pytest.mark.asyncio
+async def test_upload_claim_rechecks_uncertainty_after_provider_inventory(tmp_path):
+    with Store(tmp_path / "db") as store:
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        builder.build()
+        segment, previous = store.connection.execute("SELECT id,revision FROM segments").fetchone()
+        with store.connection:
+            store.connection.execute(
+                "UPDATE segments SET revision=revision+1 WHERE id=?", (segment,)
+            )
+
+        class LateLocalEvidence(Remote):
+            observed = False
+
+            async def list_sources(self):
+                if not self.observed:
+                    self.observed = True
+                    with store.connection:
+                        store.connection.execute(
+                            """INSERT INTO sync_jobs(segment_id,revision,title,stage)
+                            VALUES(?,?,'older-attempt.md','uncertain')""",
+                            (segment, previous),
+                        )
+                return await super().list_sources()
+
+        remote = LateLocalEvidence()
+        result = await SyncEngine(store, builder, remote, tmp_path / "md").run_once()
+        assert remote.observed and result["completed"] == 0
+        assert remote.operations == []
+        assert [
+            tuple(row)
+            for row in store.connection.execute(
+                "SELECT revision,stage,prior_source_ids FROM sync_jobs ORDER BY revision"
+            )
+        ] == [(previous, "uncertain", None), (previous + 1, "pending", None)]

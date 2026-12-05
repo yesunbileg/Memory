@@ -771,3 +771,182 @@ async def test_change_during_notebook_indexing_requires_reindex_before_publicati
         assert result["completed"] == 1 and result["docs_web_write_payload_bytes"] == 0
         assert len(docs.writes) == 1 and notebook.refreshes == 2
         assert set(allowed_sources(store)) == {row["source_id"]}
+
+
+async def test_docs_dispatch_rechecks_late_uncertainty_before_create_or_write(tmp_path):
+    with Store(tmp_path / "db") as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+        enable_web_docs(store, 8)
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        builder.build()
+        segment, previous = store.connection.execute("SELECT id,revision FROM segments").fetchone()
+        with store.connection:
+            store.connection.execute(
+                "UPDATE segments SET revision=revision+1 WHERE id=?", (segment,)
+            )
+
+        class LateLocalEvidence(SyncEngine):
+            async def _publish_docs(self, job):
+                with self.store.connection:
+                    self.store.connection.execute(
+                        """INSERT INTO sync_jobs(segment_id,revision,title,stage)
+                        VALUES(?,?,'older-attempt.md','uncertain')""",
+                        (segment, previous),
+                    )
+                return await super()._publish_docs(job)
+
+        notebook, docs = Notebook(), Docs()
+        result = await LateLocalEvidence(
+            store, builder, notebook, tmp_path / "md", docs_client=docs
+        ).run_once()
+        assert result["completed"] == 0 and not result["blocked"]
+        assert docs.documents == {} and docs.writes == []
+        assert notebook.sources == {} and notebook.operations == []
+        assert [
+            tuple(row)
+            for row in store.connection.execute(
+                "SELECT revision,stage FROM sync_jobs ORDER BY revision"
+            )
+        ] == [(previous, "uncertain"), (previous + 1, "pending")]
+
+
+@pytest.mark.parametrize(
+    ("boundary", "expected_counts"),
+    [("inventory", (0, 0)), ("prepare", (1, 0)), ("before_link", (1, 1))],
+)
+async def test_docs_rechecks_before_external_create_write_and_link(
+    tmp_path, boundary, expected_counts
+):
+    with Store(tmp_path / "db") as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+        enable_web_docs(store, 8)
+        data = conversation()
+        store.ingest(data)
+        builder = SegmentBuilder(store)
+        builder.build()
+        SyncEngine(store, builder, None, tmp_path / "md")._enqueue()
+        old_id = store.connection.execute("SELECT id FROM sync_jobs").fetchone()[0]
+        with store.connection:
+            store.connection.execute(
+                "UPDATE sync_jobs SET stage='superseded' WHERE id=?", (old_id,)
+            )
+        data["messages"][0]["text"] = "Synthetic newer Docs content"
+        store.ingest(data)
+        observed = []
+
+        def introduce_hold(position):
+            if boundary == position and not observed:
+                observed.append(position)
+                with store.connection:
+                    store.connection.execute(
+                        "UPDATE sync_jobs SET stage='uncertain',prior_source_ids='[]' WHERE id=?",
+                        (old_id,),
+                    )
+
+        class LateNotebook(Notebook):
+            async def list_sources(self):
+                introduce_hold("inventory")
+                return await super().list_sources()
+
+        class LateDocs(Docs):
+            async def call(self, action, **kwargs):
+                if action == "prepare":
+                    introduce_hold("prepare")
+                elif action == "check":
+                    introduce_hold("before_link")
+                return await super().call(action, **kwargs)
+
+        notebook, docs = LateNotebook(), LateDocs()
+        result = await SyncEngine(
+            store, builder, notebook, tmp_path / "md", docs_client=docs
+        ).run_once()
+        assert observed == [boundary] and result["completed"] == 0
+        assert (len(docs.documents), len(docs.writes)) == expected_counts
+        assert notebook.sources == {} and notebook.operations == []
+        old = store.connection.execute(
+            "SELECT stage,prior_source_ids FROM sync_jobs WHERE id=?", (old_id,)
+        ).fetchone()
+        assert tuple(old) == ("uncertain", "[]")
+        assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+
+
+async def test_docs_cutover_refuses_lost_markdown_ack_until_existing_attempt_is_proven(tmp_path):
+    from ai_memory.diagnostics import PublicInputError
+    from ai_memory.web_docs_publication import DOCS_SETTING
+
+    output = tmp_path / "md"
+    notebook = Notebook()
+    notebook.lose_response = True
+    with Store(tmp_path / "db") as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), notebook, output)
+        assert (await engine.run_once())["completed"] == 0
+        assert [kind for kind, _ in notebook.operations] == ["upload"]
+        before = tuple(store.connection.iterdump())
+        original = {path.name: path.read_bytes() for path in output.glob("*.md")}
+        assert (
+            original
+            and store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "uncertain"
+        )
+
+        for _ in range(2):
+            with pytest.raises(PublicInputError, match="Reconcile the uncertain Markdown upload"):
+                enable_web_docs(store, 8)
+            assert store.get_setting(DOCS_SETTING) is None
+            assert tuple(store.connection.iterdump()) == before
+            assert {path.name: path.read_bytes() for path in output.glob("*.md")} == original
+            assert [kind for kind, _ in notebook.operations] == ["upload"]
+
+        with store.connection:
+            store.connection.execute("UPDATE sync_jobs SET next_attempt=0")
+        assert (await engine.run_once())["completed"] == 1
+        assert [kind for kind, _ in notebook.operations].count("upload") == 1
+        assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "done"
+        operations = notebook.operations.copy()
+        enable_web_docs(store, 8)
+        assert store.get_setting(DOCS_SETTING) == "background"
+        assert notebook.operations == operations
+
+
+async def test_historical_docs_cutover_hold_is_scoped_to_its_lineage(tmp_path):
+    output = tmp_path / "md"
+    docs, notebook = Docs(), Notebook()
+    with Store(tmp_path / "db") as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+        enable_web_docs(store, 8)
+        store.ingest(conversation(external_id="prior", title="Unresolved predecessor"))
+        builder = SegmentBuilder(store, target_words=1)
+        builder.build()
+        engine = SyncEngine(store, builder, notebook, output, docs_client=docs)
+        engine._enqueue()
+        held_segment, old_revision = store.connection.execute(
+            "SELECT segment_id,revision FROM sync_jobs"
+        ).fetchone()
+        old_bytes = bytes(
+            store.connection.execute("SELECT snapshot FROM outbound_revisions").fetchone()[0]
+        )
+        with store.connection:
+            store.connection.execute(
+                "UPDATE sync_jobs SET stage='superseded',failure_phase='google_docs_cutover'"
+            )
+            store.connection.execute(
+                "UPDATE segments SET revision=revision+1 WHERE id=?", (held_segment,)
+            )
+        store.ingest(conversation(external_id="unrelated", title="Independent upload"))
+        result = await engine.run_once()
+        assert result["completed"] == 1
+        assert result["deferred"] == 1
+        assert [(item["segment_id"], item["reason"]) for item in result["blocked"]] == [
+            (held_segment, "legacy_docs_cutover_unresolved")
+        ]
+        assert len(docs.documents) == len(notebook.sources) == 1
+        assert "Independent upload" in next(iter(docs.documents.values()))
+        assert "Unresolved predecessor" not in next(iter(docs.documents.values()))
+        row = store.connection.execute(
+            """SELECT stage,failure_phase,snapshot FROM sync_jobs JOIN outbound_revisions
+            USING(segment_id,revision) WHERE segment_id=? AND revision=?""",
+            (held_segment, old_revision),
+        ).fetchone()
+        assert tuple(row) == ("superseded", "google_docs_cutover", old_bytes)

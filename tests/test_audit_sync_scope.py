@@ -101,7 +101,7 @@ async def test_oversized_message_or_title_does_not_block_other_conversation(tmp_
         assert store.get_conversation(title_id)["title"] == "урт " * 500001
 
 
-async def test_reconcile_stale_uncertain_while_new_revision_proceeds(tmp_path):
+async def test_unresolved_current_policy_attempt_keeps_new_revision_held(tmp_path):
     with Store(tmp_path / "db") as store:
         c = conversation()
         store.ingest(c)
@@ -114,10 +114,10 @@ async def test_reconcile_stale_uncertain_while_new_revision_proceeds(tmp_path):
         c["messages"][0]["text"] = "Newest safe content"
         store.ingest(c)
         result = await engine.run_once()
-        mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
-        assert mapped != unknown and "Newest safe content" in remote.sources[mapped]["text"]
-        assert unknown in remote.sources
-        assert result["status"]["pending_jobs"] == 1
+        assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+        assert set(remote.sources) == {unknown}
+        assert [name for name, _ in remote.operations] == ["upload"]
+        assert result["status"]["pending_jobs"] == 2
 
 
 async def test_crash_after_readiness_resumes_without_duplicate(tmp_path):
@@ -161,7 +161,9 @@ async def test_uncertain_finalize_with_registration_id_polls_only(tmp_path):
         assert store.status()["sync_status"] == "up_to_date"
 
 
-async def test_late_content_match_keeps_unowned_source_after_new_mapping_finished(tmp_path):
+async def test_late_exact_content_match_unblocks_successor_without_deleting_adopted_source(
+    tmp_path,
+):
     class DelayedIndex(Remote):
         indexed = False
 
@@ -179,12 +181,15 @@ async def test_late_content_match_keeps_unowned_source_after_new_mapping_finishe
         c["messages"][0]["text"] = "newer revision"
         store.ingest(c)
         await engine.run_once()
-        mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
-        assert mapped != late and set(remote.sources) == {late, mapped}
+        assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+        assert set(remote.sources) == {late}
+        assert [name for name, _ in remote.operations] == ["upload"]
         remote.indexed = True
         for _ in range(2):
             make_retries_due(store)
             await engine.run_once()
+        mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
+        assert mapped != late
         assert set(remote.sources) == {late, mapped}
         assert ("delete", late) not in remote.operations
         assert [r[0] for r in store.connection.execute("SELECT source_id FROM source_map")] == [

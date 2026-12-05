@@ -56,7 +56,7 @@ def _next_target(before, after):
 
 
 class DocumentJournal:
-    def __init__(self, store, provider, document_id, *, on_write=None):
+    def __init__(self, store, provider, document_id, *, on_write=None, before_mutation=None):
         self.db = store.connection
         self.provider = provider
         self.document_id = document_id
@@ -64,6 +64,11 @@ class DocumentJournal:
         self.write_payload_bytes = 0
         self.repaired = False
         self.on_write = on_write
+        self.before_mutation = before_mutation
+
+    def _check_mutation(self):
+        if self.before_mutation:
+            self.before_mutation()
 
     def _load(self):
         row = self.db.execute("SELECT value FROM checkpoints WHERE key=?", (self.key,)).fetchone()
@@ -77,6 +82,7 @@ class DocumentJournal:
             )
 
     async def _write(self, *args, **kwargs):
+        self._check_mutation()
         started = time.monotonic()
         sent = await self.provider.write(*args, **kwargs)
         if self.on_write and type(sent) is int and sent > 0:
@@ -137,6 +143,7 @@ class DocumentJournal:
             )
             if prepared.get("status") != "ready":
                 raise DocsWebError("docs_web_conflict")
+            self._check_mutation()
             record["pending"] = {"id": uuid4().hex, "text": _next_target(record["text"], text)}
             self._save(record)
             await self._send(record, recovering=False)

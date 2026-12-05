@@ -24,6 +24,7 @@ from .privacy import (
 )
 from .private_io import write_private_text
 from .publication import forget_inventory_omission, observe_inventory
+from .rust_sync_holds import upload_holds
 from .rust_sync_retry import rust_retry
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import Store, digest
@@ -392,6 +393,33 @@ class SyncEngine:
             held.update(plan["children"])
         return held
 
+    def _dispatch_upload_holds(self, *, native=True, cutover_only=False):
+        """Fence new sends while any earlier attempt could already be remote."""
+        roots = set() if cutover_only else self._legacy_upload_holds()
+        db = self.store.connection
+        roots.update(
+            row[0]
+            for row in db.execute(
+                """SELECT DISTINCT segment_id FROM sync_jobs
+                WHERE (stage='superseded' AND failure_phase='google_docs_cutover'
+                    AND new_source_id IS NULL)
+                   OR (? AND (stage IN ('uploading','uncertain')
+                       OR (stage='processing' AND failure_phase='finalize_uncertain')))""",
+                (not cutover_only,),
+            )
+        )
+        if not roots:
+            return roots
+        edges = set(
+            tuple(row) for row in db.execute("SELECT parent_id,segment_id FROM segment_parents")
+        )
+        plan = self.store.get_setting(cold_archive.PLAN)
+        if plan:
+            edges.update(
+                (parent, child) for parent in plan["parents"] for child in plan["children"]
+            )
+        return upload_holds(roots, edges, native=native)
+
     def _migrate_mapped_sources(self, held):
         """Schedule a replacement when an older archive mapped an unredacted source."""
         db = self.store.connection
@@ -562,12 +590,22 @@ class SyncEngine:
             db.execute("BEGIN IMMEDIATE")
             if self._pending_snapshot_changed(job["id"]):
                 raise SnapshotError("Pending segment changed before Google Docs publication")
+            if segment in self._dispatch_upload_holds(native=False):
+                return None
+
+        def protect_publication():
+            if self._pending_snapshot_changed(job["id"]):
+                raise SnapshotError("Pending segment changed during Google Docs publication")
+            if segment in self._dispatch_upload_holds(native=False):
+                raise UploadUncertain("An earlier upload remains unresolved")
+
         publisher = DocsPublisher(
             self.store,
             self.adapter,
             self.docs_client,
             self._emit_progress,
             on_write=self._ack_docs_payload,
+            before_mutation=protect_publication,
         )
         plan = self.store.get_setting(cold_archive.PLAN)
         quota_predecessors = list(old)
@@ -845,7 +883,7 @@ class SyncEngine:
         if (
             entered_stage not in ("pending", "blocked")
             and job["stage"] in ("pending", "blocked")
-            and job["segment_id"] in self._legacy_upload_holds()
+            and job["segment_id"] in self._dispatch_upload_holds()
         ):
             # A recovered job may become sendable inside this method, bypassing
             # the batch's pending guard. Other unresolved attempts still fence it.
@@ -856,6 +894,8 @@ class SyncEngine:
             and not cold_archive.markdown_segment(self.store, job["segment_id"])
         ):
             job = await self._publish_docs(job)
+            if job is None:
+                return False
         if job["stage"] != "cleanup":
             if job["stage"] not in {"registered", "processing", "ready"}:
                 # No local text leaves the machine until every byte (including metadata) passes.
@@ -947,6 +987,10 @@ class SyncEngine:
                                 db.execute("BEGIN IMMEDIATE")
                                 if self._pending_snapshot_changed(job["id"]):
                                     raise SnapshotError("Pending segment changed before upload")
+                                if job["segment_id"] in self._dispatch_upload_holds(native=False):
+                                    # Recheck after awaiting remote inventory, on the same
+                                    # transaction that would claim an outbound attempt.
+                                    return False
                                 source_names.set_markdown_submission_name(self.store, job)
                                 db.execute(
                                     "UPDATE sync_jobs SET stage='uploading',old_source_ids=?,prior_source_ids=?,failure_phase=NULL WHERE id=?",
@@ -1160,7 +1204,8 @@ class SyncEngine:
 
     async def _drain_batch(self, result, changed, jobs):
         db = self.store.connection
-        held = self._legacy_upload_holds()
+        held = self._dispatch_upload_holds()
+        reported_cutovers = set()
         for job in jobs:
             cancelled = False
             try:
@@ -1170,8 +1215,25 @@ class SyncEngine:
                 if job["segment_id"] in held and job["stage"] in ("pending", "blocked"):
                     # An earlier job in this batch may just have proved an old
                     # attempt and carried it to this successor.
-                    held = self._legacy_upload_holds()
+                    held = self._dispatch_upload_holds()
                     if job["segment_id"] in held:
+                        segment = job["segment_id"]
+                        if (
+                            segment not in reported_cutovers
+                            and segment
+                            in self._dispatch_upload_holds(native=False, cutover_only=True)
+                        ):
+                            reported_cutovers.add(segment)
+                            result["blocked"].append(
+                                {
+                                    "segment_id": segment,
+                                    "reason": "legacy_docs_cutover_unresolved",
+                                    "detail": (
+                                        "Verify the earlier Markdown upload before publishing "
+                                        "this lineage. Its original attempt was retained."
+                                    ),
+                                }
+                            )
                         result["deferred"] += 1
                         continue
                 if job["next_attempt"] > time.time() and not self._pending_snapshot_changed(

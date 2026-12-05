@@ -23,33 +23,31 @@ def enable_web_docs(store, session):
     db = store.connection
     if not store.get_setting("notebook_id"):
         raise PublicInputError("Bind the existing NotebookLM notebook before enabling Google Docs")
-    if store.get_setting(DOCS_SETTING):
-        store.set_setting(DOCS_SETTING, session)
-        return
     with db:
         db.execute("BEGIN IMMEDIATE")
+        configured = store.get_setting(DOCS_SETTING)
+        if configured == session:
+            return
+        if db.execute("""SELECT 1 FROM sync_jobs
+            WHERE stage IN ('uploading','uncertain')
+               OR (stage='superseded' AND failure_phase='google_docs_cutover'
+                   AND new_source_id IS NULL)
+               OR (stage IN ('pending','blocked') AND
+                   (prior_source_ids IS NOT NULL OR new_source_id IS NOT NULL))
+            LIMIT 1""").fetchone():
+            raise PublicInputError(
+                "Reconcile the uncertain Markdown upload in the existing sync route "
+                "before enabling Google Docs. The original attempt is retained."
+            )
         if db.execute("""SELECT 1 FROM sync_jobs
             WHERE stage IN ('registered','processing','ready','cleanup')
-               OR (stage IN ('uploading','uncertain') AND new_source_id IS NOT NULL)
             LIMIT 1""").fetchone():
             raise PublicInputError("Finish in-progress Markdown jobs before switching publication")
-        unresolved = db.execute("""SELECT j.id,j.segment_id,j.revision,j.title,r.snapshot,r.sha256
-            FROM sync_jobs j LEFT JOIN outbound_revisions r USING(segment_id,revision)
-            WHERE j.stage IN ('uploading','uncertain') AND j.new_source_id IS NULL""").fetchall()
-        for row in unresolved:
-            if (
-                row["snapshot"] is None
-                or snapshot_sha256(row["snapshot"]) != row["sha256"]
-                or row["title"] != f"{row['segment_id']}-r{row['revision']}-{row['sha256'][:16]}.md"
-            ):
-                raise PublicInputError("An unfinished Markdown job has no verified local snapshot")
-        # Its remote ownership cannot safely be inferred from a matching filename.
-        # Keep the remote object and local evidence while publishing the same data anew.
-        db.executemany(
-            """UPDATE sync_jobs SET stage='superseded',error='UploadUncertain',next_attempt=0,
-            failure_phase='google_docs_cutover' WHERE id=?""",
-            ((row["id"],) for row in unresolved),
-        )
+        if configured:
+            db.execute(
+                "UPDATE settings SET value=? WHERE key=?", (json.dumps(session), DOCS_SETTING)
+            )
+            return
         db.execute("""CREATE TABLE IF NOT EXISTS google_docs_parts (
             segment_id TEXT NOT NULL REFERENCES segments(id), part INTEGER NOT NULL,
             document_id TEXT UNIQUE, source_id TEXT UNIQUE,
@@ -61,9 +59,7 @@ def enable_web_docs(store, session):
             ready_revision INTEGER, updating INTEGER NOT NULL DEFAULT 0,
             part_count INTEGER NOT NULL DEFAULT 0)""")
         db.execute("""UPDATE segments SET revision=revision+1 WHERE state!='retired'
-            AND (EXISTS (SELECT 1 FROM source_map sm WHERE sm.segment_id=segments.id)
-                OR EXISTS (SELECT 1 FROM sync_jobs j WHERE j.segment_id=segments.id
-                    AND j.revision=segments.revision AND j.failure_phase='google_docs_cutover'))
+            AND EXISTS (SELECT 1 FROM source_map sm WHERE sm.segment_id=segments.id)
             AND NOT EXISTS (SELECT 1 FROM sync_jobs j WHERE j.segment_id=segments.id
                 AND j.stage='missing')""")
         db.execute("INSERT INTO settings VALUES(?,?)", (DOCS_SETTING, json.dumps(session)))
@@ -175,14 +171,19 @@ def retain_docs_link_protection(store, source_id):
 
 
 class DocsPublisher:
-    def __init__(self, store, notebook, client, progress, *, on_write=None):
+    def __init__(self, store, notebook, client, progress, *, on_write=None, before_mutation=None):
         self.store = store
         self.db = store.connection
         self.notebook = notebook
         self.client = client
         self.progress = progress
         self.on_write = on_write
+        self.before_mutation = before_mutation
         self.write_payload_bytes = 0
+
+    def _check_mutation(self):
+        if self.before_mutation:
+            self.before_mutation()
 
     def _part(self, segment_id, number):
         return self.db.execute(
@@ -292,6 +293,8 @@ class DocsPublisher:
                 document_id = candidates[0]
             else:
                 with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    self._check_mutation()
                     self.db.execute(
                         "UPDATE google_docs_parts SET creating=1 WHERE segment_id=? AND part=?",
                         (segment_id, number),
@@ -312,6 +315,7 @@ class DocsPublisher:
                     (document_id, segment_id, number),
                 )
         # A lost rename response must leave a durable ID, so retry never allocates a second Doc.
+        self._check_mutation()
         await self.client.confirm_title(document_id, title)
         with self.db:
             self.db.execute(
@@ -340,6 +344,8 @@ class DocsPublisher:
             if row["linking"]:
                 raise DocsWebError("docs_web_link_uncertain")
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._check_mutation()
                 self.db.execute(
                     "UPDATE google_docs_parts SET linking=1 WHERE segment_id=? AND part=?",
                     (row["segment_id"], row["part"]),
@@ -432,6 +438,7 @@ class DocsPublisher:
         reject_unmasked_yaml_default(text)
         parts = split_document(text)
         inventory = await self.notebook.list_sources()
+        self._check_mutation()
         existing = self.db.execute(
             "SELECT * FROM google_docs_parts WHERE segment_id=? ORDER BY part", (segment_id,)
         ).fetchall()
@@ -489,7 +496,13 @@ class DocsPublisher:
         for number, part in enumerate(parts):
             title = source_names.docs_name(segment_id, number)
             document_id = await self._document(segment_id, number, title)
-            delta = DocumentJournal(self.store, self.client, document_id, on_write=self.on_write)
+            delta = DocumentJournal(
+                self.store,
+                self.client,
+                document_id,
+                on_write=self.on_write,
+                before_mutation=self.before_mutation,
+            )
             wanted_hash = snapshot_sha256(part)
             row = self._part(segment_id, number)
             source_id = row["source_id"]
@@ -528,6 +541,7 @@ class DocsPublisher:
             source_id, newly_linked = await self._source(row, document_id, title, inventory)
             if newly_linked or row["indexed_hash"] != wanted_hash:
                 self.progress("readiness", segment_id)
+                self._check_mutation()
                 await self.notebook.refresh_document(
                     source_id,
                     receipt,

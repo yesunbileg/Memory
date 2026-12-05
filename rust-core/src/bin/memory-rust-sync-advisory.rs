@@ -5,7 +5,7 @@ use memory_rust_catalog::sync_decision::{
     Access, Action, Archive, Binding, Decision, Docs, Input, Local, LocalStatus, Mode, Need,
     Reason, Recovery, Schedule, decide,
 };
-use memory_rust_catalog::sync_queue::retry;
+use memory_rust_catalog::sync_queue::{hold_lineages, retry};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 const VERSION: u64 = 1;
 const MAX_REQUEST: usize = 4096;
+const MAX_HOLD_REQUEST: usize = 160 * 1024;
 const INVALID: &str = "invalid_request";
 type WireResult<T> = Result<T, &'static str>;
 
@@ -198,27 +199,56 @@ fn retry_receipt(data: &[u8]) -> WireResult<Value> {
     }))
 }
 
+fn hold_receipt(data: &[u8]) -> WireResult<Value> {
+    let dto = object_request(data)?;
+    if dto.len() != 3 {
+        return Err(INVALID);
+    }
+    if dto.get("version").and_then(Value::as_u64) != Some(VERSION) {
+        return Err("unsupported_version");
+    }
+    let roots = dto.get("roots").and_then(Value::as_array).ok_or(INVALID)?;
+    let roots = roots
+        .iter()
+        .map(|v| v.as_str().ok_or(INVALID))
+        .collect::<Result<Vec<_>, _>>()?;
+    let edges = dto.get("edges").and_then(Value::as_array).ok_or(INVALID)?;
+    let edges = edges
+        .iter()
+        .map(|v| match v.as_array().map(Vec::as_slice) {
+            Some([parent, child]) => Ok((
+                parent.as_str().ok_or(INVALID)?,
+                child.as_str().ok_or(INVALID)?,
+            )),
+            _ => Err(INVALID),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let held = hold_lineages(&roots, &edges)?;
+    Ok(json!({ "version": VERSION, "held": held }))
+}
+
 fn run() -> WireResult<()> {
     let mut args = std::env::args_os().skip(1);
-    let retry_mode = match args.next() {
-        None => false,
-        Some(option) if option == "--retry-receipt" && args.next().is_none() => true,
+    let (limit, process): (usize, fn(&[u8]) -> WireResult<Value>) = match args.next() {
+        None => (MAX_REQUEST, |data| response(decide(request(data)?)?)),
+        Some(option) if option == "--retry-receipt" && args.next().is_none() => {
+            (MAX_REQUEST, retry_receipt)
+        }
+        Some(option) if option == "--upload-holds" && args.next().is_none() => {
+            (MAX_HOLD_REQUEST, hold_receipt)
+        }
         _ => return Err("invalid_arguments"),
     };
     let mut data = Vec::new();
     io::stdin()
         .lock()
-        .take((MAX_REQUEST + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut data)
         .map_err(|_| "wire_io_error")?;
-    if data.len() > MAX_REQUEST {
+    if data.len() > limit {
         return Err("request_too_large");
     }
-    let result = if retry_mode {
-        retry_receipt(&data)?
-    } else {
-        response(decide(request(&data)?)?)?
-    };
+    let result = process(&data)?;
     let mut out = io::stdout().lock();
     writeln!(out, "{result}").map_err(|_| "wire_io_error")?;
     out.flush().map_err(|_| "wire_io_error")
