@@ -2,16 +2,18 @@
 
 import hashlib
 import json
+import os
 import sqlite3
+import tempfile
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
 from . import revisions
 from .archive_files import workspace_for
 from .archive_lock import archive_lock
-from .diagnostics import SAFE_FAILURES
+from .diagnostics import SAFE_FAILURES, PublicInputError
 
 
 def digest(value) -> str:
@@ -85,39 +87,88 @@ PRAGMA user_version=1;
 """
 
 
+_BASE_TABLES = {
+    "conversations",
+    "messages",
+    "segments",
+    "segment_messages",
+    "segment_metadata",
+    "segment_parents",
+    "source_map",
+    "sync_jobs",
+    "checkpoints",
+    "settings",
+}
+_CAPTURE_PLATFORMS = {"chatgpt", "claude", "gemini"}
+_CONVERSATION_METADATA = ("title", "project", "created_at", "updated_at", "source_url")
+
+
+def _validate_archive(db):
+    """Inspect an existing file before allowing chmod, WAL, or migration."""
+    try:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.DatabaseError:
+        raise PublicInputError(
+            "The selected file is not a Memory archive; original file retained"
+        ) from None
+    if not _BASE_TABLES <= tables or version == 0:
+        raise PublicInputError("The selected file is not a Memory archive; original file retained")
+    if version > revisions.SCHEMA_VERSION:
+        raise PublicInputError("Archive schema is newer than this application")
+
+
 class Store:
     def __init__(self, path: Path | str, *, existing: bool = False):
         self.path = Path(path).expanduser().resolve()
         self.workspace = workspace_for(self.path)
-        if existing and not self.path.is_file():
-            raise FileNotFoundError("Archive does not exist")
-        if not existing and not self.path.parent.exists():
-            self.path.parent.mkdir(parents=True, mode=0o700)
-        self.connection = sqlite3.connect(
-            self.path.as_uri() + "?mode=rw" if existing else self.path, uri=existing, timeout=30
-        )
-        if existing:
-            # Refuse empty placeholders, notes and unrelated SQLite files before
-            # chmod, WAL configuration or schema creation can modify them.
-            try:
-                known = self.connection.execute(
-                    """SELECT count(*) FROM sqlite_master WHERE type='table'
-                       AND name IN ('conversations','messages','segments','settings')"""
-                ).fetchone()[0]
-            except sqlite3.DatabaseError:
-                known = 0
-            if known != 4:
-                self.close()
-                raise ValueError("The selected file is not a Memory archive")
-        self.path.chmod(0o600)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys=ON")
-        self.connection.execute("PRAGMA journal_mode=WAL")
+        if not self.path.exists():
+            if existing:
+                raise FileNotFoundError("Archive does not exist")
+            self._create_archive()
+        uri = self.path.as_uri()
+        if not self.path.is_file():
+            raise PublicInputError(
+                "The selected file is not a Memory archive; original file retained"
+            )
+        with closing(sqlite3.connect(uri + "?mode=ro", uri=True, timeout=30)) as probe:
+            _validate_archive(probe)
+        self.connection = sqlite3.connect(uri + "?mode=rw", uri=True, timeout=30)
         try:
+            self.path.chmod(0o600)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys=ON")
+            self.connection.execute("PRAGMA journal_mode=WAL")
             revisions.initialize(self, SCHEMA)
         except BaseException:
             self.close()
             raise
+
+    def _create_archive(self):
+        """Publish a complete private schema without clobbering another creator."""
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".memory-init-", dir=self.path.parent)
+        os.close(fd)
+        stage = Path(name)
+        try:
+            with closing(sqlite3.connect(stage, timeout=30)) as db:
+                self.connection = db
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA journal_mode=WAL")
+                revisions.initialize(self, SCHEMA)
+                # Close after commit and checkpoint, so the visible file needs
+                # no sidecars from its temporary name to open correctly.
+                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise RuntimeError("Could not finalize new archive schema")
+            try:
+                os.link(stage, self.path)
+            except FileExistsError:
+                # The winning creator has published its complete schema; the
+                # caller will validate it read-only before any other change.
+                pass
+        finally:
+            stage.unlink(missing_ok=True)
 
     def save_outbound(self, segment_id, revision, text):
         return revisions.save_outbound(self, segment_id, revision, text)
@@ -206,6 +257,71 @@ class Store:
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             yield
+
+    def _capture_has_tied_edit(self, key, old, incoming, messages):
+        """A provider clock can tie even though two captured bodies disagree."""
+        update = incoming.get("updated_at")
+        if (
+            update
+            and _time_order(update, old["updated_at"]) == 0
+            and any(
+                incoming.get(field) is not None
+                and old[field] is not None
+                and incoming[field] != old[field]
+                for field in _CONVERSATION_METADATA
+                if field != "updated_at"
+            )
+        ):
+            return True
+        proposed = {m["native_id"]: m for m in messages if m.get("updated_at") or update}
+        if not proposed:
+            return False
+        for row in self.connection.execute(
+            """SELECT m.native_id,m.role,m.kind,m.text,m.timestamp,v.value AS version
+               FROM messages m LEFT JOIN checkpoints v ON v.key='message-version:' || m.id
+               WHERE m.conversation_id=?""",
+            (key,),
+        ):
+            message = proposed.get(row["native_id"])
+            if message is None:
+                continue
+            clock = message.get("updated_at") or update
+            prior = row["version"] or old["updated_at"] or row["timestamp"]
+            if _time_order(clock, prior) == 0 and (
+                message["role"],
+                message.get("kind", "text"),
+                message["text"],
+            ) != (row["role"], row["kind"], row["text"]):
+                return True
+        return False
+
+    def _retain_capture_conflict(self, key, incoming, messages):
+        # A private alternate, never a published message or an implicit winner.
+        # Keep repeat receipts idempotent and store only validated source fields.
+        snapshot = {field: incoming.get(field) for field in (*_CONVERSATION_METADATA, "models")}
+        message_fields = (
+            "native_id",
+            "sequence",
+            "role",
+            "kind",
+            "text",
+            "timestamp",
+            "updated_at",
+            "model",
+        )
+        snapshot["messages"] = [
+            {field: message[field] for field in message_fields if field in message}
+            for message in messages
+        ]
+        identity = digest(snapshot)
+        inserted = self.connection.execute(
+            "INSERT OR IGNORE INTO checkpoints(key,value) VALUES(?,?)",
+            (f"capture-conflict:{key}:{identity}", json.dumps(snapshot, ensure_ascii=False)),
+        ).rowcount
+        if inserted:
+            self.connection.execute(
+                "UPDATE conversations SET revision=revision+1 WHERE id=?", (key,)
+            )
 
     def _codex_order(self, key, incoming, rank, existing, old_update):
         # Keep only native IDs and rank, not duplicate transcripts. A newer
@@ -372,6 +488,13 @@ class Store:
         db = self.connection
         with self.import_transaction():
             old = db.execute("SELECT * FROM conversations WHERE id=?", (key,)).fetchone()
+            if (
+                old is not None
+                and platform in _CAPTURE_PLATFORMS
+                and self._capture_has_tied_edit(key, old, c, messages)
+            ):
+                self._retain_capture_conflict(key, c, messages)
+                return key
             if platform == "codex":
                 self._resolve_aliases(key, messages)
             codex_rank = None
@@ -417,7 +540,7 @@ class Store:
                 else c.get(f)
                 if c.get(f) is not None
                 else (old[f] if old else None)
-                for f in ("title", "project", "created_at", "updated_at", "source_url")
+                for f in _CONVERSATION_METADATA
             ]
             metadata = [*fields, json.dumps(models, ensure_ascii=False)]
             changed = (
@@ -541,14 +664,30 @@ class Store:
         return result
 
     def get_conversation(self, conversation_id: str) -> dict:
-        result = self.conversation_metadata(conversation_id)
-        result["messages"] = [
-            dict(r)
-            for r in self.connection.execute(
-                "SELECT * FROM messages WHERE conversation_id=? ORDER BY sequence",
-                (conversation_id,),
-            )
-        ]
+        db = self.connection
+        # SELECT does not implicitly start a transaction in SQLite's default
+        # Python mode. Pin all parts to the same WAL snapshot for local review.
+        with nullcontext() if db.in_transaction else db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            result = self.conversation_metadata(conversation_id)
+            result["messages"] = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM messages WHERE conversation_id=? ORDER BY sequence",
+                    (conversation_id,),
+                )
+            ]
+            prefix = f"capture-conflict:{conversation_id}:"
+            alternate = [
+                json.loads(row[0])
+                for row in db.execute(
+                    "SELECT value FROM checkpoints WHERE key>=? AND key<? ORDER BY key",
+                    (prefix, prefix + "~"),
+                )
+            ]
+            if alternate:
+                result["snapshot_conflicts"] = alternate
         return result
 
     def get_setting(self, key: str, default=None):
@@ -578,7 +717,7 @@ class Store:
         from .privacy import MASKING_POLICY
         from .web_docs_publication import DOCS_SETTING
 
-        if self.get_setting("tui_auto_sync", True) is not True or not self.get_setting(
+        if self.get_setting("tui_auto_sync", False) is not True or not self.get_setting(
             "notebook_id"
         ):
             return None
@@ -694,6 +833,9 @@ class Store:
         return {
             "conversations": count("SELECT COUNT(*) FROM conversations"),
             "messages": count("SELECT COUNT(*) FROM messages"),
+            "capture_conflicts": count(
+                "SELECT COUNT(*) FROM checkpoints WHERE key GLOB 'capture-conflict:*'"
+            ),
             "segments": count("SELECT COUNT(*) FROM segments WHERE state!='retired'"),
             "sources": count("SELECT COUNT(*) FROM source_map"),
             "last_verified_remote": publication_status(self, sources=sources),

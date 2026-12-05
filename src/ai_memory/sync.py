@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -565,6 +566,17 @@ class SyncEngine:
                 (source_id, job["old_source_ids"], job["id"]),
             )
 
+    async def _delete_verified(self, source_id):
+        try:
+            await self.adapter.delete(source_id)
+        except Exception as exc:
+            if failure_code(exc) != "remote_missing":
+                raise
+        if any(source["id"] == source_id for source in await self.adapter.list_sources()):
+            raise NotebookLMError(
+                "NotebookLM source removal is not yet confirmed.", "failed_source_cleanup"
+            )
+
     async def _upload_and_record(self, job, path, old_ids):
         db = self.store.connection
         title = source_names.submitted_markdown_name(self.store, job)
@@ -748,7 +760,7 @@ class SyncEngine:
                             if terminal_partials:
                                 self._emit_progress("cleanup", job["segment_id"])
                             for partial in terminal_partials:
-                                await self.adapter.delete(partial["id"])
+                                await self._delete_verified(partial["id"])
                             if terminal_partials:
                                 sources = await self.adapter.list_sources()
                         if len(sources) >= 50:
@@ -764,21 +776,26 @@ class SyncEngine:
                             raise SpareSlotNeeded(
                                 "Merge archive sources before growing into the spare slot"
                             )
-                        with db:
-                            db.execute("BEGIN IMMEDIATE")
-                            if self._pending_snapshot_changed(job["id"]):
-                                raise SnapshotError("Pending segment changed before upload")
-                            source_names.set_markdown_submission_name(self.store, job)
-                            db.execute(
-                                "UPDATE sync_jobs SET stage='uploading',old_source_ids=?,prior_source_ids=?,failure_phase=NULL WHERE id=?",
-                                (
-                                    json.dumps(old),
-                                    json.dumps([s["id"] for s in sources]),
-                                    job["id"],
-                                ),
-                            )
-                        self._emit_progress("upload", job["segment_id"])
-                        await self._finish_registration_before_stopping(job, path, old)
+                        # Upload the validated bytes, not a second read of the mutable journal
+                        # file. Keep the private copy alive until shielded registration settles.
+                        with tempfile.TemporaryDirectory(prefix="ai-memory-stage-") as directory:
+                            upload_path = Path(directory) / job["title"]
+                            write_private_text(upload_path, text)
+                            with db:
+                                db.execute("BEGIN IMMEDIATE")
+                                if self._pending_snapshot_changed(job["id"]):
+                                    raise SnapshotError("Pending segment changed before upload")
+                                source_names.set_markdown_submission_name(self.store, job)
+                                db.execute(
+                                    "UPDATE sync_jobs SET stage='uploading',old_source_ids=?,prior_source_ids=?,failure_phase=NULL WHERE id=?",
+                                    (
+                                        json.dumps(old),
+                                        json.dumps([s["id"] for s in sources]),
+                                        job["id"],
+                                    ),
+                                )
+                            self._emit_progress("upload", job["segment_id"])
+                            await self._finish_registration_before_stopping(job, upload_path, old)
             if not self._owns(job["new_source_id"]):
                 raise SnapshotError("No ownership receipt for the registered source")
             if job["stage"] == "ready":
@@ -932,7 +949,7 @@ class SyncEngine:
                 if not self._owns(old_id) or old_id in replacement_ids:
                     continue
                 if old_id in present:
-                    await self.adapter.delete(old_id)
+                    await self._delete_verified(old_id)
                 with db:
                     db.execute("DELETE FROM source_map WHERE source_id=?", (old_id,))
                     if self.docs_client is not None:
@@ -1001,7 +1018,7 @@ class SyncEngine:
                             self._emit_progress("cleanup", job["segment_id"])
                             present = {s["id"] for s in await self.adapter.list_sources()}
                             if failed in present:
-                                await self.adapter.delete(failed)
+                                await self._delete_verified(failed)
                             with db:
                                 db.execute(
                                     "UPDATE sync_jobs SET stage='pending',new_source_id=NULL WHERE id=?",

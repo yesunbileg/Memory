@@ -626,3 +626,25 @@ async def test_session_reuses_connection_and_invalidates_changed_storage(tmp_pat
     finally:
         await app.close()
     assert closed == opened
+
+
+async def test_whitespace_remote_answer_is_a_structured_mcp_error(tmp_path):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from ai_memory.gateway import create_server
+
+    class EmptyNotebook(SimulatedNotebook):
+        async def ask(self, question, source_ids=None):
+            result = await super().ask(question, source_ids=source_ids)
+            return {**result, "answer": " \n\t "}
+
+    db = tmp_path / "blank-answer.sqlite"
+    seed_archive(db)
+    async with create_connected_server_and_client_session(
+        create_server(db, adapter=EmptyNotebook())
+    ) as client:
+        result = await client.call_tool("memory_ask", {"question": "Earlier decision?"})
+    assert result.isError
+    payload = decode(result)
+    assert payload["error"]["code"] == "empty_answer"
+    assert "answer" not in payload

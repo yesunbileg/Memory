@@ -79,6 +79,8 @@ def parser():
         "ask", help="Retrieve prior context from NotebookLM through the memory gateway"
     )
     ask.add_argument("question")
+    auto = sub.add_parser("auto", help="Inspect or explicitly enable/disable automatic publication")
+    auto.add_argument("mode", choices=["status", "on", "off"], nargs="?", default="status")
     sub.add_parser("status", help="Local archive and sync counts (no network)")
     sub.add_parser("check", help="Check NotebookLM connectivity via memory_status")
     show = sub.add_parser("show", help="Read the original conversation by archive ID")
@@ -100,6 +102,11 @@ def parser():
         "--browser-user-data-dir",
         type=Path,
         help="Optional browser user-data root (not a profile subdirectory)",
+    )
+    connect.add_argument(
+        "--repair-native",
+        action="store_true",
+        help="Refresh a verified existing host launcher after moving the Python environment",
     )
     connect.add_argument("--port", type=int, default=41770)
     sub.add_parser("mcp", help="Serve the three memory MCP tools over stdio")
@@ -131,7 +138,7 @@ async def _run_automatic_sync(engine):
     try:
         while not worker.done():
             await asyncio.wait({worker}, timeout=1)
-            if not worker.done() and engine.store.get_setting("tui_auto_sync", True) is not True:
+            if not worker.done() and engine.store.get_setting("tui_auto_sync", False) is not True:
                 return None
         return worker.result()
     finally:
@@ -277,9 +284,15 @@ def execute(args, *, progress=None):
             )
             kick_sync(store)
         return None
+    if args.command == "connect" and args.repair_native and not args.extension_id:
+        raise PublicInputError("--repair-native requires --extension-id.")
     if args.command == "connect" and args.extension_id:
         from .native import register
 
+        if args.repair_native:
+            return register(
+                args.db, args.extension_id, args.browser, args.browser_user_data_dir, repair=True
+            )
         return register(args.db, args.extension_id, args.browser, args.browser_user_data_dir)
     if args.command == "connect":
         from .connection import (
@@ -390,6 +403,18 @@ def execute(args, *, progress=None):
             if args.storage:
                 store.set_setting("storage_path", str(args.storage.expanduser().resolve()))
             return store.status()
+        if args.command == "auto":
+            if args.mode != "status":
+                from .auto_publish import kick_sync
+
+                enabled = args.mode == "on"
+                store.set_setting("tui_auto_sync", enabled)
+                if enabled:
+                    kick_sync(store)
+            return {
+                "automatic_publication": store.get_setting("tui_auto_sync") is True,
+                "notebook_configured": bool(store.get_setting("notebook_id")),
+            }
         if args.command == "collect":
             from .auto_publish import kick_sync
 

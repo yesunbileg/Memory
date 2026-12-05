@@ -30,6 +30,9 @@ _BROWSER_FOLDERS = {
 }
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _SYNC_OPERATIONS = {"sync", "auto-sync"}
+_WORKER_LINE_LIMIT = 1024 * 1024
+_STOP_GRACE = 2.0
+_SYNC_STOP_GRACE = 5.0
 _TIMEOUTS = {
     "ask": 420,
     "check": 90,
@@ -181,7 +184,7 @@ class Backend:
                 )
             instance = view.get_setting("archive_instance_id")
             notebook_id = view.get_setting("notebook_id")
-            auto_sync_preference = view.get_setting("tui_auto_sync", True) is True
+            auto_sync_preference = view.get_setting("tui_auto_sync", False) is True
             auto_sync_due = view.auto_sync_due()
             identity = view.get_setting("notebook_identity")
             if not isinstance(identity, dict) or identity.get("id") != notebook_id:
@@ -524,7 +527,7 @@ class Backend:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
-                limit=1024 * 1024,
+                limit=_WORKER_LINE_LIMIT,
             )
         except OSError:
             raise BackendError(
@@ -539,11 +542,12 @@ class Backend:
                     output = await self._sync_output(proc, on_progress)
                 else:
                     output, _ = await proc.communicate(payload)
-        except (asyncio.CancelledError, TimeoutError) as error:
-            # A sync may be finishing the upload and persisting its source ID.
-            grace = max(2.0, deadline - loop.time()) if operation in _SYNC_OPERATIONS else 2.0
+        except (asyncio.CancelledError, TimeoutError, BackendError) as error:
+            # Give sync a short chance to checkpoint the current step, independent of its
+            # much longer deadline. Oversized worker output needs the same cleanup.
+            grace = _SYNC_STOP_GRACE if operation in _SYNC_OPERATIONS else _STOP_GRACE
             await self._stop(proc, grace=grace)
-            if isinstance(error, asyncio.CancelledError):
+            if isinstance(error, (asyncio.CancelledError, BackendError)):
                 raise
             raise BackendError("AI Memory-ийн үйлдлийн хугацаа хэтэрлээ.", code="timeout") from None
         try:
@@ -567,7 +571,17 @@ class Backend:
     async def _sync_output(proc, on_progress) -> bytes:
         proc.stdin.close()
         output = b""
-        async for line in proc.stdout:
+        while True:
+            try:
+                line = await proc.stdout.readuntil(b"\n")
+            except asyncio.IncompleteReadError as exc:
+                line = exc.partial
+                if not line:
+                    break
+            except asyncio.LimitOverrunError:
+                raise BackendError(
+                    "AI Memory-ийн үйлдлийн хариу хэт том байна.", code="worker_output_too_large"
+                ) from None
             try:
                 event = json.loads(line)
             except ValueError:
@@ -584,16 +598,29 @@ class Backend:
 
     @staticmethod
     async def _stop(proc, *, grace: float) -> None:
-        if proc.returncode is not None:
+        if proc.returncode is not None and proc.stdout.at_eof():
             return
+        proc.stdin.close()
+
+        async def discard_and_wait() -> None:
+            # communicate() would collect the entire remaining response in memory.
+            while await proc.stdout.read(64 * 1024):
+                pass
+            await proc.wait()
+
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGINT)
         try:
-            await asyncio.wait_for(proc.communicate(), timeout=grace)
+            await asyncio.wait_for(discard_and_wait(), timeout=grace)
         except TimeoutError:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            await proc.communicate()
+            await discard_and_wait()
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await discard_and_wait()
+            raise
 
 
 def _worker(repo: str, db: str, operation: str) -> int:

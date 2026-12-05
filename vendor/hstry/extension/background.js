@@ -215,16 +215,61 @@ const startupReady = clearInterruptedRuns()
   .then(ensureAlarm)
   .catch(() => {});
 
+const MAX_OVERSIZE_MEMOS = 512;
+const OVERSIZE_WARNING =
+  'Some selected chats were not saved: they exceed the archive request limit and cannot be split without losing data. Rescan saved items after changing the source.';
+
+async function oversizedIdentity(sourceId, conversation) {
+  if (typeof conversation.externalId !== 'string' || !conversation.externalId) return null;
+  const identity = JSON.stringify([
+    sourceId,
+    conversation.metadata?.accountId ?? null,
+    conversation.externalId,
+  ]);
+  return Array.from(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity))),
+    (byte) => byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
 function makePush(
   settings,
   onResult = async () => {},
   beforePush = async () => {},
   archiveId = null,
+  oversizeMemo = new Map(),
+  retryOversize = false,
+  onOversize = async () => {},
 ) {
   return async function push(sourceId, adapter, conversations) {
     if (!settings.nativeHost || !archiveId) throw localError('missing_token');
-    // Preflight the entire provider batch before sending any part of it.
-    const groups = requestGroups(sourceId, adapter, settings.account, conversations, archiveId);
+    // Keep permanent local failures out of the native transport, not out of the UI.
+    const indices = [];
+    const oversized = [];
+    const identities = await Promise.all(
+      conversations.map((item) => oversizedIdentity(sourceId, item)),
+    );
+    const revisions = conversations.map(({ updatedAt }) =>
+      Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : null,
+    );
+    for (const index of conversations.keys()) {
+      if (
+        !retryOversize &&
+        identities[index] !== null &&
+        revisions[index] !== null &&
+        oversizeMemo.get(identities[index]) === revisions[index]
+      )
+        oversized.push(index);
+      else indices.push(index);
+    }
+    const groups = requestGroups(
+      sourceId,
+      adapter,
+      settings.account,
+      indices.map((index) => conversations[index]),
+      archiveId,
+      (index) => oversized.push(indices[index]),
+    );
     for (const group of groups) {
       let created = 0,
         updated = 0,
@@ -258,7 +303,20 @@ function makePush(
       unchanged = Math.min(group.count - created - updated, unchanged);
       await onResult({ accepted: group.count, created, updated, unchanged });
     }
-    return conversations.length;
+    const skipped = new Set(oversized);
+    for (const [index, identity] of identities.entries()) {
+      if (identity === null) continue;
+      if (skipped.has(index)) {
+        oversizeMemo.delete(identity);
+        oversizeMemo.set(identity, revisions[index]);
+      } else {
+        oversizeMemo.delete(identity);
+      }
+    }
+    while (oversizeMemo.size > MAX_OVERSIZE_MEMOS)
+      oversizeMemo.delete(oversizeMemo.keys().next().value);
+    await onOversize(oversizeMemo, oversized.length);
+    return { accepted: conversations.length - oversized.length, oversized };
   };
 }
 
@@ -505,7 +563,8 @@ async function runSync(
         if (
           (trigger === 'alarm' || trigger === 'continuation') &&
           !scopeChanged &&
-          (status[name]?.lastErrorCode === 'body_too_large' ||
+          ((status[name]?.lastErrorCode === 'body_too_large' &&
+            status[name]?.receiverLimitBlocked) ||
             status[name]?.nextRetryMs > Date.now())
         ) {
           // Permanent payload failures need an explicit retry or changed scope,
@@ -524,8 +583,18 @@ async function runSync(
           Boolean(status[name]?.continuationPending) &&
           (status[name]?.lastErrorCode !== 'interrupted' ||
             hasPendingCheckpoint(status[name]?.state));
+        const oversizeMemo = new Map(
+          policyChanged || scopeChanged || !Array.isArray(status[name]?.oversizeMemo)
+            ? []
+            : status[name].oversizeMemo
+                .slice(-MAX_OVERSIZE_MEMOS)
+                .filter((entry) => Array.isArray(entry) && typeof entry[0] === 'string'),
+        );
+        let thisRunOversized = false;
         const entry = {
           ...(status[name] ?? {}),
+          oversizeMemo: [...oversizeMemo],
+          receiverLimitBlocked: false,
           ...((full && name === onlyProvider) || policyChanged || scopeChanged
             ? { state: {} }
             : {}),
@@ -585,6 +654,13 @@ async function runSync(
           },
           guard,
           connection.archiveId,
+          oversizeMemo,
+          entry.manualContinuation,
+          async (memo, count) => {
+            entry.oversizeMemo = [...memo];
+            if (count) thisRunOversized = true;
+            await setStatusEntry(name, entry, owner);
+          },
         );
         try {
           await guard();
@@ -618,6 +694,10 @@ async function runSync(
           entry.selectionWarning = Object.hasOwn(result, 'selectionWarning')
             ? result.selectionWarning
             : (entry.progress.selectionWarning ?? null);
+          if (thisRunOversized || oversizeMemo.size)
+            entry.selectionWarning = [entry.selectionWarning, OVERSIZE_WARNING]
+              .filter(Boolean)
+              .join(' ');
           if (!entry.selectionWarning) entry.lastSuccessMs = Date.now();
           else anyError = true;
           entry.lastCount = entry.progress.accepted || result.conversations;
@@ -649,6 +729,7 @@ async function runSync(
           const failure = safeSyncFailure(err);
           entry.lastError = failure.error;
           entry.lastErrorCode = failure.code;
+          entry.receiverLimitBlocked = failure.code === 'body_too_large';
           entry.nextRetryMs = [
             'rate_limited',
             'network_error',

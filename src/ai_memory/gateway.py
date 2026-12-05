@@ -390,7 +390,7 @@ class MemoryApplication:
                             "unverified_sources",
                             "The answer could not be verified against the selected revisions and was withheld.",
                         )
-                    if interactive and not answer.strip():
+                    if not answer.strip():
                         return failed("empty_answer", "NotebookLM returned an empty reply.")
                     sources = _reference_sources(store, references, verified_scope)
                     trace("citations_verified")

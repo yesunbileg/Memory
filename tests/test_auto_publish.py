@@ -23,6 +23,9 @@ def test_capture_starts_at_most_one_detached_publisher(tmp_path, monkeypatch):
             assert not launched
             store.set_setting("notebook_id", "synthetic-notebook")
             auto_publish.kick_sync(store)
+            assert not launched
+            store.set_setting("tui_auto_sync", True)
+            auto_publish.kick_sync(store)
             auto_publish.kick_sync(store)
             assert len(launched) == 1
             argv, options = launched[0]

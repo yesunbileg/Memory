@@ -166,7 +166,8 @@ def collect_into(
         raise
     ids = []
     failures = []
-    scanned = 0
+    unchanged_sources = 0
+    sources_without_visible_messages = 0
     thread_metadata = codex_thread_metadata(path) if platform == "codex" else {}
     for file in files:
         relative = str(file.relative_to(path)) if independent_files else file.name
@@ -204,7 +205,7 @@ def collect_into(
                     )
                     if cid is not None:
                         ids.append(cid)
-            scanned += 1
+            unchanged_sources += 1
             continue
         try:
             conversations = collect(
@@ -246,7 +247,7 @@ def collect_into(
                         ],
                     )
             ids.extend(accepted)
-            scanned += 1
+            sources_without_visible_messages += not conversations
         except subprocess.TimeoutExpired:
             # Timeout exceptions can contain command paths and partial transcript
             # output. Persist only a bounded category, never the exception text.
@@ -267,7 +268,10 @@ def collect_into(
     return {
         "imported_conversations": len(ids),
         "conversation_ids": ids,
-        "unchanged": bool(scanned and not ids and not failures),
+        "unchanged": bool(
+            unchanged_sources and not ids and not failures and not sources_without_visible_messages
+        ),
+        "sources_without_visible_messages": sources_without_visible_messages,
         "failed_files": len(failures),
         "file_failures": failures,
     }

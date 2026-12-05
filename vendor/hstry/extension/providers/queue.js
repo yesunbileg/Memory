@@ -1,6 +1,21 @@
 // Only principal-bound, selected IDs are durable. Session secrets and message text never enter the queue.
 import { fetchJson, sleep } from '../lib/common.js';
 
+// A verified permanent local skip is not a native receipt or an archived item.
+export function archiveReceipt(result, batch) {
+  const accepted = typeof result === 'number' ? result : result?.accepted;
+  const skipped = typeof result === 'number' ? [] : result?.oversized;
+  if (
+    !Array.isArray(skipped) ||
+    new Set(skipped).size !== skipped.length ||
+    skipped.some((i) => !Number.isInteger(i) || i < 0 || i >= batch.length) ||
+    accepted !== batch.length - skipped.length
+  )
+    throw new Error('Incomplete archive receipt');
+  const omitted = new Set(skipped);
+  return { accepted, uploaded: batch.filter((_, i) => !omitted.has(i)) };
+}
+
 export async function drainSelected({
   run,
   state,
@@ -55,9 +70,9 @@ export async function drainSelected({
     }
     // Never move an ID past the durable frontier on a partial receiver receipt.
     if (batch.length) {
-      const accepted = await push(group.sourceId, group.adapter, batch);
-      if (accepted !== batch.length) throw new Error('Incomplete archive receipt');
-      onAccepted?.(group.principalId, batch);
+      const result = await push(group.sourceId, group.adapter, batch);
+      const { accepted, uploaded } = archiveReceipt(result, batch);
+      onAccepted?.(group.principalId, uploaded);
       conversations += accepted;
     }
     group.failed.push(...failed);

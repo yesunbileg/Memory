@@ -2809,7 +2809,11 @@ class Mem(App):
 
     def cmd_auto(self, args: str = "") -> None:
         mode = args.strip().lower()
-        if mode not in {"", "on", "off"}:
+        if mode == "":
+            preference = "асаалттай" if self.auto_sync_preference else "унтраалттай"
+            self.toast(f"Auto sync {preference} · /auto on | /auto off")
+            return
+        if mode not in {"on", "off"}:
             self.toast("/auto, /auto on, /auto off", "warning")
             return
         if any(worker.group == "auto-setting" for worker in self.workers):
@@ -2820,7 +2824,7 @@ class Mem(App):
         if self.archive_error_code == "archive_missing":
             self.toast(ASK_ERROR_MESSAGES["archive_missing"], "warning")
             return
-        enabled = mode == "on" if mode else not self.auto_sync_preference
+        enabled = mode == "on"
         self.run_worker(self.set_auto_sync(enabled), group="auto-setting")
 
     async def set_auto_sync(self, enabled: bool) -> None:

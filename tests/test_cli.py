@@ -476,3 +476,52 @@ def test_sync_does_not_change_archive_if_another_sync_holds_lock(tmp_path, capsy
         with Store(db, existing=True) as store:
             assert store.get_conversation(chat) == archived
             assert store.status()["unassigned_messages"] == 1
+
+
+def test_auto_publication_requires_explicit_opt_in(tmp_path, monkeypatch):
+    from ai_memory.cli import execute, parser
+    from ai_memory.store import Store
+
+    database = tmp_path / "archive.sqlite"
+    kicked = []
+    monkeypatch.setattr("ai_memory.auto_publish.kick_sync", lambda store: kicked.append(store.path))
+    with Store(database) as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+
+    def command(*args):
+        return execute(parser().parse_args(["--db", str(database), "auto", *args]))
+
+    assert command("status") == {
+        "automatic_publication": False,
+        "notebook_configured": True,
+    }
+    assert kicked == []
+    assert command("on")["automatic_publication"] is True
+    assert kicked == [database]
+    assert command()["automatic_publication"] is True
+    assert command("off")["automatic_publication"] is False
+    assert kicked == [database]
+
+
+def test_connect_repair_is_explicit_and_native_only(tmp_path, monkeypatch):
+    from ai_memory.cli import execute, parser
+    from ai_memory.diagnostics import PublicInputError
+
+    seen = []
+
+    def register(db, extension, browser, user_data, *, repair=False):
+        seen.append((db, extension, browser, user_data, repair))
+        return {"auto_connect": True}
+
+    monkeypatch.setattr("ai_memory.native.register", register)
+    db = tmp_path / "archive.sqlite"
+    base = ["--db", str(db), "connect"]
+    extension_id = "a" * 32
+    with pytest.raises(PublicInputError, match="requires --extension-id"):
+        execute(parser().parse_args([*base, "--repair-native"]))
+    execute(parser().parse_args([*base, "--extension-id", extension_id]))
+    execute(parser().parse_args([*base, "--extension-id", extension_id, "--repair-native"]))
+    assert seen == [
+        (db, extension_id, "brave", None, False),
+        (db, extension_id, "brave", None, True),
+    ]

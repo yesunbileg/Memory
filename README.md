@@ -53,13 +53,16 @@ account and saved Brave profile. Each archive has its own auth file after
 setup or renewal, unless you explicitly configured a storage path.
 
 The extension's **Sync now** saves selected web chats in the local archive.
-Every archived chat follows the same publication rules. When a notebook is
-connected and automatic sync is enabled, browser imports and local hooks wake a
-publisher even when `mem` is closed.
+Every archived chat follows the same publication rules. Linking a notebook does
+not enable automatic uploads. Review what would be sent with `ai-memory preview
+CONVERSATION_ID`, then use manual sync, or explicitly enable automatic
+publication with `/auto on` in `mem` or `ai-memory auto on`. With both a notebook
+and explicit opt-in, browser imports and local hooks can wake the publisher
+even when `mem` is closed. Existing explicit on/off preferences are preserved.
 The publisher batches nearby changes and masks recognized credentials before upload.
 `mem` shows upload progress, readiness and cleanup. Use `/sync` in `mem` or
-`ai-memory sync` for a manual run. `/auto off` pauses automatic publication for
-this archive.
+`ai-memory sync` for a manual run. `/auto off` or `ai-memory auto off` pauses
+automatic publication; `ai-memory auto status` shows the current preference.
 Type a question and press Enter for NotebookLM's reply. Use `/chats` to browse
 the local archive.
 

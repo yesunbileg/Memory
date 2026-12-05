@@ -408,3 +408,17 @@ def test_collect_into_joins_existing_archive_transaction(tmp_path):
             raise RuntimeError("simulated caller failure")
         assert store.status()["conversations"] == 0
         assert not store.connection.execute("SELECT 1 FROM checkpoints").fetchone()
+
+
+def test_first_metadata_only_input_is_reported_as_empty_not_unchanged(tmp_path):
+    source = tmp_path / "sessions"
+    source.mkdir()
+    turns(source / "metadata-only.jsonl", [])
+    with Store(tmp_path / "archive.sqlite") as store:
+        first = collect_into(store, "codex", source)
+        assert first["imported_conversations"] == 0
+        assert first["failed_files"] == 0
+        assert first["sources_without_visible_messages"] == 1
+        assert first["unchanged"] is False
+        second = collect_into(store, "codex", source)
+        assert second["unchanged"] is True

@@ -1,6 +1,6 @@
 # Local review, backup and recovery / Локал шалгалт, нөөцлөлт ба сэргээх
 
-Event hooks, explicit imports and browser capture store originals locally. Every archived chat follows the same publication rules. A connected notebook and enabled automatic sync allow captures to wake the publisher. Use `/auto off` to pause automatic publication for the archive and `ai-memory sync` for a manual run. Checking an item on a provider website in List mode adds it to the capture selection.
+Event hooks, explicit imports and browser capture store originals locally. Every archived chat follows the same publication rules. A connected notebook and explicitly enabled automatic sync allow captures to wake the publisher. New and previously unset preferences default to manual publication. Use `/auto off` to pause automatic publication for the archive and `ai-memory sync` for a manual run. Checking an item on a provider website in List mode adds it to the capture selection.
 
 `show ID` displays the original locally, including any credentials it contains. `preview ID` shows the masked outbound documents that contain the selected chat. A shared document can include multiple chats. Memory computes the preview locally without contacting Google or changing the archive. Treat both outputs as private.
 
@@ -20,6 +20,6 @@ Default exports are immutable, complete directories below `ARCHIVE.sqlite.files/
 
 ## Монгол
 
-Архивт хадгалсан чат бүр ижил нийтлэх дүрмээр явна. NotebookLM холбогдсон, автомат синк асаалттай үед шинэ өгөгдөл синкийг сэрээнэ. `/auto off` нь тухайн архивын автомат синкийг зогсооно. Гараар илгээхдээ `mem` дотор `/sync` эсвэл терминалаас `ai-memory sync` ажиллуулна. `show ID` локал эхийг, `preview ID` илгээх маскласан баримтыг харуулна. Нэг баримтад хэд хэдэн чат багтаж болно.
+Архивт хадгалсан чат бүр ижил нийтлэх дүрмээр явна. NotebookLM холбогдсон ч автомат нийтлэл анхдагчаар унтраалттай. `/auto on` эсвэл `ai-memory auto on` гэж ил сонгосны дараа шинэ өгөгдөл синкийг сэрээнэ. `/auto off` нь тухайн архивын автомат синкийг зогсооно. Гараар илгээхдээ `mem` дотор `/sync` эсвэл терминалаас `ai-memory sync` ажиллуулна. `show ID` локал эхийг, `preview ID` илгээх маскласан баримтыг харуулна. Нэг баримтад хэд хэдэн чат багтаж болно.
 
 SQLite архивын 1 ба 2-р хувилбар локалд 3-р хувилбар руу шилжинэ. 1-р хувилбарыг шилжүүлэхийн өмнө SQLite файлыг тусад нь нөөцөлнө. Хуучин программаар буцаан ашиглахад өмнөх `sync/` хавтас мөн хэрэгтэй. Зөөврийн нөөцийг `backup`-аар үүсгэнэ. 2 ба 3-р хувилбарын нөөцийг шинэ байршилд `restore`-оор сэргээнэ. Бичвэр болон хүлээгдэж буй ажлын баталгаажсан snapshot нөөцөд орно. Google-ийн нэвтрэлт ба хөтчийн холболтын нууцыг тусад нь хадгална. Нөөцийг эх архивтай адил хамгаална.

@@ -87,7 +87,7 @@ async def test_auto_sync_detects_new_chats_edits_and_retry_deadlines(tmp_path, m
     with Store(tmp_path / "archive.sqlite") as store:
         store.set_setting("notebook_id", "notebook-test")
         backend = Backend(store.path)
-        assert backend.snapshot()["auto_sync"] is True
+        assert backend.snapshot()["auto_sync"] is False
         backend.set_auto_sync(False)
         assert backend.snapshot()["auto_sync"] is False
         backend.set_auto_sync(True)

@@ -97,8 +97,8 @@ chrome.runtime.sendNativeMessage = async (host, packet) => {
   };
 };
 PROVIDERS.chatgpt.sync = async ({ push }) => {
-  await push('chatgpt-web', 'chatgpt-web', packet);
-  return { state: { watermark: nextWatermark }, conversations: packet.length };
+  const receipt = await push('chatgpt-web', 'chatgpt-web', packet);
+  return { state: { watermark: nextWatermark }, conversations: receipt.accepted };
 };
 await import('../background.js?byte-batches');
 async function run() {
@@ -140,20 +140,61 @@ assert.ok(
   ),
 );
 posted.length = 0;
+const indivisible = {
+  externalId: 'indivisible',
+  updatedAt: 1700000000000,
+  metadata: { accountId: 'native-account' },
+  messages: [{ role: 'user', metadata: { id: 'big' }, content: 'x'.repeat(LIMIT) }],
+};
+const normal = {
+  externalId: 'normal',
+  messages: [{ role: 'user', content: 'small fixture', metadata: { id: 'm' } }],
+};
+packet = [normal, indivisible];
+await run();
+assert.equal(status.chatgpt.lastErrorCode, null);
+assert.equal(status.chatgpt.progress.phase, 'attention');
+assert.match(status.chatgpt.selectionWarning, /cannot be split without losing data/);
+assert.deepEqual(
+  posted.flatMap((p) => p.packet.conversations),
+  [normal],
+);
+assert.equal(status.chatgpt.progress.accepted, 1);
+assert.equal(status.chatgpt.oversizeMemo.length, 1);
+assert.ok(
+  !JSON.stringify(status).includes('indivisible'),
+  'status contains hashes, not IDs or text',
+);
+assert.deepEqual(status.chatgpt.state, { watermark: 999 });
+posted.length = 0;
+packet = [indivisible, { ...normal, externalId: 'new-neighbor' }];
+await new Promise((resolve) => {
+  alarmFinished = resolve;
+  alarmListener({ name: 'hstry-sync' });
+});
+assert.deepEqual(
+  posted.flatMap((p) => p.packet.conversations),
+  [packet[1]],
+);
+assert.match(status.chatgpt.selectionWarning, /cannot be split without losing data/);
+posted.length = 0;
 packet = [
   {
-    externalId: 'indivisible',
-    messages: [{ role: 'user', metadata: { id: 'big' }, content: 'x'.repeat(LIMIT) }],
+    ...indivisible,
+    updatedAt: indivisible.updatedAt + 1,
+    messages: [{ role: 'user', content: 'now fits', metadata: { id: 'big' } }],
   },
 ];
-await run();
-assert.equal(status.chatgpt.lastErrorCode, 'body_too_large');
-assert.equal(posted.length, 0, 'indivisible oversize is rejected locally, never retried');
+await new Promise((resolve) => {
+  alarmFinished = resolve;
+  alarmListener({ name: 'hstry-sync' });
+});
 assert.deepEqual(
-  status.chatgpt.state,
-  { watermark: 999 },
-  'failed push does not advance acknowledged state',
+  posted.flatMap((p) => p.packet.conversations),
+  packet,
 );
+assert.equal(status.chatgpt.oversizeMemo.length, 0);
+assert.equal(status.chatgpt.selectionWarning, null);
 posted.length = 0;
 rejectBodies = true;
 packet = [
@@ -177,7 +218,7 @@ rejectBodies = false;
 packet = [conversation('duplicate-native-ids', 4)];
 packet[0].messages[2].metadata.id = packet[0].messages[0].metadata.id;
 await run();
-assert.equal(status.chatgpt.lastErrorCode, 'body_too_large');
+assert.equal(status.chatgpt.progress.phase, 'attention');
 assert.equal(posted.length, 0, 'duplicate native IDs across chunks must fail before any write');
 posted.length = 0;
 packet = [

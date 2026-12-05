@@ -203,6 +203,7 @@ async def test_unready_secondary_docs_part_is_rechecked(tmp_path, monkeypatch):
         blocked = await engine.run_once()
         assert blocked["blocked"][0]["reason"] == "not_ready"
         assert blocked["status"]["pending_jobs"] == 1
+        store.set_setting("tui_auto_sync", True)
         assert store.auto_sync_due() == blocked["blocked"][0]["next_attempt"]
 
         remote.unavailable = None

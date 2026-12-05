@@ -2,6 +2,7 @@
 
 import { NotLoggedInError, textPart, toMs } from '../lib/common.js';
 import { fetchInTab } from '../lib/tab-fetch.js';
+import { archiveReceipt } from './queue.js';
 
 import {
   normalizeCaptureTypes,
@@ -684,9 +685,10 @@ export async function syncGemini({
   }
   if (explicit) await verifySession();
   if (batch.length) {
-    const accepted = await push('gemini-web', 'gemini', batch);
-    total += accepted;
-    if (accepted !== batch.length)
+    const result = await push('gemini-web', 'gemini', batch);
+    try {
+      total += archiveReceipt(result, batch).accepted;
+    } catch {
       return {
         state,
         conversations: total,
@@ -694,6 +696,7 @@ export async function syncGemini({
         selection,
         selectionWarning: 'Local archive receipt incomplete. Retry capture.',
       };
+    }
   }
   const remaining = endIndex < summaries.length;
   const hasMore = remaining && fingerprint !== null;

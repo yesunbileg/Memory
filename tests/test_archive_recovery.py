@@ -256,7 +256,7 @@ async def test_v2_revoked_chat_returns_to_normal_sync_and_mcp(tmp_path, restore_
         ).fetchone()
         assert store.get_setting("default_publication_v3") is None
         assert store.status()["unassigned_messages"] == len(chat["messages"])
-        assert store.auto_sync_due() == 0
+        assert store.auto_sync_due() is None
         assert len(remote.operations) == initial_operations
         migrated = tuple(db.iterdump())
 

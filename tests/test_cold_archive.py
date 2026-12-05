@@ -56,6 +56,7 @@ async def test_compacts_mixed_sources_only_when_both_replacements_are_ready(tmp_
         assert await engine.adapter.list_sources()
 
         store.set_setting(cold_archive.ENABLED, True)
+        store.set_setting("tui_auto_sync", True)
         assert store.auto_sync_due() == 0
         not_yet_uploaded = ingest(store, "new-active", 1)
         remote.fail_hot = True
@@ -142,4 +143,5 @@ async def test_automatic_archival_can_run_while_an_unrelated_docs_job_is_delayed
         assert list(notebook.sources.values())[0]["title"].endswith(".md")
         assert len(notebook.sources) == 1
         assert store.get_setting(cold_archive.PLAN) is None
+        store.set_setting("tui_auto_sync", True)
         assert store.auto_sync_due() > time.time()

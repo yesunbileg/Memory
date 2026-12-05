@@ -207,6 +207,11 @@ async def audit(db, output=None):
                 )
                 assert "/setup" in app.ask_messages[-1]["text"]
                 assert app.q("#sb-auto", Static).render().plain == "Auto /setup"
+                await enter(app, pilot, "/auto")
+                await until(
+                    pilot, lambda app=app: app.toasts and "/auto on | /auto off" in app.toasts[-1]
+                )
+                assert not backend.auto_changes
                 await enter(app, pilot, "/auto on")
                 await until(pilot, lambda app=app: app.toasts and "/setup" in app.toasts[-1])
                 assert app.q("#sb-auto", Static).render().plain == "Auto /setup"

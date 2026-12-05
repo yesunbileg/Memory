@@ -36,7 +36,7 @@ def kick_sync(store) -> None:
     with suppress(OSError, RuntimeError, ValueError, sqlite3.Error):
         if (
             not store.get_setting("notebook_id")
-            or store.get_setting("tui_auto_sync", True) is not True
+            or store.get_setting("tui_auto_sync", False) is not True
         ):
             return
         with _lock(store.path, ".publish-request.lock"):

@@ -500,6 +500,8 @@ def test_brave_notebook_setup_attaches_to_validated_id_and_initializes_archive(
     assert result["can_write"] is True
     assert notebook.check_notebook_connection(db)["notebook"]["title"] == "Work"
     with Store(db, existing=True) as archive:
+        assert archive.get_setting("tui_auto_sync") is None
+        assert archive.auto_sync_due() is None
         assert archive.get_setting("notebook_id") == "synthetic-id"
         assert archive.get_setting("notebook_identity")["account"] == "owner@example.test"
         auth_path = Path(archive.get_setting("storage_path"))
