@@ -8,6 +8,14 @@ Codex / OpenCode / web chats → hstry text collectors → SQLite → Markdown s
 
 SQLite stores original text and operational state. NotebookLM is the only AI memory engine. There is no local LLM, vector database, automatic summary, or paid API dependency. notebooklm-py uses Google's unofficial API; availability and free-account limits depend on Google.
 
+## Rust-first migration
+
+The [design](docs/superpowers/specs/2026-12-05-memory-rust-first-design.md) and
+[implementation plan](docs/superpowers/plans/2026-12-05-memory-rust-first.md)
+track the move to a Rust local core. The [experimental Rust catalog](rust-core/README.md)
+reads a detached portable backup. It does not replace the live archive, CLI,
+TUI, or sync paths, and Rust is not required for the existing installation.
+
 ## Install and run the local demo
 
 Requires Python 3.12+, Node.js 24+, and [uv](https://docs.astral.sh/uv/).

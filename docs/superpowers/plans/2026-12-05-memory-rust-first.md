@@ -1,0 +1,54 @@
+# Memory Rust-first migration plan
+
+**Spec:** [Memory Rust-first migration](../specs/2026-12-05-memory-rust-first-design.md).
+**Baseline:** b8fe496. **Status:** draft. Phase 0 is an optional detached probe; no production migration or default change from this phase.
+
+## Execution order and gates
+
+| Phase | Work and dependency | Acceptance / rollback |
+| --- | --- | --- |
+| 0. Detached catalog | Verify the existing experimental crate with cargo test --locked from rust-core. Run memory-rust-catalog --snapshot PATH on synthetic closed v3 backups; compare six output keys and the bounded ID-ordered metadata pages to Python/SQLite | Missing, malformed, incompatible and sidecar inputs fail without writes or new files. No public CLI/host/install integration |
+| 1. Reads and search | After 0, add typed status/pages/messages. Separately page or virtualize Textual list rows; do not wait on Rust UI. Prototype deterministic indexed search out-of-place; persisted indices wait on Phase 2 migration ownership | Exact fields/order, Unicode/CRLF, conflicts, missing/invalid DB; contracted live WAL visibility and one-snapshot semantics. Search rebuild/deletion/literal/paging parity; no Google calls. Config rollback for eligible read opt-in |
+| 2. Writer / schema / ingest | After read/schema goldens, port SQLite transactions, migrations and backup/restore; transfer exclusive ownership explicitly. Normalize imports and replace vendored JS/TS parsers adapter by adapter | Fault-inject around commit, revision/dedup, tied conflicts, immutable rendered bytes, locks, disconnected restore/archive identity and old-client rejection. Verify backup restore/downgrade and export of any newer data before switch. No dual write or Python retry after ambiguous outcome |
+| 3. Local policy, CLI, MCP, native host | After durable archive contract, port renderer/masking, eligibility/citation policy, CLI/MCP stdio and native bridge. Native uses proven Phase 2 pairing/ingest | Byte/hash and no-secrets fixtures; stale/foreign citations withheld; real MCP initialize/list/call; public flags, exits 0/1/2/130, native v2 frame, archive pairing, payload cap, receipts and wake after commit. Keep original registration/entrypoints until compatibility test passes |
+| 4. Sync orchestration and transport | With policy and writer proven, Rust owns journals/retry/readiness/cleanup. Existing provider auth/Google I/O may use thin Python/JS adapters; replace provider transport when supported parity exists | Fake ambiguous upload, retries, cancellation, capacity and no deletion without proof/replacement. Separately authorized synthetic provider notebook only for live parity. No automatic replay of uncertain cloud operations with a different runtime |
+| 5. Rust TUI and cleanup | Build Rust TUI against stable local/CLI interfaces. Compare against paginated Textual; retire old runtime only after parity, rollout and documented exceptions | Test keyboard/accessibility, narrow/wide layouts, first paint, navigation, archive replacement, setup, sync state and cancellation. Preserve prior runtime through opt-in and rollback. Keep permanent browser JS/DOM; re-evaluate other language exceptions on evidence |
+
+Tasks in different lanes may run in parallel when their contracts and fixture ownership are independent. Use a focused RED/GREEN regression per change, then whole-suite replay and review the exact commit before integration. Rust is the target for every feasible component; an exception needs a functionality gap (or equivalent-workload evidence of slower Rust), an owner and a re-evaluation trigger. Equal speed with parity is sufficient for feasible scope.
+
+## Next executable tasks
+
+### Phase 0 verification
+
+- [ ] Run `cargo test --locked --manifest-path rust-core/Cargo.toml` and
+  `cargo fmt --manifest-path rust-core/Cargo.toml --check`; confirm catalog
+  fixture parity, error handling, privacy, and no filesystem changes.
+- [ ] Build the release crate and run `python scripts/benchmark_rust_catalog.py
+  --rust-binary rust-core/target/release/memory-rust-catalog --chats 10000
+  --repetitions 25`. Verify all six fields and record p50/p95 plus backup cost.
+- [ ] Run the existing Python and JS suites unchanged; verify the opt-in
+  probe adds no dependency to the default launch paths.
+
+### Phase 1: live local projections
+
+- [ ] Write RED cross-runtime parity for a bounded first visible page,
+  page boundaries with equal timestamps, mixed offsets, missing timestamps,
+  Unicode, filter/selection preservation, and a new message committed in WAL
+  between reads. Use `mem_backend.py` as the Python projection oracle.
+- [ ] Add a versioned private request/response DTO in the Rust core. Validate
+  ID/cursor and limit before I/O. Keep chronological TUI order distinct from
+  offline ID-ordered traversal; do not approximate timestamps silently.
+- [ ] Implement one live read-only snapshot with explicit WAL/sidecar policy.
+  Prove no unintended writes, no stale reads caused by immutable mode, no
+  path or secret leakage, and correct behavior for busy/replace/schema cases.
+  Migration and writes stay with the current owner until Phase 2.
+- [ ] Wire an explicit opt-in into the existing TUI backend; render only
+  needed widgets per page. Add narrow/wide Textual tests. Measure actual first
+  paint, scroll, small and large p95; disable the opt-in and verify fallback
+  to the same archive without a migration or restart of background work.
+
+## Shared evidence
+
+- Run scripts/check.py, cargo test --locked, the Python CLI and true MCP stdio suites, gateway citation tests, TUI archive/status/progress tests, extension/native pairing and hook install, package tests, and relevant isolated provider simulations. Test fresh HOME and supported Linux architecture/libc artifacts; distinguish supported from independently tested.
+- Time the same workload at each phase (100/10k chats and 1k/100k messages; local query, process startup, full first visible page/scroll, steady ingest). Separate snapshot-generation, cold/warm, p50/p95, CPU/RSS and network. No speed claim for UI, cloud, or writes from the six-count reader.
+- Fresh review focus: live/unclosed WAL, crash at transaction boundaries, text/identifier/redaction drift, stale foreign citations, duplicate publisher/writer, native installation regressions, and identical UX under terminal width/cancellation. Each phase owns its cutover/rollback evidence. No production default switch from Phase 0.
