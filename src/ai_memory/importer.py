@@ -68,7 +68,13 @@ def _fingerprint(platform, path, file, relative, json_layout):
     return hashlib.sha256(json.dumps(input_data).encode()).hexdigest()
 
 
-def _refresh_codex_index(store, path, account, file_key, external_id, index):
+class _CodexRolloutChanged(Exception):
+    """The known IDs no longer belong to the checkpointed rollout version."""
+
+
+def _refresh_codex_index(
+    store, path, account, file_key, external_id, index, fingerprint, known_ids
+):
     """Refresh one checkpointed rollout's metadata without reparsing its text."""
     from .collectors import codex_thread_metadata
 
@@ -83,7 +89,22 @@ def _refresh_codex_index(store, path, account, file_key, external_id, index):
     if saved and saved[0] == serialized:
         return None
     with store.import_transaction():
-        # Verify the selected row after reserving the archive writer.
+        current = store.connection.execute(
+            """SELECT
+               (SELECT value FROM checkpoints WHERE key=?),
+               (SELECT value FROM checkpoints WHERE key=?)""",
+            (file_key, f"codex-source-conversations:{file_key}"),
+        ).fetchone()
+        # A newer writer may have replaced this rollout or removed the
+        # conversation from the file. A matching index row alone proves neither.
+        if tuple(current) != (fingerprint, known_ids):
+            raise _CodexRolloutChanged
+        saved = store.connection.execute(
+            "SELECT value FROM checkpoints WHERE key=?", (state_key,)
+        ).fetchone()
+        if saved and saved[0] == serialized:
+            return None
+        # Verify the selected index row after reserving the archive writer.
         if codex_thread_metadata(path, external_id).get(external_id) != index:
             return None
         previous = store.connection.execute(
@@ -168,6 +189,11 @@ def collect_into(
     failures = []
     unchanged_sources = 0
     sources_without_visible_messages = 0
+    codex_archive_version = (
+        store.connection.execute("PRAGMA main.data_version").fetchone()[0]
+        if platform == "codex"
+        else None
+    )
     thread_metadata = codex_thread_metadata(path) if platform == "codex" else {}
     for file in files:
         relative = str(file.relative_to(path)) if independent_files else file.name
@@ -194,17 +220,23 @@ def collect_into(
             # Refresh indexed titles without parsing unchanged JSONL. Pre-metadata
             # checkpoints are read once to establish this file's conversation IDs.
             if known_ids:
-                for external_id in json.loads(known_ids[0]):
-                    cid = _refresh_codex_index(
-                        store,
-                        path,
-                        account,
-                        file_key,
-                        external_id,
-                        thread_metadata.get(external_id),
-                    )
-                    if cid is not None:
-                        ids.append(cid)
+                try:
+                    for external_id in json.loads(known_ids[0]):
+                        cid = _refresh_codex_index(
+                            store,
+                            path,
+                            account,
+                            file_key,
+                            external_id,
+                            thread_metadata.get(external_id),
+                            fingerprint,
+                            known_ids[0],
+                        )
+                        if cid is not None:
+                            ids.append(cid)
+                except _CodexRolloutChanged:
+                    failures.append(_file_failure(relative, "source_changed"))
+                    continue
             unchanged_sources += 1
             continue
         try:
@@ -218,9 +250,29 @@ def collect_into(
                 current = store.connection.execute(
                     "SELECT value FROM checkpoints WHERE key=?", (file_key,)
                 ).fetchone()
-                if current and checkpoint != current and current[0] != fingerprint:
-                    # Another importer finished a different version while this adapter read.
-                    # Leave its newer checkpoint alone and retry on the next scan.
+                if current != checkpoint:
+                    if current and current[0] == fingerprint:
+                        # A competing importer already committed this version.
+                        # The same rollout can have a newer Codex index snapshot.
+                        unchanged_sources += 1
+                    else:
+                        # Keep the newer (or removed) checkpoint and retry later.
+                        failures.append(_file_failure(relative, "source_changed"))
+                    continue
+                if (
+                    codex_archive_version is not None
+                    and conversations
+                    and store.connection.execute("PRAGMA main.data_version").fetchone()[0]
+                    != codex_archive_version
+                    and any(
+                        codex_thread_metadata(path, c["external_id"]).get(c["external_id"])
+                        != thread_metadata.get(c["external_id"])
+                        for c in conversations
+                    )
+                ):
+                    # An archive writer may have refreshed the sidecar without
+                    # moving the rollout checkpoint. Compare only the selected
+                    # conversations, and only after an external archive commit.
                     failures.append(_file_failure(relative, "source_changed"))
                     continue
                 accepted = [

@@ -853,6 +853,7 @@ async def test_explicit_legacy_cleanup_retries_completed_replacement(tmp_path):
         "wrong_title",
         "wrong_bytes",
         "verified",
+        "verified_local_conflict",
     ],
 )
 async def test_legacy_inflight_requires_exact_owned_remote_source(tmp_path, evidence):
@@ -893,6 +894,13 @@ async def test_legacy_inflight_requires_exact_owned_remote_source(tmp_path, evid
         old_path = snapshot_dir / old_title
         legacy = original.encode("utf-8")
         old_path.write_bytes(legacy)
+        if evidence == "verified_local_conflict":
+            from ai_memory.sync import _filename
+
+            safe = builder.render_outbound(segment_id)
+            conflicting = snapshot_dir / _filename(segment_id, revision, safe)
+            conflicting.write_bytes(b"retained conflicting replacement")
+            conflict_inode = conflicting.stat().st_ino
         if evidence != "absent":
             remote.sources["legacy-raw"] = {
                 "title": "wrong" if evidence == "wrong_title" else old_title,
@@ -935,6 +943,21 @@ async def test_legacy_inflight_requires_exact_owned_remote_source(tmp_path, evid
                 mapped != "legacy-raw"
                 and "SyntheticPass987654!" not in remote.sources[mapped]["text"]
             )
+        elif evidence == "verified_local_conflict":
+            assert result["completed"] == 0
+            assert result["blocked"] == [
+                {"segment_id": segment_id, "reason": "outbound_snapshot_conflict"}
+            ]
+            assert remote.operations == [] and remote.sources == before
+            assert old_path.read_bytes() == legacy
+            assert conflicting.read_bytes() == b"retained conflicting replacement"
+            assert conflicting.stat().st_ino == conflict_inode
+            assert tuple(
+                store.connection.execute(
+                    "SELECT title,stage,new_source_id FROM sync_jobs WHERE id=?", (job_id,)
+                ).fetchone()
+            ) == (old_title, "processing", "legacy-raw")
+            assert not store.connection.execute("SELECT 1 FROM outbound_revisions").fetchone()
         else:
             assert result["completed"] == 0
             assert any(item["reason"] == "UploadUncertain" for item in result["blocked"])
@@ -1539,7 +1562,7 @@ def test_snapshot_is_private_before_fsync_in_existing_public_directory(tmp_path,
     try:
         with Store(tmp_path / "db") as store:
             engine = SyncEngine(store, SegmentBuilder(store), Remote(), output)
-            path = engine._write_snapshot("segment.md", "synthetic snapshot")
+            path = engine._write_snapshot("segment.md", "synthetic snapshot", segment_id="SEG-001")
         assert observed_modes == [0o600]
         assert path.read_text() == "synthetic snapshot"
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -1986,3 +2009,149 @@ async def test_malformed_prior_inventory_cannot_authorize_exact_remote_adoption(
             ).fetchone()
         ) == ("uncertain", None, "{}")
         assert [operation for operation, _ in provider.operations] == ["upload"]
+
+
+@pytest.mark.asyncio
+async def test_existing_outbound_file_conflict_stays_untouched_across_restart(tmp_path):
+    from ai_memory.sync import _filename
+
+    db_path = tmp_path / "db"
+    output = tmp_path / "md"
+    output.mkdir()
+    remote = Remote()
+    with Store(db_path) as store:
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        builder.build()
+        segment_id, revision = store.connection.execute(
+            "SELECT id,revision FROM segments"
+        ).fetchone()
+        outbound = builder.render_outbound(segment_id)
+        path = output / _filename(segment_id, revision, outbound)
+    retained = b"Synthetic retained bytes from an earlier write"
+    path.write_bytes(retained)
+    original_stat = path.stat()
+
+    for _ in range(2):
+        with Store(db_path, existing=True) as store:
+            result = await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
+            assert result["completed"] == 0
+            assert result["blocked"] == [
+                {"segment_id": segment_id, "reason": "outbound_snapshot_conflict"}
+            ]
+            assert not store.connection.execute("SELECT 1 FROM sync_jobs").fetchone()
+            assert not store.connection.execute("SELECT 1 FROM outbound_revisions").fetchone()
+        assert path.read_bytes() == retained
+        assert path.stat().st_ino == original_stat.st_ino
+        assert remote.operations == []
+        assert list(output.iterdir()) == [path]
+
+
+@pytest.mark.asyncio
+async def test_exact_snapshot_survives_interrupted_enqueue_without_rewrite(tmp_path, monkeypatch):
+    db_path = tmp_path / "db"
+    output = tmp_path / "md"
+    remote = Remote()
+    with Store(db_path) as store:
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        builder.build()
+        engine = SyncEngine(store, builder, remote, output)
+        write = engine._write_snapshot
+
+        def interrupted(*args, **kwargs):
+            write(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(engine, "_write_snapshot", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            engine._enqueue()
+        assert not store.connection.execute("SELECT 1 FROM sync_jobs").fetchone()
+        assert not store.connection.execute("SELECT 1 FROM outbound_revisions").fetchone()
+    (path,) = output.glob("*.md")
+    original = path.stat()
+    expected = path.read_bytes()
+
+    class InspectingRemote(Remote):
+        async def upload(self, staged_path, title):
+            assert path.stat().st_ino == original.st_ino
+            assert path.read_bytes() == expected == staged_path.read_bytes()
+            return await super().upload(staged_path, title)
+
+    remote = InspectingRemote()
+    for _ in range(2):
+        with Store(db_path, existing=True) as store:
+            result = await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
+            assert result["blocked"] == []
+    assert [kind for kind, _ in remote.operations] == ["upload", "ready"]
+
+
+@pytest.mark.parametrize("destination_type", ["symlink", "dangling_symlink", "directory", "fifo"])
+def test_immutable_snapshot_destination_rejects_non_regular_entries(tmp_path, destination_type):
+    import os
+
+    from ai_memory.revisions import OutboundSnapshotConflict
+
+    output = tmp_path / "md"
+    output.mkdir()
+    path = output / "SEG-001-r1-test.md"
+    if destination_type == "directory":
+        path.mkdir()
+    elif destination_type == "fifo":
+        os.mkfifo(path)
+    else:
+        target = tmp_path / "target"
+        if destination_type == "symlink":
+            target.write_bytes(b"expected bytes")
+        path.symlink_to(target)
+    initial = path.lstat()
+
+    with Store(tmp_path / "db") as store:
+        engine = SyncEngine(store, SegmentBuilder(store), Remote(), output)
+        with pytest.raises(OutboundSnapshotConflict):
+            engine._write_snapshot(path.name, "expected bytes", segment_id="SEG-001")
+    assert path.lstat().st_ino == initial.st_ino
+    assert list(output.iterdir()) == [path]
+    if destination_type == "symlink":
+        assert target.read_bytes() == b"expected bytes"
+    elif destination_type == "dangling_symlink":
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_immutable_snapshot_handles_destination_created_before_publish(
+    tmp_path, monkeypatch, matches
+):
+    import os
+    from pathlib import Path
+
+    from ai_memory.revisions import OutboundSnapshotConflict
+
+    output = tmp_path / "md"
+    output.mkdir()
+    target = output / "SEG-001-r1-test.md"
+    expected = b"expected bytes"
+    existing = expected if matches else b"retained bytes"
+    real_link = os.link
+    created = []
+
+    def intervening_write(src, dst, *args, **kwargs):
+        if Path(dst) == target:
+            target.write_bytes(existing)
+            created.append(target.stat().st_ino)
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", intervening_write)
+    with Store(tmp_path / "db") as store:
+        engine = SyncEngine(store, SegmentBuilder(store), Remote(), output)
+        if matches:
+            assert (
+                engine._write_snapshot(target.name, expected.decode(), segment_id="SEG-001")
+                == target
+            )
+        else:
+            with pytest.raises(OutboundSnapshotConflict):
+                engine._write_snapshot(target.name, expected.decode(), segment_id="SEG-001")
+    assert created == [target.stat().st_ino]
+    assert target.read_bytes() == existing
+    assert list(output.iterdir()) == [target]

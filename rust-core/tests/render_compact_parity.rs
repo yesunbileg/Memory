@@ -6,8 +6,7 @@ fn clean(input: &str) -> MaskedText {
     mask_for_upload(input, |_| Ok(vec![]), |_| Ok(false))
 }
 
-#[test]
-fn rust_prepares_compact_headings_and_renders_python_segment_byte_for_byte() {
+fn assert_python_snapshot(schema: OutboundSchema, fixture_key: &str) {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/render_compact_python_oracle.json")).unwrap();
     let metadata: Vec<_> = fixture["metadata"]
@@ -49,15 +48,18 @@ fn rust_prepares_compact_headings_and_renders_python_segment_byte_for_byte() {
                     minute: part(3),
                 }
             });
-            let heading = compact_message_heading(
-                row["role"].as_str().unwrap(),
-                platform,
-                row["kind"].as_str().unwrap(),
-                clock,
-                |_| Ok(vec![]),
-                |_| Ok(false),
-            )
-            .unwrap();
+            let heading = match schema {
+                OutboundSchema::V1 => clean(row["legacy_heading"].as_str().unwrap()),
+                OutboundSchema::V2 => compact_message_heading(
+                    row["role"].as_str().unwrap(),
+                    platform,
+                    row["kind"].as_str().unwrap(),
+                    clock,
+                    |_| Ok(vec![]),
+                    |_| Ok(false),
+                )
+                .unwrap(),
+            };
             OutboundMessage {
                 conversation_id: id.into(),
                 sequence: row["sequence"].as_u64().unwrap(),
@@ -66,8 +68,8 @@ fn rust_prepares_compact_headings_and_renders_python_segment_byte_for_byte() {
             }
         })
         .collect();
-    let segment = OutboundSegment {
-        schema: OutboundSchema::V2,
+    let mut segment = OutboundSegment {
+        schema,
         segment_id: fixture["segment_id"].as_str().unwrap().into(),
         receipt: fixture["receipt"].as_str().unwrap().into(),
         max_bytes: 32 * 1024,
@@ -75,14 +77,29 @@ fn rust_prepares_compact_headings_and_renders_python_segment_byte_for_byte() {
         messages,
     };
     let rendered = render_outbound(&segment).unwrap();
+    let snapshot = &fixture["snapshots"][fixture_key];
     assert_eq!(
         format!("{:x}", Sha256::digest(rendered.as_bytes())),
-        fixture["sha256"].as_str().unwrap(),
+        snapshot["sha256"].as_str().unwrap(),
     );
     assert_eq!(
         rendered.as_bytes(),
-        fixture["markdown"].as_str().unwrap().as_bytes()
+        snapshot["markdown"].as_str().unwrap().as_bytes()
     );
+    segment.max_bytes = rendered.len();
+    assert_eq!(render_outbound(&segment).unwrap(), rendered);
+    segment.max_bytes -= 1;
+    assert_eq!(render_outbound(&segment), Err(RenderError::OutputTooLarge));
+}
+
+#[test]
+fn rust_prepares_compact_headings_and_renders_python_segment_byte_for_byte() {
+    assert_python_snapshot(OutboundSchema::V2, "2");
+}
+
+#[test]
+fn rust_preserves_legacy_python_snapshot_bytes() {
+    assert_python_snapshot(OutboundSchema::V1, "1");
 }
 
 #[test]

@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import stat
 import tempfile
 import time
 from collections.abc import Callable
@@ -196,10 +198,41 @@ class SyncEngine:
         title = _filename(segment_id, revision, text)
         return original, text, title
 
-    def _write_snapshot(self, title: str, text: str) -> Path:
+    def _write_snapshot(self, title: str, text: str, *, segment_id: str) -> Path:
         self.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.output_dir / title
-        write_private_text(path, text)
+
+        def check_existing() -> None:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    info = os.fstat(fd)
+                    if stat.S_ISREG(info.st_mode):
+                        expected = text.encode("utf-8")
+                        if info.st_size == len(expected):
+                            with os.fdopen(fd, "rb", closefd=False) as existing:
+                                if existing.read(len(expected) + 1) == expected:
+                                    return
+                finally:
+                    os.close(fd)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                pass
+            raise OutboundSnapshotConflict(segment_id)
+
+        try:
+            check_existing()
+        except FileNotFoundError:
+            # A previous run can leave a complete file before SQLite commits.
+            # Never overwrite it, including a file that arrives after our check.
+            try:
+                write_private_text(path, text, overwrite=False)
+            except FileExistsError:
+                try:
+                    check_existing()
+                except FileNotFoundError:
+                    raise OutboundSnapshotConflict(segment_id) from None
         return path
 
     def _migrate_pending_snapshot(self, job):
@@ -216,33 +249,26 @@ class SyncEngine:
                 (job["id"], old_title),
             ).fetchone()
             if saved:
-                self._write_snapshot(old_title, bytes(saved[0]).decode("utf-8"))
+                self._write_snapshot(
+                    old_title, bytes(saved[0]).decode("utf-8"), segment_id=job["segment_id"]
+                )
         self.store.save_outbound(job["segment_id"], job["revision"], safe_text)
+        if old_title == safe_title:
+            self._write_snapshot(safe_title, safe_text, segment_id=job["segment_id"])
+            return
         if old_path.exists():
             current_text = old_path.read_bytes().decode("utf-8")
-            if current_text == safe_text:
-                if old_title == safe_title:
-                    return
-                raise SnapshotError("Pending redacted snapshot title does not match its content")
             if current_text != original or old_title != old_title_for_original:
                 raise SnapshotError("Pending snapshot differs from its validated revision")
 
-        safe_path = self.output_dir / safe_title
-        if safe_path.exists() and safe_path != old_path:
-            if safe_path.read_bytes().decode("utf-8") != safe_text:
-                raise SnapshotError("Redacted snapshot path contains different content")
-        else:
-            self._write_snapshot(safe_title, safe_text)
-
-        if old_title != safe_title:
-            with self.store.connection:
-                self.store.connection.execute(
-                    """UPDATE sync_jobs SET title=?,stage='pending',error=NULL,next_attempt=0,attempts=0
-                    WHERE id=?""",
-                    (safe_title, job["id"]),
-                )
-        if old_path != safe_path:
-            old_path.unlink(missing_ok=True)
+        self._write_snapshot(safe_title, safe_text, segment_id=job["segment_id"])
+        with self.store.connection:
+            self.store.connection.execute(
+                """UPDATE sync_jobs SET title=?,stage='pending',error=NULL,next_attempt=0,attempts=0
+                WHERE id=?""",
+                (safe_title, job["id"]),
+            )
+        old_path.unlink(missing_ok=True)
 
     def _carry_old_sources(self, segment_id, source_ids):
         """Attach cleanup IDs to the next live replacement in a segment lineage."""
@@ -332,7 +358,9 @@ class SyncEngine:
             # Current-format jobs already have immutable validated bytes independently of files.
             path = self.output_dir / job["title"]
             if job["stage"] not in ("registered", "ready") and not path.exists():
-                self._write_snapshot(job["title"], bytes(saved[0]).decode("utf-8"))
+                self._write_snapshot(
+                    job["title"], bytes(saved[0]).decode("utf-8"), segment_id=job["segment_id"]
+                )
             return
         legacy = await self._prove_legacy_inflight(job)
         if legacy is None:
@@ -367,7 +395,7 @@ class SyncEngine:
         _, safe_text, safe_title = self._prepare_snapshot(job["segment_id"], job["revision"])
         if safe_title == job["title"] and safe_text.encode("utf-8") != legacy:
             raise SnapshotError("Replacement title collides with the original archive")
-        self._write_snapshot(safe_title, safe_text)
+        self._write_snapshot(safe_title, safe_text, segment_id=job["segment_id"])
         with db:
             self.store.save_outbound(job["segment_id"], job["revision"], safe_text)
             db.execute(
@@ -537,7 +565,7 @@ class SyncEngine:
                     (row["id"], row["revision"], title),
                 )
                 # Keep immutable redacted snapshots only while a revision needs sync/reconciliation.
-                self._write_snapshot(title, text)
+                self._write_snapshot(title, text, segment_id=row["id"])
 
     def _owns(self, source_id):
         if not isinstance(source_id, str) or not source_id:

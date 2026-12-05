@@ -57,3 +57,146 @@ fn weak_or_unsafe_owner_is_held_before_job_inspection() {
     .unwrap();
     assert_eq!(plan_v4_preview(&tx).holds, ["unsafe_owner_settings"]);
 }
+
+#[test]
+fn migration_preview_stays_read_only_across_dispatch_crash_and_reopen() {
+    use memory_rust_catalog::sync_journal::{Attempt, Report, run};
+    use std::{env, fs, path::Path, process};
+
+    const CRASH_DB: &str = "MEMORY_MASK_MIGRATION_TEST_CRASH_DB";
+
+    fn preview(db: &mut Connection) -> (usize, Vec<&'static str>) {
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF")
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        let before = archive_state(&tx);
+        let changes = tx.total_changes();
+        let plan = plan_v4_preview(&tx);
+        assert_eq!(archive_state(&tx), before);
+        assert_eq!(tx.total_changes(), changes);
+        tx.commit().unwrap();
+        (plan.candidates, plan.holds)
+    }
+
+    fn archive_state(db: &Connection) -> (String, Option<String>, String, String, String) {
+        db.query_row(
+            "SELECT stage, prior_source_ids, title, sha256, hex(snapshot)
+             FROM sync_jobs JOIN outbound_revisions USING (segment_id,revision)",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    if let Some(path) = env::var_os(CRASH_DB) {
+        let mut db = Connection::open(Path::new(&path)).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL",
+        )
+        .unwrap();
+        let approved: Vec<u8> = db
+            .query_row("SELECT snapshot FROM outbound_revisions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let outcome = run(
+            &mut db,
+            Attempt {
+                job_id: 1,
+                now: 10.0,
+                masking_policy: 3,
+                approved_bytes: &approved,
+                prior_sources: &[],
+            },
+            |_, _| process::exit(71),
+        );
+        panic!("dispatch boundary not reached: {outcome:?}");
+    }
+
+    let directory = env::temp_dir().join(format!("memory-mask-crash-{}", process::id()));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("archive.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("fixtures/import_writer_v3.sql"))
+        .unwrap();
+    db.execute_batch("DELETE FROM settings WHERE key='receipt_key'")
+        .unwrap();
+    for table in ["segments", "settings", "outbound_revisions", "sync_jobs"] {
+        let prefix = format!("INSERT INTO \"{table}\" ");
+        db.execute_batch(SEED.lines().find(|line| line.starts_with(&prefix)).unwrap())
+            .unwrap();
+    }
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
+        .unwrap();
+    assert_eq!(preview(&mut db), (1, vec![]));
+    let before = archive_state(&db);
+    drop(db);
+
+    let child = process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "migration_preview_stays_read_only_across_dispatch_crash_and_reopen",
+        ])
+        .env(CRASH_DB, &path)
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(71));
+
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL")
+        .unwrap();
+    let approved: Vec<u8> = db
+        .query_row("SELECT snapshot FROM outbound_revisions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        run(
+            &mut db,
+            Attempt {
+                job_id: 1,
+                now: 20.0,
+                masking_policy: 3,
+                approved_bytes: &approved,
+                prior_sources: &[],
+            },
+            |_, _| panic!("crash replay must not call transport"),
+        )
+        .unwrap(),
+        Report::NotEligible,
+    );
+    let after = archive_state(&db);
+    assert_eq!(
+        after,
+        (
+            "uploading".into(),
+            Some("[]".into()),
+            before.2,
+            before.3,
+            before.4
+        )
+    );
+    assert_eq!(preview(&mut db), (0, vec!["unresolved_upload"]));
+    assert_eq!(archive_state(&db), after);
+    drop(db);
+
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE sync_jobs SET stage='pending'")
+        .unwrap();
+    // A pending status alone, without clearing the durable prior-inventory
+    // record from the earlier claim, never proves an unsubmitted snapshot.
+    assert_eq!(
+        preview(&mut db),
+        (0, vec!["not_proven_never_entered_upload"])
+    );
+    drop(db);
+    fs::remove_dir_all(directory).unwrap();
+}

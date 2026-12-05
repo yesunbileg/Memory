@@ -228,7 +228,7 @@ async def test_cached_mixed_legacy_segment_is_held_without_contact_or_mutation(t
             tmp_path / "sync",
             docs_client=NoNetwork() if route == "google-docs" else None,
         )
-        cached = engine._write_snapshot(title, leak_fixture)
+        cached = engine._write_snapshot(title, leak_fixture, segment_id=segment)
         before = tuple(db.iterdump())
         job = db.execute("SELECT * FROM sync_jobs").fetchone()
         assert not await engine._process(job)

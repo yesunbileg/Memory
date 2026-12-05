@@ -337,11 +337,17 @@ impl Lines {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
+    // Store generates a provider prefix and 16 uppercase hex digest digits.
+    // The heading uses this structural ID verbatim, so an arbitrary string
+    // (such as a provider/account identifier) may not take this path.
+    let Some((prefix, digest)) = id.split_once('-') else {
+        return false;
+    };
+    matches!(prefix, "CG" | "CL" | "GM" | "CX" | "OC" | "CV")
+        && digest.len() == 16
+        && digest
             .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_')
+            .all(|ch| ch.is_ascii_digit() || (b'A'..=b'F').contains(&ch))
 }
 
 /// Render the common, bounded v1/v2 Markdown framing without selecting which

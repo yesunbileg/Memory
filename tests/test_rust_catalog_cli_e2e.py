@@ -157,3 +157,92 @@ def test_detached_rust_cli_refuses_live_archive_and_keeps_errors_private(tmp_pat
     assert not result.stderr and str(backup) not in result.stdout
     assert sidecar.read_bytes() == b""
     assert not (tmp_path / "PRIVATE_MISSING_PATH.sqlite").exists()
+
+
+def test_incremental_ingest_and_rollback_keep_native_archive_views_fresh(tmp_path, rust_binary):
+    archive, previous, ids = create_archive(tmp_path)
+    current, rolled_back = (tmp_path / name for name in ("current.sqlite", "rolled-back.sqlite"))
+    changed, _, _, _ = ids
+
+    def incoming(updated, first, last):
+        return {
+            "platform": "chatgpt",
+            "account": "SYNTHETIC_PRIVATE_ACCOUNT",
+            "external_id": "catalog-case-0",
+            "updated_at": updated,
+            "messages": [
+                {"native_id": native_id, "sequence": sequence, "role": role, "text": body}
+                for native_id, sequence, role, body in (
+                    ("1", 1, "user", first),
+                    ("2", 2, "assistant", last),
+                )
+            ],
+        }
+
+    def native(snapshot, *options):
+        result = subprocess.run(
+            [str(rust_binary), "--snapshot", str(snapshot), *options],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert not result.stderr
+        return json.loads(result.stdout)
+
+    def python_chronology():
+        reader = Backend(repo=ROOT, db=archive)
+        with reader._archive() as (conn, _):
+            return [
+                {
+                    "id": row["id"],
+                    "epoch_seconds": row["ts"],
+                    "message_count": row["message_count"],
+                    "revision": row["revision"],
+                }
+                for row in reader._chats(conn, {})
+            ]
+
+    def messages(snapshot):
+        return native(snapshot, "--messages", changed, "--include-body")["items"]
+
+    previous_bytes = previous.read_bytes()
+    before = python_chronology()
+    old_messages = messages(previous)
+    with Store(archive) as store:
+        committed = incoming("2026-11-11T00:00:00.000001+02:00", "Шинэ 😀\r\n", "new tail")
+        assert store.ingest(committed) == changed
+        visible = store.get_conversation(changed)
+        after = python_chronology()
+        assert after[0]["id"] == changed
+        assert after[0]["revision"] == next(r["revision"] for r in before if r["id"] == changed) + 1
+        assert after[0]["message_count"] == 2
+        backup_archive(store, current)
+
+        with pytest.raises(RuntimeError, match="synthetic interruption"):
+            with store.import_transaction():
+                assert (
+                    store.ingest(
+                        incoming("2026-12-11T00:00:00Z", "uncommitted edit", "uncommitted tail")
+                    )
+                    == changed
+                )
+                assert store.get_conversation(changed)["messages"][0]["text"] == "uncommitted edit"
+                assert python_chronology() == after
+                raise RuntimeError("synthetic interruption")
+        assert store.get_conversation(changed) == visible
+        backup_archive(store, rolled_back)
+
+    assert native(previous, "--chronological")["items"] == before
+    assert messages(previous) == old_messages
+    assert previous.read_bytes() == previous_bytes
+    fields = ("id", "sequence", "role", "kind", "text")
+    exact_messages = [{key: row[key] for key in fields} for row in visible["messages"]]
+    assert exact_messages[0]["id"] == old_messages[0]["id"]
+    for snapshot in (current, rolled_back):
+        assert native(snapshot, "--chronological")["items"] == after
+        assert messages(snapshot) == exact_messages
+        tail = native(snapshot, "--messages", changed, "--include-body", "--after-sequence", "1")
+        assert tail["items"] == exact_messages[1:]
+        assert tail["next_after_sequence"] is None
+        assert not list(tmp_path.glob(snapshot.name + "-*"))

@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 from test_audit_collectors import opencode_db, response, write_rollout
@@ -60,6 +61,146 @@ def test_model_only_without_reparse_or_title(tmp_path, monkeypatch):
         assert not collect_into(store, "codex", src)["unchanged"]
         assert "m2" in store.get_conversation(cid)["models"]
         assert collect_into(store, "codex", src)["unchanged"]
+
+
+def test_codex_index_refresh_cannot_write_after_rollout_is_replaced(tmp_path, monkeypatch):
+    from ai_memory import importer
+
+    src = tmp_path / "sessions"
+    src.mkdir()
+    rollout = src / "one.jsonl"
+    turns(rollout, [("u", "Original", 1)], sid="original")
+    with sqlite3.connect(tmp_path / "state_5.sqlite") as idx:
+        idx.execute("CREATE TABLE threads(id TEXT,title TEXT,model TEXT)")
+        idx.execute("INSERT INTO threads VALUES ('original','Original title','original-model')")
+        idx.execute("INSERT INTO threads VALUES ('replacement','Replacement title','first-model')")
+    archive = tmp_path / "archive.sqlite"
+    refresh = importer._refresh_codex_index
+    happened = False
+    with Store(archive) as store, Store(archive) as concurrent:
+        original_id = collect_into(store, "codex", src)["conversation_ids"][0]
+        original = store.get_conversation(original_id)
+        key = f"codex-index:codex:local:{src}:one.jsonl:original"
+        original_checkpoint = store.connection.execute(
+            "SELECT value FROM checkpoints WHERE key=?", (key,)
+        ).fetchone()[0]
+        with sqlite3.connect(tmp_path / "state_5.sqlite") as idx:
+            idx.execute("UPDATE threads SET title='Detached old title' WHERE id='original'")
+
+        def interleave(*args, **kwargs):
+            nonlocal happened
+            if not happened:
+                happened = True
+                turns(rollout, [("v", "Replacement", 2)], sid="replacement")
+                assert collect_into(concurrent, "codex", src)["imported_conversations"] == 1
+            return refresh(*args, **kwargs)
+
+        monkeypatch.setattr(importer, "_refresh_codex_index", interleave)
+        outcome = collect_into(store, "codex", src)
+        assert happened
+        assert store.get_conversation(original_id) == original
+        assert (
+            store.connection.execute(
+                "SELECT value FROM checkpoints WHERE key=?", (key,)
+            ).fetchone()[0]
+            == original_checkpoint
+        )
+        assert outcome["conversation_ids"] == []
+        assert not outcome["unchanged"]
+        assert [failure["category"] for failure in outcome["file_failures"]] == ["source_changed"]
+
+        with sqlite3.connect(tmp_path / "state_5.sqlite") as idx:
+            idx.execute("UPDATE threads SET model='next-model' WHERE id='replacement'")
+        next_outcome = collect_into(store, "codex", src)
+        assert next_outcome["imported_conversations"] == 1
+        replacement = store.get_conversation(next_outcome["conversation_ids"][0])
+        assert replacement["models"] == ["first-model", "next-model"]
+        assert collect_into(store, "codex", src)["unchanged"]
+
+
+def test_competing_parser_cannot_restore_stale_codex_title(tmp_path, monkeypatch):
+    from ai_memory import collectors
+
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    rollout = folder / "one.jsonl"
+    idx_path = tmp_path / "state_5.sqlite"
+    with closing(sqlite3.connect(idx_path)) as idx, idx:
+        idx.execute("CREATE TABLE threads(id TEXT,title TEXT,model TEXT,archived INTEGER)")
+        idx.execute("INSERT INTO threads VALUES ('test','Title v1','m1',0)")
+    turns(rollout, [("u", "hello", 1)])
+    db = tmp_path / "db"
+    with Store(db) as a, Store(db) as b:
+        cid = collect_into(a, "codex", folder)["conversation_ids"][0]
+        turns(rollout, [("u", "hello", 1), ("v", "second", 2)])
+        original = collectors.collect
+        multiplex = True
+
+        def collect_with_interleaving(*args, **kwargs):
+            nonlocal multiplex
+            parsed = original(*args, **kwargs)
+            if multiplex:
+                multiplex = False
+                assert parsed[0]["title"] == "Title v1"
+                with closing(sqlite3.connect(idx_path)) as idx, idx:
+                    idx.execute("UPDATE threads SET title='Title v2', model='m2'")
+                new = collect_into(b, "codex", folder)
+                assert not new["failed_files"]
+                assert b.get_conversation(cid)["title"] == "Title v2"
+            return parsed
+
+        monkeypatch.setattr(collectors, "collect", collect_with_interleaving)
+        old = collect_into(a, "codex", folder)
+        assert old["unchanged"] and old["conversation_ids"] == []
+        final = a.get_conversation(cid)
+        assert final["title"] == "Title v2"
+        assert final["models"] == ["m1", "m2"]
+        assert len(final["messages"]) == 2
+        assert collect_into(a, "codex", folder)["unchanged"]
+
+
+def test_fingerprint_change_does_not_restore_stale_metadata_after_sidecar_only_winner(
+    tmp_path, monkeypatch
+):
+    from ai_memory import importer
+
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    rollout = folder / "one.jsonl"
+    idx_path = tmp_path / "state_5.sqlite"
+    with closing(sqlite3.connect(idx_path)) as idx, idx:
+        idx.execute("CREATE TABLE threads(id TEXT,title TEXT,model TEXT,archived INTEGER)")
+        idx.execute("INSERT INTO threads VALUES ('test','Title v1','m1',0)")
+    turns(rollout, [("u", "hello", 1)])
+    db = tmp_path / "db"
+    with Store(db) as a, Store(db) as b:
+        cid = collect_into(a, "codex", folder)["conversation_ids"][0]
+        fingerprint = importer._fingerprint
+        multiplex = True
+
+        def fingerprint_with_interleaving(*args, **kwargs):
+            nonlocal multiplex
+            if multiplex:
+                multiplex = False
+                with closing(sqlite3.connect(idx_path)) as idx, idx:
+                    idx.execute("UPDATE threads SET title='Title v2', model='m2'")
+                new = collect_into(b, "codex", folder)
+                assert not new["failed_files"]
+                assert b.get_conversation(cid)["title"] == "Title v2"
+                turns(rollout, [("u", "hello", 1), ("v", "second", 2)])
+            return fingerprint(*args, **kwargs)
+
+        monkeypatch.setattr(importer, "_fingerprint", fingerprint_with_interleaving)
+        old = collect_into(a, "codex", folder)
+        saved = a.get_conversation(cid)
+        assert saved["title"] == "Title v2", old
+        assert [failure["category"] for failure in old["file_failures"]] == ["source_changed"]
+        assert len(saved["messages"]) == 1  # the rejected packet was wholly discarded
+        assert collect_into(a, "codex", folder)["conversation_ids"] == [cid]
+        final = a.get_conversation(cid)
+        assert final["title"] == "Title v2"
+        assert final["models"] == ["m1", "m2"]
+        assert len(final["messages"]) == 2
 
 
 @pytest.mark.parametrize("layout", ["old", "new"])

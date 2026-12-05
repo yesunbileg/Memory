@@ -5,7 +5,7 @@
     {
       "id": "CG-02A92AA8BC447942",
       "platform": "chatgpt",
-      "title": "Нэр 1",
+      "title": "Нэр 1 \"🙂\"\t\b\f\u0000",
       "models": [
         "fixture"
       ],
@@ -15,7 +15,7 @@
     {
       "id": "CL-F7CDA46C62F78712",
       "platform": "claude",
-      "title": "Нэр 2",
+      "title": "Нэр 2 \"🙂\"\t\b\f\u0000",
       "models": [
         "fixture"
       ],
@@ -25,7 +25,7 @@
     {
       "id": "GM-1648DBFEA02A3DAE",
       "platform": "gemini",
-      "title": "Нэр 3",
+      "title": "Нэр 3 \"🙂\"\t\b\f\u0000",
       "models": [
         "fixture"
       ],
@@ -35,7 +35,7 @@
     {
       "id": "CX-8D08F83640A7339E",
       "platform": "codex",
-      "title": "Нэр 4",
+      "title": "Нэр 4 \"🙂\"\t\b\f\u0000",
       "models": [
         "fixture"
       ],
@@ -45,7 +45,17 @@
     {
       "id": "OC-1E793682E3E8D2E6",
       "platform": "opencode",
-      "title": "Нэр 5",
+      "title": "Нэр 5 \"🙂\"\t\b\f\u0000",
+      "models": [
+        "fixture"
+      ],
+      "created_at": null,
+      "updated_at": null
+    },
+    {
+      "id": "CV-AF040098AFCE2BE3",
+      "platform": "fixture",
+      "title": "Нэр 6 \"🙂\"\t\b\f\u0000",
       "models": [
         "fixture"
       ],
@@ -65,6 +75,7 @@
         1,
         59
       ],
+      "legacy_heading": "### CG-02A92AA8BC447942 · 0001 · User · 2026-01-31T17:59:00Z",
       "body": "Сайн байна уу? 🙂\r\nHello"
     },
     {
@@ -78,6 +89,7 @@
         3,
         3
       ],
+      "legacy_heading": "### CL-F7CDA46C62F78712 · 0001 · Assistant · Progress · 2026-02-01T00:33:30+05:30",
       "body": "Progress\r\nnotes"
     },
     {
@@ -91,6 +103,7 @@
         0,
         0
       ],
+      "legacy_heading": "### GM-1648DBFEA02A3DAE · 0001 · Assistant · Thinking Summary · 2015-07-01T15:00:00Z",
       "body": "Historical timezone"
     },
     {
@@ -99,6 +112,7 @@
       "kind": "text",
       "sequence": 1,
       "clock": null,
+      "legacy_heading": "### CX-8D08F83640A7339E · 0001 · Assistant · Unknown",
       "body": "No timestamp available"
     },
     {
@@ -107,9 +121,27 @@
       "kind": "text",
       "sequence": 1,
       "clock": null,
+      "legacy_heading": "### OC-1E793682E3E8D2E6 · 0001 · Assistant · 2026-02-01T03:04:00",
       "body": "Local time without an offset"
+    },
+    {
+      "conversation_id": "CV-AF040098AFCE2BE3",
+      "role": "assistant",
+      "kind": "text",
+      "sequence": 1,
+      "clock": null,
+      "legacy_heading": "### CV-AF040098AFCE2BE3 · 0001 · Assistant · Unknown",
+      "body": "Tabs\t CRLF\r\n NEL LS  ZWSP​ 🙂"
     }
   ],
-  "markdown": "---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: 1909c39ac453c6b9593c97f7421a531515dc6636942a74a7224b072cf3007b9f\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\n## CG-02A92AA8BC447942\n\n```yaml\nconversation_id: \"CG-02A92AA8BC447942\"\nplatform: \"chatgpt\"\ntitle: \"Нэр 1\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### User | 02-01 01:59\n\nСайн байна уу? 🙂\r\nHello\n\n## CL-F7CDA46C62F78712\n\n```yaml\nconversation_id: \"CL-F7CDA46C62F78712\"\nplatform: \"claude\"\ntitle: \"Нэр 2\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Claude Progress | 02-01 03:03\n\nProgress\r\nnotes\n\n## GM-1648DBFEA02A3DAE\n\n```yaml\nconversation_id: \"GM-1648DBFEA02A3DAE\"\nplatform: \"gemini\"\ntitle: \"Нэр 3\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Gemini Thinking | 07-02 00:00\n\nHistorical timezone\n\n## CX-8D08F83640A7339E\n\n```yaml\nconversation_id: \"CX-8D08F83640A7339E\"\nplatform: \"codex\"\ntitle: \"Нэр 4\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Codex\n\nNo timestamp available\n\n## OC-1E793682E3E8D2E6\n\n```yaml\nconversation_id: \"OC-1E793682E3E8D2E6\"\nplatform: \"opencode\"\ntitle: \"Нэр 5\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### OpenCode\n\nLocal time without an offset\n",
-  "sha256": "282a04e6b6de0f15ba25672e1950e920436fccbc38fe85972e2085aa84b65113"
+  "snapshots": {
+    "1": {
+      "markdown": "---\nschema: 1\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: 1909c39ac453c6b9593c97f7421a531515dc6636942a74a7224b072cf3007b9f\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\n## CG-02A92AA8BC447942\n\n```yaml\nconversation_id: \"CG-02A92AA8BC447942\"\nplatform: \"chatgpt\"\ntitle: \"Нэр 1 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CG-02A92AA8BC447942 · 0001 · User · 2026-01-31T17:59:00Z\n\nСайн байна уу? 🙂\r\nHello\n\n---\n\n## CL-F7CDA46C62F78712\n\n```yaml\nconversation_id: \"CL-F7CDA46C62F78712\"\nplatform: \"claude\"\ntitle: \"Нэр 2 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CL-F7CDA46C62F78712 · 0001 · Assistant · Progress · 2026-02-01T00:33:30+05:30\n\nProgress\r\nnotes\n\n---\n\n## GM-1648DBFEA02A3DAE\n\n```yaml\nconversation_id: \"GM-1648DBFEA02A3DAE\"\nplatform: \"gemini\"\ntitle: \"Нэр 3 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### GM-1648DBFEA02A3DAE · 0001 · Assistant · Thinking Summary · 2015-07-01T15:00:00Z\n\nHistorical timezone\n\n---\n\n## CX-8D08F83640A7339E\n\n```yaml\nconversation_id: \"CX-8D08F83640A7339E\"\nplatform: \"codex\"\ntitle: \"Нэр 4 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CX-8D08F83640A7339E · 0001 · Assistant · Unknown\n\nNo timestamp available\n\n---\n\n## OC-1E793682E3E8D2E6\n\n```yaml\nconversation_id: \"OC-1E793682E3E8D2E6\"\nplatform: \"opencode\"\ntitle: \"Нэр 5 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### OC-1E793682E3E8D2E6 · 0001 · Assistant · 2026-02-01T03:04:00\n\nLocal time without an offset\n\n---\n\n## CV-AF040098AFCE2BE3\n\n```yaml\nconversation_id: \"CV-AF040098AFCE2BE3\"\nplatform: \"fixture\"\ntitle: \"Нэр 6 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CV-AF040098AFCE2BE3 · 0001 · Assistant · Unknown\n\nTabs\t CRLF\r\n NEL LS  ZWSP​ 🙂\n\n---\n",
+      "sha256": "bb8303b878accba1d8643a7eb1f0ed7574ea043414abfa1bf21946e922d8c7ac"
+    },
+    "2": {
+      "markdown": "---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: 1909c39ac453c6b9593c97f7421a531515dc6636942a74a7224b072cf3007b9f\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\n## CG-02A92AA8BC447942\n\n```yaml\nconversation_id: \"CG-02A92AA8BC447942\"\nplatform: \"chatgpt\"\ntitle: \"Нэр 1 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### User | 02-01 01:59\n\nСайн байна уу? 🙂\r\nHello\n\n## CL-F7CDA46C62F78712\n\n```yaml\nconversation_id: \"CL-F7CDA46C62F78712\"\nplatform: \"claude\"\ntitle: \"Нэр 2 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Claude Progress | 02-01 03:03\n\nProgress\r\nnotes\n\n## GM-1648DBFEA02A3DAE\n\n```yaml\nconversation_id: \"GM-1648DBFEA02A3DAE\"\nplatform: \"gemini\"\ntitle: \"Нэр 3 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Gemini Thinking | 07-02 00:00\n\nHistorical timezone\n\n## CX-8D08F83640A7339E\n\n```yaml\nconversation_id: \"CX-8D08F83640A7339E\"\nplatform: \"codex\"\ntitle: \"Нэр 4 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Codex\n\nNo timestamp available\n\n## OC-1E793682E3E8D2E6\n\n```yaml\nconversation_id: \"OC-1E793682E3E8D2E6\"\nplatform: \"opencode\"\ntitle: \"Нэр 5 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### OpenCode\n\nLocal time without an offset\n\n## CV-AF040098AFCE2BE3\n\n```yaml\nconversation_id: \"CV-AF040098AFCE2BE3\"\nplatform: \"fixture\"\ntitle: \"Нэр 6 \\\"🙂\\\"\\t\\b\\f\\u0000\"\nmodels: [\"fixture\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Assistant\n\nTabs\t CRLF\r\n NEL LS  ZWSP​ 🙂\n",
+      "sha256": "2e0e51cf85d9dce9b63aa852f7bf692842a7c54e2e730d1b07f733826253f84f"
+    }
+  }
 }

@@ -56,7 +56,7 @@ const RECEIPT: &str = "d09f95ea28e1b97b4487ec0e4618ad3222d8b1a31234e2afc436c31d7
 
 fn sample(schema: OutboundSchema) -> OutboundSegment {
     let first = ConversationMeta {
-        id: "CG-1".into(),
+        id: "CG-0123456789ABCDEF".into(),
         platform: Some(clean("chatgpt")),
         title: Some(clean("Сайн уу \"x\"")),
         models: vec![clean("fixture"), clean("Модел")],
@@ -64,7 +64,7 @@ fn sample(schema: OutboundSchema) -> OutboundSegment {
         updated_at: None,
     };
     let second = ConversationMeta {
-        id: "CX-2".into(),
+        id: "CX-0123456789ABCDEF".into(),
         platform: Some(clean("codex")),
         title: Some(clean("Другой")),
         models: vec![],
@@ -80,10 +80,10 @@ fn sample(schema: OutboundSchema) -> OutboundSegment {
         metadata: vec![first, second],
         messages: vec![
             OutboundMessage {
-                conversation_id: "CG-1".into(),
+                conversation_id: "CG-0123456789ABCDEF".into(),
                 sequence: 2,
                 heading: head(
-                    "### CG-1 · 0002 · Assistant · Thinking Summary · 2026-01-02T11:23:00Z",
+                    "### CG-0123456789ABCDEF · 0002 · Assistant · Thinking Summary · 2026-01-02T11:23:00Z",
                     "### ChatGPT Thinking | 01-02 19:23",
                 ),
                 body: mask_for_upload(
@@ -93,19 +93,19 @@ fn sample(schema: OutboundSchema) -> OutboundSegment {
                 ),
             },
             OutboundMessage {
-                conversation_id: "CX-2".into(),
+                conversation_id: "CX-0123456789ABCDEF".into(),
                 sequence: 1,
                 heading: head(
-                    "### CX-2 · 0001 · Assistant · Progress · Unknown",
+                    "### CX-0123456789ABCDEF · 0001 · Assistant · Progress · Unknown",
                     "### Codex Progress",
                 ),
                 body: clean("mid \u{2028} text"),
             },
             OutboundMessage {
-                conversation_id: "CG-1".into(),
+                conversation_id: "CG-0123456789ABCDEF".into(),
                 sequence: 1,
                 heading: head(
-                    "### CG-1 · 0001 · User · 2026-01-01T11:23:00Z",
+                    "### CG-0123456789ABCDEF · 0001 · User · 2026-01-01T11:23:00Z",
                     "### User | 01-01 19:23",
                 ),
                 body: clean("Сайн байна уу?\r\nhello"),
@@ -115,16 +115,16 @@ fn sample(schema: OutboundSchema) -> OutboundSegment {
 }
 
 const CG: &str = concat!(
-    "## CG-1\n\n```yaml\n",
-    "conversation_id: \"CG-1\"\n",
+    "## CG-0123456789ABCDEF\n\n```yaml\n",
+    "conversation_id: \"CG-0123456789ABCDEF\"\n",
     "platform: \"chatgpt\"\n",
     "title: \"Сайн уу \\\"x\\\"\"\n",
     "models: [\"fixture\", \"Модел\"]\n",
     "created_at: null\nupdated_at: null\n```\n\n",
 );
 const CX: &str = concat!(
-    "## CX-2\n\n```yaml\n",
-    "conversation_id: \"CX-2\"\n",
+    "## CX-0123456789ABCDEF\n\n```yaml\n",
+    "conversation_id: \"CX-0123456789ABCDEF\"\n",
     "platform: \"codex\"\n",
     "title: \"Другой\"\n",
     "models: []\n",
@@ -133,7 +133,7 @@ const CX: &str = concat!(
 
 #[test]
 fn exact_schema_1_and_2_bytes_match_segment_builder_oracle() {
-    // Oracle: render_outbound for position order [CG-1 #2, CX-2 #1, CG-1 #1],
+    // Oracle: render_outbound for position order [CG-0123456789ABCDEF #2, CX-0123456789ABCDEF #1, CG-0123456789ABCDEF #1],
     // receipt key 32 zero bytes, revision 4. Timestamps/headings passed from Python.
     let prefix = |schema| {
         format!(
@@ -141,7 +141,7 @@ fn exact_schema_1_and_2_bytes_match_segment_builder_oracle() {
         )
     };
     let v1 = format!(
-        "{}{CG}### CG-1 · 0001 · User · 2026-01-01T11:23:00Z\n\nСайн байна уу?\r\nhello\n\n---\n\n{CX}### CX-2 · 0001 · Assistant · Progress · Unknown\n\nmid \u{2028} text\n\n---\n\n{CG}### CG-1 · 0002 · Assistant · Thinking Summary · 2026-01-02T11:23:00Z\n\npassword=\"*************\"\r\nэнд\n\n---\n",
+        "{}{CG}### CG-0123456789ABCDEF · 0001 · User · 2026-01-01T11:23:00Z\n\nСайн байна уу?\r\nhello\n\n---\n\n{CX}### CX-0123456789ABCDEF · 0001 · Assistant · Progress · Unknown\n\nmid \u{2028} text\n\n---\n\n{CG}### CG-0123456789ABCDEF · 0002 · Assistant · Thinking Summary · 2026-01-02T11:23:00Z\n\npassword=\"*************\"\r\nэнд\n\n---\n",
         prefix(1),
     );
     let v2 = format!(
@@ -170,7 +170,7 @@ fn rejects_missing_duplicate_or_injected_structure_and_honors_output_limit() {
     segment.max_bytes = 4_096;
     segment.messages[0].conversation_id = "missing".into();
     assert_eq!(render_outbound(&segment), Err(RenderError::MissingMetadata));
-    segment.messages[0].conversation_id = "CG-1".into();
+    segment.messages[0].conversation_id = "CG-0123456789ABCDEF".into();
     segment.messages[0].sequence = 1;
     assert_eq!(
         render_outbound(&segment),
@@ -230,4 +230,28 @@ fn oversized_field_does_not_offer_raw_content_to_the_oracle() {
         |_| panic!("verifier should not execute over the fixed bound"),
     );
     assert_eq!(masked.as_str(), "***");
+}
+
+#[test]
+fn structural_conversation_ids_must_be_owner_generated() {
+    let mut segment = sample(OutboundSchema::V2);
+    for not_an_archive_id in [
+        "synthetic-external-id-not-for-export",
+        "ZZ-0123456789ABCDEF",
+        "CG-0123456789abcdef",
+        "CG-0123456789ABCDE",
+        "CG-0123456789ABCDEF0",
+    ] {
+        let previous = std::mem::replace(&mut segment.metadata[0].id, not_an_archive_id.into());
+        for message in &mut segment.messages {
+            if message.conversation_id == previous {
+                message.conversation_id = not_an_archive_id.into();
+            }
+        }
+        assert_eq!(
+            render_outbound(&segment),
+            Err(RenderError::InvalidStructure),
+            "raw structural context accepts pass-through external identifiers"
+        );
+    }
 }

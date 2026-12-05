@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ai_memory.revisions import receipt_marker
-from ai_memory.segments import SegmentBuilder
+from ai_memory.segments import SegmentBuilder, message_heading
 from ai_memory.store import Store
 
 FIXTURES = (
@@ -17,6 +17,7 @@ FIXTURES = (
     ("gemini", "assistant", "thinking_summary", "2015-07-01T15:00:00Z", "Historical timezone"),
     ("codex", "assistant", "text", None, "No timestamp available"),
     ("opencode", "assistant", "text", "2026-02-01T03:04:00", "Local time without an offset"),
+    ("fixture", "assistant", "text", None, "Tabs\t CRLF\r\n NEL\x85 LS\u2028 ZWSP\u200b 🙂"),
 )
 
 
@@ -37,7 +38,7 @@ with tempfile.TemporaryDirectory() as directory, Store(Path(directory) / "archiv
                 "platform": platform,
                 "account": "synthetic",
                 "external_id": f"fixture-{i}",
-                "title": f"Нэр {i}",
+                "title": f'Нэр {i} "🙂"\t\b\f\x00',
                 "models": ["fixture"],
                 "messages": [
                     {
@@ -70,10 +71,17 @@ with tempfile.TemporaryDirectory() as directory, Store(Path(directory) / "archiv
                 "kind": row["kind"],
                 "sequence": row["sequence"],
                 "clock": local_minute(row["timestamp"]),
+                "legacy_heading": message_heading(row),
                 "body": row["text"],
             }
         )
-    rendered = builder.render_outbound(segment_id, schema=2)
+    snapshots = {}
+    for schema in (1, 2):
+        rendered = builder.render_outbound(segment_id, schema=schema)
+        snapshots[str(schema)] = {
+            "markdown": rendered,
+            "sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+        }
     revision = owner.connection.execute(
         "SELECT revision FROM segments WHERE id=?", (segment_id,)
     ).fetchone()[0]
@@ -90,8 +98,7 @@ with tempfile.TemporaryDirectory() as directory, Store(Path(directory) / "archiv
                     for row in metadata.values()
                 ],
                 "messages": messages,
-                "markdown": rendered,
-                "sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                "snapshots": snapshots,
             },
             ensure_ascii=False,
             indent=2,
