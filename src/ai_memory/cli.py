@@ -56,12 +56,14 @@ def parser():
     catalog.add_argument("--limit", type=int, choices=range(1, 101), default=50, metavar="1..100")
     runtime = sub.add_parser(
         "rust-runtime-install",
-        help="Verify and install a pinned Linux Rust runtime without activating it",
-        description="Offline install into a new private directory; does not use --db.",
+        help="Install a pinned Linux Rust runtime without opening an archive",
+        description="Pin and install v2 for protected native show, or choose a separate destination.",
     )
     runtime.add_argument("--bundle", required=True, type=Path, help="Local Linux runtime TAR")
     runtime.add_argument(
-        "--destination", required=True, type=Path, help="New absolute path in a private directory"
+        "--destination",
+        type=Path,
+        help="New private absolute path for a standalone install; omit for the managed v2 location",
     )
     runtime.add_argument("--sha256", required=True, help="Independently trusted bundle SHA-256")
     runtime.add_argument("--commit", required=True, help="Independently trusted full commit SHA")
@@ -355,12 +357,19 @@ def execute(args, *, progress=None):
             install_runtime_bundle,
         )
 
+        destination = args.destination
+        managed = destination is None
+        if managed:
+            from .entrypoint import managed_runtime
+
+            destination = managed_runtime()
         try:
             runtime = install_runtime_bundle(
                 args.bundle,
-                args.destination,
+                destination,
                 expected_sha256=args.sha256,
                 expected_commit=args.commit,
+                required_format=2 if managed else None,
             )
         except (RuntimeInstallError, RuntimeTrustError) as error:
             code = str(error)

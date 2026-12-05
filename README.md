@@ -26,11 +26,24 @@ ai-memory rust-runtime-install --bundle /path/to/runtime.tar \
   --sha256 "$TRUSTED_BUNDLE_SHA256" --commit "$TRUSTED_FULL_COMMIT_SHA"
 ```
 
-Verify both pins against trusted release metadata, not against files supplied
-with the TAR. Installing the bundle does not execute it, open an archive, or
-select a runtime. For a closed backup, select the installed catalog explicitly
-using `ai-memory show ID --snapshot BACKUP --rust-bin PATH`. Omitting these
-options uses the unchanged ordinary CLI and archive.
+Verify both pins against trusted release metadata, not files supplied with the
+TAR. A standalone installation with `--destination` does not execute it, open
+an archive, or select a runtime. For a closed backup, select the installed
+catalog explicitly using `ai-memory show ID --snapshot BACKUP --rust-bin PATH`.
+
+With an independently pinned **format v2** bundle on Linux x86-64, omit
+`--destination` to install the managed frontend. Then the ordinary
+`ai-memory show ID` uses Rust automatically **only** on existing owner-protected
+WAL archives with read-only database, WAL and SHM files. Normal writable
+archives, other commands, and unsupported cases retain their existing
+behavior. Do not change permissions on an active archive to force the fast path.
+
+To disable the managed frontend, rename
+`$HOME/.ai-memory-runtime/native-show-v2` to an unused sibling name. This does
+not touch any archive. A new verified managed install can then use the
+vacated path. To restore the former runtime, move the current one aside and
+rename the former directory back. Keep the owner-only `trusted-*.pin` files
+for retained rollback versions.
 
 ## Install and run the local demo
 

@@ -217,8 +217,8 @@ def test_replaced_parent_before_publish_aborts_and_cleans_original_stage(
     moved = root.with_name("moved-private")
     original = install._populate
 
-    def replace_after_staging(*args):
-        original(*args)
+    def replace_after_staging(*args, **kwargs):
+        original(*args, **kwargs)
         root.rename(moved)
         root.mkdir(mode=0o700)
 

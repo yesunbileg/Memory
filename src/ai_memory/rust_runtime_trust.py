@@ -1,4 +1,4 @@
-"""Verify the exact v1 Linux runtime produced by stage_rust_runtime.py.
+"""Verify the exact versioned Linux runtime produced by stage_rust_runtime.py.
 
 The caller must pin both the archive digest and full commit independently, for
 example in trusted release metadata. Neither the included manifest nor an
@@ -27,11 +27,14 @@ _RUNTIME_BINARIES = (
     "memory-rust-sync-advisory",
     "memory-rust-terminal",
 )
+_RUNTIME_FORMATS = {1: _RUNTIME_BINARIES, 2: (*_RUNTIME_BINARIES, "memory-rust-cli")}
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _MAX_MANIFEST = 16 * 1024
 _MAX_BINARY = 32 * 1024 * 1024
-_MAX_ARCHIVE = len(_RUNTIME_BINARIES) * _MAX_BINARY + _MAX_MANIFEST + 2 * tarfile.RECORDSIZE
+_MAX_ARCHIVE = (
+    max(map(len, _RUNTIME_FORMATS.values())) * _MAX_BINARY + _MAX_MANIFEST + 2 * tarfile.RECORDSIZE
+)
 _CHUNK = 1024 * 1024
 
 
@@ -56,6 +59,7 @@ class VerifiedRuntimeBundle:
     os: str
     architecture: str
     binaries: tuple[VerifiedRuntimeBinary, ...]
+    format_version: int = 1
 
 
 def verify_runtime_bundle(
@@ -155,7 +159,7 @@ def _json_object(items):
     return result
 
 
-def _parse_manifest(data: bytes, commit: str) -> tuple[str, tuple[VerifiedRuntimeBinary, ...]]:
+def _parse_manifest(data: bytes, commit: str) -> tuple[int, str, tuple[VerifiedRuntimeBinary, ...]]:
     try:
         obj = json.loads(data.decode("utf-8"), object_pairs_hook=_json_object)
     except (UnicodeError, ValueError, RecursionError):
@@ -169,7 +173,9 @@ def _parse_manifest(data: bytes, commit: str) -> tuple[str, tuple[VerifiedRuntim
         "binaries",
     }:
         raise RuntimeTrustError("invalid_runtime_manifest")
-    if type(obj["format_version"]) is not int or obj["format_version"] != 1:
+    version = obj["format_version"]
+    names = _RUNTIME_FORMATS.get(version) if type(version) is int else None
+    if names is None:
         raise RuntimeTrustError("invalid_runtime_manifest")
     if not isinstance(obj["commit"], str) or obj["commit"] != commit:
         raise RuntimeTrustError("runtime_commit_mismatch")
@@ -181,11 +187,11 @@ def _parse_manifest(data: bytes, commit: str) -> tuple[str, tuple[VerifiedRuntim
         not isinstance(rust_version, str)
         or not re.fullmatch(r"rustc [\x20-\x7e]{1,154}", rust_version)
         or not isinstance(entries, list)
-        or len(entries) != len(_RUNTIME_BINARIES)
+        or len(entries) != len(names)
     ):
         raise RuntimeTrustError("invalid_runtime_manifest")
     records = []
-    for name, item in zip(_RUNTIME_BINARIES, entries, strict=True):
+    for name, item in zip(names, entries, strict=True):
         if (
             not isinstance(item, dict)
             or set(item) != {"name", "bytes", "sha256"}
@@ -197,7 +203,7 @@ def _parse_manifest(data: bytes, commit: str) -> tuple[str, tuple[VerifiedRuntim
         ):
             raise RuntimeTrustError("invalid_runtime_manifest")
         records.append(VerifiedRuntimeBinary(name, item["bytes"], item["sha256"]))
-    return rust_version, tuple(records)
+    return version, rust_version, tuple(records)
 
 
 def _verify_contents(source: BinaryIO, digest: str, commit: str) -> VerifiedRuntimeBundle:
@@ -206,7 +212,7 @@ def _verify_contents(source: BinaryIO, digest: str, commit: str) -> VerifiedRunt
     if len(data) != size:
         raise RuntimeTrustError("invalid_runtime_manifest")
     _padding(source, size)
-    rust_version, records = _parse_manifest(data, commit)
+    version, rust_version, records = _parse_manifest(data, commit)
     for item in records:
         _member(source, "bin/" + item.name, 0o755, item.bytes, item.bytes)
         digestor = hashlib.sha256()
@@ -226,4 +232,4 @@ def _verify_contents(source: BinaryIO, digest: str, commit: str) -> VerifiedRunt
     end += (-(source.tell() + end)) % tarfile.RECORDSIZE
     if source.read(end + 1) != bytes(end):
         raise RuntimeTrustError("invalid_runtime_padding")
-    return VerifiedRuntimeBundle(digest, commit, rust_version, "linux", "x86_64", records)
+    return VerifiedRuntimeBundle(digest, commit, rust_version, "linux", "x86_64", records, version)

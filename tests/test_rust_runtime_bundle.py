@@ -22,7 +22,7 @@ BINARIES = (
 )
 
 
-def bundle(source, target):
+def bundle(source, target, *options):
     return subprocess.run(
         [
             sys.executable,
@@ -35,6 +35,7 @@ def bundle(source, target):
             "a" * 40,
             "--rust-version",
             "rustc 1.100.1 (fixture)",
+            *options,
         ],
         capture_output=True,
         check=False,

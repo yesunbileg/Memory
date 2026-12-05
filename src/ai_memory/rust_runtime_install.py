@@ -1,12 +1,14 @@
 """Explicit Linux installer for an independently pinned Memory Rust runtime.
 
-Only the caller-selected archive and new directory are used. Installation does
-not execute the bundle or authorize runtime selection. A local provenance file
-is not an independent substitute for a trusted release pin.
+Installation only uses a caller-selected bundle with independent pins, and
+never executes the bundle or opens an archive. A standalone destination never
+authorizes runtime selection. The CLI's managed v2 setup may mark the pinned
+installed read-only frontend for subsequent ordinary show requests.
 """
 
 import ctypes
 import errno
+import hashlib
 import io
 import json
 import os
@@ -44,6 +46,7 @@ def install_runtime_bundle(
     *,
     expected_sha256: str,
     expected_commit: str,
+    required_format: int | None = None,
 ) -> VerifiedRuntimeBundle:
     """Publish a new owner-only runtime directory once, never replace it.
 
@@ -57,9 +60,19 @@ def install_runtime_bundle(
     verified = verify_runtime_bundle(
         bundle, expected_sha256=expected_sha256, expected_commit=expected_commit
     )
+    if required_format is not None and verified.format_version != required_format:
+        raise RuntimeInstallError("runtime_activation_requires_v2")
     published = False
     try:
         with ExitStack() as stack:
+            if required_format == 2:
+                # Do not create any managed directory before both pins verify.
+                home = _directory_path(path.parent.parent)
+                stack.callback(os.close, home)
+                try:
+                    os.mkdir(path.parent.name, 0o700, dir_fd=home)
+                except FileExistsError:
+                    pass
             parent = _directory_path(path.parent)
             stack.callback(os.close, parent)
             _check_private(parent)
@@ -85,12 +98,16 @@ def install_runtime_bundle(
                 os.mkdir("bin", 0o700, dir_fd=stage)
                 bins = os.open("bin", _directory_flags(), dir_fd=stage)
                 _check_private(bins)
-                _populate(snapshot, verified, stage, bins)
+                provenance = _populate(
+                    snapshot, verified, stage, bins, managed=required_format == 2
+                )
                 os.fsync(bins)
                 os.fsync(stage)
                 _require_same_parent(path.parent, parent)
                 if not _same_directory(parent, stage_name, stage):
                     raise RuntimeInstallError("runtime_stage_changed")
+                if required_format == 2:
+                    _publish_managed_pin(parent, provenance)
                 _publish(parent, stage_name, path.name)
                 published = True
                 os.fsync(parent)
@@ -165,7 +182,9 @@ def _require_same_parent(path: Path, parent: int, *, after_publish=False) -> Non
     raise RuntimeInstallError(code)
 
 
-def _populate(snapshot: BinaryIO, verified: VerifiedRuntimeBundle, stage: int, bins: int) -> None:
+def _populate(
+    snapshot: BinaryIO, verified: VerifiedRuntimeBundle, stage: int, bins: int, *, managed: bool
+) -> bytes:
     # Headers and payloads in this copy have the exact verified digest. Never
     # pass actual archive-controlled names to filesystem write operations.
     length = _member(snapshot, _PROVENANCE, 0o644, 2, _MAX_MANIFEST)
@@ -175,11 +194,37 @@ def _populate(snapshot: BinaryIO, verified: VerifiedRuntimeBundle, stage: int, b
         size = _member(snapshot, f"bin/{binary.name}", 0o755, binary.bytes, binary.bytes)
         _write_member(snapshot, size, bins, binary.name)
         _padding(snapshot, size)
-    record = (
-        json.dumps({"format_version": 1, **asdict(verified)}, sort_keys=True, indent=2).encode()
-        + b"\n"
-    )
+    provenance = asdict(verified)
+    if managed:
+        provenance["purpose"] = "managed_native_show"
+    record = json.dumps(provenance, sort_keys=True, indent=2).encode() + b"\n"
     _write_file(io.BytesIO(record), len(record), stage, _PROVENANCE, 0o400)
+    return record
+
+
+def _publish_managed_pin(parent: int, provenance: bytes) -> None:
+    # The independently verified release gets an owner-only selection pin
+    # outside its installed directory. Replacing a runtime directory and its
+    # own receipt cannot select a binary without this separate trust record.
+    sha = hashlib.sha256(provenance).hexdigest()
+    name = f"trusted-{sha}.pin"
+    content = (sha + "\n").encode("ascii")
+    try:
+        _write_file(io.BytesIO(content), len(content), parent, name, 0o400)
+    except FileExistsError:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as pin:
+            record = os.fstat(pin.fileno())
+            if (
+                not stat.S_ISREG(record.st_mode)
+                or record.st_uid != os.geteuid()
+                or stat.S_IMODE(record.st_mode) != 0o400
+                or record.st_nlink != 1
+                or record.st_size != len(content)
+                or pin.read(len(content) + 1) != content
+            ):
+                raise RuntimeInstallError("runtime_selection_pin_unconfirmed") from None
+    os.fsync(parent)
 
 
 def _write_member(source: BinaryIO, size: int, directory: int, name: str) -> None:

@@ -67,7 +67,9 @@ def variants(archive, target, variant):
             data = src.extractfile(member).read()
             if member.name == "manifest.json":
                 manifest = json.loads(data)
-                if variant == "platform":
+                if variant == "wrong-format":
+                    manifest["format_version"] = 1
+                elif variant == "platform":
                     manifest["architecture"] = "aarch64"
                 elif variant == "members":
                     manifest["binaries"] = manifest["binaries"][:-1]
@@ -80,6 +82,7 @@ def variants(archive, target, variant):
                 if variant == "duplicate-json":
                     data = b'{"format_version":1,' + data.lstrip()[1:]
                 elif variant in (
+                    "wrong-format",
                     "platform",
                     "members",
                     "manifest-size",
@@ -180,3 +183,40 @@ def test_refuses_other_host_architecture_before_reading(archive, monkeypatch):
     monkeypatch.setattr(trust.platform, "machine", lambda: "aarch64")
     with pytest.raises(trust.RuntimeTrustError, match="^unsupported_host$"):
         verify(archive, expected=expected)
+
+
+def test_v2_authenticated_package_carries_native_frontend_without_changing_v1(tmp_path):
+    source = binaries(tmp_path)
+    native = source / "memory-rust-cli"
+    native.write_bytes(b"\x7fELFsynthetic-native-frontend")
+    native.chmod(0o755)
+    old = tmp_path / "v1.tar"
+    new = tmp_path / "v2.tar"
+    assert bundle(source, old).returncode == 0
+    result = bundle(source, new, "--format-version", "2")
+    assert result.returncode == 0, result.stderr
+    assert tuple(item.name for item in verify(old).binaries) == BINARIES
+    records = verify(new).binaries
+    assert tuple(item.name for item in records) == (*BINARIES, native.name)
+    assert records[-1].sha256 == sha(native)
+
+
+def test_v2_never_publishes_without_required_frontend(tmp_path):
+    source = binaries(tmp_path)
+    target = tmp_path / "incomplete.tar"
+    assert bundle(source, target, "--format-version", "2").returncode == 1
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["release"]
+
+
+@pytest.mark.parametrize("kind", ["wrong-format", "missing", "extra", "badhash"])
+def test_v2_rejects_manifest_downgrade_and_bad_members(tmp_path, kind):
+    source = binaries(tmp_path)
+    native = source / "memory-rust-cli"
+    native.write_bytes(b"\x7fELFsynthetic-native-frontend")
+    native.chmod(0o755)
+    valid = tmp_path / "v2.tar"
+    assert bundle(source, valid, "--format-version", "2").returncode == 0
+    bad = tmp_path / "invalid.tar"
+    variants(valid, bad, kind)
+    with pytest.raises(trust.RuntimeTrustError):
+        verify(bad)

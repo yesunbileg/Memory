@@ -21,6 +21,7 @@ _BINS = (
     "memory-rust-sync-advisory",
     "memory-rust-terminal",
 )
+_BIN_FORMATS = {1: _BINS, 2: (*_BINS, "memory-rust-cli")}
 _MAX_BINARY = 32 * 1024 * 1024
 
 
@@ -52,14 +53,19 @@ def add(archive: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
     archive.addfile(info, io.BytesIO(data))
 
 
-def package(bin_dir: Path, output: Path, commit: str, rust_version: str) -> None:
+def package(
+    bin_dir: Path, output: Path, commit: str, rust_version: str, *, format_version: int = 1
+) -> None:
     if not re.fullmatch(r"[a-f0-9]{40}", commit) or len(rust_version) > 160:
         raise ValueError("Invalid build provenance")
     if output.exists() or output.is_symlink():
         raise FileExistsError("Runtime output already exists")
-    binaries = [(name, read_binary(bin_dir / name)) for name in _BINS]
+    names = _BIN_FORMATS.get(format_version) if type(format_version) is int else None
+    if names is None:
+        raise ValueError("Unsupported bundle format")
+    binaries = [(name, read_binary(bin_dir / name)) for name in names]
     manifest = {
-        "format_version": 1,
+        "format_version": format_version,
         "commit": commit,
         "rust_version": rust_version,
         "os": sys.platform,
@@ -88,9 +94,22 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--rust-version", required=True)
+    parser.add_argument(
+        "--format-version",
+        type=int,
+        choices=_BIN_FORMATS,
+        default=1,
+        help="Version 2 additionally includes the protected native CLI front end",
+    )
     args = parser.parse_args()
     try:
-        package(args.bin_dir, args.output, args.commit, args.rust_version)
+        package(
+            args.bin_dir,
+            args.output,
+            args.commit,
+            args.rust_version,
+            format_version=args.format_version,
+        )
     except (OSError, ValueError):
         print(
             "Could not package the verified Rust runtime; output was not replaced", file=sys.stderr

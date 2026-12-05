@@ -34,6 +34,7 @@ jobs:
           cargo build --locked --release --manifest-path rust-core/Cargo.toml
           uv sync --frozen --python 3.12
           export AI_MEMORY_RUST_TEST_BIN="$PWD/rust-core/target/release/memory-rust-catalog"
+          export AI_MEMORY_RUST_NATIVE_TEST_BIN="$PWD/rust-core/target/release/memory-rust-cli"
           export AI_MEMORY_RUST_MCP_TEST_BIN="$PWD/rust-core/target/release/memory-rust-mcp"
           export AI_MEMORY_RUST_TERMINAL_TEST_BIN="$PWD/rust-core/target/release/memory-rust-terminal"
           export AI_MEMORY_RUST_SYNC_TEST_BIN="$PWD/rust-core/target/release/memory-rust-sync-advisory"
@@ -46,7 +47,8 @@ jobs:
             tests/test_rust_import_copy_e2e.py tests/test_rust_message_page_e2e.py \
             tests/test_archive_cli_writer_handoff.py \
             tests/test_rust_sync_retry_live.py tests/test_rust_mcp_gateway.py \
-            tests/test_tui_rust_progress.py
+            tests/test_tui_rust_progress.py tests/test_rust_native_default.py \
+            tests/test_rust_sync_holds.py
           AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
             cargo test --locked --manifest-path rust-core/Cargo.toml --lib \
             ordinary_opencode_cli_reuses_rust_receipt_without_reparse -- --ignored
@@ -67,6 +69,24 @@ jobs:
         with:
           name: ai-memory-rust-runtime-linux-x86_64
           path: ${{ runner.temp }}/ai-memory-rust-runtime.tar
+          if-no-files-found: error
+
+      - name: Stage and verify the managed native CLI runtime
+        run: |
+          commit="$(git rev-parse HEAD)"
+          bundle="$RUNNER_TEMP/ai-memory-rust-runtime-v2.tar"
+          .venv/bin/python scripts/stage_rust_runtime.py --format-version 2 \
+            --bin-dir rust-core/target/release --output "$bundle" \
+            --commit "$commit" --rust-version "$(rustc --version)"
+          pin="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
+          .venv/bin/python scripts/smoke_rust_runtime_install.py \
+            --bundle "$bundle" --sha256 "$pin" --commit "$commit"
+          printf 'Verified managed runtime commit: `%s`; tar SHA-256: `%s`\n' "$commit" "$pin" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: ai-memory-rust-runtime-v2-linux-x86_64
+          path: ${{ runner.temp }}/ai-memory-rust-runtime-v2.tar
           if-no-files-found: error
 
   rust-msrv:

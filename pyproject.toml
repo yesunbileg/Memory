@@ -15,7 +15,7 @@ login = ["notebooklm-py[cookies]==0.8.6"]
 docs = ["playwright==1.62.0"]
 
 [project.scripts]
-ai-memory = "ai_memory.cli:main"
+ai-memory = "ai_memory.entrypoint:main"
 
 [dependency-groups]
 dev = [
