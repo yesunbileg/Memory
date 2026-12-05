@@ -1,0 +1,227 @@
+"""Regenerate with PYTHONPATH=src python rust-core/tests/fixtures/mcp_citation_python_oracle.py.
+
+The real Python MCP server uses an in-memory transport and an injected fake provider.
+The archive is a temporary synthetic fixture; no browse, sign-in, or network calls.
+"""
+
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from ai_memory.gateway import create_server
+from ai_memory.publication import allowed_sources
+from ai_memory.segments import SegmentBuilder, message_heading
+from ai_memory.store import Store
+
+
+def item(sequence, text):
+    return {
+        "native_id": str(sequence),
+        "sequence": sequence,
+        "role": "user" if sequence == 1 else "assistant",
+        "text": text,
+        "timestamp": f"2026-01-01T00:0{sequence}:00Z",
+    }
+
+
+def seed(path, mode):
+    with Store(path) as store:
+        store.set_setting("receipt_key", "35" * 32)
+        store.set_setting("notebook_id", "fixture-only")
+        ids = [
+            store.ingest(
+                {
+                    "platform": "chatgpt",
+                    "account": "generated-fixture",
+                    "title": f"Synthetic case {i}",
+                    "external_id": f"fixture-{i}",
+                    "messages": [
+                        item(
+                            1,
+                            "Generated words for an isolated test fixture only."
+                            if i == 0
+                            else "A separate generated paragraph.",
+                        ),
+                        item(2, "Second artificial message."),
+                    ],
+                }
+            )
+            for i in range(2)
+        ]
+        db = store.connection
+        proof = []
+        quoted = []
+        db.execute(
+            "INSERT INTO segments(id,state,created_at) VALUES ('SEG-001','open','2026-01-01')"
+        )
+        for cid in ids:
+            for row in db.execute(
+                "SELECT * FROM messages WHERE conversation_id=? ORDER BY sequence", (cid,)
+            ):
+                pos = len(proof)
+                db.execute("INSERT INTO segment_messages VALUES('SEG-001',?,?)", (row["id"], pos))
+                proof.append(
+                    {
+                        "heading": message_heading(row),
+                        "conversation_id": cid,
+                        "message_id": row["id"],
+                        "position": pos,
+                    }
+                )
+        if mode == "spoof":
+            quoted.append(proof[0]["heading"])
+            db.execute(
+                "UPDATE messages SET text=? WHERE id=?",
+                ("Artificial quoted heading:\n" + quoted[0], proof[-1]["message_id"]),
+            )
+        builder = SegmentBuilder(store)
+        builder._refresh("SEG-001")
+        revision = db.execute("SELECT revision FROM segments WHERE id='SEG-001'").fetchone()[0]
+        db.execute("INSERT INTO source_map VALUES ('SEG-001','fixture-source',?)", (revision,))
+        store.save_outbound("SEG-001", revision, builder.render_outbound("SEG-001"))
+        store.attest_source("fixture-source", "SEG-001", revision)
+        if mode == "unreferenced_lost":
+            db.execute("UPDATE segments SET state='sealed' WHERE id='SEG-001'")
+            db.execute(
+                "INSERT INTO segments(id,state,created_at) VALUES ('SEG-002','open','2026-01-01')"
+            )
+            builder._refresh("SEG-002")
+            revision = db.execute("SELECT revision FROM segments WHERE id='SEG-002'").fetchone()[0]
+            db.execute("INSERT INTO source_map VALUES ('SEG-002','fixture-unused',?)", (revision,))
+            store.save_outbound("SEG-002", revision, builder.render_outbound("SEG-002"))
+            store.attest_source("fixture-unused", "SEG-002", revision)
+        db.commit()
+        return {"rows": proof, "quoted_headings": quoted}, allowed_sources(store)
+
+
+class FakeProvider:
+    def __init__(self, path, payload, mode):
+        self.path = path
+        self.payload = payload
+        self.mode = mode
+        self.called = False
+
+    async def list_sources(self):
+        expected = ["fixture-source"]
+        if self.mode == "unreferenced_lost":
+            expected.append("fixture-unused")
+        return [{"id": name, "ready": True} for name in expected]
+
+    async def ask(self, question, source_ids):
+        expected = [item["id"] for item in await self.list_sources()]
+        assert question == "Generated test input?" and source_ids == expected
+        self.called = True
+        with Store(self.path, existing=True) as store:
+            db = store.connection
+            if self.mode == "lost":
+                db.execute("UPDATE source_receipts SET remote_state='unready'")
+            elif self.mode == "unreferenced_lost":
+                db.execute(
+                    "UPDATE source_receipts SET remote_state='unready' WHERE source_id='fixture-unused'"
+                )
+            elif self.mode == "stale":
+                db.execute("UPDATE segments SET revision=revision+1")
+            elif self.mode == "hash":
+                db.execute("UPDATE source_receipts SET sha256=?", ("ed" * 32,))
+                db.execute("UPDATE outbound_revisions SET sha256=?", ("ed" * 32,))
+            db.commit()
+        return self.payload
+
+    async def close(self):
+        pass
+
+
+async def generate():
+    scenarios = {
+        "grouped_exact_order_and_crlf": ("normal", 0),
+        "spoofed_header_withheld": ("spoof", 1),
+        "stale_source_only": ("stale", 2),
+        "source_lost_during_ask": ("lost", 2),
+        "unreferenced_source_lost_during_ask": ("unreferenced_lost", 2),
+        "source_hash_changed_during_ask": ("hash", 2),
+        "foreign_citation_poison": ("normal", 3),
+        "invalid_boolean_citation_number": ("normal", 4),
+        "invalid_float_citation_number": ("normal", 5),
+        "empty_after_python_whitespace": ("normal", 6),
+        "uncited_response": ("normal", 7),
+        "malformed_reference_overrides_blank_answer": ("normal", 8),
+        "ordinary_source_only_and_null_defaults": ("normal", 9),
+        "non_object_provider_payload": ("normal", 10),
+        "quote_path_requires_python": ("normal", 11),
+    }
+    output = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, (mode, choice) in scenarios.items():
+            path = Path(tmp) / f"{name}.sqlite"
+            proof, frozen = seed(path, mode)
+            lines = [row["heading"] for row in proof["rows"]]
+
+            def ref(cited=None, number=None):
+                return {
+                    "source_id": "fixture-source",
+                    "cited_text": cited,
+                    "citation_number": number,
+                }
+
+            answer = "Synthetic provider result [1]"
+            candidates = [
+                {
+                    "answer": answer,
+                    "references": [
+                        ref(
+                            "\r\n".join(lines[::-1] + lines[:1])
+                            + "\u0085"
+                            + lines[0]
+                            + "\u2028"
+                            + lines[1],
+                            1,
+                        )
+                    ],
+                },
+                {"answer": answer, "references": [ref(lines[0], 2)]},
+                {"answer": answer, "references": [ref(lines[1], 3)]},
+                {"answer": answer, "references": [ref(lines[1]), {"source_id": "foreign"}]},
+                {"answer": answer, "references": [ref(lines[1], True)]},
+                {"answer": answer, "references": [ref(lines[1], 1.0)]},
+                {"answer": "\u001c\u001f\u0085\u2003", "references": [ref(lines[0])]},
+                {"answer": answer, "references": []},
+                {"answer": "", "references": [ref(42)]},
+                {"answer": answer, "references": [{"source_id": "fixture-source"}, ref("short")]},
+                ["fake provider sent an array"],
+                {
+                    "answer": answer,
+                    "references": [ref("Generated words for an isolated test fixture only.")],
+                },
+            ]
+            adapter = FakeProvider(path, candidates[choice], mode)
+            async with create_connected_server_and_client_session(
+                create_server(path, adapter=adapter)
+            ) as client:
+                actual = await client.call_tool("memory_ask", {"question": "Generated test input?"})
+                assert adapter.called
+                expected = actual.structuredContent
+                assert expected == json.loads(actual.content[0].text)
+                assert actual.isError == ("error" in expected)
+            with Store(path, existing=True) as store:
+                current = allowed_sources(store)
+            output.append(
+                {
+                    "name": name,
+                    "frozen": frozen,
+                    "current": current,
+                    "segments": {"SEG-001": proof},
+                    "provider": candidates[choice],
+                    "sync_status": expected["sync_status"],
+                    "expected": None if choice == 11 else expected,
+                }
+            )
+            if choice == 11:
+                assert expected["sources"][0]["message_ids"] == [proof["rows"][0]["message_id"]]
+    return output
+
+
+if __name__ == "__main__":
+    print(json.dumps(asyncio.run(generate()), indent=2, ensure_ascii=False))

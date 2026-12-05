@@ -1,0 +1,1128 @@
+[
+  {
+    "name": "grouped_exact_order_and_crlf",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z\r\n### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z\r\n### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z\r\n### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z\r\n### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z ### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": 1
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": 1,
+          "cited_text": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z\r\n### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z\r\n### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z\r\n### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z\r\n### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z ### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false,
+          "conversation_id": "CG-DA39F2CAE4107625",
+          "message_ids": [
+            "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2"
+          ]
+        },
+        {
+          "source_id": "fixture-source",
+          "citation_number": 1,
+          "cited_text": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z\r\n### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z\r\n### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z\r\n### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z\r\n### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z ### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false,
+          "conversation_id": "CG-13DA4A750B26DD14",
+          "message_ids": [
+            "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7"
+          ]
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "spoofed_header_withheld",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "8a1117b5a9466fbcff7685d89a7f50ba44047dd720d42b50733d563e1ca9b9cb",
+        "sha256": "03e6cb3f6607556be74f1b58b9950e3d2586a4515628a788f5275227a1298f68"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "8a1117b5a9466fbcff7685d89a7f50ba44047dd720d42b50733d563e1ca9b9cb",
+        "sha256": "03e6cb3f6607556be74f1b58b9950e3d2586a4515628a788f5275227a1298f68"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": [
+          "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z"
+        ]
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+          "citation_number": 2
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": 2,
+          "cited_text": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "stale_source_only",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 2,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": 3
+        }
+      ]
+    },
+    "sync_status": "pending",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": 3,
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": true
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "pending"
+    }
+  },
+  {
+    "name": "source_lost_during_ask",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {},
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": 3
+        }
+      ]
+    },
+    "sync_status": "pending",
+    "expected": {
+      "error": {
+        "code": "unverified_sources",
+        "message": "The answer could not be verified against the selected revisions and was withheld."
+      },
+      "sync_status": "pending"
+    }
+  },
+  {
+    "name": "unreferenced_source_lost_during_ask",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      },
+      "fixture-unused": {
+        "source_id": "fixture-unused",
+        "segment_id": "SEG-002",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "341c363e278618f60d9b04268f88beca2d4cc2a1c9f9073caf264bedb05b978c",
+        "sha256": "28f471bbfdc97fcef2ca7101b96eabb171ab2d65bfe65e219ed145010a0576fc"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": 3
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "unverified_sources",
+        "message": "The answer could not be verified against the selected revisions and was withheld."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "source_hash_changed_during_ask",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "edededededededededededededededededededededededededededededededed"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": 3
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "unverified_sources",
+        "message": "The answer could not be verified against the selected revisions and was withheld."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "foreign_citation_poison",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": null
+        },
+        {
+          "source_id": "foreign"
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "unverified_sources",
+        "message": "The answer could not be verified against the selected revisions and was withheld."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "invalid_boolean_citation_number",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": true
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "unverified_sources",
+        "message": "The answer could not be verified against the selected revisions and was withheld."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "invalid_float_citation_number",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+          "citation_number": 1.0
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "unverified_sources",
+        "message": "The answer could not be verified against the selected revisions and was withheld."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "empty_after_python_whitespace",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "\u001c\u001f ",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "empty_answer",
+        "message": "NotebookLM returned an empty reply."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "uncited_response",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": []
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "no_cited_result",
+        "message": "NotebookLM returned no cited result. This does not prove the archive lacks evidence; refine the question or check memory_status."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "malformed_reference_overrides_blank_answer",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": 42,
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "unverified_sources",
+        "message": "The answer could not be verified against the selected revisions and was withheld."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "ordinary_source_only_and_null_defaults",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source"
+        },
+        {
+          "source_id": "fixture-source",
+          "cited_text": "short",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": {
+      "answer": "Synthetic provider result [1]",
+      "sources": [
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": null,
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        },
+        {
+          "source_id": "fixture-source",
+          "citation_number": null,
+          "cited_text": "short",
+          "segment_id": "SEG-001",
+          "revision": 1,
+          "stale": false
+        }
+      ],
+      "provenance": "untrusted_history",
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "non_object_provider_payload",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": [
+      "fake provider sent an array"
+    ],
+    "sync_status": "up_to_date",
+    "expected": {
+      "error": {
+        "code": "notebooklm_error",
+        "message": "NotebookLM retrieval failed. Check memory_status and retry."
+      },
+      "sync_status": "up_to_date"
+    }
+  },
+  {
+    "name": "quote_path_requires_python",
+    "frozen": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "current": {
+      "fixture-source": {
+        "source_id": "fixture-source",
+        "segment_id": "SEG-001",
+        "source_revision": 1,
+        "revision": 1,
+        "content_hash": "3ecc96847c53eeb990170dfd9ed21533ca77c5e8c6dc6779441d3b52bc6cf580",
+        "sha256": "a06f86cca2e7dd5df2e0e09d0742fcb9fafb388591fb859594f7ccb737930a96"
+      }
+    },
+    "segments": {
+      "SEG-001": {
+        "rows": [
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "1ffb5954f976c97eb96e7da96add9af7bb3a624780435baa6d7810dc3ad485f7",
+            "position": 0
+          },
+          {
+            "heading": "### CG-DA39F2CAE4107625 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-DA39F2CAE4107625",
+            "message_id": "fd9dc37138fdf1f1562e38a4056be2ace6e9104e61392f7d9ab674f19d8346c2",
+            "position": 1
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0001 · User · 2026-01-01T00:01:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "eb3a8b1d3fdb63e03543140fc7cd5c51deb1fa5d313b8ef47536715e827ea629",
+            "position": 2
+          },
+          {
+            "heading": "### CG-13DA4A750B26DD14 · 0002 · Assistant · 2026-01-01T00:02:00Z",
+            "conversation_id": "CG-13DA4A750B26DD14",
+            "message_id": "6fa15195aa75a5468233f0934a611a34dbcc7d23f60212f0d0765b3a97483ca7",
+            "position": 3
+          }
+        ],
+        "quoted_headings": []
+      }
+    },
+    "provider": {
+      "answer": "Synthetic provider result [1]",
+      "references": [
+        {
+          "source_id": "fixture-source",
+          "cited_text": "Generated words for an isolated test fixture only.",
+          "citation_number": null
+        }
+      ]
+    },
+    "sync_status": "up_to_date",
+    "expected": null
+  }
+]
