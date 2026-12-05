@@ -34,6 +34,7 @@ SAFE_FAILURES = frozenset(
         "failed_source_cleanup",
         "SensitiveData",
         "SnapshotError",
+        "outbound_snapshot_conflict",
         "UploadUncertain",
         "remote_missing",
         "SourceQuota",

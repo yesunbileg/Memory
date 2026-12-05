@@ -12,6 +12,17 @@ from .privacy import MASKING_POLICY, snapshot_sha256
 
 SCHEMA_VERSION = 3
 
+
+class OutboundSnapshotConflict(PublicInputError):
+    """The retained revision cannot approve these exact outbound bytes."""
+
+    code = "outbound_snapshot_conflict"
+
+    def __init__(self, segment_id):
+        super().__init__("Outbound revision already has different bytes or policy")
+        self.segment_id = segment_id
+
+
 _REVISION_SCHEMA = """
 CREATE TABLE outbound_revisions(segment_id TEXT NOT NULL REFERENCES segments(id),
  revision INTEGER NOT NULL, masking_policy INTEGER NOT NULL, sha256 TEXT NOT NULL,
@@ -102,7 +113,7 @@ def save_outbound(store, segment_id, revision, text):
         (segment_id, revision),
     ).fetchone()
     if tuple(saved) != (MASKING_POLICY, sha, raw):
-        raise PublicInputError("Outbound revision already has different bytes or policy")
+        raise OutboundSnapshotConflict(segment_id)
     return sha
 
 

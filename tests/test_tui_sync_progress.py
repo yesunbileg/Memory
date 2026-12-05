@@ -19,6 +19,15 @@ _INDEX = {
 }
 
 
+def test_snapshot_conflict_explains_that_the_archive_was_retained():
+    pytest.importorskip("textual")
+    from mem import sync_failure_text
+
+    assert sync_failure_text({"reason": "outbound_snapshot_conflict", "segment_id": "SEG-001"}) == (
+        "SEG-001 · Баталгаажуулсан хуулбар зөрсөн тул илгээгээгүй. Архивыг хэвээр үлдээсэн."
+    )
+
+
 def test_rates_do_not_imply_known_percent_or_unsigned_ack():
     pytest.importorskip("textual")
     from mem import sync_progress_lines

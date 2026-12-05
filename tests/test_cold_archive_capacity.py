@@ -55,7 +55,21 @@ async def test_compaction_uses_cold_subset_when_mixed_group_cannot_fit(
                 ("SEG-003", "sealed"),
                 ("SEG-004", "sealed"),
             ]
-            assert (await engine._run_once_locked(archive_only=True))["blocked"] == []
+            events = []
+            engine.progress = events.append
+            result = await engine._run_once_locked(archive_only=True)
+            assert result["blocked"] == []
+            assert result["completed"] == 1
+            final_batches = {
+                event["batch_id"]: (
+                    event["tasks_processed"],
+                    event["tasks_total"],
+                    event["tasks_completed"],
+                )
+                for event in events
+                if "batch_id" in event
+            }
+            assert final_batches == {1: (1, 1, 1), 2: (1, 1, 1)}
 
         assert len(remote.sources) == 2
         assert mixed_source in remote.sources

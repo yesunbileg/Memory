@@ -24,12 +24,17 @@ WITH RECURSIVE
     JOIN main.conversations c ON c.id=m.conversation_id WHERE (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
     )
 SELECT
-    EXISTS(SELECT 1 FROM main.messages m
+    -- CASE guarantees the message probe is skipped on SQLite builds
+    -- that eagerly evaluate both sides of AND inside an expression.
+    CASE WHEN EXISTS(SELECT 1 FROM main.conversations c
+        WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:'))
+    THEN EXISTS(SELECT 1 FROM main.messages m
         WHERE NOT EXISTS(SELECT 1 FROM main.segment_messages sm
             WHERE sm.message_id=m.id AND sm.segment_id IN (
                 SELECT s.id FROM main.segments s WHERE s.state!='retired'))
           AND EXISTS(SELECT 1 FROM main.conversations c WHERE c.id=m.conversation_id
             AND NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')))
+    ELSE 0 END
     OR EXISTS(
         SELECT 1 FROM main.segments s LEFT JOIN main.source_map m ON m.segment_id=s.id
         WHERE s.state!='retired'

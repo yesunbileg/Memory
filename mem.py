@@ -157,6 +157,9 @@ def sync_failure_text(failure: dict) -> str:
         "docs_web_auth_required": "Google нэвтрэлтээ /login командаар шинэчилнэ үү",
         "remote_missing": "NotebookLM-д эх сурвалж олдсонгүй",
         "not_ready": "NotebookLM эхээ индексэлж дуусаагүй",
+        "outbound_snapshot_conflict": (
+            "Баталгаажуулсан хуулбар зөрсөн тул илгээгээгүй. Архивыг хэвээр үлдээсэн."
+        ),
     }.get(reason, f"Синк саатсан · {reason or 'operation_failed'}")
     segment = failure.get("segment_id")
     return f"{segment} · {label}" if segment else label
@@ -3407,11 +3410,18 @@ class Mem(App):
                     or self.archive_status.get("sync_status") == "pending"
                 )
                 if blocked := result.get("blocked"):
-                    sensitive = next(
-                        (item for item in blocked if item.get("reason") == "SensitiveData"), None
+                    local_blocker = next(
+                        (
+                            item
+                            for item in blocked
+                            if item.get("reason") in {"SensitiveData", "outbound_snapshot_conflict"}
+                        ),
+                        None,
                     )
-                    if sensitive is not None:
-                        raise BackendError(sync_failure_text(sensitive), code="SensitiveData")
+                    if local_blocker is not None:
+                        raise BackendError(
+                            sync_failure_text(local_blocker), code=local_blocker["reason"]
+                        )
                     reasons = list(
                         dict.fromkeys(
                             str(item.get("reason", "operation_failed")) for item in blocked

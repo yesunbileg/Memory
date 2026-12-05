@@ -84,10 +84,12 @@ def needs_local_preparation(store) -> bool:
         return True
     try:
         stamp = _change_stamp(store, identity, binary)
-        # A competing commit during the read must not suppress preparation.
+        # A competing commit or replacement after the child read must not
+        # suppress preparation based on the old snapshot.
         return (
             _read_clock(store.path, identity, "prepare") != b"unchanged\n"
             or _change_stamp(store, identity, binary) != stamp
+            or _identity(store.path) != identity
         )
     except (OSError, ValueError, sqlite3.Error):
         return True

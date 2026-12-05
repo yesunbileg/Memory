@@ -74,3 +74,22 @@ async def test_worker_consumes_trailing_capture_after_the_debounce(tmp_path, mon
         assert sends == [1_000, 1_600]
         with auto_publish._lock(store.path, ".publish-worker.lock", nonblocking=True) as fd:
             assert fd is not None
+
+
+async def test_worker_stops_when_outbound_snapshot_conflicts(tmp_path, monkeypatch):
+    from ai_memory import cli
+
+    calls = 0
+
+    async def sync(_store, *, automatic):
+        nonlocal calls
+        assert automatic
+        calls += 1
+        return {"blocked": [{"reason": "outbound_snapshot_conflict"}]}
+
+    with Store(tmp_path / "archive.sqlite") as store:
+        monkeypatch.setattr(store, "auto_sync_due", lambda: 0 if calls < 2 else None)
+        monkeypatch.setattr(cli, "sync_archive", sync)
+        with auto_publish._lock(store.path, ".publish-worker.lock") as fd:
+            await auto_publish._publish(store, os.dup(fd))
+        assert calls == 1

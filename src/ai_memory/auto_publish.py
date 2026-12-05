@@ -15,7 +15,7 @@ from .diagnostics import failure_code
 
 STARTED_AT = "automatic_sync_started_at"
 DEBOUNCE = 600
-_AUTH_REQUIRED = {"auth_required", "docs_web_auth_required"}
+_STOP_REASONS = {"auth_required", "docs_web_auth_required", "outbound_snapshot_conflict"}
 
 
 @contextmanager
@@ -80,11 +80,11 @@ async def _publish(store, owner: int) -> None:
                 await asyncio.sleep(5)
                 continue
             except Exception as exc:
-                if failure_code(exc) in _AUTH_REQUIRED:
+                if failure_code(exc) in _STOP_REASONS:
                     return
                 await asyncio.sleep(5)
             else:
-                if any(item.get("reason") in _AUTH_REQUIRED for item in outcome.get("blocked", ())):
+                if any(item.get("reason") in _STOP_REASONS for item in outcome.get("blocked", ())):
                     return
     finally:
         if owner >= 0:

@@ -245,6 +245,33 @@ def test_tui_defers_a_native_answer_if_capture_changed_the_snapshot(tmp_path, mo
         assert Backend(writer.path).snapshot()["auto_sync_due"] is None
 
 
+def test_prepare_rechecks_archive_path_identity_after_helper(tmp_path, monkeypatch):
+    from ai_memory import rust_live_sync_clock
+
+    configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+    if not configured:
+        pytest.skip("requires the built live sync clock")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+    path = tmp_path / "archive.sqlite"
+    replacement = tmp_path / "replacement.sqlite"
+    with Store(replacement) as writer, writer.connection as db:
+        db.execute(
+            """INSERT INTO segments(id,state,revision,created_at)
+               VALUES ('changed','open',1,'2026-01-01')"""
+        )
+    with Store(path) as store:
+        read_clock = rust_live_sync_clock._read_clock
+
+        def observe_before_replace(*args):
+            answer = read_clock(*args)
+            assert answer == b"unchanged\n"
+            replacement.replace(path)
+            return answer
+
+        monkeypatch.setattr(rust_live_sync_clock, "_read_clock", observe_before_replace)
+        assert rust_live_sync_clock.needs_local_preparation(store)
+
+
 async def test_manual_sync_skips_local_rebuild_but_checks_remote_inventory(tmp_path, monkeypatch):
     from test_store import conversation
     from test_sync import Remote

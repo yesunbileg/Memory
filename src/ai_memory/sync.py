@@ -24,6 +24,7 @@ from .privacy import (
 )
 from .private_io import write_private_text
 from .publication import forget_inventory_omission, observe_inventory
+from .revisions import OutboundSnapshotConflict
 from .rust_live_sync_clock import needs_local_preparation
 from .rust_sync_holds import upload_holds
 from .rust_sync_reconcile import MAX_CANDIDATES, Evidence, select_reconciliation
@@ -49,12 +50,25 @@ class SnapshotError(RuntimeError):
     pass
 
 
+class _DispatchDeferred(RuntimeError):
+    """The selected job is no longer eligible; do not update its retry state."""
+
+
 class UploadUncertain(RuntimeError):
     pass
 
 
 def _filename(segment_id: str, revision: int, text: str) -> str:
     return f"{segment_id}-r{revision}-{snapshot_sha256(text)[:16]}.md"
+
+
+def _record_outbound_conflict(result, error):
+    result["blocked"].append({"segment_id": error.segment_id, "reason": error.code})
+    result["deferred"] += 1
+
+
+def _has_outbound_conflict(result):
+    return any(item.get("reason") == OutboundSnapshotConflict.code for item in result["blocked"])
 
 
 def republish(store, segment_id):
@@ -119,6 +133,7 @@ class SyncEngine:
     def _reset_progress(self):
         self._batch = None
         self._batch_serial = 0
+        self._completed_jobs: set[int] = set()
         self._transfer_progress = {}
         self._last_phase = ("prepare", None)
 
@@ -902,34 +917,35 @@ class SyncEngine:
             ).fetchone()
         )
 
-    def _matches_markdown_approval(self, job, text):
+    def _check_markdown_approval(self, job, text):
         """Check the selected job and its immutable bytes under the send transaction."""
         raw = text.encode("utf-8")
-        return (
-            self.store.connection.execute(
-                """SELECT 1 FROM sync_jobs j
+        row = self.store.connection.execute(
+            """SELECT COALESCE(o.masking_policy=? AND o.sha256=? AND o.snapshot=?, 0)
+               FROM sync_jobs j
                JOIN segments s ON s.id=j.segment_id AND s.revision=j.revision
-               JOIN outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
+               LEFT JOIN outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
                WHERE j.id=? AND j.segment_id=? AND j.revision=? AND j.title=?
                  AND j.stage=? AND j.stage IN ('pending','blocked') AND j.new_source_id IS NULL
                  AND j.prior_source_ids IS ? AND j.old_source_ids=?
-                 AND s.state IN ('open','sealed') AND s.content_hash<>''
-                 AND o.masking_policy=? AND o.sha256=? AND o.snapshot=?""",
-                (
-                    job["id"],
-                    job["segment_id"],
-                    job["revision"],
-                    job["title"],
-                    job["stage"],
-                    job["prior_source_ids"],
-                    job["old_source_ids"],
-                    MASKING_POLICY,
-                    snapshot_sha256(raw),
-                    raw,
-                ),
-            ).fetchone()
-            is not None
-        )
+                 AND s.state IN ('open','sealed') AND s.content_hash<>''""",
+            (
+                MASKING_POLICY,
+                snapshot_sha256(raw),
+                raw,
+                job["id"],
+                job["segment_id"],
+                job["revision"],
+                job["title"],
+                job["stage"],
+                job["prior_source_ids"],
+                job["old_source_ids"],
+            ),
+        ).fetchone()
+        if row is None:
+            raise _DispatchDeferred
+        if not row[0]:
+            raise OutboundSnapshotConflict(job["segment_id"])
 
     def _release_missing_upload(self, job):
         db = self.store.connection
@@ -1081,11 +1097,8 @@ class SyncEngine:
                                 if job["segment_id"] in self._dispatch_upload_holds(native=False):
                                     # Recheck after awaiting remote inventory, on the same
                                     # transaction that would claim an outbound attempt.
-                                    return False
-                                if not self._matches_markdown_approval(job, text):
-                                    # Evidence changed during inventory: never claim, transfer,
-                                    # or overwrite the current journal state with stale facts.
-                                    return False
+                                    raise _DispatchDeferred
+                                self._check_markdown_approval(job, text)
                                 source_names.set_markdown_submission_name(self.store, job)
                                 db.execute(
                                     "UPDATE sync_jobs SET stage='uploading',old_source_ids=?,prior_source_ids=?,failure_phase=NULL WHERE id=?",
@@ -1348,10 +1361,20 @@ class SyncEngine:
                     continue
                 try:
                     if await self._process(job):
-                        result["completed"] += 1
+                        # Cold compaction processes its keeper again to clean up
+                        # superseded sources. Count that pass in the batch, not
+                        # as a second completed job in the run.
+                        if job["id"] not in self._completed_jobs:
+                            self._completed_jobs.add(job["id"])
+                            result["completed"] += 1
                         self._batch[2] += 1
                 except SpareSlotNeeded:
                     return "merge"
+                except _DispatchDeferred:
+                    result["deferred"] += 1
+                except OutboundSnapshotConflict as exc:
+                    _record_outbound_conflict(result, exc)
+                    return "blocked"
                 except Exception as exc:
                     if isinstance(exc, SnapshotError) and self._pending_snapshot_changed(job["id"]):
                         changed.add(job["segment_id"])
@@ -1438,7 +1461,7 @@ class SyncEngine:
     async def _drain(self, result):
         changed: set[str] = set()
         outcome = await self._drain_queue(result, changed)
-        if not changed:
+        if not changed or _has_outbound_conflict(result):
             return outcome
         if outcome == "merge":
             result["deferred"] += len(changed)
@@ -1449,6 +1472,9 @@ class SyncEngine:
         self._build_segments(result)
         try:
             self._enqueue()
+        except OutboundSnapshotConflict as exc:
+            _record_outbound_conflict(result, exc)
+            return "blocked"
         except SnapshotError:
             result["blocked"].append({"reason": "SnapshotError"})
             return "blocked"
@@ -1493,7 +1519,7 @@ class SyncEngine:
                 self.builder._refresh(segment_id)
         self._enqueue(segment_ids=children)
         await self._drain_queue(result, set(), segment_ids=children)
-        if "cleanup" in plan:
+        if "cleanup" in plan or _has_outbound_conflict(result):
             return
         inventory = {
             source["id"] for source in await self.adapter.list_sources() if source.get("ready")
@@ -1555,7 +1581,10 @@ class SyncEngine:
                     prune_completed_snapshots(self.store, self.output_dir)
                 if archive_only:
                     result = {"completed": 0, "deferred": 0, "blocked": []}
-                    await self._archive_inactive(result)
+                    try:
+                        await self._archive_inactive(result)
+                    except OutboundSnapshotConflict as exc:
+                        _record_outbound_conflict(result, exc)
                     result["status"] = self.store.status()
                     result["archive_pending"] = bool(self.store.get_setting(cold_archive.PLAN))
                     return result
@@ -1577,6 +1606,10 @@ class SyncEngine:
             self._emit_progress("reconcile")
             result["blocked"].extend(await self._reconcile_mapped_sources())
             self._enqueue()
+        except OutboundSnapshotConflict as exc:
+            _record_outbound_conflict(result, exc)
+            result["status"] = self.store.status()
+            return result
         except SnapshotError:
             result["blocked"].append({"reason": "SnapshotError"})
             result["status"] = self.store.status()
@@ -1610,11 +1643,15 @@ class SyncEngine:
                                     "detail": "Another merge is needed; retry sync",
                                 }
                             )
+                except OutboundSnapshotConflict as exc:
+                    _record_outbound_conflict(result, exc)
                 except CapacityError as exc:
                     result["blocked"].append({"reason": "CapacityError", "detail": str(exc)})
-        if hybrid:
+        if hybrid and not _has_outbound_conflict(result):
             try:
                 await self._archive_inactive(result)
+            except OutboundSnapshotConflict as exc:
+                _record_outbound_conflict(result, exc)
             except (
                 CapacityError,
                 SnapshotError,

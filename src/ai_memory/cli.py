@@ -202,7 +202,17 @@ async def _gateway_call(db_path, name, arguments):
 
 async def _run_automatic_sync(engine):
     """Observe /auto off even when it comes from another process."""
-    worker = asyncio.create_task(engine._run_once_locked(automatic=True))
+    from .auto_publish import STARTED_AT
+
+    async def start_if_enabled():
+        # The preference can change after the due check, including while
+        # initializing adapters or before this task first gets to run.
+        if engine.store.get_setting("tui_auto_sync", False) is not True:
+            return None
+        engine.store.set_setting(STARTED_AT, time.time())
+        return await engine._run_once_locked(automatic=True)
+
+    worker = asyncio.create_task(start_if_enabled())
     try:
         while not worker.done():
             await asyncio.wait({worker}, timeout=1)
@@ -229,11 +239,12 @@ async def sync_archive(
     with archive_lock(store.path):
         if automatic:
             due = store.auto_sync_due()
-            if due is None or due > time.time():
+            if (
+                due is None
+                or due > time.time()
+                or store.get_setting("tui_auto_sync", False) is not True
+            ):
                 return {"automatic": "idle"}
-            from .auto_publish import STARTED_AT
-
-            store.set_setting(STARTED_AT, time.time())
         notebook_id = store.get_setting("notebook_id")
         if not notebook_id:
             raise PublicInputError("Set a notebook ID with init --notebook-id before syncing")
@@ -244,6 +255,7 @@ async def sync_archive(
             store.set_setting(NEXT_CHECK, 0)
         storage = store.get_setting("storage_path")
         adapter = None
+        engine = None
         owns_docs_client = docs_client is None
         try:
             adapter = NotebookLMAdapter(notebook_id, Path(storage) if storage else None)
@@ -271,6 +283,12 @@ async def sync_archive(
             result["status"]["sync_preflight_errors"] = errors
             return result
         except Exception as error:
+            if automatic and engine is None and store.get_setting("tui_auto_sync", False) is True:
+                from .auto_publish import STARTED_AT
+
+                # Failed initialization is still an attempt for the detached
+                # publisher's debounce, unless automatic sync was turned off.
+                store.set_setting(STARTED_AT, time.time())
             store.set_setting("sync_preflight_errors", [{"reason": failure_code(error)}])
             raise
         finally:
@@ -319,13 +337,13 @@ async def cleanup_legacy_archive(store, source_ids):
 
 
 def _preflight_errors(result):
-    """Jobless blockers need their own safe diagnostics, distinct from queue state."""
+    """Persist safe blockers when the affected job does not record a retry error."""
     reasons = {
         blocker.get("reason")
         if isinstance(blocker.get("reason"), str) and blocker["reason"] in SAFE_FAILURES
         else "operation_failed"
         for blocker in result.get("blocked", [])
-        if not blocker.get("segment_id")
+        if not blocker.get("segment_id") or blocker.get("reason") == "outbound_snapshot_conflict"
     }
     return [{"reason": reason} for reason in sorted(reasons)]
 
