@@ -80,3 +80,29 @@ path-based live command. Keep the owner connection alive during the read
 and close/reopen it on coordinated archive replacement. Take a fresh
 transaction to observe new committed writes; an already pinned transaction
 keeps its earlier view. This is not yet called by the Python backend or TUI.
+
+## Installed catalog and private message pages
+
+Install from your reviewed checkout into a directory you control; this
+does not replace the Python Memory commands or change startup defaults.
+
+```sh
+cargo install --locked --path rust-core --bin memory-rust-catalog --root "$HOME/.local"
+"$HOME/.local/bin/memory-rust-catalog" --snapshot /private/closed.sqlite --messages CX-0123456789ABCDEF --limit 10
+```
+
+The message page defaults to metadata only: message IDs, sequence, role, and
+kind. Add `--include-body` only to read exact archived text locally from your
+own closed copy. Such output can contain secrets: do not redirect it to
+shared logs. If a page returns `next_after_sequence`, pass that value as
+`--after-sequence` on the **same unchanged backup**. The row cap and 256 KiB
+encoded page budget can shorten pages. A single item that cannot fit is
+refused without printing its body. The existing Python `show` command remains
+available for unpaged local inspection.
+
+This Rust query uses the existing conversation+sequence SQLite keyset; it
+does not build or modify an index. Its standalone execution is not a
+citation, a remote eligibility check, a live TUI migration, or a benchmark
+of existing Python paths. It refuses live WAL databases. The release and
+Python wheels still do not ship/install a native binary; local Cargo install
+on Linux is the supported experimental build path.

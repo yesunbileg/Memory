@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "catalog_views/messages.rs"]
+mod messages;
+
 use memory_rust_catalog::{
     SCHEMA_VERSION, catalog_counts,
     storage::{detached_chronological_first_page, inspect_detached_snapshot},
@@ -20,6 +23,7 @@ enum View<'a> {
     Counts,
     BinaryId(PageRequest<'a>),
     Chronological(usize),
+    Messages(messages::Request<'a>),
 }
 
 fn inspect(path: &Path, view: View<'_>) -> CatalogResult<Value> {
@@ -46,6 +50,7 @@ fn inspect(path: &Path, view: View<'_>) -> CatalogResult<Value> {
             }))
         }
         View::BinaryId(page) => inspect_detached_snapshot(path, |tx| conversation_page(tx, page)),
+        View::Messages(page) => inspect_detached_snapshot(path, |tx| messages::page(tx, page)),
         View::Counts => inspect_detached_snapshot(path, |tx| {
             let stats = catalog_counts(tx)?;
             Ok(json!({
@@ -169,6 +174,7 @@ fn main() -> ExitCode {
     let view = match rest {
         [] => Some(View::Counts),
         [mode, rest @ ..] if mode == "--list" => page_request(rest).map(View::BinaryId),
+        [mode, rest @ ..] if mode == "--messages" => messages::request(rest).map(View::Messages),
         [mode] if mode == "--chronological" => Some(View::Chronological(50)),
         [mode, arg, value] if mode == "--chronological" && arg == "--limit" => value
             .to_str()
