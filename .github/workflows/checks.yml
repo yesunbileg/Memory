@@ -50,6 +50,11 @@ jobs:
             --bin-dir rust-core/target/release \
             --output "$RUNNER_TEMP/ai-memory-rust-runtime.tar" \
             --commit "$(git rev-parse HEAD)" --rust-version "$(rustc --version)"
+          bundle="$RUNNER_TEMP/ai-memory-rust-runtime.tar"
+          pin="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
+          .venv/bin/python scripts/smoke_rust_runtime_install.py \
+            --bundle "$bundle" --sha256 "$pin" --commit "$(git rev-parse HEAD)"
+          printf 'Verified Rust runtime tar SHA-256: `%s`\n' "$pin" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
         with:

@@ -1,0 +1,246 @@
+"""Explicit Linux installer for an independently pinned Memory Rust runtime.
+
+Only the caller-selected archive and new directory are used. Installation does
+not execute the bundle or authorize runtime selection. A local provenance file
+is not an independent substitute for a trusted release pin.
+"""
+
+import ctypes
+import errno
+import io
+import json
+import os
+import re
+import secrets
+import stat
+import tempfile
+from contextlib import ExitStack, suppress
+from dataclasses import asdict
+from pathlib import Path
+from typing import BinaryIO
+
+from .rust_runtime_trust import (
+    _MAX_MANIFEST,
+    VerifiedRuntimeBundle,
+    _authenticate_copy,
+    _member,
+    _padding,
+    verify_runtime_bundle,
+)
+from .rust_runtime_trust import RuntimeTrustError as RuntimeTrustError
+
+_CHILD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+_PROVENANCE = "manifest.json"
+_CHUNK = 1024 * 1024
+
+
+class RuntimeInstallError(ValueError):
+    """A fixed path-free installation failure code."""
+
+
+def install_runtime_bundle(
+    bundle: Path,
+    destination: Path,
+    *,
+    expected_sha256: str,
+    expected_commit: str,
+) -> VerifiedRuntimeBundle:
+    """Publish a new owner-only runtime directory once, never replace it.
+
+    The destination's existing parent must be privately controlled by the
+    current effective user. This protects against unrelated users, not someone
+    who can already modify files as that same user.
+    """
+    path = Path(destination)
+    if not path.is_absolute() or ".." in path.parts or not _CHILD.fullmatch(path.name):
+        raise RuntimeInstallError("invalid_runtime_destination")
+    verified = verify_runtime_bundle(
+        bundle, expected_sha256=expected_sha256, expected_commit=expected_commit
+    )
+    published = False
+    try:
+        with ExitStack() as stack:
+            parent = _directory_path(path.parent)
+            stack.callback(os.close, parent)
+            _check_private(parent)
+            try:
+                os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise RuntimeInstallError("runtime_destination_exists")
+            snapshot = stack.enter_context(
+                tempfile.SpooledTemporaryFile(max_size=2 * _CHUNK, mode="w+b")
+            )
+            # Read the same digest again into our own spool. A substituted
+            # download cannot supply different bytes after verification.
+            _authenticate_copy(bundle, snapshot, verified.archive_sha256)
+            snapshot.seek(0)
+            stage_name = ".memory-runtime-" + secrets.token_hex(16)
+            os.mkdir(stage_name, mode=0o700, dir_fd=parent)
+            stage = bins = None
+            try:
+                stage = os.open(stage_name, _directory_flags(), dir_fd=parent)
+                _check_private(stage)
+                os.mkdir("bin", 0o700, dir_fd=stage)
+                bins = os.open("bin", _directory_flags(), dir_fd=stage)
+                _check_private(bins)
+                _populate(snapshot, verified, stage, bins)
+                os.fsync(bins)
+                os.fsync(stage)
+                _require_same_parent(path.parent, parent)
+                if not _same_directory(parent, stage_name, stage):
+                    raise RuntimeInstallError("runtime_stage_changed")
+                _publish(parent, stage_name, path.name)
+                published = True
+                os.fsync(parent)
+                _require_same_parent(path.parent, parent, after_publish=True)
+                if not _same_directory(parent, path.name, stage):
+                    raise RuntimeInstallError("runtime_install_location_unconfirmed")
+            finally:
+                if not published:
+                    with suppress(OSError):
+                        if stage is None:
+                            os.rmdir(stage_name, dir_fd=parent)
+                        else:
+                            _clean_stage(parent, stage_name, stage, bins, verified)
+                if bins is not None:
+                    os.close(bins)
+                if stage is not None:
+                    os.close(stage)
+    except OSError:
+        code = "runtime_install_durability_unconfirmed" if published else "runtime_install_failed"
+        raise RuntimeInstallError(code) from None
+    return verified
+
+
+def _directory_flags() -> int:
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _directory_path(path: Path) -> int:
+    """Walk each existing component without following any symlink."""
+    fd = os.open("/", _directory_flags())
+    try:
+        for component in path.parts[1:]:
+            child = os.open(component, _directory_flags(), dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _check_private(fd: int) -> None:
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise RuntimeInstallError("unsafe_runtime_directory")
+
+
+def _identity(st):
+    return st.st_dev, st.st_ino
+
+
+def _same_directory(parent: int, entry: str, expected: int) -> bool:
+    try:
+        st = os.stat(entry, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and _identity(st) == _identity(os.fstat(expected))
+
+
+def _require_same_parent(path: Path, parent: int, *, after_publish=False) -> None:
+    try:
+        reopened = _directory_path(path)
+        try:
+            _check_private(reopened)
+            if _identity(os.fstat(reopened)) == _identity(os.fstat(parent)):
+                return
+        finally:
+            os.close(reopened)
+    except (OSError, RuntimeInstallError):
+        pass
+    code = "runtime_install_location_unconfirmed" if after_publish else "runtime_parent_changed"
+    raise RuntimeInstallError(code)
+
+
+def _populate(snapshot: BinaryIO, verified: VerifiedRuntimeBundle, stage: int, bins: int) -> None:
+    # Headers and payloads in this copy have the exact verified digest. Never
+    # pass actual archive-controlled names to filesystem write operations.
+    length = _member(snapshot, _PROVENANCE, 0o644, 2, _MAX_MANIFEST)
+    snapshot.seek(length, io.SEEK_CUR)
+    _padding(snapshot, length)
+    for binary in verified.binaries:
+        size = _member(snapshot, f"bin/{binary.name}", 0o755, binary.bytes, binary.bytes)
+        _write_member(snapshot, size, bins, binary.name)
+        _padding(snapshot, size)
+    record = (
+        json.dumps({"format_version": 1, **asdict(verified)}, sort_keys=True, indent=2).encode()
+        + b"\n"
+    )
+    _write_file(io.BytesIO(record), len(record), stage, _PROVENANCE, 0o400)
+
+
+def _write_member(source: BinaryIO, size: int, directory: int, name: str) -> None:
+    _write_file(source, size, directory, name, 0o500)
+
+
+def _write_file(source: BinaryIO, size: int, directory: int, name: str, mode: int) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    with os.fdopen(os.open(name, flags, mode, dir_fd=directory), "wb") as target:
+        remaining = size
+        while remaining:
+            chunk = source.read(min(remaining, _CHUNK))
+            if not chunk:
+                raise RuntimeInstallError("runtime_member_truncated")
+            target.write(chunk)
+            remaining -= len(chunk)
+        target.flush()
+        os.fchmod(target.fileno(), mode)
+        os.fsync(target.fileno())
+
+
+def _clean_stage(
+    parent: int, name: str, stage: int, bins: int | None, verified: VerifiedRuntimeBundle
+) -> None:
+    # Delete only our known entries; never recurse into a replacement or link.
+    if bins is not None and _same_directory(stage, "bin", bins):
+        for binary in verified.binaries:
+            with suppress(OSError):
+                os.unlink(binary.name, dir_fd=bins)
+    if bins is None or _same_directory(stage, "bin", bins):
+        with suppress(OSError):
+            os.rmdir("bin", dir_fd=stage)
+    with suppress(OSError):
+        os.unlink(_PROVENANCE, dir_fd=stage)
+    if _same_directory(parent, name, stage):
+        with suppress(OSError):
+            os.rmdir(name, dir_fd=parent)
+
+
+def _publish(parent: int, stage_name: str, destination_name: str) -> None:
+    """Linux atomic directory rename with no replacement, no weaker fallback."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError:
+        raise RuntimeInstallError("runtime_noclobber_unsupported") from None
+    rename.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    rename.restype = ctypes.c_int
+    rename_noreplace = 1
+    if rename(
+        parent, os.fsencode(stage_name), parent, os.fsencode(destination_name), rename_noreplace
+    ):
+        err = ctypes.get_errno()
+        if err in (errno.EEXIST, errno.ENOTEMPTY):
+            raise RuntimeInstallError("runtime_destination_exists")
+        if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise RuntimeInstallError("runtime_noclobber_unsupported")
+        raise RuntimeInstallError("runtime_install_failed")
