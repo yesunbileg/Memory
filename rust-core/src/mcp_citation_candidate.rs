@@ -266,10 +266,10 @@ pub(super) fn project(packet: &Value) -> Option<Value> {
                         }
                     }
                 };
-                if let Some(snapshot) = snapshot
-                    && let Some(found) = snapshot.verify(passage, proof, index, &mut work_budget)?
-                {
-                    hits.push(found);
+                if let Some(snapshot) = snapshot {
+                    if let Some(found) = snapshot.verify(passage, proof, index, &mut work_budget)? {
+                        hits.push(found);
+                    }
                 }
             }
             let mut group_index = HashMap::new();

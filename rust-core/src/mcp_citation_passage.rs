@@ -115,9 +115,7 @@ impl Snapshot {
                 let block = format!("\n{compact}\n\n{raw_masked}\n");
                 *budget = budget.checked_sub(self.bytes.len())?;
                 let mut occurrences = self.bytes.match_indices(&block);
-                if let Some((start, _)) = occurrences.next()
-                    && occurrences.next().is_none()
-                {
+                if let (Some((start, _)), None) = (occurrences.next(), occurrences.next()) {
                     let suffix = &self.bytes[start + block.len()..];
                     if suffix.starts_with("\n##") || suffix.chars().all(python_space) {
                         return Some(Some(*hit));
