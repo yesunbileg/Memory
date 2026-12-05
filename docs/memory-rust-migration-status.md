@@ -110,3 +110,50 @@ verification are still authoritative; no production code changes its
 masking or publication behavior. Google cookies/JWT boundaries,
 generic/quoted credentials, URLs/commands, localized assignments and entropy
 are not covered by this slice.
+
+## Opt-in Rust terminal and MCP previews
+
+The terminal command shows a bounded chronological metadata page from a
+closed v3 backup. It does not implement a conversation viewer, interactive
+Textual UI or real sync progress. The optional progress example is explicitly
+synthetic and disabled by default.
+
+```sh
+cargo run --locked --manifest-path rust-core/Cargo.toml --bin memory-rust-terminal -- \\
+  --snapshot /private/new-backup.sqlite --width 80 --limit 20
+```
+
+A separate MCP stdio binary exposes only `memory_snapshot_counts`. Configure
+an MCP client with its absolute executable path and the arguments
+`["--snapshot", "/private/new-backup.sqlite"]`. Do not replace the existing
+Memory MCP server with it if you need `memory_ask`, Google, or verified
+citations. The lightweight server captures only local counts at start, never
+opens a remote service, and refuses a live WAL archive.
+
+```sh
+cargo build --locked --release --bins --manifest-path rust-core/Cargo.toml
+# Test-only server path: rust-core/target/release/memory-rust-mcp
+```
+
+The original `cargo run` default remains the catalog. Neither binary is
+auto-selected or installed by the Python package.
+
+## Detached import writer experiment
+
+The Rust `import_writer` module applies a normalized packet to a trusted,
+private detached v3 database using a caller-owned read-write connection.
+It has no production route and does not accept a path. The connection must
+be idle, use normal SQLite locking with DELETE journaling and synchronous
+FULL/EXTRA, enforce foreign keys, and disable trusted schema. Live WAL,
+archives with provider binding/segments/jobs/receipts and unusual trigger
+or table setups are out of scope.
+
+This pilot can only insert alias-free, dense-sequence records or recognize
+an unchanged revision-1 replay with exact row and checkpoint parity. Any
+new turn or edit to an existing conversation, tied alternate, or conflicting
+state requires reconciliation by the existing owner and rolls back the
+packet. The returned counts are local transaction results, not browser
+capture or publishing receipts. A failed commit is explicitly unconfirmed;
+never replay that result using another writer. End-to-end production use
+requires explicit single-writer handoff, schema/recovery parity, backup and
+rollback before activation.

@@ -1,0 +1,277 @@
+use memory_rust_catalog::import::{ImportError, prepare_normalized};
+use memory_rust_catalog::import_writer::{
+    DetachedImportError as Error, DetachedImportSummary as Summary, apply_detached_import,
+};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+const SCHEMA: &str = include_str!("fixtures/import_writer_v3.sql");
+const ORACLE: &str = include_str!("fixtures/import_writer_oracle.json");
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Archive(PathBuf);
+impl Archive {
+    fn create() -> (Self, Connection) {
+        let dir = loop {
+            let candidate = std::env::temp_dir().join(format!(
+                "memory-rust-import-writer-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("failed creating synthetic fixture: {error}"),
+            }
+        };
+        let a = Self(dir);
+        let c = Connection::open(a.path()).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;",
+        )
+        .unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        (a, c)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("detached archive.sqlite")
+    }
+    fn has_sidecars(&self) -> bool {
+        let archive = self.path();
+        ["-journal", "-wal", "-shm"].into_iter().any(|suffix| {
+            let mut sidecar = archive.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            Path::new(&sidecar).exists()
+        })
+    }
+}
+impl Drop for Archive {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn entries() -> (Vec<Value>, Value) {
+    let parsed: Value = serde_json::from_str(ORACLE).unwrap();
+    (
+        parsed["input"].as_array().unwrap().clone(),
+        parsed["expected"].clone(),
+    )
+}
+fn rows(c: &Connection, sql: &str) -> Value {
+    let mut s = c.prepare(sql).unwrap();
+    let width = s.column_count();
+    let r = s
+        .query_map([], |r| {
+            (0..width)
+                .map(|i| {
+                    Ok(match r.get_ref(i)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Text(x) => json!(std::str::from_utf8(x).unwrap()),
+                        ValueRef::Integer(x) => json!(x),
+                        _ => panic!("unexpected data type in Python parity fixture"),
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    json!(r.map(Result::unwrap).collect::<Vec<_>>())
+}
+fn dump(c: &Connection) -> Value {
+    json!({
+      "conversations":rows(c,"SELECT * FROM conversations ORDER BY id"),
+      "messages":rows(c,"SELECT * FROM messages ORDER BY conversation_id, sequence"),
+      "checkpoints":rows(c,"SELECT * FROM checkpoints ORDER BY key"),
+    })
+}
+fn count(c: &Connection, table: &str) -> i64 {
+    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn commits_actual_python_v3_rows_and_replays_without_drift() {
+    let (input, oracle) = entries();
+    let (archive, mut c) = Archive::create();
+    let settings = rows(&c, "SELECT * FROM settings ORDER BY key");
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Ok(Summary {
+            inserted: 2,
+            exact_replays: 0
+        })
+    );
+    assert_eq!(dump(&c), oracle);
+    let readback =
+        Connection::open_with_flags(archive.path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(dump(&readback), oracle);
+    drop(readback);
+    let after = fs::read(archive.path()).unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Ok(Summary {
+            inserted: 0,
+            exact_replays: 2
+        })
+    );
+    assert_eq!(fs::read(archive.path()).unwrap(), after);
+    assert_eq!(dump(&c), oracle);
+    assert_eq!(rows(&c, "SELECT * FROM settings ORDER BY key"), settings);
+    for table in [
+        "source_map",
+        "sync_jobs",
+        "outbound_revisions",
+        "segments",
+        "source_receipts",
+        "registered_sources",
+    ] {
+        assert_eq!(count(&c, table), 0);
+    }
+    assert!(!archive.has_sidecars());
+}
+
+#[test]
+fn first_insert_in_packet_rolls_back_on_tied_edit_or_existing_different_row() {
+    let (input, _) = entries();
+    let (archive, mut c) = Archive::create();
+    assert_eq!(
+        apply_detached_import(&mut c, &input[..1]),
+        Ok(Summary {
+            inserted: 1,
+            exact_replays: 0
+        })
+    );
+    let before = dump(&c);
+    let mut conflicting = input[0].clone();
+    conflicting["messages"][0]["text"] = json!("tied edit");
+    assert_eq!(
+        apply_detached_import(&mut c, &[input[1].clone(), conflicting]),
+        Err(Error::RequiresReconciliation)
+    );
+    assert_eq!(dump(&c), before);
+    assert!(!archive.has_sidecars());
+    assert_eq!(
+        apply_detached_import(&mut c, &input[1..]),
+        Ok(Summary {
+            inserted: 1,
+            exact_replays: 0
+        })
+    );
+}
+
+#[test]
+fn requires_preflight_for_entire_packet_and_dense_source_sequence() {
+    let (input, _) = entries();
+    let (_archive, mut c) = Archive::create();
+    let mut bad = input[1].clone();
+    bad["messages"][1]["sequence"] = json!(1);
+    assert_eq!(
+        apply_detached_import(&mut c, &[input[0].clone(), bad]),
+        Err(Error::InvalidInput(ImportError::DuplicateSequence))
+    );
+    let mut bad = input[1].clone();
+    bad["messages"][1]["sequence"] = json!(9);
+    assert_eq!(
+        apply_detached_import(&mut c, &[input[0].clone(), bad]),
+        Err(Error::RequiresReconciliation)
+    );
+    assert_eq!(count(&c, "conversations"), 0);
+    assert_eq!(count(&c, "checkpoints"), 0);
+}
+
+#[test]
+fn refuses_live_published_untrusted_and_wrong_schema_connections() {
+    let (input, _) = entries();
+    let (archive, mut c) = Archive::create();
+    let mut readonly =
+        Connection::open_with_flags(archive.path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        apply_detached_import(&mut readonly, &input),
+        Err(Error::OwnerRequired)
+    );
+    drop(readonly);
+    c.execute_batch("BEGIN;").unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::OwnerRequired)
+    );
+    c.execute_batch("ROLLBACK; PRAGMA trusted_schema=ON;")
+        .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::OwnerRequired)
+    );
+    c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA user_version=2;")
+        .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::UnsupportedArchive)
+    );
+    c.execute_batch(
+        "PRAGMA user_version=3; INSERT INTO settings VALUES('notebook_id','\"fixture\"');",
+    )
+    .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::UnsupportedState)
+    );
+    c.execute_batch("DELETE FROM settings WHERE key='notebook_id'; INSERT INTO segments(id,state,created_at) VALUES('r','retired','2026');").unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::UnsupportedState)
+    );
+    c.execute_batch("DELETE FROM segments; PRAGMA journal_mode=WAL;")
+        .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::OwnerRequired)
+    );
+    assert_eq!(count(&c, "conversations"), 0);
+}
+
+#[test]
+fn competing_owner_and_unconfirmed_commit_do_not_report_success() {
+    let (input, _) = entries();
+    let (archive, mut c) = Archive::create();
+    let other = Connection::open(archive.path()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    assert_eq!(apply_detached_import(&mut c, &input), Err(Error::Busy));
+    other
+        .execute_batch("ROLLBACK; BEGIN; SELECT count(*) FROM main.conversations;")
+        .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::CommitUnconfirmed)
+    );
+    other.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(count(&c, "conversations"), 0);
+    assert_eq!(count(&c, "checkpoints"), 0);
+    assert!(!archive.has_sidecars());
+    assert!(apply_detached_import(&mut c, &input).is_ok());
+}
+
+#[test]
+fn does_not_overwrite_dangling_version_checkpoint() {
+    let (input, _) = entries();
+    let (_archive, mut c) = Archive::create();
+    let prepared = prepare_normalized(&input[1]).unwrap();
+    let id = format!("message-version:{}", prepared.messages[1].id);
+    c.execute(
+        "INSERT INTO checkpoints VALUES (?1,'unknown old clock')",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut c, &input),
+        Err(Error::RequiresReconciliation)
+    );
+    assert_eq!(count(&c, "conversations"), 0);
+    assert_eq!(count(&c, "checkpoints"), 1);
+}

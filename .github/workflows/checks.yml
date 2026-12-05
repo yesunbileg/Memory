@@ -22,12 +22,14 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: 0.13.5
-      - name: Verify opt-in Python CLI against the built Rust catalog
+      - name: Verify opt-in Rust CLI, MCP SDK and terminal PTY
         run: |
           cargo +1.88.0 build --locked --manifest-path rust-core/Cargo.toml
           uv sync --frozen --python 3.12
           export AI_MEMORY_RUST_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-catalog"
-          uv run --frozen --python 3.12 python -m pytest -q tests/test_rust_catalog_cli_e2e.py
+          export AI_MEMORY_RUST_MCP_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-mcp"
+          export AI_MEMORY_RUST_TERMINAL_TEST_BIN="$PWD/rust-core/target/debug/memory-rust-terminal"
+          uv run --frozen --python 3.12 python -m pytest -q tests/test_rust_catalog_cli_e2e.py tests/test_rust_mcp_snapshot_sdk.py tests/test_rust_terminal_preview.py
 
   offline:
     runs-on: ubuntu-latest
