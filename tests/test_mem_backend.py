@@ -215,3 +215,107 @@ def test_snapshot_reads_old_publication_flags_without_applying_them(tmp_path):
         assert (
             conn.execute("SELECT consent FROM conversations WHERE id=?", (cid,)).fetchone()[0] == 0
         )
+
+
+@pytest.mark.parametrize(
+    ("probe_result", "expected"),
+    [
+        ("ok", "online"),
+        ("unauthorized", "invalid"),
+        ("different_archive", "invalid"),
+        ("incompatible", "unverified"),
+    ],
+)
+def test_receiver_probe_requires_evidence_for_online_or_offline(
+    tmp_path, monkeypatch, probe_result, expected
+):
+    from ai_memory import connection
+
+    db = tmp_path / "archive.sqlite"
+    with Store(db):
+        pass
+    connection.prepare_connection(db)
+    monkeypatch.setattr(connection, "check_running_receiver", lambda *_: probe_result)
+    backend = Backend(db)
+    assert backend.connection()["state"] == "configured"
+    assert backend.connection(probe=True)["state"] == expected
+
+
+async def test_publication_count_distinguishes_current_mapping_from_missing_verified_source(
+    tmp_path,
+):
+    from ai_memory.segments import SegmentBuilder
+    from ai_memory.sync import SyncEngine
+
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        await SyncEngine(store, SegmentBuilder(store), Remote(), tmp_path / "md").run_once()
+        backend = Backend(store.path)
+        ready = backend.snapshot()["status"]
+        assert ready["segments_needing_publication"] == 0
+        assert ready["ready_conversations"] == 1
+        with store.connection:
+            store.connection.execute("UPDATE source_receipts SET remote_state='missing'")
+        # The SQLite revision mapping remains current, but the source is not usable.
+        raw = store.status()
+        assert raw["pending_segments"] == 0
+        assert raw["last_verified_remote"]["eligible_sources"] == 0
+        snapshot = backend.snapshot()
+        assert snapshot["status"]["pending_conversations"] == 1
+        assert snapshot["status"]["segments_needing_publication"] == 1
+        assert snapshot["chats"][0]["parts"] == (0, 1)
+
+
+@pytest.mark.parametrize("operation", ["check", "login"])
+async def test_notebook_worker_reports_archive_busy_not_auth_failure(
+    tmp_path, monkeypatch, operation
+):
+    from ai_memory.archive_lock import archive_lock
+
+    db = tmp_path / "archive.sqlite"
+    with Store(db):
+        pass
+    monkeypatch.setenv("AI_MEMORY_PYTHON", sys.executable)
+    backend = Backend(db)
+    with archive_lock(db):
+        result = await backend.call(operation, {})
+    assert result["error"]["code"] == "archive_busy"
+
+
+@pytest.mark.parametrize(
+    ("payload", "exit_status", "accepted"),
+    [
+        ({"status": {"sync_status": "up_to_date"}}, 1, False),
+        ({"status": {"sync_status": "pending"}}, 1, True),
+        ({"status": {"sync_status": "pending"}, "blocked": [{"reason": "timeout"}]}, 1, True),
+        ({"error": {"code": "network_error"}}, 1, True),
+        ({"status": {"sync_status": "pending"}}, 130, False),
+    ],
+)
+async def test_sync_worker_exit_cannot_be_reported_as_success(
+    tmp_path, monkeypatch, payload, exit_status, accepted
+):
+    import json
+
+    from mem_backend import BackendError
+
+    actual_spawn = asyncio.create_subprocess_exec
+
+    async def spawn(_python, *_args, **kwargs):
+        return await actual_spawn(
+            sys.executable,
+            "-c",
+            "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))",
+            json.dumps(payload),
+            str(exit_status),
+            **kwargs,
+        )
+
+    monkeypatch.setenv("AI_MEMORY_PYTHON", sys.executable)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    backend = Backend(tmp_path / "archive.sqlite")
+    if accepted:
+        assert await backend.call("sync") == payload
+    else:
+        with pytest.raises(BackendError):
+            await backend.call("sync")

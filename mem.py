@@ -9,10 +9,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import re
 import time
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any, ClassVar
 
 from rich.console import Group, RenderableType
@@ -30,7 +33,18 @@ from textual.widgets import Button, ContentSwitcher, Input, Static
 from mem_backend import Backend, BackendError, Citation
 from mem_flow import FlowCanvas
 
-VERSION = "1.0.0"
+
+def project_version(repo: Path) -> str:
+    try:
+        with (repo / "pyproject.toml").open("rb") as source:
+            project = tomllib.load(source).get("project")
+    except (OSError, ValueError):
+        return ""
+    version = project.get("version") if isinstance(project, dict) else None
+    if isinstance(version, str) and re.fullmatch(r"[0-9][0-9A-Za-z.+!_-]{0,63}", version):
+        return version
+    return ""
+
 
 # ───────────────── OpenCode "opencode" theme (dark) ─────────────────
 BG, PANEL, ELEM = (10, 10, 10), (20, 20, 20), (30, 30, 30)
@@ -678,7 +692,7 @@ class JobDialog(ModalScreen):
         label = {
             "running": "Ажиллаж байна",
             "done": "Дууссан",
-            "partial": "Дахин илгээх ажил үлдсэн",
+            "partial": job.partial_label or "Дахин илгээх ажил үлдсэн",
             "failed": "Алдаа гарлаа",
             "cancelled": "Зогсоосон",
             "stopping": "Зогсоож байна…",
@@ -777,7 +791,7 @@ class NotebookDialog(ModalScreen[str]):
 
     ACTIONS = (
         ("login", "Google нэвтрэх", True),
-        ("docs-connect", "Docs sync идэвхжүүлэх", True),
+        ("docs-connect", "Docs идэвхжүүлэх", True),
         ("check", "Шалгах", True),
         ("flow", "Урсгал", True),
         ("create", "Notebook үүсгэх", False),
@@ -811,12 +825,18 @@ class NotebookDialog(ModalScreen[str]):
             self.query_one(f"#{first_action}", Button).focus(scroll_visible=False)
 
     def on_resize(self, event: events.Resize) -> None:
-        if self.is_mounted:
+        if self.query("#nb-scroll"):
             self.fit()
 
     def fit(self) -> None:
         height = fit_dialog(self, 68, 6)
-        self.query_one("#nb-scroll").styles.max_height = max(3, height - 6)
+        actions = self.query_one(".nb-actions")
+        narrow = self.size.width < 62
+        actions.set_class(narrow, "nb-grid")
+        self.query_one("#docs-connect", Button).label = (
+            "Docs sync" if narrow else "Docs идэвхжүүлэх"
+        )
+        self.query_one("#nb-scroll").styles.max_height = max(3, height - (8 if narrow else 6))
 
     @on(Button.Pressed)
     def choose(self, event: Button.Pressed) -> None:
@@ -1421,6 +1441,7 @@ class Job:
     steps: list[Step] = field(default_factory=list)
     status: str = "running"
     error_code: str = ""
+    partial_label: str = ""
     notes: list[Text] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic)
     automatic: bool = False
@@ -1560,6 +1581,10 @@ class Mem(App):
         height: 1; width: auto; min-width: 0; padding: 0 1; margin-right: 1;
         border: none; background: #303030; color: #eeeeee;
     }
+    NotebookDialog .nb-actions.nb-grid {
+        layout: grid; grid-size: 2; grid-rows: 1; grid-gutter: 1 1; height: 3;
+    }
+    NotebookDialog .nb-actions.nb-grid Button { width: 1fr; margin-right: 0; }
     .nb-actions Button:focus { background: #fab283; color: #0a0a0a; }
     #ibody, #jbody, #jbar { height: auto; }
     #popup { layer: popup; background: #1e1e1e; height: auto; }
@@ -1591,6 +1616,7 @@ class Mem(App):
             )
         )
         self.backend = backend if backend is not None else Backend()
+        self.display_version = project_version(self.backend.repo)
         self.chats: list[Chat] = []
         self.chat_index: dict[str, Chat] = {}
         self.available_providers = list(WEB_PROVIDERS)
@@ -1601,7 +1627,9 @@ class Mem(App):
         self.sync_activity: dict[str, Any] = {}
         self.connection_status: dict[str, Any] = {}
         self.notebook_status: dict[str, Any] = {}
+        self.notebook_check_busy = False
         self.last_notebook_check: dict[str, Any] = {}
+        self.docs_login_status: dict[str, Any] = {}
         self.archive_error = ""
         self.archive_error_code = ""
         self.archive_loading = True
@@ -1636,7 +1664,9 @@ class Mem(App):
     def archive_state(self) -> str:
         if self.archive_loading:
             return "Архив уншиж байна…"
-        if self.archive_error_code == "archive_busy" and self.chats:
+        if self.archive_error_code == "archive_missing":
+            return "Архивын файл олдсонгүй"
+        if self.archive_error_code == "archive_busy" and self.archive_status:
             return "Архив завгүй · өмнөх мэдээлэл"
         if self.archive_error:
             return "Архив · алдаа"
@@ -1680,7 +1710,9 @@ class Mem(App):
         self.sync_activity = {}
         self.connection_status = {}
         self.notebook_status = {}
+        self.notebook_check_busy = False
         self.last_notebook_check = {}
+        self.docs_login_status = {}
         self.auto_sync = False
         self.auto_sync_preference = None
         self.auto_sync_due = None
@@ -1754,6 +1786,8 @@ class Mem(App):
                     and self.notebook_status["id"] != snapshot["notebook_id"]
                 ):
                     self.notebook_status = {}
+                    self.notebook_check_busy = False
+                    self.docs_login_status = {}
                 connection = snapshot["connection"]
                 if (
                     connection.get("state") == "configured"
@@ -1792,6 +1826,7 @@ class Mem(App):
             or self.auto_sync_due > time.time()
             or time.monotonic() < self.auto_retry_after
             or self.archive_error
+            or self.docs_auto_auth_hold()
             or self.sync_activity
             or self._exit
             or not self.is_running
@@ -1876,7 +1911,8 @@ class Mem(App):
             yield Click(Text(""), self.cmd_provider, id="sb-prov")
             yield Static(Text(""), id="sb-fill")
             yield Static(Text(""), id="sb-auto")
-            yield Static(tx(f"mem {VERSION}", MUTED), id="sb-ver")
+            label = f"mem {self.display_version}" if self.display_version else "mem"
+            yield Static(tx(label, MUTED), id="sb-ver")
         yield self.popup
 
     def on_mount(self) -> None:
@@ -1965,6 +2001,9 @@ class Mem(App):
 
     def update_notebook_status(self, result: dict) -> None:
         notebook = result.get("notebook") or {"error": result.get("error")}
+        self.notebook_check_busy = (notebook.get("error") or {}).get("code") == "archive_busy"
+        if self.notebook_check_busy:
+            return
         if notebook.get("connected"):
             self.notebook_status = notebook
         else:
@@ -2078,7 +2117,9 @@ class Mem(App):
             p.refresh_status()
         for screen in self.screen_stack[1:]:
             if isinstance(screen, FlowCanvas):
-                screen.update_status(self.flow_counts(), self.flow_notebook_label())
+                screen.update_status(
+                    self.flow_counts(), self.flow_notebook_label(), self.flow_archive_label()
+                )
             elif isinstance(screen, (DialogSelect, NotebookDialog, ChatDialog)):
                 screen.refresh_live()
 
@@ -2101,6 +2142,24 @@ class Mem(App):
             )
         bar.mount(*ws)
 
+    def docs_login_error(self) -> str:
+        if self.docs_login_status.get("ready") is True:
+            return ""
+        code = self.docs_login_status.get("code", "")
+        if code == "docs_web_auth_required" or any(
+            issue.get("reason") == "docs_web_auth_required"
+            for key in ("sync_preflight_errors", "sync_errors")
+            for issue in self.archive_status.get(key, ())
+        ):
+            return "docs_web_auth_required"
+        return code
+
+    def docs_auto_auth_hold(self) -> bool:
+        return (
+            self.archive_status.get("google_docs") is not None
+            and self.docs_login_error() == "docs_web_auth_required"
+        )
+
     def notice(self) -> tuple[str, str]:
         if self.archive_loading or self.archive_error_code == "archive_busy":
             return "", ""
@@ -2119,16 +2178,21 @@ class Mem(App):
             return "check", self.notebook_label()[0]
         if self.notebook_status.get("connected") and self.notebook_status.get("can_write") is False:
             return "login", "NotebookLM-д засах эрхтэй аккаунтаар нэвтрэх"
+        if (
+            self.docs_login_error() == "docs_web_auth_required"
+            and self.archive_status.get("google_docs") is not None
+        ):
+            return "login", "Docs нэвтрэлт шаардлагатай · /login"
         s = self.stats(all_chats=True)
         if failures := self.archive_status.get("sync_errors"):
             return "dashboard", sync_failure_text(failures[0])
         if s["failed"] or self.archive_status.get("sync_preflight_errors"):
             return "check", "NotebookLM sync-ийн алдаа байна"
         if remaining := s["syncable"] - s["done"]:
-            return "dashboard", f"NotebookLM рүү илгээх {remaining} чат байна"
+            return "dashboard", f"NotebookLM-д бүрэн баталгаажаагүй {remaining} чат байна"
         work = []
-        if segments := self.archive_status.get("pending_segments"):
-            work.append(f"{segments} багц шинэчлэх")
+        if segments := self.segments_needing_publication():
+            work.append(f"{segments} багцын нийтлэл баталгаажаагүй")
         if messages := self.archive_status.get("unassigned_messages"):
             work.append(f"{messages} мессеж нэмэх")
         if work:
@@ -2158,7 +2222,8 @@ class Mem(App):
             state, port = conn.get("state"), conn.get("port")
             label, color = {
                 "online": ("Receiver ажиллаж байна", GREEN),
-                "offline": ("Receiver зогссон", MUTED),
+                "offline": ("Receiver ажиллаж байгаа эсэх батлагдаагүй", MUTED),
+                "unverified": ("Receiver ажиллаж байгаа эсэх батлагдаагүй", MUTED),
                 "invalid": ("Receiver шалгалт амжилтгүй", RED),
                 "configured": ("Receiver тохируулсан", CYAN),
             }.get(state, ("Receiver-ийн төлөв тодорхойгүй", MUTED))
@@ -2168,7 +2233,13 @@ class Mem(App):
         return "Extension-ийн төлөв тодорхойгүй · үндсэн профайлаас бүртгэл олдсонгүй", MUTED
 
     def notebook_label(self) -> tuple[str, tuple]:
+        if self.notebook_check_busy:
+            if self.notebook_status.get("connected"):
+                return "NotebookLM · сүүлд батлагдсан, архив завгүй", YELLOW
+            return "NotebookLM · архив завгүй, дахин шалгана", YELLOW
         if self.notebook_status.get("connected"):
+            if self.notebook_status.get("can_write") is False:
+                return "NotebookLM · зөвхөн унших эрхтэй", YELLOW
             return "NotebookLM шалгалт амжилттай", GREEN
         if error := self.notebook_status.get("error"):
             if error.get("code") == "auth_required":
@@ -2203,6 +2274,8 @@ class Mem(App):
             auto, auto_color = "Auto ?", MUTED
         elif not self.archive_status.get("notebook_configured") or self.archive_error:
             auto, auto_color = "Auto /setup", YELLOW
+        elif self.auto_sync and not self.sync_timer_active and self.docs_auto_auth_hold():
+            auto, auto_color = "Auto ON · /login", YELLOW
         elif self.auto_sync:
             auto, auto_color = "Auto ON", GREEN
         else:
@@ -2233,6 +2306,10 @@ class Mem(App):
             t.append(p + "\n", style=rgb(TEXT if on else MUTED))
         self.q("#sidebar", Static).update(t)
 
+    def segments_needing_publication(self) -> int:
+        status = self.archive_status
+        return status.get("segments_needing_publication", status.get("pending_segments", 0))
+
     def refresh_dash(self) -> None:
         conn, conn_color = self.connection_label()
         notebook, nb_color = self.notebook_label()
@@ -2258,6 +2335,16 @@ class Mem(App):
             source_label = f"Ашиглах эх сурвалж · {eligible}"
         else:
             source_label = "Ашиглах эх сурвалж алга"
+        publication = (
+            [
+                tx(
+                    f"Нийтлэл нь баталгаажаагүй багц · {self.segments_needing_publication()}", MUTED
+                ),
+                tx(f"Нэмэх мессеж · {self.archive_status.get('unassigned_messages', 0)}", MUTED),
+            ]
+            if "pending_segments" in self.archive_status
+            else []
+        )
         nb = Text("\n").join(
             [
                 tx("NotebookLM", TEXT, True),
@@ -2265,14 +2352,7 @@ class Mem(App):
                 tx(source_label, YELLOW if eligible == 0 else TEXT),
                 tx(remote_label, MUTED),
                 *([tx(sync_phase_text(self.sync_activity), BLUE)] if self.sync_activity else []),
-                tx(
-                    f"Шинэчлэх багц · {self.archive_status.get('pending_segments', 0)}",
-                    MUTED,
-                ),
-                tx(
-                    f"Нэмэх мессеж · {self.archive_status.get('unassigned_messages', 0)}",
-                    MUTED,
-                ),
+                *publication,
                 *[
                     tx(sync_failure_text(failure), YELLOW)
                     for failure in self.archive_status.get("sync_errors", ())[:3]
@@ -2293,14 +2373,26 @@ class Mem(App):
         ready = self.archive_status.get("ready_conversations", 0)
         pending = self.archive_status.get("pending_conversations", 0)
         empty = saved - ready - pending
-        flow = Text("\n").join(
+        chats = (
             [
-                tx("Синкийн төлөв", TEXT, True),
                 tx(f"Хадгалсан чат · {saved}", CYAN),
                 tx(f"NotebookLM-д бэлэн · {ready}", GREEN),
                 tx(f"Хүлээгдэж буй чат · {pending}", YELLOW),
                 *([tx(f"Мессежгүй чат · {empty}", MUTED)] if empty > 0 else []),
+            ]
+            if self.archive_status
+            else [tx(self.archive_state, MUTED)]
+        )
+        flow = Text("\n").join(
+            [
+                tx("Синкийн төлөв", TEXT, True),
+                *chats,
                 tx(auto, MUTED),
+                *(
+                    [tx("Энэ TUI-аас шинэ автомат синк эхлэхгүй · Docs /login", YELLOW)]
+                    if self.auto_sync and not self.sync_timer_active and self.docs_auto_auth_hold()
+                    else []
+                ),
                 tx(f"Нэмэлт systemd таймер · {timer}", MUTED),
                 *(
                     [tx("Чат хадгалахад mem хаалттай байсан ч синк эхэлж болно.", MUTED)]
@@ -2886,11 +2978,19 @@ class Mem(App):
             rows.append(tx("Google Docs", TEXT, True))
             if docs is not None:
                 rows.append(
-                    tx(f"Docs sync идэвхтэй · {docs['indexed_parts']} Docs индексжсэн", GREEN)
+                    tx(f"Docs sync тохируулсан · {docs['indexed_parts']} Docs индексжсэн", CYAN)
                 )
             rows.append(
                 tx("NotebookLM, Docs нэг Google нэвтрэлттэй. /login командаар шинэчилнэ.", MUTED)
             )
+            if self.docs_login_status.get("ready") is True:
+                rows.append(tx("Сүүлд шалгахад Docs нэвтрэлт батлагдсан", GREEN))
+            elif self.docs_login_error() == "docs_web_auth_required":
+                rows.append(tx("Docs нэвтрэлт шаардлагатай · /login", YELLOW))
+            elif self.docs_login_error():
+                rows.append(tx("Docs нэвтрэлтийг баталгаажуулж чадсангүй", YELLOW))
+            else:
+                rows.append(tx("Docs нэвтрэлт шалгагдаагүй · /login", MUTED))
             if docs is None:
                 rows.append(tx("Docs-оор нийтлэхийг тусад нь идэвхжүүлнэ.", MUTED))
         if self.sync_activity:
@@ -2935,6 +3035,11 @@ class Mem(App):
             counts.update(docs_total=docs["documents"], docs_indexed=docs["indexed_parts"])
         return counts
 
+    def flow_archive_label(self) -> str:
+        if self.archive_loading or self.archive_error:
+            return self.archive_state
+        return ""
+
     def flow_notebook_label(self) -> str:
         return (
             sync_phase_text(self.sync_activity) if self.sync_activity else self.notebook_label()[0]
@@ -2945,7 +3050,10 @@ class Mem(App):
             if command:
                 self.call_after_refresh(lambda: self.run_cmd(command))
 
-        self.dialog(FlowCanvas(self.flow_counts(), self.flow_notebook_label()), chosen)
+        self.dialog(
+            FlowCanvas(self.flow_counts(), self.flow_notebook_label(), self.flow_archive_label()),
+            chosen,
+        )
 
     # — sync —
     def cmd_check(self, args: str = "") -> None:
@@ -3126,6 +3234,7 @@ class Mem(App):
                 local_step.state, local_step.detail = "done", f"{len(self.chats)} чат"
             if job.automatic and (
                 not self.auto_sync
+                or self.docs_auto_auth_hold()
                 or self.sync_activity
                 or self.auto_sync_due is None
                 or self.auto_sync_due > time.time()
@@ -3184,6 +3293,9 @@ class Mem(App):
                 title = self.notebook_status.get("title")
                 remote_step.detail = f"{title} · {ready} бэлэн эх" if title else f"{ready} бэлэн эх"
                 if kind in {"login", "setup"} and (docs := result.get("google_docs")):
+                    self.docs_login_status = docs
+                    if docs.get("ready") is not True:
+                        job.partial_label = "NotebookLM холбогдсон · Docs батлагдаагүй"
                     if docs.get("ready"):
                         remote_step.detail += " · Docs бэлэн"
                         if not docs.get("enabled"):
@@ -3212,6 +3324,7 @@ class Mem(App):
                             )
                         )
             elif kind == "docs-connect":
+                self.docs_login_status = {"ready": True}
                 remote_step.detail = "Google Docs sync идэвхтэй"
             else:
                 completed, deferred = result.get("completed", 0), result.get("deferred", 0)
@@ -3257,8 +3370,11 @@ class Mem(App):
                 elif work_left:
                     job.notes.append(tx("Илгээх ажил архивын дараалалд үлдлээ.", ORANGE))
             remote_step.state = "done"
-            job.status = "partial" if deferred or work_left else "done"
-            if job.status == "partial":
+            job.status = "partial" if deferred or work_left or job.partial_label else "done"
+            if job.partial_label:
+                self.note("WARN", job.partial_label)
+                self.toast(job.partial_label, "warning")
+            elif job.status == "partial":
                 self.note("WARN", job.title + " · илгээх ажил үлдсэн")
                 if not job.automatic:
                     self.toast("Илгээх ажил архивын дараалалд үлдлээ.", "warning")
@@ -3267,6 +3383,8 @@ class Mem(App):
                 if not job.automatic:
                     self.toast(job.title + " дууслаа")
         except BackendError as error:
+            if error.code == "docs_web_auth_required" and generation == self.archive_generation:
+                self.docs_login_status = {"ready": False, "code": error.code}
             if (
                 kind == "check"
                 and current_step is remote_step

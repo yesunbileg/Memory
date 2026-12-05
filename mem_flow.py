@@ -97,12 +97,15 @@ class FlowCanvas(ModalScreen[str]):
     FlowCanvas.-compact #flow-footer { margin-top: 0; }
     """
 
-    def __init__(self, counts: dict, notebook_label: str) -> None:
+    def __init__(self, counts: dict, notebook_label: str, archive_label: str = "") -> None:
         super().__init__()
         self.counts = counts
         self.notebook_label = notebook_label
+        self.archive_label = archive_label
 
     def status_labels(self) -> dict[str, str]:
+        if self.archive_label:
+            return {"archive": self.archive_label, "sync": self.notebook_label}
         total = self.counts.get("total", 0)
         done = self.counts.get("done", 0)
         syncable = self.counts.get("syncable", 0)
@@ -129,11 +132,15 @@ class FlowCanvas(ModalScreen[str]):
             "/sync өөрчлөгдсөн Markdown хэсгүүдийг NotebookLM-д бүтнээр нь байршуулна.",
         )
 
-    def update_status(self, counts: dict, notebook_label: str) -> None:
-        if (counts, notebook_label) == (self.counts, self.notebook_label):
+    def update_status(self, counts: dict, notebook_label: str, archive_label: str = "") -> None:
+        if (counts, notebook_label, archive_label) == (
+            self.counts,
+            self.notebook_label,
+            self.archive_label,
+        ):
             return
         changed_mode = ("docs_total" in counts) != ("docs_total" in self.counts)
-        self.counts, self.notebook_label = counts, notebook_label
+        self.counts, self.notebook_label, self.archive_label = counts, notebook_label, archive_label
         if changed_mode:
             overview, title, description = self.sync_copy()
             self.query_one("#flow-overview", Static).update(overview)

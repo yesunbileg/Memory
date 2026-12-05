@@ -149,7 +149,11 @@ class Backend:
         return view
 
     def snapshot(self) -> dict:
-        from ai_memory.publication import allowed_sources, published_message_counts
+        from ai_memory.publication import (
+            allowed_sources,
+            current_segments,
+            published_message_counts,
+        )
         from ai_memory.sync_activity import read_sync_activity
 
         with self._archive() as (conn, version):
@@ -161,6 +165,11 @@ class Backend:
                     view, sources, comparison_cache=self._coverage_cache
                 )
                 status = view.status(sources=sources, published=published)
+                # A matching source_map revision alone does not prove publication:
+                # its receipt can be missing, unverified, or excluded from use.
+                status["segments_needing_publication"] = status["segments"] - len(
+                    current_segments(sources)
+                )
             else:
                 status = {
                     "notebook_configured": bool(view.get_setting("notebook_id")),
@@ -438,7 +447,7 @@ class Backend:
                     "ok": "online",
                     "unauthorized": "invalid",
                     "different_archive": "invalid",
-                    "incompatible": "offline",
+                    "incompatible": "unverified",
                 }.get(status, "configured")
                 return {
                     **result,
@@ -560,8 +569,24 @@ class Backend:
             ) from None
         if not isinstance(result, dict):
             raise BackendError("AI Memory буруу хариу буцаалаа.", code="backend_unavailable")
-        if proc.returncode and not any(key in result for key in ("error", "status", "notebook")):
-            raise BackendError("AI Memory-ийн үйлдэл амжилтгүй боллоо.")
+        if proc.returncode:
+            # CLI exit 1 also carries structured failures/partial sync results.
+            # A success-shaped snapshot cannot override a failed or interrupted worker.
+            status = result.get("status")
+            valid_failure = isinstance(result.get("error"), dict) or (
+                operation in _SYNC_OPERATIONS
+                and (
+                    result.get("blocked")
+                    or result.get("archive_pending")
+                    or (
+                        operation == "sync"
+                        and isinstance(status, dict)
+                        and status.get("sync_status") == "pending"
+                    )
+                )
+            )
+            if proc.returncode != 1 or not valid_failure:
+                raise BackendError("AI Memory-ийн үйлдэл амжилтгүй боллоо.")
         if operation == "ask" and "answer" in result:
             result["answer"] = display_text(result["answer"])
             result["citations"] = await asyncio.to_thread(
@@ -643,6 +668,7 @@ def _worker(repo: str, db: str, operation: str) -> int:
 
         return main(args, progress=emit) or 0
     if operation in {"check", "login", "setup"}:
+        from ai_memory.archive_lock import ArchiveBusyError
         from ai_memory.notebook import (
             NotebookLMError,
             check_notebook_connection,
@@ -665,6 +691,13 @@ def _worker(repo: str, db: str, operation: str) -> int:
                     "Холболт цонхоор дахин оролдоорой."
                 )
             result = {"error": {"code": error.code, "message": message}}
+        except ArchiveBusyError:
+            result = {
+                "error": {
+                    "code": "archive_busy",
+                    "message": "Архив завгүй байна. Түр хүлээгээд дахин оролдоно уу.",
+                }
+            }
         except (OSError, RuntimeError, ValueError, TypeError):
             result = {
                 "error": {
