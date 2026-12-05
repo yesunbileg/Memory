@@ -75,6 +75,14 @@ def parser():
         "--rust-bin", type=Path, required=True, help="Absolute path to your trusted Rust adviser"
     )
     sync_plan.add_argument("--mode", choices=("automatic", "manual"), default="automatic")
+    migration = sub.add_parser(
+        "masking-migration-plan",
+        help="Preview local masking migration holds without applying them",
+        description="Read-only assessment of a closed backup. Does not migrate or publish.",
+    )
+    migration.add_argument(
+        "--snapshot", type=Path, required=True, help="Closed private backup; does not use --db"
+    )
     restore = sub.add_parser("restore", help="Restore a backup into a new --db archive path")
     restore.add_argument("backup", type=Path)
     build = sub.add_parser("build", help="Generate Markdown segments, without networking")
@@ -337,6 +345,10 @@ def execute(args, *, progress=None):
         from .rust_sync_bridge import sync_plan
 
         return sync_plan(args.snapshot, args.rust_bin, args.mode)
+    if args.command == "masking-migration-plan":
+        from .mask_policy_migration import snapshot_plan
+
+        return snapshot_plan(args.snapshot)
     if args.command == "rust-catalog":
         from .rust_catalog import chronological_backup
 

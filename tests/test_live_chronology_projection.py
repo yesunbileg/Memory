@@ -109,3 +109,31 @@ def test_real_read_only_backend_snapshot_retains_full_rows(tmp_path):
             "CG-Z",
         ]
         assert active["status"]["messages"] == first["status"]["messages"]
+
+
+def test_active_sql_uses_set_membership_and_retains_each_chat_once(tmp_path):
+    with Store(tmp_path / "archive.sqlite") as store:
+        db = store.connection
+        fixture(store)
+
+        def trace_query(segment_id):
+            traces = []
+            db.set_trace_callback(traces.append)
+            try:
+                rows = Backend._chats(db, {"CG-A": 2, "CG-Z": 2}, segment_id)
+            finally:
+                db.set_trace_callback(None)
+            (query,) = (item for item in traces if item.lstrip().startswith("WITH message_totals"))
+            return rows, query
+
+        active, query = trace_query("SEG-001")
+        assert len(active) == len({r["id"] for r in active}) == 6
+        assert [r["id"] for r in active if r["nb"] == "running"] == ["CG-A", "CG-Z"]
+        assert "IN (SELECT conversation_id FROM active_chats)" in query
+        plan = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + query)]
+        assert not any("active_chats LEFT-JOIN" in step for step in plan)
+        idle, idle_query = trace_query(None)
+        assert "active_chats" not in idle_query
+        for segment_id in ("missing", "OLD"):
+            assert trace_query(segment_id)[0] == idle
+        assert [r["id"] for r in active] == [r["id"] for r in idle]

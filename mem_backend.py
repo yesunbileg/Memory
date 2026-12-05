@@ -334,23 +334,22 @@ class Backend:
         from ai_memory.diagnostics import SAFE_FAILURES
 
         if active_segment is None:
-            active_lookup = active_join = ""
+            active_lookup = ""
             running_value = "0"
             parameters = ()
         else:
-            # Resolve this segment once via its existing membership index. Projecting
-            # distinct conversations keeps one row per chat even for multi-message segments.
+            # Resolve memberships once via the existing segment index. IN keeps
+            # one output row per chat and avoids a repeated scan of a joined set.
             active_lookup = """
             , active_chats AS (
-                SELECT DISTINCT m.conversation_id
+                SELECT m.conversation_id
                 FROM segments s
                 JOIN segment_messages sm ON sm.segment_id=s.id
                 JOIN messages m ON m.id=sm.message_id
                 WHERE s.id=? AND s.state!='retired'
             )
             """
-            active_join = "LEFT JOIN active_chats ON active_chats.conversation_id=c.id"
-            running_value = "active_chats.conversation_id IS NOT NULL"
+            running_value = "c.id IN (SELECT conversation_id FROM active_chats)"
             parameters = (active_segment,)
 
         query = f"""
@@ -373,7 +372,6 @@ class Backend:
                 {running_value} AS running
             FROM conversations c LEFT JOIN message_totals ON message_totals.conversation_id=c.id
             LEFT JOIN errors ON errors.conversation_id=c.id
-            {active_join}
         """
         chats = []
         for (

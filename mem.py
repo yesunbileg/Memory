@@ -136,8 +136,18 @@ def sync_phase_text(activity: dict) -> str:
     return " · ".join((_sync_phase_label(activity), *sync_progress_lines(activity)))
 
 
+_SENSITIVE_SYNC_TEXT = (
+    "Нууц утга илэрсэн тул синк саатлаа. Эхээсээ нууц утгыг арилгаад дахин импортлоно уу."
+)
+
+
 def sync_failure_text(failure: dict) -> str:
     reason = failure.get("reason")
+    if reason == "SensitiveData":
+        segment = failure.get("segment_id")
+        if isinstance(segment, str) and re.fullmatch(r"SEG-[0-9]{3,32}", segment):
+            return f"{segment} · {_SENSITIVE_SYNC_TEXT}"
+        return _SENSITIVE_SYNC_TEXT
     label = {
         "docs_web_not_sent": "Google Docs-д бичих хүсэлт эхлээгүй",
         "docs_web_uncertain": "Google Docs-ийн бичилт баталгаажихыг хүлээж байна",
@@ -2209,6 +2219,15 @@ class Mem(App):
             and self.docs_login_error() == "docs_web_auth_required"
         )
 
+    def _sync_notices(self) -> list[dict]:
+        issues = list(self.archive_status.get("sync_errors", ()))
+        if not any(issue.get("reason") == "SensitiveData" for issue in issues) and any(
+            issue.get("reason") == "SensitiveData"
+            for issue in self.archive_status.get("sync_preflight_errors", ())
+        ):
+            issues.append({"reason": "SensitiveData"})
+        return sorted(issues, key=lambda issue: issue.get("reason") != "SensitiveData")
+
     def notice(self) -> tuple[str, str]:
         if self.archive_loading or self.archive_error_code == "archive_busy":
             return "", ""
@@ -2233,7 +2252,7 @@ class Mem(App):
         ):
             return "login", "Docs нэвтрэлт шаардлагатай · /login"
         s = self.stats(all_chats=True)
-        if failures := self.archive_status.get("sync_errors"):
+        if failures := self._sync_notices():
             return "dashboard", sync_failure_text(failures[0])
         if s["failed"] or self.archive_status.get("sync_preflight_errors"):
             return "check", "NotebookLM sync-ийн алдаа байна"
@@ -2402,10 +2421,7 @@ class Mem(App):
                 tx(remote_label, MUTED),
                 *([tx(sync_phase_text(self.sync_activity), BLUE)] if self.sync_activity else []),
                 *publication,
-                *[
-                    tx(sync_failure_text(failure), YELLOW)
-                    for failure in self.archive_status.get("sync_errors", ())[:3]
-                ],
+                *[tx(sync_failure_text(failure), YELLOW) for failure in self._sync_notices()[:3]],
             ]
         )
         preference = "асаалттай" if self.auto_sync_preference else "унтраалттай"
@@ -3325,6 +3341,8 @@ class Mem(App):
             if kind == "setup" and archive_ready:
                 local_step.state, local_step.detail = "done", f"{len(self.chats)} чат"
             if error := result.get("error"):
+                if error.get("code") == "SensitiveData":
+                    raise BackendError(_SENSITIVE_SYNC_TEXT, code="SensitiveData")
                 if error.get("code") == "docs_web_auth_required":
                     error = {**error, "message": "Google нэвтрэлтээ /login командаар шинэчлээрэй."}
                 raise BackendError(
@@ -3386,6 +3404,11 @@ class Mem(App):
                     or self.archive_status.get("sync_status") == "pending"
                 )
                 if blocked := result.get("blocked"):
+                    sensitive = next(
+                        (item for item in blocked if item.get("reason") == "SensitiveData"), None
+                    )
+                    if sensitive is not None:
+                        raise BackendError(sync_failure_text(sensitive), code="SensitiveData")
                     reasons = list(
                         dict.fromkeys(
                             str(item.get("reason", "operation_failed")) for item in blocked

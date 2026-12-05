@@ -16,6 +16,16 @@ Opening a schema 1 or 2 archive upgrades it transactionally to schema 3. The upg
 
 Use `backup` for a consistent, portable SQLite backup. It includes source text, IDs, revisions, sync mappings, jobs and their pending snapshot bytes. Protect it like the original. `restore` accepts schema 2 and 3 portable backups, requires a fresh destination and recreates the required private snapshot files locally. A restored archive has a new identity and starts offline with automatic publication off. The old notebook ID is private provenance only: old remote mappings, queued remote operations, and deletion rights are not reactivated. Verified pending snapshot files from the backup are kept privately in `ARCHIVE.sqlite.files/prior-sync/` for inspection, not for replay. The original backup is unchanged. Pair the browser again if needed and explicitly bind a **new** notebook via `ai-memory --db PATH init --notebook-id ID` or `/setup` before a manual sync. Reusing the old notebook can create duplicates; keep one publisher per notebook.
 
+## Inspect masking migration candidates
+
+Run the assessment against a closed, private backup, not the live archive:
+
+```sh
+ai-memory masking-migration-plan --snapshot /private/backups/archive-01.sqlite
+```
+
+This command reads at most 128 MiB and reports a count plus fixed hold codes. Zero candidates with no holds means there is no candidate in that copy. A positive count identifies only local evidence of a never-started job; it is not proof about remote data or permission to upload. Pending uploads with ambiguous evidence, mapped sources, and Google Docs or cold archive history remain held for review. The command does not apply a migration, change files, or contact a provider.
+
 Default exports are immutable, complete directories below `ARCHIVE.sqlite.files/exports/`. The command returns the exact directory. Explicit export destinations must be new or empty.
 
 ## Монгол

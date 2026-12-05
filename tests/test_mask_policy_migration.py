@@ -1,0 +1,225 @@
+"""Synthetic provider-free migration planner checks."""
+
+import hashlib
+import sqlite3
+from contextlib import closing
+
+import pytest
+from test_store import conversation
+
+from ai_memory.mask_policy_migration import plan_v4
+from ai_memory.segments import SegmentBuilder
+from ai_memory.store import Store
+from ai_memory.sync import SyncEngine
+
+
+@pytest.fixture
+def candidate(tmp_path):
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        builder.build()
+        SyncEngine(store, builder, None, tmp_path / "sync")._enqueue()
+        yield store
+
+
+def preview(store, tmp_path):
+    file = tmp_path / "preview.sqlite"
+    # Raw SQLite copy intentionally allows synthetic malformed evidence to reach this unit.
+    with closing(sqlite3.connect(file)) as copy:
+        store.connection.backup(copy)
+        copy.execute("PRAGMA journal_mode=DELETE")
+    before = file.read_bytes()
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        plan = plan_v4(conn)
+        assert conn.in_transaction
+    assert file.read_bytes() == before
+    assert not list(tmp_path.glob("preview.sqlite-*"))
+    return plan
+
+
+def test_candidate_is_proven_only_locally(candidate, tmp_path):
+    result = preview(candidate, tmp_path)
+    assert result.eligible and result.candidates == 1 and not result.holds
+    assert candidate.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "pending"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "UPDATE sync_jobs SET stage='uploading'",
+        "UPDATE sync_jobs SET stage='uncertain'",
+        "UPDATE sync_jobs SET stage='registered',new_source_id='synthetic'",
+        "UPDATE sync_jobs SET stage='processing'",
+        "UPDATE sync_jobs SET stage='ready'",
+        "UPDATE sync_jobs SET stage='cleanup'",
+        "UPDATE sync_jobs SET stage='missing'",
+        "UPDATE sync_jobs SET stage='unknown'",
+        "UPDATE sync_jobs SET prior_source_ids='[]'",
+        "UPDATE sync_jobs SET prior_source_ids='junk'",
+        "UPDATE sync_jobs SET new_source_id='synthetic'",
+        "UPDATE sync_jobs SET failure_phase='upload'",
+        """UPDATE sync_jobs SET old_source_ids='["synthetic"]'""",
+        "UPDATE outbound_revisions SET sha256='bad'",
+        "UPDATE sync_jobs SET attempts=1",
+        "UPDATE segments SET revision=revision+1",
+        "UPDATE sync_jobs SET title='not-validated.md'",
+        """INSERT INTO checkpoints VALUES('markdown-upload-name:1','"synthetic.md"')""",
+        """INSERT INTO checkpoints VALUES('docs-web:synthetic','{}')""",
+        """INSERT INTO settings VALUES('cold_archive_plan','{}')""",
+        "CREATE TABLE google_docs_parts (dummy)",
+    ],
+)
+def test_ambiguous_or_unqualified_archive_never_authorizes_migration(candidate, tmp_path, mutation):
+    with candidate.connection:
+        candidate.connection.execute(mutation)
+    result = preview(candidate, tmp_path)
+    assert not result.eligible and result.holds
+    assert result.candidates == 0
+
+
+def test_refuses_to_borrow_write_capable_connection(candidate):
+    with candidate.read_snapshot():
+        result = plan_v4(candidate.connection)
+        assert not result.eligible and result.holds == ("read_snapshot_required",)
+
+
+def test_rechecks_owner_marker_even_for_internally_matching_digest(candidate, tmp_path):
+    with candidate.connection as db:
+        segment, revision, blob = db.execute(
+            "SELECT segment_id,revision,snapshot FROM outbound_revisions"
+        ).fetchone()
+        blob = blob.replace(b"archive_receipt:", b"other_receipt:  ", 1)
+        sha = hashlib.sha256(blob).hexdigest()
+        db.execute("UPDATE outbound_revisions SET snapshot=?,sha256=?", (blob, sha))
+        db.execute("UPDATE sync_jobs SET title=?", (f"{segment}-r{revision}-{sha[:16]}.md",))
+    result = preview(candidate, tmp_path)
+    assert result.holds == ("missing_v3_provenance",)
+
+
+def test_mapped_archive_is_held_without_changing_source_evidence(candidate, tmp_path):
+    with candidate.connection as db:
+        db.execute("INSERT INTO source_map SELECT id,'synthetic',revision FROM segments")
+    result = preview(candidate, tmp_path)
+    assert result.holds == ("mapped_sources_require_review",)
+
+
+def test_prior_empty_inventory_is_distinct_from_initial_null(candidate, tmp_path):
+    with candidate.connection:
+        candidate.connection.execute("UPDATE sync_jobs SET stage='blocked',prior_source_ids='[]'")
+    result = preview(candidate, tmp_path)
+    assert result.holds == ("not_proven_never_entered_upload",)
+
+
+def test_completed_rows_are_history_not_migration_candidates(candidate, tmp_path):
+    with candidate.connection:
+        candidate.connection.execute("UPDATE sync_jobs SET stage='superseded'")
+    result = preview(candidate, tmp_path)
+    assert result.eligible and result.candidates == 0
+
+
+def test_real_cli_uses_only_explicit_private_copy(candidate, tmp_path, capsys, monkeypatch):
+    import json
+
+    from ai_memory.archive_files import backup_archive
+    from ai_memory.cli import main
+
+    snapshot = tmp_path / "explicit-copy.sqlite"
+    ignored = tmp_path / "do-not-open.sqlite"
+    backup_archive(candidate, snapshot)
+    before = snapshot.read_bytes()
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("CLI opened live Store or attempted network")
+
+    monkeypatch.setattr(Store, "__init__", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    assert main(["--db", str(ignored), "masking-migration-plan", "--snapshot", str(snapshot)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "scope": "local_snapshot_only",
+        "applied": False,
+        "remote_verified": False,
+        "candidate_jobs": 1,
+        "blocked": [],
+    }
+    assert snapshot.read_bytes() == before and not ignored.exists()
+    assert not list(tmp_path.glob("explicit-copy.sqlite-*"))
+
+
+@pytest.mark.parametrize(
+    ("kind", "code"),
+    [
+        ("live", "snapshot_required"),
+        ("sidecar", "snapshot_required"),
+        ("writer_lock", "snapshot_required"),
+        ("symlink", "archive_unavailable"),
+        ("public", "snapshot_not_private"),
+        ("hardlink", "snapshot_not_private"),
+        ("held_descriptor", "snapshot_busy"),
+        ("oversized", "preview_limit"),
+        ("changed", "snapshot_changed"),
+    ],
+)
+def test_cli_rejects_unsafe_path_without_echo(candidate, tmp_path, capsys, monkeypatch, kind, code):
+    import fcntl
+    import json
+    import os
+    from contextlib import ExitStack
+
+    from ai_memory import mask_policy_migration as planner
+    from ai_memory.archive_files import backup_archive
+    from ai_memory.cli import main
+
+    marker = "synthetic-private-path"
+    path = tmp_path / (marker + ".sqlite")
+    with ExitStack() as stack:
+        if kind == "live":
+            path = candidate.path
+        elif kind in ("hardlink", "symlink"):
+            target = tmp_path / "copy.sqlite"
+            backup_archive(candidate, target)
+            if kind == "hardlink":
+                os.link(target, path)
+            else:
+                path.symlink_to(target)
+        else:
+            backup_archive(candidate, path)
+            if kind == "sidecar":
+                path.with_name(path.name + "-journal").touch()
+            if kind == "writer_lock":
+                path.with_name(path.name + ".sync.lock").touch()
+            if kind == "public":
+                path.chmod(0o644)
+            if kind == "held_descriptor":
+                handle = stack.enter_context(path.open("rb"))
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if kind == "oversized":
+                monkeypatch.setattr(planner, "_MAX_SNAPSHOT", 1)
+            if kind == "changed":
+                original = planner.plan_v4
+
+                def replace(conn):
+                    copy = tmp_path / "replacement.sqlite"
+                    backup_archive(candidate, copy)
+                    copy.replace(path)
+                    return original(conn)
+
+                monkeypatch.setattr(planner, "plan_v4", replace)
+        assert main(["masking-migration-plan", "--snapshot", str(path)]) == 1
+    output = capsys.readouterr()
+    assert marker not in output.out + output.err
+    result = json.loads(output.out)
+    assert result["blocked"] == [code] and result["candidate_jobs"] == 0
+    assert result["applied"] is False and result["remote_verified"] is False
+
+
+def test_cli_requires_explicit_copy_even_when_global_db_is_set(tmp_path, capsys):
+    from ai_memory.cli import main
+
+    ignored = tmp_path / "synthetic-private-path.sqlite"
+    with pytest.raises(SystemExit, match="2"):
+        main(["--db", str(ignored), "masking-migration-plan"])
+    assert not ignored.exists() and str(ignored) not in capsys.readouterr().err
