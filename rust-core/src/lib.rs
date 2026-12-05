@@ -11,6 +11,7 @@ pub mod show;
 pub mod storage;
 pub mod sync_batch;
 pub mod sync_decision;
+pub mod sync_journal;
 pub mod sync_queue;
 pub mod sync_recovery;
 pub mod terminal_chat;
