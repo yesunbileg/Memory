@@ -167,3 +167,27 @@ reordered snapshots, changed prefix versions, alternate captures, and
 published or segmented state remain unsupported. Use this only with a closed,
 private backup and a new output, not a live archive or the normal collector.
 This does not transfer live writer ownership or establish search-index parity.
+
+## Read-only proof for incremental OpenCode source checkpoints
+
+Given the exact previously selected OpenCode source path and a freshly
+generated Python dependency fingerprint, the Rust library can compare it with
+the source checkpoint in a caller-pinned read-only WAL snapshot. This is
+limited to the ordinary single-source key, not Codex metadata or independent
+directory entries. The probe returns a match decision, not the stored path,
+fingerprint, or any message. It does not open source paths or advance a
+checkpoint, and cannot itself authorize skipping a subsequent scan. The normal
+collector and writer remain unchanged. Detached restore deliberately does not
+retain normal source fingerprints; the probe is not a portable cache.
+
+Run the optional real CLI comparison with Python 3.12, normal Memory Python
+dependencies, and Node 24:
+
+    AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
+      cargo test --locked --manifest-path rust-core/Cargo.toml \
+      --test import_resume -- --include-ignored
+
+The fixture checks that changing only a dependent OpenCode part invalidates
+the old fingerprint, and that the ordinary Python collector and the Rust
+probe agree before and after the new checkpoint. This is native-import
+checkpoint parity, not a text search index or NotebookLM indexing.

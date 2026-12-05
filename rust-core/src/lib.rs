@@ -2,6 +2,7 @@
 
 pub mod detector;
 pub mod import;
+pub mod import_resume;
 pub mod import_writer;
 pub mod mcp_input;
 pub mod partition;
