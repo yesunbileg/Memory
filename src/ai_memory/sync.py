@@ -902,6 +902,35 @@ class SyncEngine:
             ).fetchone()
         )
 
+    def _matches_markdown_approval(self, job, text):
+        """Check the selected job and its immutable bytes under the send transaction."""
+        raw = text.encode("utf-8")
+        return (
+            self.store.connection.execute(
+                """SELECT 1 FROM sync_jobs j
+               JOIN segments s ON s.id=j.segment_id AND s.revision=j.revision
+               JOIN outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
+               WHERE j.id=? AND j.segment_id=? AND j.revision=? AND j.title=?
+                 AND j.stage=? AND j.stage IN ('pending','blocked') AND j.new_source_id IS NULL
+                 AND j.prior_source_ids IS ? AND j.old_source_ids=?
+                 AND s.state IN ('open','sealed') AND s.content_hash<>''
+                 AND o.masking_policy=? AND o.sha256=? AND o.snapshot=?""",
+                (
+                    job["id"],
+                    job["segment_id"],
+                    job["revision"],
+                    job["title"],
+                    job["stage"],
+                    job["prior_source_ids"],
+                    job["old_source_ids"],
+                    MASKING_POLICY,
+                    snapshot_sha256(raw),
+                    raw,
+                ),
+            ).fetchone()
+            is not None
+        )
+
     def _release_missing_upload(self, job):
         db = self.store.connection
         source_id = job["new_source_id"]
@@ -965,9 +994,9 @@ class SyncEngine:
                     if current["revision"] != job["revision"]:
                         raise RuntimeError("Pending revision snapshot missing; archive retained")
                     self._migrate_pending_snapshot(job)
-                    job["title"] = db.execute(
-                        "SELECT title FROM sync_jobs WHERE id=?", (job["id"],)
-                    ).fetchone()[0]
+                    job = dict(
+                        db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
+                    )
                     path = self.output_dir / job["title"]
                 text = path.read_bytes().decode("utf-8")
                 expected = _filename(job["segment_id"], job["revision"], text)
@@ -1052,6 +1081,10 @@ class SyncEngine:
                                 if job["segment_id"] in self._dispatch_upload_holds(native=False):
                                     # Recheck after awaiting remote inventory, on the same
                                     # transaction that would claim an outbound attempt.
+                                    return False
+                                if not self._matches_markdown_approval(job, text):
+                                    # Evidence changed during inventory: never claim, transfer,
+                                    # or overwrite the current journal state with stale facts.
                                     return False
                                 source_names.set_markdown_submission_name(self.store, job)
                                 db.execute(

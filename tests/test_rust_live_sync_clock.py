@@ -116,6 +116,51 @@ def test_native_cache_observes_other_writer_and_cold_due(tmp_path, monkeypatch):
         assert store.auto_sync_due() == store._auto_sync_due_python()
 
 
+@pytest.mark.parametrize("started_enabled", [False, True])
+def test_store_discards_native_due_if_other_writer_commits(tmp_path, monkeypatch, started_enabled):
+    from test_store import conversation
+
+    from ai_memory import rust_live_sync_clock
+
+    path = tmp_path / "archive.sqlite"
+    helper = tmp_path / "memory-rust-sync-clock"
+    helper.touch()
+    with Store(path) as store, Store(path) as writer:
+        writer.set_setting("notebook_id", "fixture-notebook")
+        writer.set_setting("tui_auto_sync", started_enabled)
+        writer.ingest(conversation())
+        monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: helper)
+
+        def clock(_path, _identity):
+            stale_due = 0 if started_enabled else None
+            assert store._auto_sync_due_python() == stale_due
+            writer.set_setting("tui_auto_sync", not started_enabled)
+            return True, stale_due
+
+        monkeypatch.setattr(rust_live_sync_clock, "read_auto_due", clock)
+        assert store.auto_sync_due() == (None if started_enabled else 0)
+        assert getattr(store, "_native_sync_clock", None) is None
+
+
+def test_native_cache_observes_same_path_helper_replacement(tmp_path, monkeypatch):
+    from ai_memory import rust_live_sync_clock
+
+    helper = tmp_path / "memory-rust-sync-clock"
+    helper.write_text("before")
+    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: helper)
+    answers = iter([(True, None), (True, 0)])
+    monkeypatch.setattr(rust_live_sync_clock, "read_auto_due", lambda *_args: next(answers))
+
+    with Store(tmp_path / "archive.sqlite") as store:
+        assert rust_live_sync_clock.live_auto_due(store) == (True, None)
+        assert rust_live_sync_clock.live_auto_due(store) == (True, None)
+        replacement = tmp_path / "replacement"
+        replacement.write_text("after!")
+        replacement.replace(helper)
+        assert rust_live_sync_clock.live_auto_due(store) == (True, 0)
+        assert rust_live_sync_clock.live_auto_due(store) == (True, 0)
+
+
 async def test_native_gate_wakes_one_real_worker_cycle_then_idles(tmp_path, monkeypatch):
     from test_store import conversation
     from test_sync import Remote

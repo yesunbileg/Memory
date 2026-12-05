@@ -25,10 +25,13 @@ def _identity(path):
 
 def _change_stamp(store, identity, binary):
     # data_version observes other writers; total_changes covers commits
-    # made through this same Store. A racing commit prevents memoization.
+    # made through this same Store. Do not use a cached answer after an
+    # editable install replaces the bundled clock at the same path.
+    helper = binary.stat()
     return (
         identity,
         binary,
+        (helper.st_dev, helper.st_ino, helper.st_size, helper.st_ctime_ns),
         store.connection.execute("PRAGMA main.data_version").fetchone()[0],
         store.connection.total_changes,
     )
@@ -109,8 +112,9 @@ def live_auto_due(store) -> tuple[bool, float | None]:
         available, due = read_auto_due(store.path, before)
         if not available:
             return _UNAVAILABLE
-        if _change_stamp(store, before, binary) == stamp:
-            store._native_sync_clock = (stamp, due)
+        if _change_stamp(store, before, binary) != stamp:
+            return _UNAVAILABLE
+        store._native_sync_clock = (stamp, due)
         return True, due
     except (OSError, ValueError, sqlite3.Error):
         pass

@@ -1,0 +1,94 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from mem_backend import Backend
+
+
+@pytest.mark.parametrize("width", [54, 100])
+async def test_indexing_progress_reaches_terminal_cells(width, request):
+    pytest.importorskip("textual")
+    from mem import JobDialog, Mem
+
+    class OfflineBackend(Backend):
+        def __init__(self):
+            super().__init__(Path("/nonexistent/synthetic-tui-unused.sqlite"))
+            self.release = asyncio.Event()
+
+        def snapshot(self):
+            return {
+                "chats": [],
+                "status": {"notebook_configured": True},
+                "auto_sync_preference": False,
+                "connection": {},
+            }
+
+        def background_sync_timer_active(self):
+            return False
+
+        async def call(self, operation, question="", *, on_progress=None):
+            assert operation == "sync"
+            on_progress(
+                {
+                    "phase": "readiness",
+                    "segment_id": "SEG-001",
+                    "tasks_processed": 2,
+                    "tasks_total": 5,
+                    "tasks_completed": 1,
+                    "upload_bytes_acknowledged": 8192,
+                    "upload_seconds": 2,
+                    "docs_write_bytes_acknowledged": 2048,
+                    "docs_write_seconds": 0.5,
+                }
+            )
+            await self.release.wait()
+            return {"completed": 1, "deferred": 0}
+
+    class OfflineMem(Mem):
+        def poll_notebook(self):
+            pass
+
+        def poll_connection(self):
+            pass
+
+    def cells():
+        update = app.screen._compositor.render_full_update()
+        return "\n".join("".join(strip.text for strip in line) for line in update.strips)
+
+    async def until(pilot, condition):
+        for _ in range(30):
+            await pilot.pause(0.05)
+            if condition():
+                return
+        assert condition()
+
+    backend = OfflineBackend()
+    app = OfflineMem(backend)
+    async with app.run_test(size=(width, 24)) as pilot:
+        try:
+            await until(pilot, lambda: not app.archive_loading)
+            app.start_job("sync")
+            await until(
+                pilot,
+                lambda: (
+                    isinstance(app.screen, JobDialog)
+                    and app.job.steps[-1].progress.get("phase") == "readiness"
+                ),
+            )
+            for mode in ("modal", "footer"):
+                await pilot.pause(0.25)
+                rendered = cells()
+                request.node.add_report_section("call", f"{width}-column {mode}", rendered)
+                assert "хүлээж" in rendered
+                assert "Багц · 2/5 боловсруулсан · 40%" in rendered
+                assert "Дууссан · 1/5" in rendered
+                assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in rendered
+                assert "Docs · 2.0 KiB · дундаж 4.0 KiB/с" in rendered
+                assert "100%" not in rendered
+                assert app.job.status == "running"
+                if mode == "modal":
+                    await pilot.press("escape")
+        finally:
+            backend.release.set()
+            await until(pilot, lambda: app.job is None or app.job.status != "running")

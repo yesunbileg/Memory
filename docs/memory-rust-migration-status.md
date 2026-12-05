@@ -205,8 +205,13 @@ import entry points are not routed through Rust.
 
 ## Opt-in Rust inside existing app commands
 
-The Python package still works without Rust, and no executable is discovered
-or enabled by default. Build from a reviewed checkout into a private prefix:
+The portable Python package still works without Rust. The checked Linux x86-64
+native wheel bundles the Rust sync clock: ordinary sync checks it without a
+runtime flag, with the Python clock retained for unsupported reads. The
+managed native `show` reader is selected only after a verified runtime install
+and only for protected read-only WAL archives. The routes below are opt-in;
+they are not default replacements for their Python entry points. Build from a
+reviewed checkout into a private prefix:
 
 ```sh
 cargo install --locked --path rust-core --root "$HOME/.local"
