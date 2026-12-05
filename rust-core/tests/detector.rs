@@ -274,3 +274,54 @@ fn jwt_matches_python_minimums_greedy_segments_and_word_boundary() {
         ],
     );
 }
+
+#[test]
+fn malformed_jwt_prefixes_do_not_hide_the_next_run() {
+    let malformed = "-eyJAAAAAAAAAAAA".repeat(4_096);
+    let valid = "eyJAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC";
+    let token_in_later_run = " eyJA.suffix-";
+    let text = format!("{malformed}{token_in_later_run}{valid}");
+    check(
+        &text,
+        Category::Jwt,
+        vec![(malformed.len() + token_in_later_run.len(), text.len())],
+    );
+}
+
+#[test]
+fn python312_word_boundary_matches_combining_marks_and_numeric_letters() {
+    let jwt = "eyJAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC";
+    let mut text = String::new();
+    let mut cookies = Vec::new();
+    let mut jwts = Vec::new();
+    for (ch, boundary) in [
+        ('\u{093f}', true), // Indic vowel sign, Alphabetic but not Python alnum.
+        ('\u{05b0}', true), // Hebrew point.
+        ('\u{001c}', true),
+        ('\u{0301}', true),
+        ('\u{200c}', true),
+        ('\u{1c89}', true), // Not assigned in Unicode 15.
+        ('\u{2167}', false),
+        ('\u{00b2}', false),
+        ('\u{10400}', false),
+        ('_', false),
+    ] {
+        text.push(ch);
+        text.push_str("SID=");
+        let from = text.len();
+        text.push_str("fixture");
+        if boundary {
+            cookies.push((from, text.len()));
+        }
+        text.push(' ');
+        text.push(ch);
+        let from = text.len();
+        text.push_str(jwt);
+        if boundary {
+            jwts.push((from, text.len()));
+        }
+        text.push('\n');
+    }
+    check(&text, Category::GoogleCookie, cookies);
+    check(&text, Category::Jwt, jwts);
+}

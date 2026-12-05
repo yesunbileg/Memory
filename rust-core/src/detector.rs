@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+mod python312_word_ranges;
+
 pub const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CANDIDATES: usize = 10_000;
 const MAX_PEM_ENDS: usize = 10_000;
@@ -268,14 +270,43 @@ fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), Sc
     Ok(())
 }
 
-// Python's re \b treats preceding Unicode letters/numbers as word
-// characters. Rust's Unicode property version and its Other_Alphabetic marks can
-// differ from Python, so this remains advisory and cannot replace that detector.
-fn plausible_word_start(text: &str, start: usize) -> bool {
+/// Match CPython 3.12 regex \w, which uses alphanumeric characters and '_'.
+/// Rust's broader Unicode Alphabetic property includes certain marks that
+/// Python treats as boundaries. The table is pinned to Python 3.12's Unicode
+/// version rather than silently following the compiler or any Python 3.13+.
+fn python312_word(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_';
+    }
+    let code = u32::from(ch);
+    let ranges = python312_word_ranges::NON_ASCII_WORD_RANGES;
+    let index = ranges.partition_point(|&(_, last)| last < code);
+    ranges.get(index).is_some_and(|&(first, _)| first <= code)
+}
+
+fn python312_word_start(text: &str, start: usize) -> bool {
     text[..start]
         .chars()
         .next_back()
-        .is_none_or(|ch| ch != '_' && !ch.is_alphanumeric())
+        .is_none_or(|ch| !python312_word(ch))
+}
+
+#[cfg(test)]
+mod word_boundary_tests {
+    use sha2::{Digest, Sha256};
+
+    use super::{python312_word, python312_word_ranges::PYTHON312_WORD_MASK_SHA256};
+
+    #[test]
+    fn all_scalar_memberships_match_cpython312_regex_oracle() {
+        let flags: Vec<_> = (0..=0x10_FFFF)
+            .map(|code| u8::from(char::from_u32(code).is_some_and(python312_word)))
+            .collect();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(flags)),
+            PYTHON312_WORD_MASK_SHA256
+        );
+    }
 }
 
 fn google_cookie_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
@@ -297,7 +328,7 @@ fn google_cookie_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanE
         else {
             continue;
         };
-        if !plausible_word_start(text, start) {
+        if !python312_word_start(text, start) {
             continue;
         }
         let value = start + prefix.len();
@@ -316,23 +347,28 @@ fn jwt_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
     let b = text.as_bytes();
     let mut search_from = 0;
     for (start, marker) in text.match_indices("eyJ") {
-        if start < search_from || !plausible_word_start(text, start) {
+        if start < search_from || !python312_word_start(text, start) {
             continue;
         }
-        let mut begin = start + marker.len();
-        for segment in 0..3 {
-            let end = consume(b, begin, token_char);
-            if end - begin < 12 {
-                break;
-            }
-            if segment == 2 {
-                add(out, Category::Jwt, start, end)?;
-                search_from = end;
-            } else if b.get(end) == Some(&b'.') {
-                begin = end + 1;
-            } else {
-                break;
-            }
+        let first = start + marker.len();
+        let first_end = consume(b, first, token_char);
+        // A later marker in the same ASCII token run only shortens its
+        // first segment and has the same remaining suffix. Do not rescan
+        // that entire run for each failed marker in malformed input.
+        search_from = first_end;
+        if first_end - first < 12 || b.get(first_end) != Some(&b'.') {
+            continue;
+        }
+        let second = first_end + 1;
+        let second_end = consume(b, second, token_char);
+        if second_end - second < 12 || b.get(second_end) != Some(&b'.') {
+            continue;
+        }
+        let third = second_end + 1;
+        let end = consume(b, third, token_char);
+        if end - third >= 12 {
+            add(out, Category::Jwt, start, end)?;
+            search_from = end;
         }
     }
     Ok(())
