@@ -6,7 +6,7 @@ import time
 from contextlib import suppress
 from uuid import uuid4
 
-from .privacy import snapshot_sha256
+from .privacy import reject_unmasked_yaml_default, snapshot_sha256
 from .web_docs_protocol import editor_commands
 from .web_docs_transport import DocsWebError
 from .web_text_delta import text_edits, utf16_length
@@ -90,6 +90,7 @@ class DocumentJournal:
         before = record["text"]
         pending = record["pending"]
         after = pending["text"]
+        reject_unmasked_yaml_default(after)
         try:
             sent = await self._write(
                 self.document_id,
@@ -122,6 +123,7 @@ class DocumentJournal:
         self.write_payload_bytes = 0
         self.repaired = False
         text = docs_text(text)
+        reject_unmasked_yaml_default(text)
         record = self._load()
         if "repair" in record:
             raise DocsWebError("docs_web_uncertain")
@@ -161,6 +163,7 @@ class DocumentJournal:
         self.write_payload_bytes = 0
         self.repaired = False
         text = docs_text(text)
+        reject_unmasked_yaml_default(text)
         record = self._load()
         if "repair" not in record:
             try:
@@ -180,6 +183,7 @@ class DocumentJournal:
         self.repaired = True
         if repair_target is not None:
             text = docs_text(repair_target())
+            reject_unmasked_yaml_default(text)
         previous_hash = None
         while True:
             actual = await self.provider.read_repair_base(self.document_id)
@@ -199,6 +203,7 @@ class DocumentJournal:
                 raise DocsWebError("docs_web_uncertain")
             previous_hash = before_hash
             after = _next_target(before, text)
+            reject_unmasked_yaml_default(after)
             edits = editor_commands(text_edits(before, after))
             self.write_payload_bytes += await self._write(
                 self.document_id,

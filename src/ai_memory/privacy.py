@@ -704,6 +704,52 @@ def _requires_mask(text: str, span: tuple[int, int]) -> bool:
     return True
 
 
+# A publication stopgap, not a new masking-policy epoch. Previously certified
+# local bytes stay unchanged; known residuals may not leave the machine.
+_YAML_CREDENTIAL_KEY = re.compile(
+    r"[\w.-]*(?:password|secret|api[_-]?key):[ \t]*(?:#.*)?", re.IGNORECASE
+)
+_YAML_QUOTED_DEFAULT = re.compile(
+    r"(?:default|example)[ \t]*:[ \t]*"
+    r"""(?:"(?P<double>(?:\\[^\r\n]|[^"\\\r\n])*)"|'(?P<single>(?:''|[^'\r\n])*)')"""
+    r"[ \t]*(?:#.*)?",
+    re.IGNORECASE,
+)
+
+
+class SensitiveData(RuntimeError):
+    """A deliberately content-free refusal before publication."""
+
+
+def has_unmasked_yaml_default(text: str) -> bool:
+    """Detect residual quoted defaults/examples under bare credential keys."""
+    folded = text.casefold()
+    if not ("default" in folded or "example" in folded) or not any(
+        hint in folded for hint in ("password", "secret", "api")
+    ):
+        return False
+    credential_indents: list[int] = []
+    for line in text.splitlines():
+        content = line.lstrip(" \t")
+        if not content or content.startswith("#"):
+            continue
+        width = len(line) - len(content)
+        while credential_indents and width <= credential_indents[-1]:
+            credential_indents.pop()
+        if credential_indents and (match := _YAML_QUOTED_DEFAULT.fullmatch(content)):
+            value = match["double"] if match["double"] is not None else match["single"]
+            if _requires_mask(value, (0, len(value))):
+                return True
+        if _YAML_CREDENTIAL_KEY.fullmatch(content):
+            credential_indents.append(width)
+    return False
+
+
+def reject_unmasked_yaml_default(text: str) -> None:
+    if has_unmasked_yaml_default(text):
+        raise SensitiveData("Publication blocked: unmasked YAML credential defaults or examples")
+
+
 def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
     """Mask merged spans while preserving every character's position."""
     if not spans:

@@ -153,3 +153,45 @@ def test_bad_subprocess_reply_cannot_publish_output(tmp_path):
     assert result.returncode == 1 and not result.stderr
     assert json.loads(result.stdout)["error"]["code"] == "output_unverified"
     assert not output.exists() and not list(tmp_path.glob(".memory-detached-import-*"))
+
+
+def test_raw_and_canonical_packets_produce_identical_rows_and_rollback(tmp_path, writer):
+    fixture = json.loads(ORACLE.read_text())["input"]
+    fixture[0]["messages"][0]["text"] = "Synthetic 🧪 / \x00 び \u2028\r\n"
+    fixture[0]["unknown"] = {
+        "future": "yes 😄",
+        "int": 18446744073709551616,
+        "named": {"a/b": "\x1e"},
+    }
+    raw_path = tmp_path / "raw.json"
+    fallback_path = tmp_path / "canonical-required.json"
+    raw_text = json.dumps(fixture, ensure_ascii=False, indent=4).replace("/", r"\/")
+    raw_path.write_text(" \t" + raw_text + "\r\n", encoding="utf-8")
+    fallback_path.write_text(json.dumps(fixture, ensure_ascii=True), encoding="utf-8")
+
+    base = tmp_path / "backup.sqlite"
+    with Store(tmp_path / "archive.sqlite") as store:
+        backup_archive(store, base)
+    before = base.read_bytes()
+    outputs = [tmp_path / "a.sqlite", tmp_path / "b.sqlite"]
+    for records, output in zip([raw_path, fallback_path], outputs, strict=True):
+        result = run_cli(tmp_path, base, records, output, writer)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert json.loads(result.stdout)["inserted"] == len(fixture)
+    assert base.read_bytes() == before
+    assert state(outputs[0]) == state(outputs[1])
+
+    # A conflicting last conversation must never publish the first new one.
+    edited = json.loads(raw_text)
+    edited[0]["messages"][0]["text"] = "A conflicting edit"
+    edited[1]["external_id"] = "new-synthetic-conversation"
+    raw_path.write_text(json.dumps(edited[::-1], ensure_ascii=False, indent=2))
+    fallback_path.write_text(json.dumps(edited[::-1], ensure_ascii=True))
+    sources_before = [p.read_bytes() for p in outputs]
+    for records, source in zip([raw_path, fallback_path], outputs, strict=True):
+        out = tmp_path / "rollback.sqlite"
+        result = run_cli(tmp_path, source, records, out, writer)
+        assert result.returncode == 1 and not result.stderr
+        assert json.loads(result.stdout)["error"]["code"] == "requires_reconciliation"
+        assert not out.exists() and not list(tmp_path.glob(".memory-detached-import-*"))
+    assert sources_before == [p.read_bytes() for p in outputs]

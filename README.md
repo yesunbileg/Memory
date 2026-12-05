@@ -70,7 +70,7 @@ CONVERSATION_ID`, then use manual sync, or explicitly enable automatic
 publication with `/auto on` in `mem` or `ai-memory auto on`. With both a notebook
 and explicit opt-in, browser imports and local hooks can wake the publisher
 even when `mem` is closed. Existing explicit on/off preferences are preserved.
-The publisher batches nearby changes and masks recognized credentials before upload.
+The publisher batches nearby changes and masks recognized credentials before upload. If a quoted YAML `default` or `example` still appears unmasked beneath a bare credential key, sync blocks that payload rather than sending it. Preview hides the same payload. Remove the credential from the source and import the corrected text before retrying. This is not a general YAML parser, and it does not change earlier uploads.
 `mem` shows upload progress, readiness and cleanup. Use `/sync` in `mem` or
 `ai-memory sync` for a manual run. `/auto off` or `ai-memory auto off` pauses
 automatic publication; `ai-memory auto status` shows the current preference.

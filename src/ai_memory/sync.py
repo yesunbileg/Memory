@@ -15,7 +15,13 @@ from .archive_files import prune_completed_snapshots
 from .archive_lock import archive_lock
 from .diagnostics import failure_code
 from .notebook import NotebookLMError
-from .privacy import MASKING_POLICY, find_sensitive, redact_sensitive, snapshot_sha256
+from .privacy import (
+    MASKING_POLICY,
+    find_sensitive,
+    redact_sensitive,
+    reject_unmasked_yaml_default,
+    snapshot_sha256,
+)
 from .private_io import write_private_text
 from .publication import forget_inventory_omission, observe_inventory
 from .rust_sync_retry import rust_retry
@@ -790,6 +796,7 @@ class SyncEngine:
                     )
                     if text != expected_text or job["title"] != expected_title:
                         raise SnapshotError("Pending snapshot differs from its validated revision")
+                reject_unmasked_yaml_default(text)
                 if redact_sensitive(text) != text or find_sensitive(text):
                     raise SnapshotError("Pending snapshot failed its masking check")
                 if not job["new_source_id"]:

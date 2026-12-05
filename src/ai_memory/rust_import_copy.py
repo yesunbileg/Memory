@@ -22,6 +22,7 @@ from .rust_catalog import (
 from .store import Store, _validate_archive
 
 _MAX = 16 * 1024 * 1024
+_PACKET_PREFIX = b'{"protocol_version":1,"conversations":'
 _PRIVATE_TABLES = (
     "segments",
     "source_map",
@@ -86,11 +87,41 @@ def _request(path: Path) -> tuple[bytes, int]:
             data = handle.read(_MAX + 1)
         if len(data) > _MAX:
             raise _BridgeError("packet_too_large")
+        needs_canonical = False
+
+        def read_int(token: str) -> int:
+            nonlocal needs_canonical
+            # Python canonicalizes -0 to 0. Keep doing that before Rust sees it.
+            if token == "-0":
+                needs_canonical = True
+            return int(token)
+
+        def read_float(token: str) -> float:
+            nonlocal needs_canonical
+            # Preserve Python rounding, and reject overflow to infinity as before.
+            needs_canonical = True
+            return float(token)
+
         rows = json.loads(
-            data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_invalid_constant
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_keys,
+            parse_constant=_invalid_constant,
+            parse_int=read_int,
+            parse_float=read_float,
         )
         if type(rows) is not list or not 1 <= len(rows) <= 100:
             raise _BridgeError("invalid_input")
+        # With ordinary integer spellings, the old serialization would only
+        # remove JSON whitespace or shorten escapes. Keep its full UTF-8 encode
+        # check for escaped surrogate candidates (including unknown fields),
+        # and its exact packet-size check whenever the raw frame might not fit.
+        if (
+            not needs_canonical
+            and len(data) + len(_PACKET_PREFIX) + 1 <= _MAX
+            and b"\\ud" not in data
+            and b"\\uD" not in data
+        ):
+            return b"".join((_PACKET_PREFIX, data, b"}")), len(rows)
         payload = json.dumps(
             {"protocol_version": 1, "conversations": rows},
             ensure_ascii=False,

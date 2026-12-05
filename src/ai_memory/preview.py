@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 
 from .diagnostics import PublicInputError
-from .privacy import MASKING_POLICY, find_sensitive, snapshot_sha256
+from .privacy import MASKING_POLICY, find_sensitive, has_unmasked_yaml_default, snapshot_sha256
 
 
 def preview(store, key):
@@ -30,7 +30,7 @@ def preview(store, key):
         ):
             text = builder.render_outbound(row["id"])
             # A residual credential must not appear in the preview/error output.
-            blocked = bool(find_sensitive(text))
+            blocked = has_unmasked_yaml_default(text) or bool(find_sensitive(text))
             segments.append(
                 {
                     "segment_id": row["id"],

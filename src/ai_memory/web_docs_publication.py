@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from . import source_names
 from .diagnostics import PublicInputError, failure_code
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .privacy import MASKING_POLICY, reject_unmasked_yaml_default, snapshot_sha256
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_document
 from .web_docs_transport import DocsWebError
@@ -429,6 +429,7 @@ class DocsPublisher:
         await self.notebook.refresh_document(part["source_id"], receipt)
 
     async def publish(self, segment_id, text, *, replaceable=()):
+        reject_unmasked_yaml_default(text)
         parts = split_document(text)
         inventory = await self.notebook.list_sources()
         existing = self.db.execute(
