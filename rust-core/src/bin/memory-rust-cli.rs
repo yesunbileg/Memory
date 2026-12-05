@@ -6,8 +6,7 @@
 #[path = "../catalog_views/live_show.rs"]
 mod live_show;
 #[cfg(target_os = "linux")]
-#[path = "../catalog_views/pretty_show.rs"]
-mod pretty_show;
+use memory_rust_catalog::show::live_show_pretty;
 
 use std::{
     env, fs,
@@ -87,7 +86,7 @@ fn main() -> ExitCode {
             Err(_) => return output(UNAVAILABLE.as_bytes(), ExitCode::FAILURE),
         };
     #[cfg(target_os = "linux")]
-    match live_show::inspect(&path, id, true, pretty_show::project) {
+    match live_show::inspect(&path, id, true, live_show_pretty) {
         Ok(encoded) => output(&encoded, ExitCode::SUCCESS),
         Err("chat_missing") => output(UNKNOWN_CHAT.as_bytes(), ExitCode::FAILURE),
         Err(_) => output(UNAVAILABLE.as_bytes(), ExitCode::FAILURE),

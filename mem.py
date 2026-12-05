@@ -82,14 +82,19 @@ def _payload_size(amount: int | float) -> str:
     return f"{amount:.0f} B"
 
 
-def _upload_rate(activity: dict, label: str, byte_field: str, time_field: str) -> str | None:
+def _upload_payload_line(
+    activity: dict, label: str, byte_field: str, time_field: str
+) -> str | None:
     amount, seconds = activity.get(byte_field), activity.get(time_field)
     if (
         type(amount) is int
         and 0 < amount <= 2**63 - 1
         and type(seconds) in (int, float)
-        and 0 < seconds <= 2**63 - 1
+        and 0 <= seconds <= 2**63 - 1
     ):
+        if seconds == 0:
+            # Acknowledged bytes remain valid even when the clock cannot measure elapsed time.
+            return f"{label} · {_payload_size(amount)}"
         try:
             rate = amount / seconds
         except OverflowError:
@@ -112,10 +117,12 @@ def sync_progress_lines(activity: dict, *, show_batch: bool = True) -> list[str]
         elif activity.get("phase") == "upload":
             lines.append("Багцын нийт хэмжээ тодорхойгүй")
     measures = (
-        _upload_rate(activity, "Markdown", "upload_bytes_acknowledged", "upload_seconds"),
-        _upload_rate(activity, "Docs", "docs_write_bytes_acknowledged", "docs_write_seconds"),
+        _upload_payload_line(activity, "Markdown", "upload_bytes_acknowledged", "upload_seconds"),
+        _upload_payload_line(
+            activity, "Docs", "docs_write_bytes_acknowledged", "docs_write_seconds"
+        ),
     )
-    lines.extend(rate for rate in measures if rate is not None)
+    lines.extend(measure for measure in measures if measure is not None)
     if show_batch and activity.get("phase") == "upload" and not any(measures):
         lines.append("Хурд · эхний баталгаажуулалт хүлээж байна")
     return lines

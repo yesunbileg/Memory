@@ -136,7 +136,11 @@ async def test_textual_job_and_background_transfer_progress(tmp_path, size):
         await until(pilot, lambda: app.job.status == "done" and not metrics.display)
 
         # Simulate a sync started by another process, observed through snapshot activity.
-        backend.sidecar = _INDEX
+        backend.sidecar = {**_INDEX, "upload_seconds": 0, "docs_write_seconds": 0.0}
         await app.refresh_archive(force=True)
         await until(pilot, lambda: metrics.display and "25%" in metrics.render().plain)
         assert "хүлээж" in app.q("#p-home .pstatus").render().plain
+        background = metrics.render().plain
+        assert "Дууссан · 0/4" in background
+        assert "Markdown · 8.0 KiB" in background and "Docs · 2.0 KiB" in background
+        assert "KiB/с" not in background

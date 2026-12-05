@@ -257,7 +257,7 @@ def _verify(stage, identity, expected):
     with os.fdopen(fd, "rb") as handle:
         st = os.fstat(handle.fileno())
         if (
-            (st.st_dev, st.st_ino) != identity
+            _snapshot_stamp(st) != stamp
             or not stat.S_ISREG(st.st_mode)
             or stat.S_IMODE(st.st_mode) != 0o600
             or st.st_nlink != 1
@@ -265,10 +265,17 @@ def _verify(stage, identity, expected):
         ):
             raise _BridgeError("output_unverified")
         os.fsync(handle.fileno())
+        if _snapshot_stamp(os.fstat(handle.fileno())) != stamp:
+            raise _BridgeError("output_unverified")
+    return stamp
 
 
 def _file_identity(info):
     return info.st_dev, info.st_ino
+
+
+def _snapshot_stamp(info):
+    return (*_file_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def _move_copy(stage_dir, stage_name, output_dir, output_name):
@@ -289,27 +296,33 @@ def _move_copy(stage_dir, stage_name, output_dir, output_name):
         raise _BridgeError("copy_destination_unavailable")
 
 
-def _publish_copy(stage, identity, output, parent_identity):
+def _publish_copy(stage, stamp, output, parent_identity):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with ExitStack() as opened:
         stage_dir = os.open(stage.parent, flags)
         opened.callback(os.close, stage_dir)
         parent = os.open(output.parent, flags)
         opened.callback(os.close, parent)
-        before = os.stat(stage.name, dir_fd=stage_dir, follow_symlinks=False)
         if _file_identity(os.fstat(parent)) != parent_identity:
             raise _BridgeError("copy_destination_unavailable")
+        # SQLite's file was fsynced during verification. Check the same
+        # closed bytes again through the pinned directory just before moving.
+        os.fsync(stage_dir)
+        before = os.stat(stage.name, dir_fd=stage_dir, follow_symlinks=False)
         if (
-            _file_identity(before) != identity
+            _snapshot_stamp(before) != stamp
             or not stat.S_ISREG(before.st_mode)
             or stat.S_IMODE(before.st_mode) != 0o600
             or before.st_nlink != 1
             or before.st_uid != os.geteuid()
         ):
             raise _BridgeError("output_unverified")
-        # SQLite's file was fsynced during verification. Pin and sync both
-        # directory transitions, including the removal of the old stage name.
-        os.fsync(stage_dir)
+        for suffix in ("-wal", "-shm", "-journal"):
+            try:
+                os.stat(stage.name + suffix, dir_fd=stage_dir, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise _BridgeError("output_unverified")
         _move_copy(stage_dir, stage.name, parent, output.name)
         try:
             os.fsync(stage_dir)
@@ -319,7 +332,9 @@ def _publish_copy(stage, identity, output, parent_identity):
         try:
             if (
                 _file_identity(output.parent.lstat()) != parent_identity
-                or _file_identity(output.lstat()) != identity
+                # Rename itself can advance ctime; identity, size and mtime
+                # must still match the verified stage.
+                or _snapshot_stamp(output.lstat())[:4] != stamp[:4]
             ):
                 raise _BridgeError("copy_location_unconfirmed")
         except OSError:
@@ -355,7 +370,7 @@ def import_copy(source: Path, records: Path, output: Path, binary: Path) -> dict
                 ),
                 records_total,
             )
-            _verify(
+            verified = _verify(
                 stage,
                 identity,
                 (
@@ -364,7 +379,7 @@ def import_copy(source: Path, records: Path, output: Path, binary: Path) -> dict
                 ),
             )
             _guard_output(output)
-            _publish_copy(stage, identity, output, _file_identity(parent))
+            _publish_copy(stage, verified, output, _file_identity(parent))
         return {
             "created_copy": True,
             "inserted": reply["inserted"],

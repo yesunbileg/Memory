@@ -119,7 +119,7 @@
     ]
   },
   {
-    "name": "invalid_zero_duration",
+    "name": "confirmed_bytes_without_measurable_duration",
     "activity": {
       "phase": "upload",
       "docs_write_bytes_acknowledged": 1,
@@ -132,7 +132,7 @@
     "phase_label": "Шинэ хувилбарыг илгээж байна",
     "metrics": [
       "Багцын нийт хэмжээ тодорхойгүй",
-      "Хурд · эхний баталгаажуулалт хүлээж байна"
+      "Docs · 1 B"
     ]
   },
   {

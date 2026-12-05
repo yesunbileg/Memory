@@ -1,12 +1,11 @@
 //! Python-style pretty serialization for the canonical Store-generated shape.
 
+use super::{MAX_JSON_BYTES, project_value};
 use crate::CatalogResult;
-use memory_rust_catalog::show::live_show;
 use rusqlite::Transaction;
 use serde_json::Value;
 use std::io::{self, Write};
 
-const MAX_PRETTY_BYTES: usize = 16 * 1024 * 1024;
 const TOO_LARGE: &str = "show_too_large";
 const UNSUPPORTED: &str = "unsupported_show_layout";
 
@@ -14,7 +13,7 @@ struct Output(Vec<u8>);
 
 impl Write for Output {
     fn write(&mut self, value: &[u8]) -> io::Result<usize> {
-        if value.len() > MAX_PRETTY_BYTES - self.0.len() {
+        if value.len() > MAX_JSON_BYTES - self.0.len() {
             return Err(io::Error::other(TOO_LARGE));
         }
         self.0.extend_from_slice(value);
@@ -167,15 +166,14 @@ fn pretty(out: &mut Output, value: &Value, layout: Layout<'_>, depth: usize) -> 
     }
 }
 
-fn columns(tx: &Transaction<'_>, query: &str) -> CatalogResult<Vec<String>> {
-    let stmt = tx.prepare(query).map_err(|_| UNSUPPORTED)?;
-    Ok(stmt.column_names().into_iter().map(str::to_owned).collect())
-}
-
+/// Return the bounded, byte-compatible legacy CLI shape from a pinned WAL
+/// transaction. The actual pretty output enforces the encoded byte ceiling.
+/// A separate compact-JSON dry run cannot enforce a stricter ceiling: the
+/// same scalar serializer and JSON structure are used, with added whitespace.
 pub fn project(tx: &Transaction<'_>, id: &str) -> CatalogResult<Vec<u8>> {
-    let value = live_show(tx, id)?;
-    let mut conversation = columns(tx, "SELECT * FROM main.conversations LIMIT 0")?;
-    let messages = columns(tx, "SELECT * FROM main.messages LIMIT 0")?;
+    let projection = project_value(tx, id)?;
+    let mut conversation = projection.conversation_columns;
+    let messages = projection.message_columns;
     for key in ["messages", "snapshot_conflicts"] {
         if !conversation.iter().any(|name| name == key) {
             conversation.push(key.to_owned());
@@ -184,7 +182,7 @@ pub fn project(tx: &Transaction<'_>, id: &str) -> CatalogResult<Vec<u8>> {
     let mut encoded = Output(Vec::new());
     pretty(
         &mut encoded,
-        &value,
+        &projection.value,
         Layout::Chat(&conversation, &messages),
         0,
     )?;

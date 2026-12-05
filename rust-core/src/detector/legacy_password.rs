@@ -4,15 +4,17 @@ use std::ops::Range;
 
 use super::{Candidate, Category, ScanError, add, python_whitespace, python312_word};
 
-fn horizontal(ch: char) -> bool {
+pub(super) fn horizontal(ch: char) -> bool {
     matches!(ch, ' ' | '\t')
 }
 
-fn regex_prefix<'a>(input: &'a str, prefix: &[u8]) -> Option<&'a str> {
+pub(super) fn regex_prefix<'a>(input: &'a str, prefix: &[u8]) -> Option<&'a str> {
     let mut chars = input.chars();
     for &wanted in prefix {
         let ch = chars.next()?;
-        if !ch.eq_ignore_ascii_case(&char::from(wanted)) && !(wanted == b's' && ch == 'ſ') {
+        if !ch.eq_ignore_ascii_case(&char::from(wanted))
+            && !matches!((wanted, ch), (b'i', 'İ' | 'ı') | (b'k', 'K') | (b's', 'ſ'))
+        {
             return None;
         }
     }

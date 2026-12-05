@@ -1,6 +1,6 @@
 //! Synthetic parity for the complete borrowed-transaction show projection.
 
-use memory_rust_catalog::show::live_show;
+use memory_rust_catalog::show::{live_show, live_show_pretty};
 use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
 use serde_json::Value;
 use std::{
@@ -206,6 +206,7 @@ fn unsafe_owner_oversized_values_and_lossy_stored_json_fail_closed() {
     let tx = reader.transaction().unwrap();
     pin(&tx);
     assert_eq!(live_show(&tx, id), Err("show_too_large"));
+    assert_eq!(live_show_pretty(&tx, id), Err("show_too_large"));
 }
 
 #[test]

@@ -30,15 +30,30 @@ impl MaskedText {
 }
 
 /// Match privacy._mask_spans for Python Unicode code-point ranges, not bytes or UTF-16.
-/// Invalid evidence is rejected, never clipped to fit. CR and LF are not masked.
-fn apply_spans(text: &str, mut spans: Vec<Range<usize>>) -> Result<String, OracleFailure> {
-    if spans.len() > MAX_SPANS {
-        return Err(OracleFailure);
-    }
+fn apply_codepoint_spans(text: &str, spans: Vec<Range<usize>>) -> Result<String, OracleFailure> {
     let chars = text.chars().count();
-    if spans
-        .iter()
-        .any(|span| span.start > span.end || span.end > chars)
+    apply_spans(text.len(), text.chars().enumerate(), spans, |i| i <= chars)
+}
+
+/// Apply a native detector's UTF-8 ranges without constructing a code-point lookup
+/// table or re-scanning the prefix before every match.
+fn apply_byte_spans(text: &str, spans: Vec<Range<usize>>) -> Result<String, OracleFailure> {
+    apply_spans(text.len(), text.char_indices(), spans, |i| {
+        text.is_char_boundary(i)
+    })
+}
+
+/// Invalid evidence is rejected, never clipped to fit. CR and LF are not masked.
+fn apply_spans(
+    input_bytes: usize,
+    indexed_chars: impl Iterator<Item = (usize, char)>,
+    mut spans: Vec<Range<usize>>,
+    valid_boundary: impl Fn(usize) -> bool,
+) -> Result<String, OracleFailure> {
+    if spans.len() > MAX_SPANS
+        || spans.iter().any(|span| {
+            span.start > span.end || !valid_boundary(span.start) || !valid_boundary(span.end)
+        })
     {
         return Err(OracleFailure);
     }
@@ -48,8 +63,8 @@ fn apply_spans(text: &str, mut spans: Vec<Range<usize>>) -> Result<String, Oracl
     // and overlaps without a separate copy of the plan.
     let mut ranges = spans.into_iter().peekable();
     let mut until = 0;
-    let mut masked = String::with_capacity(text.len());
-    for (index, ch) in text.chars().enumerate() {
+    let mut masked = String::with_capacity(input_bytes);
+    for (index, ch) in indexed_chars {
         while ranges.peek().is_some_and(|span| span.start <= index) {
             let span = ranges.next().ok_or(OracleFailure)?;
             until = until.max(span.end);
@@ -104,20 +119,39 @@ fn visit_lines(
 }
 
 /// Rust application/fail-closed orchestration of the policy-3 masking result.
-/// `spans` must run the production classifier on this exact field. `finds_secret`
-/// must run the production detector again on the candidate (true = finding).
+/// `spans` must run the production classifier on this exact field and return
+/// Python Unicode code-point coordinates. `finds_secret` independently runs the
+/// production detector again on the candidate (true = finding).
 /// Neither callback may log content. Any reported oracle failure, bad span,
-/// over-budget field, or residual finding returns a constant placeholder.
+/// over-budget field, or unresolved residual finding returns a constant placeholder.
 pub fn mask_for_upload(
     text: &str,
     spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
-    mut finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
+    finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
 ) -> MaskedText {
-    fn checked(
-        text: &str,
-        spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
-        mut finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
-    ) -> Result<String, OracleFailure> {
+    mask_and_verify(text, spans, finds_secret, apply_codepoint_spans)
+}
+
+/// Staged UTF-8 byte-coordinate entry point, e.g. for native detector ranges.
+/// The caller still owns the production masking plan and mandatory independent
+/// residual detector. A native partial scan is not a complete plan, and neither
+/// an empty span list nor a successful render authorizes publication.
+/// Both endpoints must be UTF-8 boundaries in this exact input.
+pub fn mask_for_upload_with_utf8_byte_spans(
+    text: &str,
+    spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
+    finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
+) -> MaskedText {
+    mask_and_verify(text, spans, finds_secret, apply_byte_spans)
+}
+
+fn mask_and_verify(
+    text: &str,
+    spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
+    mut finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
+    apply: impl FnOnce(&str, Vec<Range<usize>>) -> Result<String, OracleFailure>,
+) -> MaskedText {
+    let checked = || -> Result<String, OracleFailure> {
         if text.len() > MAX_FIELD_BYTES {
             return Err(OracleFailure);
         }
@@ -127,7 +161,7 @@ pub fn mask_for_upload(
         let masked = if plan.is_empty() {
             Cow::Borrowed(text)
         } else {
-            Cow::Owned(apply_spans(text, plan)?)
+            Cow::Owned(apply(text, plan)?)
         };
         if !finds_secret(&masked)? {
             return Ok(masked.into_owned());
@@ -149,8 +183,8 @@ pub fn mask_for_upload(
             return Err(OracleFailure);
         }
         Ok(fallback)
-    }
-    MaskedText(checked(text, spans, &mut finds_secret).unwrap_or_else(|_| "***".into()))
+    };
+    MaskedText(checked().unwrap_or_else(|_| "***".into()))
 }
 
 /// Count the substrings used by Python's str.split() word budgets. Python
@@ -344,20 +378,6 @@ impl Lines {
     }
 }
 
-fn valid_id(id: &str) -> bool {
-    // Store generates a provider prefix and 16 uppercase hex digest digits.
-    // The heading uses this structural ID verbatim, so an arbitrary string
-    // (such as a provider/account identifier) may not take this path.
-    let Some((prefix, digest)) = id.split_once('-') else {
-        return false;
-    };
-    matches!(prefix, "CG" | "CL" | "GM" | "CX" | "OC" | "CV")
-        && digest.len() == 16
-        && digest
-            .bytes()
-            .all(|ch| ch.is_ascii_digit() || (b'A'..=b'F').contains(&ch))
-}
-
 /// Render the common, bounded v1/v2 Markdown framing without selecting which
 /// messages are authorized for outbound publication. The caller owns that proof.
 /// Preserve each conversation's existing membership slots while sorting its rows
@@ -383,7 +403,9 @@ pub fn render_outbound(segment: &OutboundSegment) -> Result<String, RenderError>
 
     let mut metadata = HashMap::new();
     for data in &segment.metadata {
-        if !valid_id(&data.id) || metadata.insert(data.id.as_str(), data).is_some() {
+        if !crate::structural_ids::canonical_conversation_id(&data.id)
+            || metadata.insert(data.id.as_str(), data).is_some()
+        {
             return Err(RenderError::InvalidStructure);
         }
     }

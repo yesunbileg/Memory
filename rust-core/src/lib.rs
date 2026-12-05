@@ -10,6 +10,7 @@ pub mod partition;
 pub mod render;
 pub mod show;
 pub mod storage;
+mod structural_ids;
 pub mod sync_batch;
 pub mod sync_decision;
 pub mod sync_journal;

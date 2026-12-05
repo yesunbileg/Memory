@@ -6,6 +6,10 @@ use rusqlite::{Row, Statement, Transaction, params, types::ValueRef};
 use serde_json::{Map, Value};
 use std::{io, str};
 
+#[path = "catalog_views/pretty_show.rs"]
+mod pretty_show;
+pub use pretty_show::project as live_show_pretty;
+
 const MAX_ID_BYTES: usize = 1024;
 const MAX_COLUMNS: usize = 128;
 const MAX_MESSAGES: usize = 25_000;
@@ -104,6 +108,18 @@ fn stored_json(bytes: &[u8]) -> CatalogResult<Value> {
 /// Unsupported data and row/response limits return content-free error codes,
 /// never a partial view. The existing CLI does not call this function.
 pub fn live_show(tx: &Transaction<'_>, id: &str) -> CatalogResult<Value> {
+    let projection = project_value(tx, id)?;
+    serde_json::to_writer(Budget(MAX_JSON_BYTES), &projection.value).map_err(|_| TOO_LARGE)?;
+    Ok(projection.value)
+}
+
+struct Projection {
+    value: Value,
+    conversation_columns: Vec<String>,
+    message_columns: Vec<String>,
+}
+
+fn project_value(tx: &Transaction<'_>, id: &str) -> CatalogResult<Projection> {
     validate_live_owner(tx)?;
     if id.len() > MAX_ID_BYTES {
         return Err("invalid_show_id");
@@ -112,13 +128,13 @@ pub fn live_show(tx: &Transaction<'_>, id: &str) -> CatalogResult<Value> {
     let mut statement = tx
         .prepare("SELECT * FROM main.conversations WHERE id=?1")
         .map_err(|_| INVALID_ARCHIVE)?;
-    let names = columns(&statement)?;
+    let conversation_columns = columns(&statement)?;
     let mut rows = statement.query([id]).map_err(|_| INVALID_ARCHIVE)?;
     let first = rows
         .next()
         .map_err(|_| INVALID_ARCHIVE)?
         .ok_or("chat_missing")?;
-    let mut result = read_row(first, &names, &mut budget)?;
+    let mut result = read_row(first, &conversation_columns, &mut budget)?;
     if rows.next().map_err(|_| INVALID_ARCHIVE)?.is_some() {
         return Err(INVALID_ARCHIVE);
     }
@@ -130,7 +146,7 @@ pub fn live_show(tx: &Transaction<'_>, id: &str) -> CatalogResult<Value> {
     let mut statement = tx
         .prepare("SELECT * FROM main.messages WHERE conversation_id=?1 ORDER BY sequence LIMIT ?2")
         .map_err(|_| INVALID_ARCHIVE)?;
-    let names = columns(&statement)?;
+    let message_columns = columns(&statement)?;
     let mut rows = statement
         .query(params![id, (MAX_MESSAGES + 1) as i64])
         .map_err(|_| INVALID_ARCHIVE)?;
@@ -140,7 +156,7 @@ pub fn live_show(tx: &Transaction<'_>, id: &str) -> CatalogResult<Value> {
             return Err(TOO_LARGE);
         }
         budget.charge(16)?;
-        messages.push(Value::Object(read_row(row, &names, &mut budget)?));
+        messages.push(Value::Object(read_row(row, &message_columns, &mut budget)?));
     }
     result.insert("messages".into(), Value::Array(messages));
 
@@ -169,7 +185,9 @@ pub fn live_show(tx: &Transaction<'_>, id: &str) -> CatalogResult<Value> {
     if !conflicts.is_empty() {
         result.insert("snapshot_conflicts".into(), Value::Array(conflicts));
     }
-    let output = Value::Object(result);
-    serde_json::to_writer(Budget(MAX_JSON_BYTES), &output).map_err(|_| TOO_LARGE)?;
-    Ok(output)
+    Ok(Projection {
+        value: Value::Object(result),
+        conversation_columns,
+        message_columns,
+    })
 }

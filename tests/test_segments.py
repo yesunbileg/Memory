@@ -412,3 +412,35 @@ def test_render_uses_canonical_sequence_within_existing_conversation_slots(tmp_p
             tuple(row)
             for row in store.connection.execute("SELECT * FROM segment_messages ORDER BY position")
         ] == before
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+def test_outbound_schema_selection_does_not_materialize_retained_body(tmp_path, schema):
+    import tracemalloc
+
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        builder = SegmentBuilder(store)
+        (segment,) = builder.build()
+        sid = segment["id"]
+        expected = builder.render_outbound(sid, schema=schema)
+        # Exercise retained archives with a large synthetic payload, while
+        # keeping the newly rendered message small enough to isolate reads.
+        retained = expected + "\n" + ("Historical synthetic text.\n" * 150_000)
+        with store.connection:
+            store.save_outbound(sid, segment["revision"], retained)
+
+        tracemalloc.start()
+        try:
+            actual = builder.render_outbound(sid)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert actual.encode("utf-8") == expected.encode("utf-8")
+        # Retained bytes are immutable; schema selection depends only on
+        # the front matter, not the historical body.
+        assert peak < 512 * 1024
+        assert store.connection.execute("SELECT snapshot FROM outbound_revisions").fetchone()[
+            0
+        ] == retained.encode("utf-8")

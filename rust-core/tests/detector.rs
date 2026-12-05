@@ -334,3 +334,25 @@ fn url_password_raw_value_spans_match_cpython_policy() {
         check(&text, Category::UrlPassword, expected);
     }
 }
+
+#[test]
+fn sql_password_matches_active_cpython_regex_utf8_spans() {
+    let cases: Vec<(String, Vec<(usize, usize)>)> =
+        serde_json::from_str(include_str!("fixtures/sql_password_python_oracle.json")).unwrap();
+    for (text, expected) in cases {
+        check(&text, Category::SqlPassword, expected);
+    }
+}
+
+#[test]
+fn sql_password_shares_the_global_advisory_candidate_budget() {
+    let line = "-- temporary password fixture\n";
+    let allowed = line.repeat(10_000);
+    let found = scan_explicit(&allowed).unwrap();
+    assert_eq!(found.candidates().len(), 10_000);
+    assert!(found.requires_python_verification());
+    assert_eq!(
+        scan_explicit(&(allowed + line)).unwrap_err(),
+        ScanError::TooManyCandidates
+    );
+}

@@ -192,3 +192,32 @@ async def test_real_rust_progress_keeps_success_and_both_transfer_rates(
         EXPECTED[1],
         "Docs · 2.0 KiB · дундаж 4.0 KiB/с",
     ]
+
+
+async def test_zero_elapsed_preserves_acknowledged_bytes_without_fabricating_rate(
+    tmp_path, rust_progress_bin
+):
+    from ai_memory.sync_activity import progress_fields
+    from mem import sync_progress_lines
+
+    event = {
+        "phase": "upload",
+        **progress_fields(
+            {
+                "batch_id": 1,
+                "tasks_processed": 1,
+                "tasks_total": 4,
+                "tasks_completed": 0,
+                "upload_bytes_acknowledged": 8192,
+                "upload_seconds": 0,
+                "docs_write_bytes_acknowledged": 2048,
+                "docs_write_seconds": 0.0,
+            }
+        ),
+    }
+    backend = Backend(db=tmp_path / "archive.sqlite", rust_progress_bin=rust_progress_bin)
+    for show_batch in (True, False):
+        expected = [EXPECTED[0], "Дууссан · 0/4"] if show_batch else []
+        expected += ["Markdown · 8.0 KiB", "Docs · 2.0 KiB"]
+        assert sync_progress_lines(event, show_batch=show_batch) == expected
+        assert backend.render_rust_progress(event, show_batch=show_batch) == expected

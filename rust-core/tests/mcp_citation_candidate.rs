@@ -141,3 +141,22 @@ fn rust_projection_matches_citations_and_refusals_from_real_stdio_sdk() {
         );
     }
 }
+
+#[test]
+fn invalid_archive_ids_and_inconsistent_heading_owner_defer_projection() {
+    let cases: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let original = &cases[0];
+    // A proof for a real structural heading may not substitute another
+    // conversation ID or carry an unreviewed message ID into the result.
+    for (field, value) in [
+        ("conversation_id", "CG-0000000000000000"),
+        ("message_id", "SYNTHETIC_PRIVATE_NON_STRUCTURAL_VALUE"),
+    ] {
+        let mut case = original.clone();
+        case["segments"]["SEG-001"]["rows"][0][field] = Value::from(value);
+        assert!(
+            candidate::project(&case).is_none(),
+            "unproven {field} produced a citation"
+        );
+    }
+}

@@ -307,3 +307,100 @@ fn empty_plan_still_requires_residual_check_and_masks_its_finding() {
     );
     assert_eq!(masked.as_str(), "public\r\n**************safe");
 }
+
+#[test]
+fn native_detector_bytes_match_python_style_masking_after_unicode_prefix() {
+    use memory_rust_catalog::detector::{Category, scan_explicit};
+
+    let input = "Монгол ?token=утга🙂\r\nsee &sig=xy\u{2003}tail";
+    let masked = mask_for_upload_with_utf8_byte_spans(
+        input,
+        |field| {
+            Ok(scan_explicit(field)
+                .map_err(|_| OracleFailure)?
+                .candidates()
+                .iter()
+                .filter(|part| part.category() == Category::CredentialQuery)
+                .map(|part| part.byte_range())
+                .collect())
+        },
+        |field| Ok(field.contains("утга") || field.contains("xy")),
+    );
+    assert_eq!(
+        masked.as_str(),
+        "Монгол ?token=*****\r\nsee &sig=**\u{2003}tail"
+    );
+}
+
+#[test]
+fn byte_spans_agree_with_codepoint_oracle_on_overlapping_unicode_and_crlf() {
+    let input = "p🦀a\r\nᠮ\u{301} bÉq";
+    let positions: Vec<_> = input
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(input.len()))
+        .collect();
+    let spans = vec![5..10, 3..7, 1..4, 2..3, 11..11];
+    let expected = mask_for_upload(input, |_| Ok(spans.clone()), detector_result_clear);
+    let actual = mask_for_upload_with_utf8_byte_spans(
+        input,
+        |_| {
+            Ok(spans
+                .into_iter()
+                .map(|span| positions[span.start]..positions[span.end])
+                .collect())
+        },
+        detector_result_clear,
+    );
+    assert_eq!(expected.as_str(), "p**\r\n*****q");
+    assert_eq!(actual.as_str(), expected.as_str());
+}
+
+#[test]
+fn invalid_byte_boundaries_bounds_and_caps_fail_before_residual_check() {
+    let original = "X😀Y";
+    let check_must_not_see_original = |_: &str| panic!("cannot verify a malformed plan");
+    for span in [
+        0..3,
+        2..5,
+        3..3,
+        Range { start: 5, end: 1 },
+        0..(original.len() + 1),
+        usize::MAX..usize::MAX,
+    ] {
+        assert_eq!(
+            mask_for_upload_with_utf8_byte_spans(
+                original,
+                |_| Ok(std::iter::once(span).collect()),
+                check_must_not_see_original,
+            )
+            .as_str(),
+            "***"
+        );
+    }
+    assert_eq!(
+        mask_for_upload_with_utf8_byte_spans(
+            original,
+            |_| Ok(vec![0..0; 100_001]),
+            check_must_not_see_original,
+        )
+        .as_str(),
+        "***"
+    );
+}
+
+#[test]
+fn byte_plan_never_bypasses_residual_authority() {
+    let original = "header\r\nМонгол остаток 😀\r\nend";
+    let result = mask_for_upload_with_utf8_byte_spans(
+        original,
+        |_| Ok(vec![]),
+        |field| Ok(field.contains("остаток")),
+    );
+    assert_eq!(result.as_str(), "header\r\n****************\r\nend");
+    assert_eq!(
+        mask_for_upload_with_utf8_byte_spans(original, |_| Ok(vec![]), |_| Err(OracleFailure),)
+            .as_str(),
+        "***"
+    );
+}

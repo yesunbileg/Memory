@@ -33,6 +33,7 @@ def message_heading(row) -> str:
 
 
 OUTBOUND_SCHEMA = 2
+_COMPACT_FRONT_MATTER = "---\nschema: 2\n"
 _PROVIDER_NAMES = {
     "chatgpt": "ChatGPT",
     "claude": "Claude",
@@ -44,7 +45,11 @@ _PROVIDER_NAMES = {
 
 def outbound_schema(snapshot: str | bytes) -> int:
     """Identify an immutable snapshot by its fixed front matter, not chat text."""
-    prefix = b"---\nschema: 2\n" if isinstance(snapshot, bytes) else "---\nschema: 2\n"
+    prefix = (
+        _COMPACT_FRONT_MATTER.encode("ascii")
+        if isinstance(snapshot, bytes)
+        else _COMPACT_FRONT_MATTER
+    )
     return 2 if snapshot.startswith(prefix) else 1
 
 
@@ -134,8 +139,10 @@ class SegmentBuilder:
             # A persisted revision is immutable. New revisions use compact v2;
             # existing pending/published v1 revisions remain reproducible.
             saved = db.execute(
-                "SELECT snapshot FROM outbound_revisions WHERE segment_id=? AND revision=?",
-                (segment_id, segment["revision"]),
+                """SELECT CASE WHEN typeof(snapshot)='blob' THEN substr(snapshot,1,?)
+                          ELSE snapshot END
+                   FROM outbound_revisions WHERE segment_id=? AND revision=?""",
+                (len(_COMPACT_FRONT_MATTER), segment_id, segment["revision"]),
             ).fetchone()
             schema = outbound_schema(saved[0]) if saved else OUTBOUND_SCHEMA
         if schema not in (1, 2):

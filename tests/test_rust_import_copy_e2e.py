@@ -392,3 +392,37 @@ raise SystemExit(main())
     assert retry.returncode == 1
     assert json.loads(retry.stdout)["error"]["code"] == "copy_destination_exists"
     assert output.read_bytes() == before_retry
+
+
+@pytest.mark.parametrize("change", ["in_place", "sidecar"])
+def test_changed_verified_stage_is_not_published(tmp_path, writer, monkeypatch, change):
+    from contextlib import closing
+
+    from ai_memory import rust_import_copy
+
+    source, output = tmp_path / "closed.sqlite", tmp_path / "candidate.sqlite"
+    with Store(tmp_path / "original.sqlite") as store:
+        backup_archive(store, source)
+    original = source.read_bytes()
+    records = tmp_path / "normalized.json"
+    records.write_text(json.dumps(json.loads(ORACLE.read_text())["input"]))
+    verify = rust_import_copy._verify
+
+    def change_after_verify(stage, *args):
+        verified = verify(stage, *args)
+        before = stage.stat()
+        if change == "in_place":
+            with closing(sqlite3.connect(stage)) as conn, conn:
+                conn.execute("INSERT INTO settings VALUES('notebook_id', '\"unverified\"')")
+        else:
+            Path(str(stage) + "-journal").touch()
+        after = stage.stat()
+        assert (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
+        return verified
+
+    monkeypatch.setattr(rust_import_copy, "_verify", change_after_verify)
+    result = rust_import_copy.import_copy(source, records, output, writer)
+    assert result.get("error", {}).get("code") == "output_unverified", result
+    assert not output.exists()
+    assert not list(tmp_path.glob(".memory-detached-import-*"))
+    assert source.read_bytes() == original

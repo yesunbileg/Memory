@@ -27,9 +27,28 @@ fn only_validated_publication_telemetry_reaches_the_view() {
        "password":"synthetic secret", "answer":"synthetic transcript",
        "tasks_processed":true,"tasks_total":3, "upload_bytes_acknowledged": 120,
        "upload_seconds": "1", "docs_write_bytes_acknowledged": 120,
-       "docs_write_seconds":0,
+       "docs_write_seconds":-1,
     });
     let result = render_progress(&untrusted, false, true);
     assert_eq!(result.phase_label, "NotebookLM sync явагдаж байна");
     assert!(result.metrics.is_empty());
+}
+
+#[test]
+fn zero_elapsed_shows_acknowledged_bytes_without_rate() {
+    let event = json!({
+        "phase": "upload",
+        "tasks_processed": 1, "tasks_total": 4, "tasks_completed": 0,
+        "upload_bytes_acknowledged": 8192, "upload_seconds": 0,
+        "docs_write_bytes_acknowledged": 2048, "docs_write_seconds": 0.0,
+    });
+    assert_eq!(
+        render_progress(&event, true, true).metrics,
+        [
+            "Багц · 1/4 боловсруулсан · 25%",
+            "Дууссан · 0/4",
+            "Markdown · 8.0 KiB",
+            "Docs · 2.0 KiB",
+        ],
+    );
 }

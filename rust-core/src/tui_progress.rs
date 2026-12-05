@@ -60,24 +60,24 @@ pub fn render_progress(activity: &Value, compact: bool, show_batch: bool) -> Pro
             _ => {}
         }
     }
-    let rates = [
-        rate(
+    let measures = [
+        payload_line(
             activity,
             "Markdown",
             "upload_bytes_acknowledged",
             "upload_seconds",
         ),
-        rate(
+        payload_line(
             activity,
             "Docs",
             "docs_write_bytes_acknowledged",
             "docs_write_seconds",
         ),
     ];
-    if show_batch && phase == "upload" && rates.iter().all(Option::is_none) {
+    if show_batch && phase == "upload" && measures.iter().all(Option::is_none) {
         metrics.push("Хурд · эхний баталгаажуулалт хүлээж байна".into());
     }
-    metrics.extend(rates.into_iter().flatten());
+    metrics.extend(measures.into_iter().flatten());
     ProgressView {
         phase_label,
         metrics,
@@ -102,19 +102,27 @@ fn group_digits(value: u64) -> String {
     output
 }
 
-fn rate(activity: &Value, label: &str, byte_field: &str, time_field: &str) -> Option<String> {
+fn payload_line(
+    activity: &Value,
+    label: &str,
+    byte_field: &str,
+    time_field: &str,
+) -> Option<String> {
     let amount = activity[byte_field].as_i64().filter(|bytes| *bytes > 0)?;
     let duration = &activity[time_field];
     let seconds = if let Some(integer) = duration.as_i64() {
-        (integer > 0).then_some(integer as f64)?
+        (integer >= 0).then_some(integer as f64)?
     } else {
         // Python compares the integer limit to a float exactly. 2^63 is the
         // next representable float above i64::MAX and is already invalid.
         const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
         duration
             .as_f64()
-            .filter(|secs| 0.0 < *secs && *secs < TWO_TO_63)?
+            .filter(|secs| 0.0 <= *secs && *secs < TWO_TO_63)?
     };
+    if seconds == 0.0 {
+        return Some(format!("{label} · {}", payload_size(amount as f64)));
+    }
     let average = amount as f64 / seconds;
     average.is_finite().then(|| {
         format!(

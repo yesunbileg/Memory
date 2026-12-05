@@ -12,6 +12,7 @@ mod entropy;
 pub use entropy::{EntropyPreview, scan_entropy};
 mod legacy_password;
 mod python312_word_ranges;
+mod sql_password;
 mod yaml_guard;
 
 pub use yaml_guard::has_unmasked_yaml_default;
@@ -33,6 +34,7 @@ pub enum Category {
     Jwt,
     CommandPassword,
     Pgpass,
+    SqlPassword,
     UrlPassword,
 }
 
@@ -571,6 +573,7 @@ pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     url_password_spans(text, &mut candidates)?;
     database_flag_spans(text, &mut candidates)?;
     legacy_password::spans(text, &mut candidates)?;
+    sql_password::spans(text, &mut candidates)?;
     pem_spans(text, &mut candidates)?;
     candidates.sort_unstable_by_key(|item| (item.bytes.start, item.bytes.end, item.category));
     Ok(PartialScan { candidates })

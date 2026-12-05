@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 #[path = "mcp_citation_passage.rs"]
 mod passage_match;
 use passage_match::{Snapshot, SnapshotError, WORK_BUDGET, python_space};
+#[path = "structural_ids.rs"]
+mod structural_ids;
 
 const MAX_SOURCES: usize = 64;
 const MAX_REFERENCES: usize = 64;
@@ -58,6 +60,13 @@ fn bounded(v: &Value, limit: usize) -> Option<&str> {
     v.as_str().filter(|s| s.len() <= limit)
 }
 
+fn message_id_is_canonical(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+}
+
 fn heading_index(proof: &Value) -> Option<Headings<'_>> {
     let rows = proof.get("rows")?.as_array()?;
     let spoofed = proof.get("quoted_headings")?.as_array()?;
@@ -68,11 +77,19 @@ fn heading_index(proof: &Value) -> Option<Headings<'_>> {
     let mut messages = HashSet::with_capacity(rows.len());
     for (position, row) in rows.iter().enumerate() {
         let heading = bounded(row.get("heading")?, MAX_HEADING)?;
-        if !heading.starts_with("### ") || row.get("position")?.as_u64()? != position as u64 {
-            return None;
-        }
         let conversation_id = bounded(row.get("conversation_id")?, MAX_STRING)?;
         let message_id = bounded(row.get("message_id")?, MAX_STRING)?;
+        // Python message_heading places the archive conversation ID before
+        // the first field separator. Never echo IDs from an inconsistent
+        // local proof: the provider quote can only select a proven heading.
+        let (owner, _) = heading.strip_prefix("### ")?.split_once(" · ")?;
+        if owner != conversation_id
+            || !structural_ids::canonical_conversation_id(conversation_id)
+            || !message_id_is_canonical(message_id)
+            || row.get("position")?.as_u64()? != position as u64
+        {
+            return None;
+        }
         // A valid witness has exactly one structural heading and one row per
         // message in this segment. Do not emit any citation from a conflict.
         if !messages.insert(message_id)

@@ -134,7 +134,7 @@ def rust_progress_payload(activity: dict) -> dict:
             payload[name] = value
     for name in ("upload_seconds", "docs_write_seconds"):
         value = activity.get(name)
-        if type(value) in (float, int) and 0 < value <= 2**63 - 1 and math.isfinite(value):
+        if type(value) in (float, int) and 0 <= value <= 2**63 - 1 and math.isfinite(value):
             payload[name] = value
     return payload
 
