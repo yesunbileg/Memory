@@ -49,7 +49,9 @@ def packet(identifier):
     }
 
 
-@pytest.mark.parametrize("state", ["empty", "pending", "retry", "preflight", "dot_only", "mixed_dot"])
+@pytest.mark.parametrize(
+    "state", ["empty", "pending", "retry", "preflight", "dot_only", "mixed_dot"]
+)
 async def test_ordinary_status_matches_python_sdk_on_unbound_snapshots(tmp_path, binary, state):
     pending = state in ("pending", "retry", "mixed_dot")
     has_dot = state in ("dot_only", "mixed_dot")
