@@ -2,10 +2,10 @@
 //! No stdio protocol, retrieval, logging or provider calls are involved.
 use serde_json::Value;
 
-const QUESTION_LIMIT: usize = 4_000;
+pub const QUESTION_LIMIT: usize = 4_000;
 // Python gateway.py's GOALS_QUESTION uses 652 code points for framing.
 // Keep this synchronized with the published MCP input schema.
-const GOALS_TOPIC_LIMIT: usize = QUESTION_LIMIT - 652;
+pub const GOALS_TOPIC_LIMIT: usize = QUESTION_LIMIT - 652;
 
 /// Validated input borrows the original text; avoid Debug/Display for it.
 pub enum Request<'a> {

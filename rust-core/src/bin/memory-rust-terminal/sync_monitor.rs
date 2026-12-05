@@ -38,6 +38,15 @@ fn open_regular(path: &Path) -> Option<File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    let metadata = file.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+fn matches_archive(path: &Path, expected: (u64, u64)) -> bool {
+    open_regular(path).and_then(|file| file_identity(&file)) == Some(expected)
+}
+
 fn read_small(file: File) -> Option<String> {
     let mut bytes = Vec::new();
     file.take(MAX_RECORD + 1).read_to_end(&mut bytes).ok()?;
@@ -171,9 +180,10 @@ fn width(out: impl std::os::fd::AsFd) -> usize {
 
 pub fn watch(path: &Path) -> Result<(), &'static str> {
     let path = fs::canonicalize(path).map_err(|_| "archive_unavailable")?;
-    if !path.is_file() {
-        return Err("archive_unavailable");
-    }
+    // Holding the original file descriptor prevents inode reuse while this
+    // monitor is open. It neither opens SQLite nor acquires the sync lock.
+    let archive = open_regular(&path).ok_or("archive_unavailable")?;
+    let expected = file_identity(&archive).ok_or("archive_unavailable")?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     if !stdin.is_terminal() || !stdout.is_terminal() {
@@ -215,7 +225,13 @@ pub fn watch(path: &Path) -> Result<(), &'static str> {
     .map_err(|_| "output_unavailable")?;
     loop {
         let width = width(&out);
-        let current = display(&path, width);
+        let current = matches_archive(&path, expected).then(|| display(&path, width));
+        let Some(current) = current.filter(|_| matches_archive(&path, expected)) else {
+            show_line(&mut out, "Archive changed. Sync was not stopped.", width)
+                .and_then(|_| out.flush())
+                .map_err(|_| "output_unavailable")?;
+            return Ok(());
+        };
         if refresh || previous.as_ref().map(|(w, lines)| (*w, lines)) != Some((width, &current)) {
             writeln!(out).map_err(|_| "output_unavailable")?;
             for line in &current {

@@ -148,7 +148,11 @@ Pressing `q` and Enter closes the viewer, not the publisher.
 The detached Rust MCP process supports optional aggregate source eligibility
 with `--source-eligibility` alongside `--snapshot`. It reports counts for that
 closed snapshot; it does not confirm current remote state or contact a
-provider. The existing default tool list does not change.
+provider. On supported unbound snapshots this opt-in also exposes the
+ordinary `memory_status` and the exact offline denial for both retrieval
+tools. Retrieval never produces answers or citations in the detached
+server. A configured or unproven snapshot does not advertise these tools.
+The existing default tool list does not change.
 
 ## Exact-prefix append on a detached copy
 

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! An opt-in MCP stdio server for aggregate metadata from a closed Memory snapshot.
+//! An opt-in MCP stdio server for local responses from a closed Memory snapshot.
 //! Also provides a private bounded input gate for the Python MCP gateway.
 
 use memory_rust_catalog::{
@@ -18,6 +18,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const TOOL: &str = "memory_snapshot_counts";
 const SOURCE_TOOL: &str = "memory_snapshot_source_eligibility";
 
+#[path = "../mcp_snapshot_denial.rs"]
+mod snapshot_denial;
 #[path = "../mcp_snapshot_status.rs"]
 mod snapshot_status;
 #[path = "../mcp_source_eligibility.rs"]
@@ -246,6 +248,7 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
             }
             if data.status.is_some() {
                 tools.push(snapshot_status::schema());
+                tools.extend(snapshot_denial::schemas());
             }
             json!({"tools":tools})
         }
@@ -267,6 +270,25 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
                 Err(error) => json!({"error":{"code":error.code,"message":error.message}}),
             };
             tool_result(status)
+        }
+        "tools/call" if data.status.is_some() => {
+            let Some(tool) = snapshot_denial::TOOLS
+                .into_iter()
+                .find(|tool| names_call(params, tool))
+            else {
+                return Some(error(id, -32602, "Invalid params"));
+            };
+            let no_args = json!({});
+            let arguments = params.get("arguments").unwrap_or(&no_args);
+            if !arguments.is_object() {
+                return Some(error(id, -32602, "Invalid params"));
+            }
+            let status = data.status.as_ref().expect("checked above");
+            tool_result(snapshot_denial::deny(
+                tool,
+                arguments,
+                &status["sync_status"],
+            ))
         }
         _ => return Some(error(id, -32602, "Invalid params")),
     };

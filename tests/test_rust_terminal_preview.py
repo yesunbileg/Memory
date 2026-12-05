@@ -122,8 +122,9 @@ def test_offline_default_has_no_demonstration_telemetry(tmp_path, rust_terminal)
 
 
 @pytest.mark.parametrize("width", [54, 100])
+@pytest.mark.parametrize("replace_archive", [False, True])
 def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
-    tmp_path, rust_terminal, width
+    tmp_path, rust_terminal, width, replace_archive
 ):
     import json
 
@@ -215,15 +216,27 @@ def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
                     os.write(master, b"r\n")
                     unverified = wait_for("No verified active sync.")
                     assert "66%" not in unverified and "KiB/с" not in unverified
-                    os.write(master, b"q\n")
-                    wait_for("Sync was not stopped.")
+                    if replace_archive:
+                        # Even the genuine producer's activity belongs to the
+                        # original inode, not to the archive now at this path.
+                        replacement = tmp_path / "replacement.sqlite"
+                        replacement.write_bytes(b"replacement fixture")
+                        replacement.replace(archive)
+                        progress_path.write_text(json.dumps(original), encoding="utf-8")
+                        os.write(master, b"r\n")
+                        closed = wait_for("Sync was not stopped.")
+                        assert "Archive changed" in closed
+                        assert "66%" not in closed and "KiB/с" not in closed
+                    else:
+                        os.write(master, b"q\n")
+                        wait_for("Sync was not stopped.")
                     assert proc.wait(timeout=3) == 0
                     assert progress_path.exists()  # publisher still holds the lock
                 finally:
                     if proc.poll() is None:
                         proc.kill()
         assert not progress_path.exists()
-        assert archive.read_bytes() == b""
+        assert archive.read_bytes() == (b"replacement fixture" if replace_archive else b"")
     finally:
         os.close(master)
         if tty != -1:
