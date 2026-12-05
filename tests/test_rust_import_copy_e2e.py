@@ -148,7 +148,7 @@ def test_bad_subprocess_reply_cannot_publish_output(tmp_path, counts):
     records.write_text(json.dumps(json.loads(ORACLE.read_text())["input"]))
     fake = tmp_path / "synthetic-writer"
     receipt = json.dumps({"protocol_version": 1, **counts})
-    fake.write_text("#!/bin/sh\ncat >/dev/null\n" f"printf '%s\\n' '{receipt}'\n")
+    fake.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{receipt}'\n")
     fake.chmod(0o700)
     output = tmp_path / "must-not-publish.sqlite"
     result = run_cli(tmp_path, snapshot, records, output, fake)
@@ -202,15 +202,17 @@ def test_raw_and_canonical_packets_produce_identical_rows_and_rollback(tmp_path,
 def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writer):
     initial = json.loads(ORACLE.read_text())["input"][0]
     extended = json.loads(json.dumps(initial))
-    extended["messages"].append({
-        "native_id": "new/өгүүлбэр",
-        "sequence": len(initial["messages"]) + 1,
-        "role": "user",
-        "kind": "text",
-        "text": "Exact extension 🦀\r\n",
-        "timestamp": "2025-01-01T00:00:10.123Z",
-        "updated_at": "2025-01-01T00:00:10.123Z",
-    })
+    extended["messages"].append(
+        {
+            "native_id": "new/өгүүлбэр",
+            "sequence": len(initial["messages"]) + 1,
+            "role": "user",
+            "kind": "text",
+            "text": "Exact extension 🦀\r\n",
+            "timestamp": "2025-01-01T00:00:10.123Z",
+            "updated_at": "2025-01-01T00:00:10.123Z",
+        }
+    )
     source = tmp_path / "closed.sqlite"
     with Store(tmp_path / "python.sqlite") as store:
         conversation_id = store.ingest(initial, reconcile_order=True)
@@ -227,7 +229,10 @@ def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writ
     result = run_cli(tmp_path, source, records, output, writer)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert json.loads(result.stdout) == {
-        "created_copy": True, "inserted": 0, "exact_replays": 0, "appended": 1,
+        "created_copy": True,
+        "inserted": 0,
+        "exact_replays": 0,
+        "appended": 1,
     }
     assert source.read_bytes() == before
     assert state(output) == state(oracle)
@@ -240,13 +245,20 @@ def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writ
     result = run_cli(tmp_path, output, records, replay, writer)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert json.loads(result.stdout) == {
-        "created_copy": True, "inserted": 0, "exact_replays": 1,
+        "created_copy": True,
+        "inserted": 0,
+        "exact_replays": 1,
     }
     assert state(replay) == state(output)
     shown = subprocess.run(
         [
-            sys.executable, "-m", "ai_memory", "--db", str(replay),
-            "show", conversation_id,
+            sys.executable,
+            "-m",
+            "ai_memory",
+            "--db",
+            str(replay),
+            "show",
+            conversation_id,
         ],
         env={**os.environ, "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT)))},
         cwd=tmp_path,

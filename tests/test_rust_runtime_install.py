@@ -2,6 +2,8 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -225,3 +227,51 @@ def test_replaced_parent_before_publish_aborts_and_cleans_original_stage(
         run(installer_fixture)
     assert not list(root.iterdir())
     assert not list(moved.iterdir())
+
+
+def test_cli_installs_pinned_runtime_without_creating_an_archive(installer_fixture, tmp_path):
+    _, artifact, pin, root = installer_fixture
+    target = root / "first"
+    absent = tmp_path / "PRIVATE_ARCHIVE.sqlite"
+
+    def cli(digest):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "ai_memory",
+                "--db",
+                str(absent),
+                "rust-runtime-install",
+                "--bundle",
+                str(artifact),
+                "--destination",
+                str(target),
+                "--sha256",
+                digest,
+                "--commit",
+                "a" * 40,
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        assert not result.stderr
+        assert str(tmp_path) not in result.stdout
+        assert not absent.exists()
+        return result.returncode, json.loads(result.stdout)
+
+    code, rejected = cli("0" * 64)
+    assert code == 1 and rejected["error"]["code"] == "runtime_digest_mismatch"
+    assert not target.exists()
+
+    assert cli(pin) == (
+        0,
+        {"commit": "a" * 40, "archive_sha256": pin, "installed_binaries": len(BINARIES)},
+    )
+    receipt = (target / "manifest.json").read_bytes()
+    code, duplicate = cli(pin)
+    assert code == 1 and duplicate["error"]["code"] == "runtime_destination_exists"
+    assert (target / "manifest.json").read_bytes() == receipt
+    assert sorted(p.name for p in root.iterdir()) == ["first"]

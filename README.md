@@ -16,6 +16,22 @@ track the move to a Rust local core. The [experimental Rust catalog](rust-core/R
 reads a detached portable backup. It does not replace the live archive, CLI,
 TUI, or sync paths, and Rust is not required for the existing installation.
 
+On Linux x86-64, an independently pinned CI runtime TAR can be installed
+offline into a new directory under a private parent (owner only, mode 0700):
+
+```sh
+install -d -m 700 "$HOME/.local/share/ai-memory-runtimes"
+ai-memory rust-runtime-install --bundle /path/to/runtime.tar \
+  --destination "$HOME/.local/share/ai-memory-runtimes/candidate" \
+  --sha256 "$TRUSTED_BUNDLE_SHA256" --commit "$TRUSTED_FULL_COMMIT_SHA"
+```
+
+Verify both pins against trusted release metadata, not against files supplied
+with the TAR. Installing the bundle does not execute it, open an archive, or
+select a runtime. For a closed backup, select the installed catalog explicitly
+using `ai-memory show ID --snapshot BACKUP --rust-bin PATH`. Omitting these
+options uses the unchanged ordinary CLI and archive.
+
 ## Install and run the local demo
 
 Requires Python 3.12+, Node.js 24+, and [uv](https://docs.astral.sh/uv/).

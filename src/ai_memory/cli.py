@@ -54,6 +54,17 @@ def parser():
         "--rust-bin", type=Path, required=True, help="Absolute path to your trusted Rust catalog"
     )
     catalog.add_argument("--limit", type=int, choices=range(1, 101), default=50, metavar="1..100")
+    runtime = sub.add_parser(
+        "rust-runtime-install",
+        help="Verify and install a pinned Linux Rust runtime without activating it",
+        description="Offline install into a new private directory; does not use --db.",
+    )
+    runtime.add_argument("--bundle", required=True, type=Path, help="Local Linux runtime TAR")
+    runtime.add_argument(
+        "--destination", required=True, type=Path, help="New absolute path in a private directory"
+    )
+    runtime.add_argument("--sha256", required=True, help="Independently trusted bundle SHA-256")
+    runtime.add_argument("--commit", required=True, help="Independently trusted full commit SHA")
     import_copy = sub.add_parser(
         "rust-import-copy", help="Import normalized records into a new detached backup copy"
     )
@@ -337,6 +348,35 @@ def execute(args, *, progress=None):
             after=0 if args.after_sequence is None else args.after_sequence,
             include_body=args.include_body,
         )
+    if args.command == "rust-runtime-install":
+        from .rust_runtime_install import (
+            RuntimeInstallError,
+            RuntimeTrustError,
+            install_runtime_bundle,
+        )
+
+        try:
+            runtime = install_runtime_bundle(
+                args.bundle,
+                args.destination,
+                expected_sha256=args.sha256,
+                expected_commit=args.commit,
+            )
+        except (RuntimeInstallError, RuntimeTrustError) as error:
+            code = str(error)
+            if code in {
+                "runtime_install_durability_unconfirmed",
+                "runtime_install_location_unconfirmed",
+            }:
+                message = "Installation may be visible. Inspect the destination before retrying."
+            else:
+                message = "Runtime was not installed. Check the bundle, pins and destination."
+            return {"error": {"code": code, "message": message}}
+        return {
+            "commit": runtime.commit,
+            "archive_sha256": runtime.archive_sha256,
+            "installed_binaries": len(runtime.binaries),
+        }
     if args.command == "rust-import-copy":
         from .rust_import_copy import import_copy
 

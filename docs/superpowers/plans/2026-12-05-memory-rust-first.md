@@ -22,6 +22,15 @@
 
 Tasks in different lanes may run in parallel when their contracts and fixture ownership are independent. Use a focused RED/GREEN regression per change, then whole-suite replay and review the exact commit before integration. Rust is the target for every feasible component; an exception needs a functionality gap (or equivalent-workload evidence of slower Rust), an owner and a re-evaluation trigger. Equal speed with parity is sufficient for feasible scope.
 
+## Current qualification and remaining cutover
+
+- **Archive:** The detached importer appends only an exact normalized suffix, commits the suffix and its checkpoints together, and preserves the source backup. The separate OpenCode checkpoint probe matches the normal collector on a pinned snapshot. Neither claims the live writer fence or local text search parity.
+- **Sync:** Synthetic tests prove durable Rust upload claims, ambiguous-outcome holds and single-witness adoption with no replay. They do not convert the normal publisher, authenticate a provider, or prove Google Docs/NotebookLM setup and readiness.
+- **MCP/TUI:** The Rust server matches denials for proven unbound snapshots, not live retrieval or citation attribution. The terminal refuses stale telemetry after archive replacement. The ordinary MCP server and TUI still require live parity before switching.
+- **Installation and measurement:** A pinned offline package can be installed through the normal CLI without activating Rust. The smoke test proves opt-in and rollback on two intact synthetic archives. The same CLI show operation can be benchmarked at multiple sizes with byte-identical output and writable-archive refusal. These are not proofs of live writes, sync, or full CLI performance.
+
+Next release gate: on isolated copies, establish exact masking/provenance and exclusive writer ownership; then test crash-restart and rollback through ordinary entry points before promoting any runtime default. This plan remains the single release goal.
+
 ## Next executable tasks
 
 ### Phase 0 verification
