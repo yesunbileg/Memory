@@ -1707,6 +1707,7 @@ def test_sync_activity_reader_handles_other_process_death(tmp_path):
     from ai_memory.sync_activity import read_sync_activity
 
     path = tmp_path / "archive.sqlite"
+    path.touch()
     source = """
 import sys,time
 from ai_memory.archive_lock import archive_lock
@@ -1733,3 +1734,30 @@ with archive_lock(sys.argv[1]), sync_activity(sys.argv[1]) as publish:
         child.stdout.close()
         child.stderr.close()
     assert read_sync_activity(path) is None
+
+
+async def test_sync_does_not_label_replacement_archive_with_open_store_telemetry(tmp_path):
+    from ai_memory.sync_activity import read_sync_activity
+
+    original = tmp_path / "original.sqlite"
+    replacement = tmp_path / "replacement.sqlite"
+    with Store(replacement):
+        pass
+
+    class TelemetryOnly(SyncEngine):
+        async def _run_with_activity(self):
+            self._activity({"phase": "upload"})
+            return {
+                "store_messages": self.store.status()["messages"],
+                "visible_activity": read_sync_activity(self.store.path),
+            }
+
+    with Store(original) as store:
+        store.ingest(conversation())
+        with store.read_snapshot():
+            assert store.status()["messages"] == 1  # pin the old connection
+            replacement.replace(original)
+            engine = TelemetryOnly(store, SegmentBuilder(store), None, tmp_path / "sync")
+            result = await engine.run_once()
+
+    assert result == {"store_messages": 1, "visible_activity": None}

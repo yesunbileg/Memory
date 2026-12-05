@@ -131,6 +131,7 @@ async def test_docs_ack_payload_excludes_prepare_verify_index_and_lost_ack(tmp_p
 
 def test_sidecar_publishes_allowlisted_numeric_fields_only(tmp_path):
     path = tmp_path / "archive.sqlite"
+    path.touch()
     with archive_lock(path), sync_activity(path, automatic=True) as publish:
         publish(
             {
@@ -153,6 +154,8 @@ def test_sidecar_publishes_allowlisted_numeric_fields_only(tmp_path):
             "segment_id",
             "pid",
             "process_start",
+            "archive_device",
+            "archive_inode",
             "started_at",
             "updated_at",
             "automatic",
@@ -162,3 +165,35 @@ def test_sidecar_publishes_allowlisted_numeric_fields_only(tmp_path):
         assert sidecar.stat().st_mode & 0o777 == 0o600
         assert read_sync_activity(path)["docs_write_bytes_acknowledged"] == 957
     assert not sidecar.exists()
+
+
+def test_publisher_telemetry_is_bound_to_archive_inode(tmp_path):
+    archive = tmp_path / "archive.sqlite"
+    archive.write_bytes(b"old fixture")
+    sidecar = Path(f"{archive}.sync-progress.json")
+    with archive_lock(archive), sync_activity(archive) as publish:
+        publish({"phase": "upload"})
+        original_record = json.loads(sidecar.read_text())
+        assert read_sync_activity(archive)["phase"] == "upload"
+        # Legacy records from in-flight old runtimes have no binding proof.
+        legacy = {
+            key: value for key, value in original_record.items() if not key.startswith("archive_")
+        }
+        sidecar.write_text(json.dumps(legacy))
+        assert read_sync_activity(archive) is None
+
+        candidate = tmp_path / "replacement.sqlite"
+        candidate.write_bytes(b"new fixture")
+        candidate.replace(archive)
+        publish({"phase": "readiness"})
+        updated = json.loads(sidecar.read_text())
+        assert updated["archive_inode"] == original_record["archive_inode"]
+        assert updated["archive_inode"] != archive.stat().st_ino
+        assert read_sync_activity(archive) is None
+
+    with archive_lock(archive), sync_activity(archive) as publish:
+        publish({"phase": "readiness"})
+        state = read_sync_activity(archive)
+        assert state["phase"] == "readiness"
+        assert not any(key.startswith("archive_") for key in state)
+    assert archive.read_bytes() == b"new fixture"

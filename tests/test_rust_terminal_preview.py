@@ -244,6 +244,56 @@ def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
 
 
 @pytest.mark.parametrize("width", [54, 100])
+def test_new_monitor_rejects_old_publisher_after_archive_replacement(
+    tmp_path, rust_terminal, width
+):
+    from ai_memory.archive_lock import archive_lock
+    from ai_memory.sync_activity import read_sync_activity, sync_activity
+
+    archive = tmp_path / "SYNTHETIC_PRIVATE_LIVE.sqlite"
+    archive.touch()
+    sidecar = Path(f"{archive}.sync-progress.json")
+    with archive_lock(archive), sync_activity(archive) as publish:
+        publish({"phase": "readiness", "batch_id": 1, "tasks_processed": 2, "tasks_total": 3})
+        assert read_sync_activity(archive)["phase"] == "readiness"
+        replacement = tmp_path / "replacement.sqlite"
+        replacement.write_bytes(b"replacement")
+        replacement.replace(archive)
+        # The same genuine publisher is alive and still holds the archive lock.
+        # Even fresh telemetry from that publisher now describes the old file.
+        publish({"phase": "upload", "batch_id": 1, "tasks_processed": 2, "tasks_total": 3})
+        assert sidecar.exists()
+        master, tty = pty.openpty()
+        fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+        try:
+            with subprocess.Popen(
+                [str(rust_terminal), "--watch-sync", str(archive)],
+                stdin=tty,
+                stdout=tty,
+                stderr=tty,
+            ) as proc:
+                try:
+                    data = bytearray()
+                    deadline = time.monotonic() + 4
+                    while b"No verified active sync." not in data and time.monotonic() < deadline:
+                        if select.select([master], [], [], 0.1)[0]:
+                            data.extend(os.read(master, 4096))
+                    assert b"No verified active sync." in data, data.decode()
+                    assert b"66%" not in data
+                    os.write(master, b"q\n")
+                    assert proc.wait(timeout=3) == 0
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            os.close(master)
+            os.close(tty)
+        assert read_sync_activity(archive) is None
+        assert archive.read_bytes() == b"replacement"
+        assert sidecar.exists()
+
+
+@pytest.mark.parametrize("width", [54, 100])
 def test_snapshot_uses_real_chat_navigation_when_both_streams_are_tty(
     tmp_path, rust_terminal, width
 ):

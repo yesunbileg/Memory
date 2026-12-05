@@ -115,10 +115,17 @@ fn owns_lock(pid: u32, lock: &File) -> Option<()> {
     None
 }
 
-fn activity(path: &Path) -> Option<Value> {
+fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {
     let lock = open_regular(&companion(path, ".sync.lock"))?;
     let text = read_small(open_regular(&companion(path, ".sync-progress.json"))?)?;
     let data: Value = serde_json::from_str(&text).ok()?;
+    if (
+        data["archive_device"].as_u64()?,
+        data["archive_inode"].as_u64()?,
+    ) != archive
+    {
+        return None;
+    }
     let pid = u32::try_from(data["pid"].as_u64()?).ok()?;
     let start = data["process_start"].as_str()?;
     if !matches!(
@@ -138,8 +145,8 @@ fn activity(path: &Path) -> Option<Value> {
     Some(data)
 }
 
-fn display(path: &Path, width: usize) -> Vec<String> {
-    let Some(data) = activity(path) else {
+fn display(path: &Path, archive: (u64, u64), width: usize) -> Vec<String> {
+    let Some(data) = activity(path, archive) else {
         return vec![NO_SYNC.into()];
     };
     let view = render_progress(&data, width < 72, true);
@@ -225,7 +232,7 @@ pub fn watch(path: &Path) -> Result<(), &'static str> {
     .map_err(|_| "output_unavailable")?;
     loop {
         let width = width(&out);
-        let current = matches_archive(&path, expected).then(|| display(&path, width));
+        let current = matches_archive(&path, expected).then(|| display(&path, expected, width));
         let Some(current) = current.filter(|_| matches_archive(&path, expected)) else {
             show_line(&mut out, "Archive changed. Sync was not stopped.", width)
                 .and_then(|_| out.flush())

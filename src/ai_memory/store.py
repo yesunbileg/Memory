@@ -15,6 +15,7 @@ from . import revisions
 from .archive_files import workspace_for
 from .archive_lock import archive_lock
 from .diagnostics import SAFE_FAILURES, PublicInputError
+from .sync_activity import observed_archive_file_identity
 
 
 def digest(value) -> str:
@@ -142,6 +143,7 @@ class Store:
             )
         with closing(sqlite3.connect(uri + "?mode=ro", uri=True, timeout=30)) as probe:
             _validate_archive(probe)
+        before_connect = observed_archive_file_identity(self.path)
         self.connection = sqlite3.connect(uri + "?mode=rw", uri=True, timeout=30)
         try:
             # Recheck on the connection we will use: the read-only probe
@@ -152,6 +154,12 @@ class Store:
             self.connection.execute("PRAGMA foreign_keys=ON")
             self.connection.execute("PRAGMA journal_mode=WAL")
             revisions.initialize(self, SCHEMA)
+            # This path observation can suppress mislabeled progress; it is
+            # not a writer fence or an assertion about SQLite's internal FD.
+            after_connect = observed_archive_file_identity(self.path)
+            self.telemetry_file_identity = (
+                before_connect if before_connect == after_connect else None
+            )
         except BaseException:
             self.close()
             raise

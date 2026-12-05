@@ -1372,7 +1372,11 @@ class SyncEngine:
         adapter, then retain it across this await. Direct callers use run_once.
         """
         self._reset_progress()
-        with sync_activity(self.store.path, automatic=automatic) as self._activity:
+        with sync_activity(
+            self.store.path,
+            automatic=automatic,
+            store_file_identity=self.store.telemetry_file_identity,
+        ) as self._activity:
             try:
                 with suppress(OSError):
                     prune_completed_snapshots(self.store, self.output_dir)

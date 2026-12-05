@@ -143,7 +143,10 @@ memory-rust-terminal --watch-sync /path/to/archive.sqlite
 
 The monitor shows only verified active publisher telemetry. Acknowledged speed
 does not indicate percent of bytes remaining; indexing is a separate phase.
-Pressing `q` and Enter closes the viewer, not the publisher.
+Pressing `q` and Enter closes the viewer, not the publisher. The publisher
+records the archive file identity at session start; readers ignore legacy
+records without identity and hide telemetry from a replaced archive. This
+affects visibility only and never stops or retries a sync.
 
 The detached Rust MCP process supports optional aggregate source eligibility
 with `--source-eligibility` alongside `--snapshot`. It reports counts for that
