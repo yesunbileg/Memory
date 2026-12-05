@@ -1554,7 +1554,8 @@ def test_snapshot_is_private_before_fsync_in_existing_public_directory(tmp_path,
     real_fsync = os.fsync
 
     def inspect_before_fsync(fd):
-        observed_modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        metadata = os.fstat(fd)
+        observed_modes.append((stat.S_ISDIR(metadata.st_mode), stat.S_IMODE(metadata.st_mode)))
         assert [file.read_text() for file in output.iterdir()] == ["synthetic snapshot"]
         real_fsync(fd)
 
@@ -1564,7 +1565,7 @@ def test_snapshot_is_private_before_fsync_in_existing_public_directory(tmp_path,
         with Store(tmp_path / "db") as store:
             engine = SyncEngine(store, SegmentBuilder(store), Remote(), output)
             path = engine._write_snapshot("segment.md", "synthetic snapshot", segment_id="SEG-001")
-        assert observed_modes == [0o600]
+        assert observed_modes == [(False, 0o600), (True, 0o755)]
         assert path.read_text() == "synthetic snapshot"
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(output.stat().st_mode) == 0o755
@@ -2380,3 +2381,37 @@ async def test_exact_adoption_must_not_reupload_if_initial_readiness_is_temporar
             "source-1"
         )
     assert [kind for kind, _ in remote.operations] == ["upload", "ready"]
+
+
+def test_snapshot_exact_reuse_resyncs_directory_after_publication_error(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    output = tmp_path / "output"
+    path = output / "revision.md"
+    real_fsync = os.fsync
+    synced = []
+
+    def fail_first_directory_syncs(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            assert path.read_bytes() == b"same synthetic bytes"
+            synced.append("directory")
+            if synced.count("directory") <= 2:
+                raise OSError("synthetic directory sync failure")
+        else:
+            synced.append("contents")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_first_directory_syncs)
+    with Store(tmp_path / "db") as store:
+        engine = SyncEngine(store, SegmentBuilder(store), Remote(), output)
+        for _ in range(2):
+            with pytest.raises(OSError, match="synthetic directory sync failure"):
+                engine._write_snapshot(path.name, "same synthetic bytes", segment_id="SEG-001")
+        inode = path.stat().st_ino
+        assert (
+            engine._write_snapshot(path.name, "same synthetic bytes", segment_id="SEG-001") == path
+        )
+
+    assert synced == ["contents", "directory", "directory", "directory"]
+    assert path.stat().st_ino == inode

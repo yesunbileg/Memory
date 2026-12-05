@@ -24,7 +24,7 @@ from .privacy import (
     reject_unmasked_yaml_default,
     snapshot_sha256,
 )
-from .private_io import write_private_text
+from .private_io import sync_directory, write_private_text
 from .publication import forget_inventory_omission, observe_inventory
 from .revisions import OutboundSnapshotConflict
 from .rust_live_sync_clock import needs_local_preparation
@@ -233,6 +233,11 @@ class SyncEngine:
                     check_existing()
                 except FileNotFoundError:
                     raise OutboundSnapshotConflict(segment_id) from None
+                sync_directory(path.parent)
+        else:
+            # A previous create can leave exact bytes after directory sync
+            # failed. Reusing them must not acknowledge an unsynced entry.
+            sync_directory(path.parent)
         return path
 
     def _migrate_pending_snapshot(self, job):
@@ -1256,11 +1261,26 @@ class SyncEngine:
             replacement_ids.extend(
                 source_id for source_id in docs_parts if source_id not in replacement_ids
             )
-        if any(source_id not in sources for source_id in replacement_ids):
-            observe_inventory(self.store, list(sources.values()))
-            raise SnapshotError(
-                "Replacement missing; predecessors retained until explicit republish"
-            )
+
+        def require_replacements():
+            if any(
+                source_id not in sources
+                or (
+                    source_id in docs_parts
+                    and sources[source_id].get(
+                        "drive_document_id", docs_parts[source_id]["document_id"]
+                    )
+                    != docs_parts[source_id]["document_id"]
+                )
+                for source_id in replacement_ids
+            ):
+                observe_inventory(self.store, list(sources.values()))
+                raise NotebookLMError(
+                    "Replacement missing; predecessors retained until identity is confirmed",
+                    "remote_missing",
+                )
+
+        require_replacements()
         rechecked = False
         for source_id in replacement_ids:
             if sources[source_id].get("ready") is True:
@@ -1286,9 +1306,13 @@ class SyncEngine:
                 raise
             rechecked = True
             self._emit_progress("cleanup", job["segment_id"])
+        if rechecked and (docs_parts or finishing_archive):
+            sources = {source["id"]: source for source in await self.adapter.list_sources()}
+            require_replacements()
+            if any(sources[source_id].get("ready") is not True for source_id in docs_parts):
+                observe_inventory(self.store, list(sources.values()))
+                raise NotebookLMError("Replacement document is still indexing", "not_ready")
         if finishing_archive:
-            if rechecked:
-                sources = {source["id"]: source for source in await self.adapter.list_sources()}
             self._queue_unready_sources(
                 observe_inventory(self.store, list(sources.values())).intersection(plan["children"])
             )
@@ -1312,6 +1336,19 @@ class SyncEngine:
                 old_ids.extend(json.loads(previous["old_source_ids"]))
                 if previous["new_source_id"]:
                     old_ids.append(previous["new_source_id"])
+        # A known link may be usable for retrieval with sparse inventory.
+        # Deleting an owned predecessor demands positive replacement identity.
+        if any(
+            sources[source_id].get("drive_document_id") != part["document_id"]
+            for source_id, part in docs_parts.items()
+        ) and any(
+            old_id in sources and old_id not in replacement_ids and self._owns(old_id)
+            for old_id in old_ids
+        ):
+            raise NotebookLMError(
+                "Replacement identity unverified; predecessors retained",
+                "docs_web_link_uncertain",
+            )
         with db:
             submitted = source_names.submitted_markdown_name(self.store, job)
             actual = sources.get(job["new_source_id"], {}).get("title")

@@ -485,3 +485,44 @@ async def test_restored_archive_starts_disconnected_and_cannot_remove_original_p
         assert "SEG-002" in remote.operations[action_count][1]
         assert [op for op, _ in remote.operations[action_count:]] == ["upload", "ready"]
         assert remote.sources[original_source] == original_content
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_portable_backup_and_restore_reject_undecodable_pending_snapshot(tmp_path, legacy):
+    from ai_memory.archive_files import backup_archive, restore_archive, workspace_for
+    from ai_memory.diagnostics import PublicInputError
+
+    raw = b"invalid UTF-8 before EOF: \xff"
+    real_digest = snapshot_sha256(raw)
+    source = tmp_path / "source.db"
+    prior = tmp_path / "existing-portable.db"
+    with Store(source) as store:
+        with store.connection:
+            sid = SegmentBuilder(store)._new("sealed")
+            title = f"{sid}-r1-{real_digest[:16]}.md"
+            job = store.connection.execute(
+                "INSERT INTO sync_jobs(segment_id,revision,title) VALUES(?,1,?)", (sid, title)
+            ).lastrowid
+            if legacy:
+                store.connection.execute(
+                    "INSERT INTO legacy_job_snapshots VALUES(?,?,?)", (job, title, raw)
+                )
+            else:
+                store.connection.execute(
+                    "INSERT INTO outbound_revisions VALUES(?,1,3,?,?)", (sid, real_digest, raw)
+                )
+        with sqlite3.connect(prior) as previous:
+            store.connection.backup(previous)
+
+        new_copy = tmp_path / "new-portable.db"
+        with pytest.raises(PublicInputError, match="Pending snapshot is not valid UTF-8"):
+            backup_archive(store, new_copy)
+        assert not new_copy.exists()
+
+    old_bytes = prior.read_bytes()
+    destination = tmp_path / "restored.db"
+    with pytest.raises(PublicInputError, match="Pending snapshot is not valid UTF-8"):
+        restore_archive(destination, prior)
+    assert not destination.exists()
+    assert not workspace_for(destination).exists()
+    assert prior.read_bytes() == old_bytes

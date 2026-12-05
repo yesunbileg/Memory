@@ -241,6 +241,35 @@ fn refuses_live_published_untrusted_and_wrong_schema_connections() {
 }
 
 #[test]
+fn refuses_disabled_docs_publication_schema_without_touching_archive() {
+    let (input, _) = entries();
+    for ddl in [
+        "CREATE TABLE google_docs_parts (
+            segment_id TEXT NOT NULL REFERENCES segments(id), part INTEGER NOT NULL,
+            document_id TEXT UNIQUE, source_id TEXT UNIQUE,
+            creating INTEGER NOT NULL DEFAULT 0, linking INTEGER NOT NULL DEFAULT 0,
+            written_hash TEXT, indexed_hash TEXT, PRIMARY KEY(segment_id, part));",
+        "CREATE TABLE google_docs_publications (
+            segment_id TEXT PRIMARY KEY REFERENCES segments(id),
+            ready_revision INTEGER, updating INTEGER NOT NULL DEFAULT 0,
+            part_count INTEGER NOT NULL DEFAULT 0);",
+    ] {
+        let (archive, mut db) = Archive::create();
+        // Docs backing schema may outlive its settings and all segments.
+        // Match the Python copy admission check even for an empty Docs table.
+        db.execute_batch(ddl).unwrap();
+        let before = fs::read(archive.path()).unwrap();
+        assert_eq!(
+            apply_detached_import(&mut db, &input),
+            Err(Error::UnsupportedState)
+        );
+        assert_eq!(fs::read(archive.path()).unwrap(), before);
+        assert_eq!(count(&db, "conversations"), 0);
+        assert!(!archive.has_sidecars());
+    }
+}
+
+#[test]
 fn competing_owner_and_unconfirmed_commit_do_not_report_success() {
     let (input, _) = entries();
     let (archive, mut c) = Archive::create();

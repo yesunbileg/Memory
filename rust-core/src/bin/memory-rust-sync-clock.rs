@@ -74,25 +74,38 @@ fn deadline(db: &Transaction<'_>, policy: i64) -> Option<Option<f64>> {
     let hybrid =
         truth(&setting(db, "cold_archive_enabled")?) && truth(&setting(db, "docs_web_session")?);
     let saved = setting(db, "cold_archive_plan")?;
-    // Active hybrid replacement eligibility checks remote receipts and
-    // archive provenance. Until ported, retain the existing authoritative path.
-    if hybrid && truth(&saved) {
-        return None;
-    }
+    // Before cleanup the authoritative clock also checks replacement readiness.
+    // Once cleanup ownership has been journaled it only needs the shared queue
+    // clock, with the exact ordered parent exclusions from the active plan.
+    let cleanup_plan = hybrid && truth(&saved);
+    let exclusions = if cleanup_plan {
+        let parents = saved.get("parents")?.as_array()?;
+        let children = saved.get("children")?.as_array()?;
+        if parents.is_empty()
+            || children.is_empty()
+            || !parents.iter().chain(children).all(Value::is_string)
+            || saved.get("cleanup")?.as_i64()? <= 0
+        {
+            return None;
+        }
+        saved.get("parents")?.to_string()
+    } else {
+        "[]".into()
+    };
     let saved = if truth(&saved) {
         saved.to_string()
     } else {
         "{}".into()
     };
     let (immediate, retry): (bool, Option<f64>) = db
-        .query_row(QUERY, rusqlite::params![policy, saved, "[]"], |row| {
+        .query_row(QUERY, rusqlite::params![policy, saved, exclusions], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .ok()?;
     if immediate {
         return Some(Some(0.0));
     }
-    if !hybrid {
+    if !hybrid || cleanup_plan {
         return Some(retry);
     }
     let next = match setting(db, "cold_archive_next_check")? {
@@ -152,6 +165,49 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn cleanup_plan_clock_preserves_parent_fence_and_retry() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../tests/fixtures/import_writer_v3.sql"))
+            .unwrap();
+        db.execute_batch(
+            r#"INSERT INTO settings VALUES
+                ('tui_auto_sync','true'),('notebook_id','"fixture"'),
+                ('cold_archive_enabled','true'),('docs_web_session','{}'),
+                ('cold_archive_plan','{"parents":["P"],"children":["C"],"cleanup":1}');
+               UPDATE settings SET value='{"fixture":true}' WHERE key='docs_web_session';
+               INSERT INTO segments(id,state,revision,created_at,content_hash)
+                 VALUES('P','sealed',1,'2026',''),('C','sealed',1,'2026','digest');
+               INSERT INTO sync_jobs(id,segment_id,revision,title,stage,next_attempt)
+                 VALUES(1,'C',1,'fixture','cleanup',123);"#,
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(super::deadline(&tx, 3), Some(Some(123.0)));
+        tx.execute("UPDATE sync_jobs SET stage='done'", []).unwrap();
+        assert_eq!(super::deadline(&tx, 3), Some(None));
+        tx.execute(
+            "UPDATE settings SET value=? WHERE key='cold_archive_plan'",
+            [r#"{"parents":["P"],"children":["C"]}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            super::deadline(&tx, 3),
+            None,
+            "pre-cleanup readiness still needs the authoritative clock"
+        );
+        tx.execute(
+            "UPDATE settings SET value=? WHERE key='cold_archive_plan'",
+            [r#"{"parents":[1],"children":["C"],"cleanup":1}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            super::deadline(&tx, 3),
+            None,
+            "malformed ownership information must fall back"
+        );
+    }
 
     #[test]
     fn sparse_publishable_history_skips_private_message_sweep() {

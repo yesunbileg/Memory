@@ -1133,13 +1133,23 @@ class Prompt(Vertical):
         crowded = app.size.width < 54 and self.query_one(".source-hint").display
         st.display = not crowded or active
         self.query_one(".pfoot").set_class(crowded and active, "stacked")
+
+        def phase_label(progress: dict, reserved: int = 0) -> str:
+            full = _sync_phase_label(progress)
+            # The citation sidebar and shortcut hints can leave little room even
+            # in a wide terminal. Keep the state visible before the segment ID.
+            if app.size.width < 75 or Text(full).cell_len + reserved > st.size.width:
+                return _sync_phase_label(progress, compact=True)
+            return full
+
         if active_job:
             frame = SPIN[int(time.monotonic() * 12) % len(SPIN)]
             done = sum(1 for s in job.steps if s.state in ("done", "skip", "fail"))
             elapsed = int(time.monotonic() - job.started)
             step = next((s for s in job.steps if s.state == "running"), None)
+            suffix = f" · {elapsed}с"
             detail = (
-                _sync_phase_label(step.progress, compact=app.size.width < 75)
+                phase_label(step.progress, Text(f"{frame} {suffix}").cell_len)
                 if step and step.progress
                 else step.detail
                 if step
@@ -1154,11 +1164,11 @@ class Prompt(Vertical):
             st.update(
                 Text.assemble(
                     (frame + " ", rgb(BLUE)),
-                    (f"{label} · {elapsed}с", rgb(TEXT)),
+                    (f"{label}{suffix}", rgb(TEXT)),
                 )
             )
         elif app.sync_activity:
-            st.update(tx(_sync_phase_label(app.sync_activity, compact=app.size.width < 75), BLUE))
+            st.update(tx(phase_label(app.sync_activity), BLUE))
             metrics = app.project_sync_progress(app.sync_activity)
         else:
             st.update(tx(app.archive_state, MUTED))

@@ -124,6 +124,15 @@ def legacy_bytes(store, job):
     return None
 
 
+def _snapshot_text(data):
+    if not isinstance(data, bytes):
+        raise PublicInputError("Invalid pending snapshot bytes; archive retained")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PublicInputError("Pending snapshot is not valid UTF-8; archive retained") from None
+
+
 def _snapshots(db):
     for row in db.execute("""SELECT j.id,j.stage,j.segment_id,j.revision,j.title,
         o.snapshot,o.sha256,l.snapshot AS legacy,l.title AS legacy_title
@@ -139,6 +148,7 @@ def _snapshots(db):
         if not title.startswith(prefix):
             raise PublicInputError("Invalid pending snapshot revision; archive retained")
         if data is not None:
+            text = _snapshot_text(data)
             if (
                 snapshot_sha256(data) != row["sha256"]
                 or title != prefix + row["sha256"][:16] + ".md"
@@ -148,13 +158,14 @@ def _snapshots(db):
             from .store import digest
 
             data = row["legacy"]
-            if title != prefix + digest(data.decode("utf-8"))[:16] + ".md":
+            text = _snapshot_text(data)
+            if title != prefix + digest(text)[:16] + ".md":
                 raise PublicInputError("Legacy snapshot checksum mismatch; archive retained")
         else:
             raise PublicInputError(
                 "Pending snapshot unavailable; no incomplete backup was published"
             )
-        yield title, data
+        yield title, text
 
 
 def backup_archive(store, destination):
@@ -251,10 +262,10 @@ def restore_archive(destination, backup):
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             work.mkdir(mode=0o700)
             owned = True
-            for title, data in _snapshots(db):
+            for title, text in _snapshots(db):
                 sync_dir = work / "prior-sync"
                 sync_dir.mkdir(mode=0o700, exist_ok=True)
-                write_private_text(sync_dir / title, data.decode("utf-8"))
+                write_private_text(sync_dir / title, text)
             status = _publish_database(db, path, inspect_copy=restored_status)
     except BaseException:
         if owned:

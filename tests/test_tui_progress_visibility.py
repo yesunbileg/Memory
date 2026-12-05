@@ -3,11 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from mem_backend import Backend
+from mem_backend import Backend, Citation
 
 
 @pytest.mark.parametrize("width", [54, 100])
-async def test_indexing_progress_reaches_terminal_cells(width, request):
+@pytest.mark.parametrize("has_citations", [False, True])
+async def test_indexing_progress_reaches_terminal_cells(width, request, has_citations):
     pytest.importorskip("textual")
     from mem import JobDialog, Mem
 
@@ -68,6 +69,13 @@ async def test_indexing_progress_reaches_terminal_cells(width, request):
     async with app.run_test(size=(width, 24)) as pilot:
         try:
             await until(pilot, lambda: not app.archive_loading)
+            if has_citations:
+                app.ask_messages.append(
+                    {"sources": [Citation("A saved excerpt", "dummy", 1, passage="Local excerpt.")]}
+                )
+                app.q("#home").remove_class("empty")
+                for prompt in app.prompts:
+                    prompt.refresh_meta()
             app.start_job("sync")
             await until(
                 pilot,
@@ -80,7 +88,7 @@ async def test_indexing_progress_reaches_terminal_cells(width, request):
                 await pilot.pause(0.25)
                 rendered = cells()
                 request.node.add_report_section("call", f"{width}-column {mode}", rendered)
-                assert "хүлээж" in rendered
+                assert "индексжихийг хүлээж" in rendered or "Индекс хүлээж байна" in rendered
                 assert "Багц · 2/5 боловсруулсан · 40%" in rendered
                 assert "Дууссан · 1/5" in rendered
                 assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in rendered

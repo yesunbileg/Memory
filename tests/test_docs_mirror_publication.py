@@ -145,3 +145,83 @@ async def test_docs_publish_stops_if_approval_changes(tmp_path, window):
                 )
                 == notebook.expected
             )
+
+
+@pytest.mark.parametrize(
+    ("during_cleanup_recheck", "change", "reason"),
+    [
+        (False, "identity", "remote_missing"),
+        (True, "identity", "remote_missing"),
+        (True, "readiness", "not_ready"),
+        (False, "sparse", "docs_web_link_uncertain"),
+        (True, "sparse", "docs_web_link_uncertain"),
+    ],
+)
+async def test_docs_cleanup_retains_predecessor_without_verified_replacement(
+    tmp_path, monkeypatch, during_cleanup_recheck, change, reason
+):
+    monkeypatch.setattr("ai_memory.web_docs_journal.DOCS_LIMIT", 1170)
+
+    class DriftingNotebook(Notebook):
+        drift_on_refresh = False
+
+        async def refresh_document(self, source_id, receipt, **kwargs):
+            await super().refresh_document(source_id, receipt, **kwargs)
+            if self.drift_on_refresh:
+                self.drift_on_refresh = False
+                if change == "readiness":
+                    self.sources[source_id]["ready"] = False
+                elif change == "sparse":
+                    self.sources[source_id].pop("drive_document_id")
+                else:
+                    self.sources[source_id]["drive_document_id"] = "unrelated-document"
+
+    path = tmp_path / "archive.sqlite"
+    output = tmp_path / "sync"
+    docs, notebook = Docs(), DriftingNotebook()
+    chat = conversation()
+    chat["messages"][0]["text"] = "Archived message with enough body text.\n" * 34
+    with Store(path) as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+        store.ingest(chat)
+        enable_web_docs(store, 3)
+        engine = SyncEngine(store, SegmentBuilder(store), notebook, output, docs_client=docs)
+        assert (await engine.run_once())["completed"] == 1
+        primary, secondary = sorted(allowed_sources(store))
+        primary_document = notebook.sources[primary]["drive_document_id"]
+
+        chat["messages"][0]["text"] = "Shortened message."
+        store.ingest(chat)
+        if during_cleanup_recheck:
+            notebook.fail_delete = True
+            assert (await engine.run_once())["blocked"]
+            notebook.fail_delete = False
+            notebook.sources[primary]["ready"] = False
+            with store.connection:
+                store.connection.execute("UPDATE sync_jobs SET next_attempt=0")
+        deletes_before = notebook.operations.count(("delete", secondary))
+        notebook.drift_on_refresh = True
+        blocked = await engine.run_once()
+        if change == "readiness":
+            assert notebook.sources[primary]["ready"] is False
+        elif change == "sparse":
+            assert "drive_document_id" not in notebook.sources[primary]
+        else:
+            assert notebook.sources[primary]["drive_document_id"] == "unrelated-document"
+        assert notebook.operations.count(("delete", secondary)) == deletes_before
+        assert blocked["completed"] == 0
+        assert [item["reason"] for item in blocked["blocked"]] == [reason]
+        assert set(notebook.sources) == {primary, secondary}
+        if change != "sparse":
+            assert not allowed_sources(store)
+        with store.connection:
+            store.connection.execute("UPDATE sync_jobs SET next_attempt=0")
+
+    notebook.sources[primary]["drive_document_id"] = primary_document
+    notebook.sources[primary]["ready"] = True
+    with Store(path, existing=True) as store:
+        engine = SyncEngine(store, SegmentBuilder(store), notebook, output, docs_client=docs)
+        recovered = await engine.run_once()
+        assert recovered["completed"] == 1 and recovered["docs_web_write_payload_bytes"] == 0
+        assert notebook.operations.count(("delete", secondary)) == deletes_before + 1
+        assert set(notebook.sources) == set(allowed_sources(store)) == {primary}

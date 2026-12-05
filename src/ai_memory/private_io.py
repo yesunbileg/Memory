@@ -10,7 +10,8 @@ def write_private_text(path: Path, text: str, *, overwrite: bool = True) -> None
 
     The destination remains unchanged until the complete contents have been
     flushed and synced. Temporary files are removed if writing or replacing
-    fails. With overwrite=False publish only if the destination does not exist.
+    fails. With overwrite=False publish only if the destination does not exist,
+    and sync the containing directory before returning success.
     Callers own creating the output directory, if needed.
     """
     path = Path(path)
@@ -36,3 +37,17 @@ def write_private_text(path: Path, text: str, *, overwrite: bool = True) -> None
         if descriptor >= 0:
             os.close(descriptor)
         temporary.unlink(missing_ok=True)
+
+    if not overwrite:
+        # Sync the published directory entry, not just the file data. A sync
+        # failure leaves the complete destination intact for exact recovery.
+        sync_directory(path.parent)
+
+
+def sync_directory(path: Path) -> None:
+    """Sync a containing directory after publishing or reusing an entry."""
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)

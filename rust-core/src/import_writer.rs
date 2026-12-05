@@ -74,6 +74,8 @@ fn offline_state(tx: &Transaction<'_>) -> Result<()> {
     crate::valid_archive(tx).map_err(|_| DetachedImportError::UnsupportedArchive)?;
     // Fresh local archives only. No segments, provider bindings, receipts,
     // pending work, or nonstandard triggers (including temporary triggers).
+    // Match the Python copy preflight for provider backing tables that may
+    // remain even after the publishing configuration has been removed.
     let unsupported: bool = tx
         .query_row(
             "SELECT
@@ -88,7 +90,7 @@ fn offline_state(tx: &Transaction<'_>) -> Result<()> {
             OR EXISTS(SELECT 1 FROM main.outbound_revisions)
             OR EXISTS(SELECT 1 FROM main.legacy_job_snapshots)
             OR EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' OR
-                  (type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%'))
+                  (type='table' AND (name GLOB 'google_docs_*' OR sql LIKE 'CREATE VIRTUAL TABLE%')))
             OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger')",
             [],
             |r| r.get(0),

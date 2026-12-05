@@ -94,3 +94,49 @@ def test_private_writer_requires_existing_parent_without_changing_it(tmp_path):
         write_private_text(parent / "archive.md", "synthetic content")
 
     assert not parent.exists()
+
+
+def test_private_create_only_writer_syncs_directory_after_publishing(tmp_path, monkeypatch):
+    path = tmp_path / "revision.md"
+    content = "Synthetic immutable snapshot\r\nМонгол\n"
+    real_fsync = os.fsync
+    synced = []
+
+    def observe_fsync(descriptor):
+        metadata = os.fstat(descriptor)
+        if stat.S_ISDIR(metadata.st_mode):
+            assert (metadata.st_dev, metadata.st_ino) == (
+                tmp_path.stat().st_dev,
+                tmp_path.stat().st_ino,
+            )
+            assert list(tmp_path.iterdir()) == [path]
+            assert path.read_bytes() == content.encode("utf-8")
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            synced.append("directory")
+        else:
+            assert not path.exists()
+            synced.append("contents")
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", observe_fsync)
+    write_private_text(path, content, overwrite=False)
+
+    assert synced == ["contents", "directory"]
+
+
+def test_private_create_only_writer_directory_error_retains_published_bytes(tmp_path, monkeypatch):
+    path = tmp_path / "revision.md"
+    real_fsync = os.fsync
+
+    def fail_directory_sync(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("synthetic directory sync failure")
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fail_directory_sync)
+    with pytest.raises(OSError, match="synthetic directory sync failure"):
+        write_private_text(path, "old synthetic snapshot", overwrite=False)
+    with pytest.raises(FileExistsError):
+        write_private_text(path, "different synthetic snapshot", overwrite=False)
+    assert path.read_bytes() == b"old synthetic snapshot"
+    assert list(tmp_path.iterdir()) == [path]
