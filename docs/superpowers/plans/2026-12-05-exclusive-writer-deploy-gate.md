@@ -62,3 +62,9 @@ not a backup, a replacement for version reconciliation, or a proof that no
 unenrolled process can write immediately afterward. This does not change the
 ordinary CLI. Tests drive its existing backup, detached import, build and
 show commands on copies and verify that the guard refuses appropriately.
+
+A numeric UID shown inside a child user namespace is not sufficient evidence.
+In the verification environment, a `bubblewrap` child printed UID 65534,
+but its UID map was `65534 1000 1`: the child and legacy client still share
+the same underlying owner. Verify effective file access and peer identity
+from the legacy client's namespace, not just the writer's `id` output.

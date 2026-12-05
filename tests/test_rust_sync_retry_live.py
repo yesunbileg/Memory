@@ -114,3 +114,79 @@ async def test_uncertain_upload_reconciles_after_restart_with_opt_in(tmp_path, m
         await SyncEngine(store, SegmentBuilder(store), remote, tmp_path / "md").run_once()
         assert len([o for o in remote.operations if o[0] == "upload"]) == 1
         assert store.status()["sync_status"] == "up_to_date"
+
+
+async def test_in_range_but_wrong_rust_deadline_cannot_accelerate_provider_retry(
+    tmp_path, monkeypatch
+):
+    flag = "AI_MEMORY_RUST_SYNC_RETRY_BIN"
+    native = tmp_path / "wrong-deadline"
+    native.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, struct, sys\n"
+        "if sys.argv[1:] != ['--retry-receipt']: sys.exit(2)\n"
+        "request = json.load(sys.stdin)\n"
+        "now = struct.unpack('>d', struct.pack('>Q', request['now_bits']))[0]\n"
+        "bits = struct.unpack('>Q', struct.pack('>d', now + 30))[0]\n"
+        "print(json.dumps({'version':1,'attempts':request['attempts'] + 1, 'next_bits':bits}))\n"
+    )
+    native.chmod(0o700)
+    monkeypatch.setenv(flag, str(native))
+    now = 1_756_303_408.0
+    monkeypatch.setattr("ai_memory.sync.time.time", lambda: now)
+    provider = Remote()
+    provider.fail_upload = True
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), provider, tmp_path / "md")
+        engine.builder.build()
+        engine._enqueue()
+        with store.connection:
+            store.connection.execute("UPDATE sync_jobs SET attempts=3")
+        result = await engine.run_once()
+        assert result["blocked"][0]["next_attempt"] == now + 240
+        assert tuple(
+            store.connection.execute("SELECT attempts,next_attempt,stage FROM sync_jobs").fetchone()
+        ) == (4, now + 240, "pending")
+        monkeypatch.setattr("ai_memory.sync.time.time", lambda: now + 31)
+        assert (await engine.run_once())["deferred"] == 1
+        assert [operation for operation, _ in provider.operations] == ["upload"]
+
+
+async def test_normal_worker_reconciles_exact_witness_with_content_free_rust_receipt(
+    tmp_path, monkeypatch
+):
+    from ai_memory import rust_sync_reconcile
+
+    binary = os.environ.get("AI_MEMORY_RUST_SYNC_TEST_BIN")
+    if not binary:
+        pytest.skip("Set AI_MEMORY_RUST_SYNC_TEST_BIN to exercise the real worker")
+    monkeypatch.setenv("AI_MEMORY_RUST_SYNC_RETRY_BIN", binary)
+    real_child = rust_sync_reconcile._run_local_rust
+    receipts = []
+
+    def record_child(argv, **kwargs):
+        assert argv[1:] == ["--reconcile-receipt"]
+        receipt = real_child(argv, **kwargs)
+        receipts.append((kwargs["request"], receipt))
+        return receipt
+
+    monkeypatch.setattr(rust_sync_reconcile, "_run_local_rust", record_child)
+    path = tmp_path / "archive.sqlite"
+    snapshot_dir = tmp_path / "md"
+    provider = Remote()
+    provider.lose_response = True
+    with Store(path) as store:
+        store.ingest(conversation(title="Synthetic Dot title not sent to local child"))
+        await SyncEngine(store, SegmentBuilder(store), provider, snapshot_dir).run_once()
+        assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "uncertain"
+    with Store(path, existing=True) as store:
+        with store.connection:
+            store.connection.execute("UPDATE sync_jobs SET next_attempt=0")
+        result = await SyncEngine(store, SegmentBuilder(store), provider, snapshot_dir).run_once()
+        assert result["completed"] == 1
+        assert [name for name, _ in provider.operations] == ["upload", "ready"]
+        assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "done"
+    assert len(receipts) == 1
+    assert receipts[0][0] == b'{"version":1,"evidence":[1]}'
+    assert receipts[0][1].strip() == b'{"candidate":0,"version":1}'

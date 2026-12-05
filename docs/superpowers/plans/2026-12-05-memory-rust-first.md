@@ -31,6 +31,55 @@ Tasks in different lanes may run in parallel when their contracts and fixture ow
 
 Next release gate: on isolated copies, establish exact masking/provenance and exclusive writer ownership; then test crash-restart and rollback through ordinary entry points before promoting any runtime default. This plan remains the single release goal.
 
+## Current implementation wave (base `a1fe8af`)
+
+Use one local `main` per independent worker; integrate on `main` in gate order.
+Each row first reproduces the gap with a failing regression, then runs the
+fixed path against the production Python oracle or actual I/O. Only the lead
+updates the shared remote; no force push, provider traffic, or real archive
+writes are part of this wave.
+
+- [x] **Privacy:** `rust-core/src/partition.rs`: test a partially filled,
+  pinned Markdown segment against the production Python planner. Preserve
+  persisted positions and chronological render order, word limits, and
+  deferral. `rust-core/src/detector.rs`: compare URL password byte ranges
+  against Python's actual policy on Unicode boundaries and malformed URLs.
+  Neither result alone authorizes masking or publication.
+- [x] **Archive:** `src/ai_memory/rust_import_copy.py`: kill the real import
+  after detached publication but before the parent-directory fsync. Recover
+  only a fully verified, single-link destination or the unchanged backup.
+  Never overwrite an existing archive or change the live-writer gate.
+- [x] **Sync:** `src/ai_memory/sync.py` and Rust recovery: exercise a stale or
+  mismatched receipt through normal Markdown reconciliation. Neither adopt
+  the wrong source nor resend an ambiguous job; check exact retry deadlines.
+- [x] **MCP:** `rust-core/src/mcp_citation_candidate.rs` and SDK tests: compare
+  exact snapshot evidence and attribution with the stdio client, including
+  stale or mixed bindings. A denied reference must not leak archive text.
+- [x] **TUI:** Rust watch path and PTY tests: validate the publisher record at
+  54 and 100 columns. Batch completion, acknowledged bytes/rate and indexing
+  must remain separate, including missing, malformed and replaced state.
+- [x] **Normal CLI:** `src/ai_memory/entrypoint.py` and installed CLI tests:
+  verify the managed reader never reopens an already protected archive as a
+  writable Python store after launch failure. Compare equivalent workloads
+  at three sizes; do not expand default admission without measured parity.
+- [ ] **Integration:** run formatting, full Rust and Python suites, real SDK
+  and PTY tests, the Rust MSRV, and existing browser regression tests. Record
+  actual pass/skip counts and which production routes are still Python.
+
+### What is still required to switch production defaults
+
+These checkmarks qualify the bounded work above, not the end-state default.
+The released switch remains gated by the full redaction and masking authority,
+an independently isolated writer with legacy clients drained, and real
+Google Docs + NotebookLM readiness/recovery and retrieval/citation parity.
+
+The installed-wheel benchmark used 25 fresh CLI subprocesses per route on
+warm cache. On private protected WAL fixtures with 100 / 1,000 / 10,000
+conversations, p95 was 87 / 72 / 72 ms for the managed Rust reader versus
+245 / 221 / 169 ms for the Python baseline. Output matched byte for byte, and
+DB/WAL contents did not change. This evidence applies to ordinary `show`
+on the admitted local archive only, not sync, TUI, or writable import.
+
 ## Next executable tasks
 
 ### Phase 0 verification

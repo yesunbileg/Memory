@@ -1,17 +1,23 @@
 """Regenerate with PYTHONPATH=src python rust-core/tests/fixtures/mcp_citation_python_oracle.py.
 
-The real Python MCP server uses an in-memory transport and an injected fake provider.
-The archive is a temporary synthetic fixture; no browse, sign-in, or network calls.
+The real Python MCP server uses an injected fake provider. The default emits
+the checked-in oracle via in-memory SDK transport; --stdio-parity exercises a
+subset through the SDK's actual subprocess client on a temporary archive.
 """
 
 import asyncio
 import json
+import os
+import sys
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from ai_memory.gateway import create_server
+from ai_memory.gateway import create_server, stdio_main
 from ai_memory.publication import allowed_sources
 from ai_memory.segments import (
     SegmentBuilder,
@@ -178,7 +184,47 @@ class FakeProvider:
         pass
 
 
-async def generate():
+@asynccontextmanager
+async def _client(path, adapter, *, stdio):
+    if not stdio:
+        async with create_connected_server_and_client_session(
+            create_server(path, adapter=adapter)
+        ) as client:
+            yield client
+        assert adapter.called
+        return
+
+    scenario = path.with_suffix(".synthetic-provider.json")
+    scenario.write_text(json.dumps([adapter.mode, adapter.payload]), encoding="utf-8")
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(Path(__file__).resolve()), "--serve-synthetic", str(path), str(scenario)],
+        env={"PYTHONPATH": os.environ["PYTHONPATH"]},
+    )
+    async with asyncio.timeout(15), stdio_client(params) as streams:
+        async with ClientSession(*streams) as client:
+            await client.initialize()
+            yield client
+        assert path.with_suffix(".synthetic-provider-called").is_file()
+
+
+class _StdioFakeProvider(FakeProvider):
+    async def ask(self, question, source_ids):
+        response = await super().ask(question, source_ids)
+        self.path.with_suffix(".synthetic-provider-called").touch()
+        return response
+
+
+_STDIO_CASES = {
+    "grouped_exact_order_and_crlf",
+    "stale_source_only",
+    "foreign_citation_poison",
+    "compact_exact_passage_with_python_whitespace",
+    "immutable_snapshot_checksum_mismatch",
+}
+
+
+async def generate(*, stdio=False):
     scenarios = {
         "grouped_exact_order_and_crlf": ("normal", 0),
         "spoofed_header_withheld": ("spoof", 1),
@@ -208,6 +254,8 @@ async def generate():
     output = []
     with tempfile.TemporaryDirectory() as tmp:
         for name, (mode, choice) in scenarios.items():
+            if stdio and name not in _STDIO_CASES:
+                continue
             path = Path(tmp) / f"{name}.sqlite"
             proof, frozen = seed(path, mode)
             lines = [row["heading"] for row in proof["rows"]]
@@ -255,11 +303,8 @@ async def generate():
                 },
             ]
             adapter = FakeProvider(path, candidates[choice], mode)
-            async with create_connected_server_and_client_session(
-                create_server(path, adapter=adapter)
-            ) as client:
+            async with _client(path, adapter, stdio=stdio) as client:
                 actual = await client.call_tool("memory_ask", {"question": "Generated test input?"})
-                assert adapter.called
                 expected = actual.structuredContent
                 assert expected == json.loads(actual.content[0].text)
                 assert actual.isError == ("error" in expected)
@@ -286,4 +331,15 @@ async def generate():
 
 
 if __name__ == "__main__":
-    print(json.dumps(asyncio.run(generate()), indent=2, ensure_ascii=False))
+    if sys.argv[1:2] == ["--serve-synthetic"]:
+        path, scenario = map(Path, sys.argv[2:])
+        mode, payload = json.loads(scenario.read_text(encoding="utf-8"))
+        asyncio.run(stdio_main(path, adapter=_StdioFakeProvider(path, payload, mode)))
+    else:
+        print(
+            json.dumps(
+                asyncio.run(generate(stdio="--stdio-parity" in sys.argv)),
+                indent=2,
+                ensure_ascii=False,
+            )
+        )

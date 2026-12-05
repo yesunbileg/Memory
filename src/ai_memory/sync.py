@@ -25,6 +25,7 @@ from .privacy import (
 from .private_io import write_private_text
 from .publication import forget_inventory_omission, observe_inventory
 from .rust_sync_holds import upload_holds
+from .rust_sync_reconcile import MAX_CANDIDATES, Evidence, select_reconciliation
 from .rust_sync_retry import rust_retry
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import LOCAL_ONLY_DOT_SEGMENTS_SQL, Store, digest
@@ -723,40 +724,89 @@ class SyncEngine:
             return await publisher.reconcile_mirrors(sources)
         return []
 
+    def _source_id_reserved(self, source_id):
+        return bool(
+            self.store.connection.execute(
+                """SELECT 1 FROM source_map WHERE source_id=?
+                   UNION ALL SELECT 1 FROM sync_jobs WHERE new_source_id=? LIMIT 1""",
+                (source_id, source_id),
+            ).fetchone()
+            or self._has_registration(source_id)
+            or self._adopted(source_id)
+            or docs_source_ownership(self.store, source_id) is not None
+        )
+
     async def _prove_uncertain_registration(
         self, job, sources, text: str, excluded_ids: set[str]
     ) -> str:
-        """A title selects candidates; only newly observed IDs with exact content prove a match."""
-        matches = []
-        if job["prior_source_ids"] is not None:
-            before = set(json.loads(job["prior_source_ids"])) | excluded_ids
-            title = source_names.submitted_markdown_name(self.store, job)
-            for source in sources:
-                source_id = source["id"]
-                if source_id in before or source["title"] != title:
-                    continue
-                if await self.adapter.get_source_text(source_id) == text:
-                    matches.append(source_id)
-        if len(matches) != 1:
+        """A title selects candidates; exactly one new and unclaimed ID proves a match."""
+        try:
+            prior = json.loads(job["prior_source_ids"])
+        except (TypeError, ValueError, RecursionError):
+            prior = None
+        if (
+            type(prior) is not list
+            or len(prior) > MAX_CANDIDATES
+            or len(sources) > MAX_CANDIDATES
+            or any(not isinstance(value, str) or not value for value in prior)
+            or len(set(prior)) != len(prior)
+        ):
+            raise UploadUncertain("Missing complete upload evidence; no retry or deletion")
+        before = set(prior) | excluded_ids
+        title = source_names.submitted_markdown_name(self.store, job)
+        seen = set()
+        candidates = []
+        evidence = []
+        for source in sources:
+            source_id = source["id"]
+            if not isinstance(source_id, str) or not source_id or source_id in seen:
+                raise UploadUncertain("Inconsistent upload evidence; no retry or deletion")
+            seen.add(source_id)
+            if source_id in before or source["title"] != title:
+                continue
+            observed = await self.adapter.get_source_text(source_id)
+            candidates.append(source_id)
+            if not isinstance(observed, str):
+                evidence.append(Evidence.UNREADABLE)
+            elif observed != text:
+                evidence.append(Evidence.NO_MATCH)
+            elif self._source_id_reserved(source_id):
+                evidence.append(Evidence.EXACT_CLAIMED)
+            else:
+                evidence.append(Evidence.EXACT_UNCLAIMED)
+        selected = select_reconciliation(evidence)
+        if selected is None:
             raise UploadUncertain("Could not prove exactly one upload; no retry or deletion")
-        return matches[0]
+        return candidates[selected]
 
     def _record_registration(self, job, source_id, old_ids, *, adopted=False):
         db = self.store.connection
-        job.update(new_source_id=source_id, old_source_ids=json.dumps(old_ids))
+        previous_sources = json.dumps(old_ids)
         with db:
             if adopted:
+                db.execute("BEGIN IMMEDIATE")
+                if self._source_id_reserved(source_id):
+                    raise UploadUncertain("Source identity already has local ownership evidence")
+                changed = db.execute(
+                    """UPDATE sync_jobs SET stage='registered',new_source_id=?,old_source_ids=?,
+                       failure_phase=NULL WHERE id=? AND stage IN ('uploading','uncertain')
+                         AND new_source_id IS NULL AND prior_source_ids IS ? AND title=?""",
+                    (source_id, previous_sources, job["id"], job["prior_source_ids"], job["title"]),
+                ).rowcount
+                if changed != 1:
+                    raise UploadUncertain("Earlier upload evidence changed before reconciliation")
                 db.execute(
-                    "INSERT OR IGNORE INTO checkpoints(key,value) VALUES(?, 'discovered')",
+                    "INSERT INTO checkpoints(key,value) VALUES(?, 'discovered')",
                     (f"source-adoption:{source_id}",),
                 )
             else:
                 db.execute("INSERT OR IGNORE INTO registered_sources VALUES(?)", (source_id,))
-            db.execute(
-                """UPDATE sync_jobs SET stage='registered',new_source_id=?,old_source_ids=?,
-                failure_phase=NULL WHERE id=?""",
-                (source_id, job["old_source_ids"], job["id"]),
-            )
+                db.execute(
+                    """UPDATE sync_jobs SET stage='registered',new_source_id=?,old_source_ids=?,
+                       failure_phase=NULL WHERE id=?""",
+                    (source_id, previous_sources, job["id"]),
+                )
+        job.update(new_source_id=source_id, old_source_ids=previous_sources)
 
     async def _delete_verified(self, source_id):
         if not self._owns(source_id):

@@ -1878,3 +1878,111 @@ async def test_upload_claim_rechecks_uncertainty_after_provider_inventory(tmp_pa
                 "SELECT revision,stage,prior_source_ids FROM sync_jobs ORDER BY revision"
             )
         ] == [(previous, "uncertain", None), (previous + 1, "pending", None)]
+
+
+@pytest.mark.parametrize("local_claim", ["registration", "adoption"])
+@pytest.mark.parametrize("mode", ["fallback", "lying_child"])
+async def test_unknown_upload_receipt_cannot_adopt_another_locally_claimed_source(
+    tmp_path,
+    monkeypatch,
+    local_claim,
+    mode,
+):
+    flag = "AI_MEMORY_RUST_SYNC_RETRY_BIN"
+    monkeypatch.delenv(flag, raising=False)
+    if mode == "lying_child":
+        child = tmp_path / "claims-forged-witness"
+        child.write_text(
+            "#!/bin/sh\n"
+            'test "$1" = --reconcile-receipt || exit 2\n'
+            "cat >/dev/null\n"
+            'echo \'{"version":1,"candidate":0}\'\n'
+        )
+        child.chmod(0o700)
+        monkeypatch.setenv(flag, str(child))
+    path = tmp_path / "archive.sqlite"
+    output = tmp_path / "md"
+    provider = Remote()
+    provider.lose_response = True
+    with Store(path) as store:
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), provider, output)
+        first = await engine.run_once()
+        assert first["completed"] == 0
+        assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "uncertain"
+        created = next(iter(provider.sources))
+        with store.connection:
+            if local_claim == "registration":
+                store.connection.execute("INSERT INTO registered_sources VALUES(?)", (created,))
+            else:
+                store.connection.execute(
+                    "INSERT INTO checkpoints VALUES(?, 'discovered')",
+                    (f"source-adoption:{created}",),
+                )
+
+    # The source has the exact observed title and bytes but is claimed by
+    # another journal. The old attempt must remain uncertain across reopen.
+    with Store(path, existing=True) as store:
+        engine = SyncEngine(store, SegmentBuilder(store), provider, output)
+        for _ in range(2):
+            make_retries_due(store)
+            result = await engine.run_once()
+            assert result["completed"] == 0
+            assert any(failure["reason"] == "UploadUncertain" for failure in result["blocked"])
+            assert tuple(
+                store.connection.execute("SELECT stage,new_source_id FROM sync_jobs").fetchone()
+            ) == ("uncertain", None)
+            assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
+        assert [operation for operation, _ in provider.operations] == ["upload"]
+
+
+async def test_recheck_local_source_claim_inside_reconciliation_transaction(tmp_path):
+    path = tmp_path / "archive.sqlite"
+    output = tmp_path / "md"
+    provider = Remote()
+    provider.lose_response = True
+
+    class LateClaim(SyncEngine):
+        async def _prove_uncertain_registration(self, *args, **kwargs):
+            candidate = await super()._prove_uncertain_registration(*args, **kwargs)
+            with Store(path, existing=True) as concurrent:
+                concurrent.connection.execute(
+                    "INSERT INTO registered_sources VALUES(?)", (candidate,)
+                )
+                concurrent.connection.commit()
+            return candidate
+
+    with Store(path) as store:
+        store.ingest(conversation())
+        await SyncEngine(store, SegmentBuilder(store), provider, output).run_once()
+        make_retries_due(store)
+        result = await LateClaim(store, SegmentBuilder(store), provider, output).run_once()
+        assert result["completed"] == 0 and result["blocked"][0]["reason"] == "UploadUncertain"
+        assert tuple(
+            store.connection.execute("SELECT stage,new_source_id FROM sync_jobs").fetchone()
+        ) == ("uncertain", None)
+        assert not store.connection.execute(
+            "SELECT 1 FROM checkpoints WHERE key LIKE 'source-adoption:%'"
+        ).fetchone()
+        assert [operation for operation, _ in provider.operations] == ["upload"]
+
+
+async def test_malformed_prior_inventory_cannot_authorize_exact_remote_adoption(tmp_path):
+    path = tmp_path / "archive.sqlite"
+    output = tmp_path / "md"
+    provider = Remote()
+    provider.lose_response = True
+    with Store(path) as store:
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), provider, output)
+        await engine.run_once()
+        with store.connection:
+            store.connection.execute("UPDATE sync_jobs SET prior_source_ids='{}',next_attempt=0")
+        result = await engine.run_once()
+        assert result["completed"] == 0 and result["blocked"][0]["reason"] == "UploadUncertain"
+        assert tuple(
+            store.connection.execute(
+                "SELECT stage,new_source_id,prior_source_ids FROM sync_jobs"
+            ).fetchone()
+        ) == ("uncertain", None, "{}")
+        assert [operation for operation, _ in provider.operations] == ["upload"]

@@ -93,3 +93,51 @@ fn absent_or_untrusted_passage_proofs_never_promote_message_ids() {
         assert!(candidate::project(&case).is_none(), "{key}");
     }
 }
+
+#[test]
+fn contradictory_heading_or_message_identity_defers_the_entire_projection() {
+    let cases: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let original = &cases[0];
+    // These are conflicting rows in a locally supplied proof, not merely
+    // repeated provider references. No one of their IDs is safe to bless.
+    for field in ["heading", "message_id"] {
+        let mut case = original.clone();
+        let rows = case["segments"]["SEG-001"]["rows"].as_array_mut().unwrap();
+        rows[1][field] = rows[0][field].clone();
+        assert!(
+            candidate::project(&case).is_none(),
+            "contradictory {field} produced a citation"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Python 3.12 Memory and MCP SDK dependencies"]
+fn rust_projection_matches_citations_and_refusals_from_real_stdio_sdk() {
+    use std::{env, path::Path, process::Command};
+
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let python = env::var_os("AI_MEMORY_MCP_CITATION_TEST_PYTHON")
+        .expect("set AI_MEMORY_MCP_CITATION_TEST_PYTHON to a Python with SDK dependencies");
+    let result = Command::new(python)
+        .arg(core.join("tests/fixtures/mcp_citation_python_oracle.py"))
+        .arg("--stdio-parity")
+        .env("PYTHONPATH", core.parent().unwrap().join("src"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let cases: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(cases.len(), 5);
+    for case in &cases {
+        assert_eq!(
+            candidate::project(case),
+            Some(case["expected"].clone()),
+            "{}",
+            case["name"]
+        );
+    }
+}

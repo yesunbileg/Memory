@@ -320,3 +320,75 @@ def test_rust_copy_appends_exact_prefix_without_rewriting_history(tmp_path, writ
         assert not refused.exists()
     assert source.read_bytes() == before
     assert not (tmp_path / "DEFAULT_ARCHIVE_MUST_NOT_OPEN.sqlite").exists()
+
+
+def test_sigkill_after_copy_publication_leaves_one_verified_inode(tmp_path, writer):
+    """Death before success/cleanup must not strand a second writable name."""
+    source, output = tmp_path / "closed.sqlite", tmp_path / "candidate.sqlite"
+    with Store(tmp_path / "original.sqlite") as store:
+        original_id = store.archive_instance_id()
+        backup_archive(store, source)
+    source_bytes = source.read_bytes()
+    records = tmp_path / "normalized.json"
+    records.write_text(json.dumps(json.loads(ORACLE.read_text())["input"]))
+    crashed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import signal
+import sys
+from pathlib import Path
+
+from ai_memory.cli import main
+
+output = Path(sys.argv[sys.argv.index("--output") + 1])
+parent = output.parent.stat()
+sync = os.fsync
+
+def crash_at_publication(fd):
+    observed = os.fstat(fd)
+    if (observed.st_dev, observed.st_ino) == (parent.st_dev, parent.st_ino) and output.exists():
+        # Run the actual writer, staging, verify and publication first. Inject
+        # a process death (not a simulated rename) before parent durability.
+        os.kill(os.getpid(), signal.SIGKILL)
+    sync(fd)
+
+os.fsync = crash_at_publication
+raise SystemExit(main())
+""",
+            "rust-import-copy",
+            "--snapshot",
+            str(source),
+            "--records",
+            str(records),
+            "--output",
+            str(output),
+            "--rust-bin",
+            str(writer),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT)))},
+        capture_output=True,
+        timeout=25,
+    )
+    assert crashed.returncode == -9 and not crashed.stdout and not crashed.stderr
+    assert output.is_file()
+    assert output.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".memory-detached-import-*/archive.sqlite"))
+    before_retry = output.read_bytes()
+    assert source.read_bytes() == source_bytes
+    with sqlite3.connect(output.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+        assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert db.execute("SELECT count(*) FROM conversations").fetchone()[0] == 2
+        value = db.execute("SELECT value FROM settings WHERE key='archive_instance_id'").fetchone()[
+            0
+        ]
+        assert json.loads(value) != original_id
+
+    # A caller that received no receipt cannot replay into the selected name.
+    retry = run_cli(tmp_path, source, records, output, writer)
+    assert retry.returncode == 1
+    assert json.loads(retry.stdout)["error"]["code"] == "copy_destination_exists"
+    assert output.read_bytes() == before_retry

@@ -1,11 +1,13 @@
 """Explicit local-only import: existing closed backup → new detached copy."""
 
+import ctypes
+import errno
 import json
 import os
 import sqlite3
 import stat
 import tempfile
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from .archive_files import _detach_restored_archive, workspace_for
@@ -62,6 +64,8 @@ _ERRORS = {
     "commit_unconfirmed": "The isolated write could not be confirmed; no output was published.",
     "output_unverified": "The staged output failed checks; no archive was published.",
     "copy_durability_unconfirmed": "A verified copy may be present, but the directory could not confirm durability.",
+    "copy_noclobber_unsupported": "An atomic no-replace move is unavailable; no archive was published.",
+    "copy_location_unconfirmed": "A verified copy may have been published, but its location changed. Inspect it before retrying.",
     "rust_binary_unavailable": "Provide an absolute path to a trusted, executable Rust writer.",
     "rust_timeout": "The Rust writer timed out; no output was published.",
 }
@@ -263,6 +267,65 @@ def _verify(stage, identity, expected):
         os.fsync(handle.fileno())
 
 
+def _file_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _move_copy(stage_dir, stage_name, output_dir, output_name):
+    """Publish one name atomically, never create a second link or clobber a name."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename = libc.renameat2
+    except AttributeError:
+        raise _BridgeError("copy_noclobber_unsupported") from None
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(stage_dir, os.fsencode(stage_name), output_dir, os.fsencode(output_name), 1):
+        error = ctypes.get_errno()
+        if error in (errno.EEXIST, errno.ENOTEMPTY):
+            raise _BridgeError("copy_destination_exists")
+        if error in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise _BridgeError("copy_noclobber_unsupported")
+        raise _BridgeError("copy_destination_unavailable")
+
+
+def _publish_copy(stage, identity, output, parent_identity):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as opened:
+        stage_dir = os.open(stage.parent, flags)
+        opened.callback(os.close, stage_dir)
+        parent = os.open(output.parent, flags)
+        opened.callback(os.close, parent)
+        before = os.stat(stage.name, dir_fd=stage_dir, follow_symlinks=False)
+        if _file_identity(os.fstat(parent)) != parent_identity:
+            raise _BridgeError("copy_destination_unavailable")
+        if (
+            _file_identity(before) != identity
+            or not stat.S_ISREG(before.st_mode)
+            or stat.S_IMODE(before.st_mode) != 0o600
+            or before.st_nlink != 1
+            or before.st_uid != os.geteuid()
+        ):
+            raise _BridgeError("output_unverified")
+        # SQLite's file was fsynced during verification. Pin and sync both
+        # directory transitions, including the removal of the old stage name.
+        os.fsync(stage_dir)
+        _move_copy(stage_dir, stage.name, parent, output.name)
+        try:
+            os.fsync(stage_dir)
+            os.fsync(parent)
+        except OSError:
+            raise _BridgeError("copy_durability_unconfirmed") from None
+        try:
+            if (
+                _file_identity(output.parent.lstat()) != parent_identity
+                or _file_identity(output.lstat()) != identity
+            ):
+                raise _BridgeError("copy_location_unconfirmed")
+        except OSError:
+            raise _BridgeError("copy_location_unconfirmed") from None
+
+
 def import_copy(source: Path, records: Path, output: Path, binary: Path) -> dict:
     """Publish a new copy only after a successful verified local transaction."""
     try:
@@ -270,7 +333,8 @@ def import_copy(source: Path, records: Path, output: Path, binary: Path) -> dict
             raise _BridgeError("rust_binary_unavailable")
         output = output.expanduser().absolute()
         output = output.parent.resolve(strict=True) / output.name
-        if not output.parent.is_dir():
+        parent = output.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode):
             raise _BridgeError("copy_destination_unavailable")
         _guard_output(output)
         source = source.expanduser().absolute()
@@ -300,18 +364,7 @@ def import_copy(source: Path, records: Path, output: Path, binary: Path) -> dict
                 ),
             )
             _guard_output(output)
-            try:
-                os.link(stage, output, follow_symlinks=False)
-            except FileExistsError:
-                raise _BridgeError("copy_destination_exists") from None
-            try:
-                parent_fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(parent_fd)
-                finally:
-                    os.close(parent_fd)
-            except OSError:
-                raise _BridgeError("copy_durability_unconfirmed") from None
+            _publish_copy(stage, identity, output, _file_identity(parent))
         return {
             "created_copy": True,
             "inserted": reply["inserted"],

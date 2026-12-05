@@ -1,9 +1,9 @@
-//! Plan only fresh, ordinary Markdown body membership. No IDs or writes.
+//! Plan fresh and clean-open ordinary Markdown body membership. No IDs or writes.
 //!
 //! The SQLite owner supplies the exact pending arrival order and Python-equivalent
 //! word counts, and retains the final rendered-size check, masking and transaction.
 
-use crate::render::{Assignment, PlanError, SegmentLimits, plan_assignments};
+use crate::render::{Assignment, AssignmentPlan, PlanError, SegmentLimits, plan_assignments};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -13,6 +13,8 @@ const MAX_PENDING: usize = 100_000;
 pub enum PartitionMode {
     /// Owner verified ordinary Markdown, no retention/Docs and no staged plan.
     FreshOrdinaryMarkdown,
+    /// Owner verifies one clean open segment, without retention/Docs or a staged plan.
+    CleanOrdinaryMarkdown,
     UnsupportedOrUnknown,
 }
 
@@ -84,15 +86,29 @@ pub fn plan_fresh_partition(
         previous = message.arrival_ordinal;
         counts.push(message.body_words);
     }
-    let plan = plan_assignments(limits, 0, None, &counts).map_err(|error| match error {
+    let plan = plan_assignments(limits, 0, None, &counts).map_err(partition_error)?;
+    Ok(Partition {
+        parts: new_parts(pending, &plan, 0)?,
+        deferred: plan.actions.len()..pending.len(),
+    })
+}
+
+fn partition_error(error: PlanError) -> PartitionError {
+    match error {
         PlanError::InvalidInput => PartitionError::InvalidInput,
         PlanError::OversizedMessage => PartitionError::OversizedMessage,
-    })?;
+    }
+}
+
+fn new_parts(
+    pending: &[PendingMessage],
+    plan: &AssignmentPlan,
+    mut start: usize,
+) -> Result<Vec<Part>, PartitionError> {
     let end = plan.actions.len();
     let mut parts = Vec::new();
-    let mut start = 0;
-    for (position, action) in plan.actions.iter().enumerate() {
-        if position > 0 && *action == Assignment::Open {
+    for position in start.saturating_add(1)..end {
+        if plan.actions[position] == Assignment::Open {
             parts.push(make_part(pending, start..position, true)?);
             start = position;
         }
@@ -100,10 +116,7 @@ pub fn plan_fresh_partition(
     if start < end {
         parts.push(make_part(pending, start..end, plan.seal_after_last)?);
     }
-    Ok(Partition {
-        parts,
-        deferred: end..pending.len(),
-    })
+    Ok(parts)
 }
 
 fn make_part(
@@ -140,5 +153,111 @@ fn make_part(
         render_order,
         words,
         sealed,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AppendSlot {
+    /// Index in the caller's persisted open segment membership.
+    Existing(usize),
+    /// Index in the supplied pending-arrival slice.
+    Pending(usize),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct ContinuedPart {
+    /// Pending positions to append physically, in order. Never move old membership.
+    pub append: Range<usize>,
+    pub render_order: Vec<AppendSlot>,
+    pub words: usize,
+    pub sealed: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenPartition {
+    pub continued: ContinuedPart,
+    pub fresh: Vec<Part>,
+    pub deferred: Range<usize>,
+    /// A blocked new slot can still require sealing, even with no assignments.
+    pub budget_exhausted: bool,
+}
+
+/// Preview exact body placement for a clean, already open ordinary segment.
+/// The caller supplies its pinned membership order, active count including
+/// the open segment, and unassigned rows in arrival order. This does not
+/// approve archive mutation: dirty rows, rendered-size checks, revision
+/// changes, masking, and immutable snapshots stay with the archive owner.
+pub fn plan_open_partition(
+    mode: PartitionMode,
+    limits: SegmentLimits,
+    active: usize,
+    existing: &[PendingMessage],
+    pending: &[PendingMessage],
+) -> Result<OpenPartition, PartitionError> {
+    if mode != PartitionMode::CleanOrdinaryMarkdown {
+        return Err(PartitionError::UnsupportedContext);
+    }
+    let count = existing
+        .len()
+        .checked_add(pending.len())
+        .filter(|&count| count <= MAX_PENDING)
+        .ok_or(PartitionError::InvalidInput)?;
+    let mut identities = HashSet::with_capacity(count);
+    let mut sequences = HashSet::with_capacity(count);
+    for message in existing.iter().chain(pending) {
+        if message.arrival_ordinal == 0
+            || message.conversation_ordinal == 0
+            || message.sequence == 0
+            || !identities.insert(message.arrival_ordinal)
+            || !sequences.insert((message.conversation_ordinal, message.sequence))
+        {
+            return Err(PartitionError::InvalidInput);
+        }
+    }
+
+    let words = existing
+        .iter()
+        .try_fold(0_usize, |sum, row| sum.checked_add(row.body_words))
+        .ok_or(PartitionError::InvalidInput)?;
+    let mut previous_arrival = 0;
+    let mut counts = Vec::with_capacity(pending.len());
+    for row in pending {
+        if row.arrival_ordinal <= previous_arrival {
+            return Err(PartitionError::InvalidInput);
+        }
+        previous_arrival = row.arrival_ordinal;
+        counts.push(row.body_words);
+    }
+
+    let plan = plan_assignments(limits, active, Some(words), &counts).map_err(partition_error)?;
+    let appended = plan
+        .actions
+        .iter()
+        .take_while(|action| **action == Assignment::Append)
+        .count();
+    let opened_fresh = appended < plan.actions.len();
+    let mut continued_members = Vec::with_capacity(existing.len() + appended);
+    continued_members.extend_from_slice(existing);
+    continued_members.extend_from_slice(&pending[..appended]);
+    let continued = make_part(
+        &continued_members,
+        0..continued_members.len(),
+        opened_fresh || plan.seal_after_last,
+    )?;
+    Ok(OpenPartition {
+        continued: ContinuedPart {
+            append: 0..appended,
+            render_order: continued
+                .render_order
+                .into_iter()
+                .map(|position| match position.checked_sub(existing.len()) {
+                    None => AppendSlot::Existing(position),
+                    Some(index) => AppendSlot::Pending(index),
+                })
+                .collect(),
+            words: continued.words,
+            sealed: continued.sealed,
+        },
+        fresh: new_parts(pending, &plan, appended)?,
+        deferred: plan.actions.len()..pending.len(),
+        budget_exhausted: plan.budget_exhausted,
     })
 }

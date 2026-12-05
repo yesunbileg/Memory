@@ -18,6 +18,7 @@ use std::{
 
 const MAX_RECORD: u64 = 4096;
 const MAX_PROCESS_FILES: usize = 256;
+const METRIC_LIMIT: u64 = 1 << 53;
 const NO_SYNC: &str = "No verified active sync.";
 
 fn companion(path: &Path, suffix: &str) -> PathBuf {
@@ -115,10 +116,53 @@ fn owns_lock(pid: u32, lock: &File) -> Option<()> {
     None
 }
 
+// Mirror the publisher/Python observer's progress_fields contract. A valid
+// archive and process do not establish that every optional metric is valid.
+fn filter_progress_fields(data: &mut serde_json::Map<String, Value>) {
+    let bounded = |key: &str| {
+        data.get(key)?
+            .as_u64()
+            .filter(|&value| value < METRIC_LIMIT)
+    };
+    let batch = bounded("batch_id");
+    let processed = bounded("tasks_processed");
+    let total = bounded("tasks_total");
+    let completed = bounded("tasks_completed");
+    let batch_valid = matches!(
+        (batch, processed, total),
+        (Some(batch), Some(processed), Some(total)) if batch > 0 && total > 0 && processed <= total
+    );
+    if !batch_valid {
+        for key in ["batch_id", "tasks_processed", "tasks_total"] {
+            data.remove(key);
+        }
+    }
+    if !batch_valid || !matches!((completed, processed), (Some(c), Some(p)) if c <= p) {
+        data.remove("tasks_completed");
+    }
+    for (amount, seconds) in [
+        ("upload_bytes_acknowledged", "upload_seconds"),
+        ("docs_write_bytes_acknowledged", "docs_write_seconds"),
+    ] {
+        let size_ok = data
+            .get(amount)
+            .and_then(Value::as_u64)
+            .is_some_and(|value| (1..METRIC_LIMIT).contains(&value));
+        let duration_ok = data
+            .get(seconds)
+            .and_then(Value::as_f64)
+            .is_some_and(|value| (0.0..METRIC_LIMIT as f64).contains(&value));
+        if !size_ok || !duration_ok {
+            data.remove(amount);
+            data.remove(seconds);
+        }
+    }
+}
+
 fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {
     let lock = open_regular(&companion(path, ".sync.lock"))?;
     let text = read_small(open_regular(&companion(path, ".sync-progress.json"))?)?;
-    let data: Value = serde_json::from_str(&text).ok()?;
+    let mut data: Value = serde_json::from_str(&text).ok()?;
     if (
         data["archive_device"].as_u64()?,
         data["archive_inode"].as_u64()?,
@@ -142,6 +186,7 @@ fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {
     if process_start(pid).as_deref() != Some(start) {
         return None;
     }
+    filter_progress_fields(data.as_object_mut()?);
     Some(data)
 }
 

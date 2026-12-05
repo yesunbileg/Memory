@@ -50,7 +50,8 @@ def rust_retry(now: float, attempts: int) -> tuple[int, float] | None:
         ):
             return None
         deadline = struct.unpack(">d", struct.pack(">Q", result["next_bits"]))[0]
-        if not math.isfinite(deadline) or not now < deadline <= now + 3600 or deadline < now + 30:
+        expected = now + min(3600, 30 << min(attempts, 7))
+        if not math.isfinite(deadline) or not now < deadline or deadline != expected:
             return None
     except (OSError, ValueError, RecursionError, _BridgeError):
         return None

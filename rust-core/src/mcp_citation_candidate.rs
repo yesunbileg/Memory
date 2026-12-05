@@ -65,19 +65,23 @@ fn heading_index(proof: &Value) -> Option<Headings<'_>> {
         return None;
     }
     let mut headings = HashMap::with_capacity(rows.len());
+    let mut messages = HashSet::with_capacity(rows.len());
     for (position, row) in rows.iter().enumerate() {
         let heading = bounded(row.get("heading")?, MAX_HEADING)?;
         if !heading.starts_with("### ") || row.get("position")?.as_u64()? != position as u64 {
             return None;
         }
-        headings.insert(
-            heading,
-            (
-                position,
-                bounded(row.get("conversation_id")?, MAX_STRING)?,
-                bounded(row.get("message_id")?, MAX_STRING)?,
-            ),
-        );
+        let conversation_id = bounded(row.get("conversation_id")?, MAX_STRING)?;
+        let message_id = bounded(row.get("message_id")?, MAX_STRING)?;
+        // A valid witness has exactly one structural heading and one row per
+        // message in this segment. Do not emit any citation from a conflict.
+        if !messages.insert(message_id)
+            || headings
+                .insert(heading, (position, conversation_id, message_id))
+                .is_some()
+        {
+            return None;
+        }
     }
     for line in spoofed {
         headings.remove(bounded(line, MAX_HEADING)?);

@@ -151,6 +151,28 @@ def test_default_show_uses_verified_frontend_only_for_protected_wal(tmp_path):
                 b"",
             )
             assert db.stat().st_mode & 0o777 == 0o400
+
+            # Rust rejects individual stored JSON values beyond its 1 MiB
+            # bound. The normal command must not evade that qualified read
+            # limit by reopening this archive with writable Python Store.
+            private.chmod(0o700)
+            for file in files:
+                file.chmod(0o600)
+            store.connection.execute(
+                "UPDATE conversations SET models=? WHERE id=?",
+                (json.dumps(["synthetic_private_" + "x" * (1024 * 1024)]), cid),
+            )
+            store.connection.commit()
+            for file in files:
+                file.chmod(0o400)
+            private.chmod(0o500)
+            before_decline = [path.read_bytes() for path in files[:2]]
+            declined = run("--db", db, "show", cid, home=home)
+            assert declined.returncode == 1
+            assert json.loads(declined.stdout)["error"]["code"] == "native_show_unavailable"
+            assert not declined.stderr and b"synthetic_private_" not in declined.stdout
+            assert all(path.stat().st_mode & 0o777 == 0o400 for path in files)
+            assert [path.read_bytes() for path in files[:2]] == before_decline
         finally:
             private.chmod(0o700)
             for file in files:
@@ -202,3 +224,40 @@ def test_protected_archive_replacement_never_releases_child_or_legacy_output(
         for directory in (root, alternate, tmp_path / "old"):
             if directory.is_dir():
                 directory.chmod(0o700)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "private_error", "malformed_missing"])
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="Native UID guard")
+def test_authenticated_reader_failure_never_emits_child_diagnostics(
+    tmp_path, monkeypatch, capsys, failure
+):
+    from ai_memory import entrypoint
+
+    root = tmp_path / "protected"
+    root.mkdir(mode=0o700)
+    for name in ("db", "db-wal", "db-shm"):
+        path = root / name
+        path.write_bytes(b"synthetic archive identity")
+        path.chmod(0o400)
+    root.chmod(0o500)
+
+    def child(args, **kwargs):
+        assert args[1:] == ["--db", str(root / "db"), "show", "synthetic"]
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"], output=b"private stdout")
+        if failure == "malformed_missing":
+            return subprocess.CompletedProcess(
+                args, 1, b'{"private": "raw", "code": "invalid_configuration"}\n', b""
+            )
+        return subprocess.CompletedProcess(args, 1, b"private stdout", b"private stderr")
+
+    monkeypatch.setattr(entrypoint, "_sealed_native", lambda *args: 0)
+    monkeypatch.setattr(subprocess, "run", child)
+    try:
+        status = entrypoint._native(["--db", str(root / "db"), "show", "synthetic"])
+        output = capsys.readouterr()
+        assert status == 1
+        assert json.loads(output.out)["error"]["code"] == "native_show_unavailable"
+        assert not output.err and "private" not in output.out
+    finally:
+        root.chmod(0o700)

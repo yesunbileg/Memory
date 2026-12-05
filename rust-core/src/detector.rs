@@ -33,6 +33,7 @@ pub enum Category {
     Jwt,
     CommandPassword,
     Pgpass,
+    UrlPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +319,52 @@ mod word_boundary_tests {
     }
 }
 
+fn scheme_alpha(ch: char) -> bool {
+    // Python's Unicode IGNORECASE adds these four to [a-z].
+    ch.is_ascii_alphabetic() || matches!(ch, 'İ' | 'ı' | 'ſ' | 'K')
+}
+
+fn url_password_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    let scheme_char = |ch: char| scheme_alpha(ch) || ch.is_ascii_digit() || "+.-".contains(ch);
+    let mut search_from = 0;
+    for (marker, separator) in text.match_indices("://") {
+        if marker < search_from {
+            continue;
+        }
+        // The scheme is the suffix of this ASCII-class run; a word
+        // boundary may occur after a dot or hyphen inside the run.
+        let prefix = &text[search_from..marker];
+        let run_start = search_from + prefix.trim_end_matches(scheme_char).len();
+        if !text[run_start..marker]
+            .char_indices()
+            .any(|(offset, ch)| scheme_alpha(ch) && python312_word_start(text, run_start + offset))
+        {
+            continue;
+        }
+        let user = marker + separator.len();
+        let Some(user_len) =
+            text[user..].find(|ch| python_whitespace(ch) || matches!(ch, '/' | '@' | ':'))
+        else {
+            continue;
+        };
+        if text.as_bytes()[user + user_len] != b':' {
+            continue;
+        }
+        let start = user + user_len + 1;
+        let Some(value_len) =
+            text[start..].find(|ch| python_whitespace(ch) || matches!(ch, '/' | '@'))
+        else {
+            continue;
+        };
+        let end = start + value_len;
+        if start < end && text.as_bytes()[end] == b'@' {
+            add(out, Category::UrlPassword, start, end)?;
+            search_from = end + 1;
+        }
+    }
+    Ok(())
+}
+
 fn google_cookie_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
     const PREFIXES: [&str; 5] = [
         "__Secure-1PSID=",
@@ -521,6 +568,7 @@ pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     google_cookie_spans(text, &mut candidates)?;
     jwt_spans(text, &mut candidates)?;
     credential_query_spans(text, &mut candidates)?;
+    url_password_spans(text, &mut candidates)?;
     database_flag_spans(text, &mut candidates)?;
     legacy_password::spans(text, &mut candidates)?;
     pem_spans(text, &mut candidates)?;

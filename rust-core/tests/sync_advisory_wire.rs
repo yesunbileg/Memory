@@ -215,3 +215,38 @@ fn publication_hold_is_transitive_bounded_and_provider_free() {
         "sync_hold_limit",
     );
 }
+
+#[test]
+fn uncertain_recovery_receipt_requires_one_exact_unclaimed_candidate() {
+    for (evidence, expected) in [
+        (vec![0, 1, 0], json!(1)),
+        (vec![1, 1], Value::Null),
+        (vec![1, 2], Value::Null),
+        (vec![1, 3], Value::Null),
+        (vec![0], Value::Null),
+    ] {
+        let response = wire(
+            json!({"version":1,"evidence":evidence})
+                .to_string()
+                .as_bytes(),
+            &["--reconcile-receipt"],
+        );
+        assert!(response.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.stdout).unwrap(),
+            json!({"version":1,"candidate":expected})
+        );
+    }
+    rejected(
+        br#"{"version":1,"evidence":["source-id"]}"#,
+        &["--reconcile-receipt"],
+        "invalid_request",
+    );
+    rejected(
+        json!({"version":1,"evidence":vec![0;51]})
+            .to_string()
+            .as_bytes(),
+        &["--reconcile-receipt"],
+        "sync_recovery_evidence_limit",
+    );
+}

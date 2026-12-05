@@ -325,3 +325,12 @@ fn python312_word_boundary_matches_combining_marks_and_numeric_letters() {
     check(&text, Category::GoogleCookie, cookies);
     check(&text, Category::Jwt, jwts);
 }
+
+#[test]
+fn url_password_raw_value_spans_match_cpython_policy() {
+    let fixtures: Vec<(String, Vec<(usize, usize)>)> =
+        serde_json::from_str(include_str!("fixtures/url_password_python_oracle.json")).unwrap();
+    for (text, expected) in fixtures {
+        check(&text, Category::UrlPassword, expected);
+    }
+}

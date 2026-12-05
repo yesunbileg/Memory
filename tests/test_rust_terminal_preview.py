@@ -128,7 +128,7 @@ def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
 ):
     import json
 
-    from ai_memory.sync_activity import _process_start, sync_activity
+    from ai_memory.sync_activity import _process_start, read_sync_activity, sync_activity
 
     archive = tmp_path / "SYNTHETIC_PRIVATE_LIVE.sqlite"
     archive.touch()
@@ -210,6 +210,28 @@ def test_live_sync_monitor_uses_verified_producer_and_leaves_sync_untouched(
                     # A matching process start alone must not authorize a
                     # sidecar when that process does not own the archive lock.
                     original = json.loads(progress_path.read_bytes())
+                    # Current PID, inode and owned lock prove activity, not
+                    # validity of independently recorded numeric samples.
+                    malformed_metrics = {
+                        **original,
+                        "phase": "reconcile",
+                        "batch_id": 0,
+                        "upload_bytes_acknowledged": 2**53,
+                        "docs_write_bytes_acknowledged": 1024,
+                        "docs_write_seconds": 2,
+                    }
+                    progress_path.write_text(json.dumps(malformed_metrics), encoding="utf-8")
+                    python_activity = read_sync_activity(archive)
+                    assert python_activity["docs_write_bytes_acknowledged"] == 1024
+                    assert "tasks_processed" not in python_activity
+                    assert "upload_bytes_acknowledged" not in python_activity
+                    os.write(master, b"r\n")
+                    sanitized = wait_for("512 B/с")
+                    assert "тулгаж" in sanitized.casefold()
+                    assert "Docs · 1.0 KiB" in sanitized
+                    assert "Багц" not in sanitized and "Дууссан" not in sanitized
+                    assert "Markdown" not in sanitized and "GiB" not in sanitized
+
                     forged = {
                         **original,
                         "pid": proc.pid,

@@ -6,6 +6,9 @@ use memory_rust_catalog::sync_decision::{
     Reason, Recovery, Schedule, decide,
 };
 use memory_rust_catalog::sync_queue::{hold_lineages, retry};
+use memory_rust_catalog::sync_recovery::{
+    MAX_RECONCILIATION_CANDIDATES, MatchEvidence, reconciliation_candidate,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -227,12 +230,46 @@ fn hold_receipt(data: &[u8]) -> WireResult<Value> {
     Ok(json!({ "version": VERSION, "held": held }))
 }
 
+fn reconcile_receipt(data: &[u8]) -> WireResult<Value> {
+    let dto = object_request(data)?;
+    if dto.len() != 2 {
+        return Err(INVALID);
+    }
+    if dto.get("version").and_then(Value::as_u64) != Some(VERSION) {
+        return Err("unsupported_version");
+    }
+    let evidence = dto
+        .get("evidence")
+        .and_then(Value::as_array)
+        .ok_or(INVALID)?;
+    if evidence.len() > MAX_RECONCILIATION_CANDIDATES {
+        return Err("sync_recovery_evidence_limit");
+    }
+    let candidates: Result<Vec<_>, _> = evidence
+        .iter()
+        .map(|item| match item.as_u64() {
+            Some(0) => Ok(MatchEvidence::NoMatch),
+            Some(1) => Ok(MatchEvidence::ExactUnclaimed),
+            Some(2) => Ok(MatchEvidence::ExactClaimed),
+            Some(3) => Ok(MatchEvidence::Unreadable),
+            _ => Err(INVALID),
+        })
+        .collect();
+    Ok(json!({
+        "version": VERSION,
+        "candidate": reconciliation_candidate(&candidates?)?
+    }))
+}
+
 fn run() -> WireResult<()> {
     let mut args = std::env::args_os().skip(1);
     let (limit, process): (usize, fn(&[u8]) -> WireResult<Value>) = match args.next() {
         None => (MAX_REQUEST, |data| response(decide(request(data)?)?)),
         Some(option) if option == "--retry-receipt" && args.next().is_none() => {
             (MAX_REQUEST, retry_receipt)
+        }
+        Some(option) if option == "--reconcile-receipt" && args.next().is_none() => {
+            (MAX_REQUEST, reconcile_receipt)
         }
         Some(option) if option == "--upload-holds" && args.next().is_none() => {
             (MAX_HOLD_REQUEST, hold_receipt)

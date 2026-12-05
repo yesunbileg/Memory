@@ -12,6 +12,10 @@ import sys
 
 _FORMAT = 2
 _NAME = "memory-rust-cli"
+_UNKNOWN_CHAT = (
+    b'{"error": {"code": "invalid_configuration", "message": '
+    b'"Invalid input or configuration; check the selected archive and command arguments."}}\n'
+)
 
 
 def managed_runtime():
@@ -228,6 +232,7 @@ def _native(args):
     if not before:
         return None
     result = None
+    selected = False
     try:
         with ExitStack() as stack:
             descriptor = _sealed_native(managed_runtime(), uid, stack)
@@ -235,7 +240,9 @@ def _native(args):
                 return _archive_changed()
             import subprocess
 
-            # Run the authenticated sealed descriptor, not a re-opened pathname.
+            # After selecting this protected archive and executable, never
+            # retry via the legacy Store, which opens the database for writes.
+            selected = True
             try:
                 result = subprocess.run(
                     [_NAME, "--db", os.fspath(db), "show", cid],
@@ -257,11 +264,18 @@ def _native(args):
     if result is not None and not result.stderr:
         if result.returncode == -2:
             return 130
-        if result.returncode == 0 or (
-            result.returncode == 1 and b'"code": "invalid_configuration"' in result.stdout
+        if (result.returncode == 0 and result.stdout) or (
+            result.returncode == 1 and result.stdout == _UNKNOWN_CHAT
         ):
             sys.stdout.buffer.write(result.stdout)
             return result.returncode
+    if selected:
+        print(
+            '{"error":{"code":"native_show_unavailable",'
+            '"message":"The native reader could not complete this protected read. '
+            'The archive was not reopened for writing."}}'
+        )
+        return 1
     return None
 
 

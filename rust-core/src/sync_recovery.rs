@@ -183,3 +183,37 @@ pub fn next_action(input: Input) -> Result<Action, &'static str> {
         },
     })
 }
+
+pub const MAX_RECONCILIATION_CANDIDATES: usize = 50;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MatchEvidence {
+    NoMatch,
+    ExactUnclaimed,
+    ExactClaimed,
+    Unreadable,
+}
+
+/// Find the single unclaimed exact witness in a complete candidate list.
+/// The caller still proves title, content, account and local ownership and
+/// revalidates the winning ID transactionally. This never permits an upload.
+pub fn reconciliation_candidate(
+    candidates: &[MatchEvidence],
+) -> Result<Option<usize>, &'static str> {
+    if candidates.len() > MAX_RECONCILIATION_CANDIDATES {
+        return Err("sync_recovery_evidence_limit");
+    }
+    let mut found = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        match candidate {
+            MatchEvidence::NoMatch => {}
+            MatchEvidence::ExactUnclaimed if found.is_none() => found = Some(index),
+            MatchEvidence::ExactUnclaimed
+            | MatchEvidence::ExactClaimed
+            | MatchEvidence::Unreadable => {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(found)
+}
