@@ -19,6 +19,7 @@ pub enum Category {
     Webhook,
     PrivateKeyPayload,
     CredentialQuery,
+    DatabasePasswordFlag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +239,11 @@ fn query_key_end(input: &str) -> Option<usize> {
     None
 }
 
+fn python_whitespace(ch: char) -> bool {
+    // Python's Unicode \s also includes these four ASCII separators.
+    ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}')
+}
+
 fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
     let mut cursor = 0;
     while let Some(delimiter) = text[cursor..].find(['?', '&']) {
@@ -248,12 +254,7 @@ fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), Sc
         let start = cursor + key_end;
         let end = text[start..]
             .find(|ch: char| {
-                // Python's Unicode \s also includes these four ASCII separators.
-                ch.is_whitespace()
-                    || matches!(
-                        ch,
-                        '\u{001c}'..='\u{001f}' | '&' | '<' | '>' | '"' | '\'' | '`'
-                    )
+                python_whitespace(ch) || matches!(ch, |'&'| '<' | '>' | '"' | '\'' | '`')
             })
             .map_or(text.len(), |offset| start + offset);
         if start < end {
@@ -261,6 +262,66 @@ fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), Sc
             // Like Python finditer, do not search again inside a matched value.
             cursor = end;
         }
+    }
+    Ok(())
+}
+
+fn database_flag_span(line: &str) -> Option<Range<usize>> {
+    let inline_space = |ch| matches!(ch, ' ' | '\t');
+    let mut command = line.trim_start_matches(inline_space);
+    if let Some(prompt) = command.strip_prefix('$') {
+        if !prompt.starts_with(inline_space) {
+            return None;
+        }
+        command = prompt.trim_start_matches(inline_space);
+    }
+    let options = ["mysql", "mysqldump", "mariadb"]
+        .into_iter()
+        .filter_map(|name| command.strip_prefix(name))
+        .find_map(|tail| tail.strip_prefix(inline_space))?;
+    // The regex consumes at least one separator after the command *and*
+    // another whitespace immediately before -p. Stop the option scan at
+    // the first line end or excluded shell separator.
+    let gap_end = options
+        .find(['\r', '\n', ';', '|'])
+        .unwrap_or(options.len());
+    for (offset, triple) in options.as_bytes()[..gap_end].windows(3).enumerate() {
+        if !matches!(triple[0], b' ' | b'\t') || &triple[1..] != b"-p" {
+            continue;
+        }
+        let start = offset + 3;
+        let tail = &options[start..];
+        let Some(first) = tail.chars().next() else {
+            continue;
+        };
+        if python_whitespace(first) || matches!(first, '$' | '\'' | '"' | '`' | ';' | '&' | '|') {
+            continue;
+        }
+        let len = tail
+            .find(|ch: char| python_whitespace(ch) || matches!(ch, ';' | '&' | '|'))
+            .unwrap_or(tail.len());
+        let offset_in_line = line.len() - options.len();
+        return Some(offset_in_line + start..offset_in_line + start + len);
+    }
+    None
+}
+
+fn database_flag_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    // Match the Python hint gate and its LF-only multiline anchors.
+    if !text.contains("mysql") && !text.contains("mariadb") {
+        return Ok(());
+    }
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some(bytes) = database_flag_span(line) {
+            add(
+                out,
+                Category::DatabasePasswordFlag,
+                offset + bytes.start,
+                offset + bytes.end,
+            )?;
+        }
+        offset += line.len();
     }
     Ok(())
 }
@@ -341,6 +402,7 @@ pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     provider_spans(text, &mut candidates)?;
     webhook_spans(text, &mut candidates)?;
     credential_query_spans(text, &mut candidates)?;
+    database_flag_spans(text, &mut candidates)?;
     pem_spans(text, &mut candidates)?;
     candidates.sort_unstable_by_key(|item| (item.bytes.start, item.bytes.end, item.category));
     Ok(PartialScan { candidates })

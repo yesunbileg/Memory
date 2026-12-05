@@ -187,3 +187,43 @@ fn credential_query_spans_match_only_values_and_preserve_utf8_boundaries() {
             .collect(),
     );
 }
+
+#[test]
+fn database_flag_spans_match_python_prompt_options_and_unicode() {
+    let mut text = String::from("documentation\r\n");
+    let mut expected = Vec::new();
+    for (prefix, value, suffix) in [
+        ("  $ mysqldump -u demo -p", "fixture🙂", "\r\n"),
+        (
+            "\tmariadb\t--host=fixture\t-p",
+            "утга",
+            "\u{0085}shell-text\n",
+        ),
+        ("mysql  -p", "fallback-value", "& after\n"),
+        ("mysql -p$ENV -p", "later-value", "\u{001d}more\n"),
+        ("mysql -u demo -p", "body'quotes", "; ignore -pfake\n"),
+    ] {
+        text.push_str(prefix);
+        let start = text.len();
+        text.push_str(value);
+        expected.push(start..text.len());
+        text.push_str(suffix);
+    }
+    text.push_str(concat!(
+        "mysql -pfixture\n",
+        "MYSQL --user=test -pfixture\n",
+        "text mysql --user=test -pfixture\n",
+        "mysql --user=test | -pfixture\n",
+        "mysql --user=test -p'fixture'\n",
+        "mysql --user=test -p\n",
+        "mysql --user=test -p\u{00a0}fixture\n",
+    ));
+    check(
+        &text,
+        Category::DatabasePasswordFlag,
+        expected
+            .into_iter()
+            .map(|span| (span.start, span.end))
+            .collect(),
+    );
+}
