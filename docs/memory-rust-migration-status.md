@@ -171,3 +171,34 @@ capture or publishing receipts. A failed commit is explicitly unconfirmed;
 never replay that result using another writer. End-to-end production use
 requires explicit single-writer handoff, schema/recovery parity, backup and
 rollback before activation.
+
+### Opt-in import into a new copy
+
+```sh
+cargo build --locked --release --bin memory-rust-detached-import --manifest-path rust-core/Cargo.toml
+ai-memory rust-import-copy --snapshot /private/closed-backup.sqlite \\
+  --records /private/normalized-conversations.json --output /private/new-detached.sqlite \\
+  --rust-bin "$PWD/rust-core/target/release/memory-rust-detached-import"
+```
+
+Use an already closed portable v3 backup, not an active archive. Keep the
+source and destination directories private and stationary during import.
+The backup must not contain segments, upload jobs, publication receipts, or Docs
+publication tables. The destination must be a new filename in an existing
+directory. Supply a JSON array of normalized records within 16 MiB (including
+the internal wire envelope); raw browser captures or bound browser receipts
+are not input. For example:
+
+```json
+[{"platform":"chatgpt","account":"local","external_id":"example-1","title":"Example","models":[],"messages":[{"native_id":"first","sequence":1,"role":"user","kind":"text","text":"Сайн байна уу"}]}]
+```
+
+Each packet must consist only of fresh insertions or byte-equivalent
+revision-1 replays. Edits, alternate captures and unsupported IDs/aliases
+are rejected as a group, with no automatic fallback. Python creates a private
+temporary copy and removes the old binding from the copy, rekeys identity,
+checks the resulting database, and publishes by atomic no-overwrite link.
+The trusted Rust subprocess writes only in staging; no original archive,
+record file, or existing output is modified. It cannot send a browser
+receipt, network request or automatic publication. Existing capture and
+import entry points are not routed through Rust.

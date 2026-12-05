@@ -54,6 +54,19 @@ def parser():
         "--rust-bin", type=Path, required=True, help="Absolute path to your trusted Rust catalog"
     )
     catalog.add_argument("--limit", type=int, choices=range(1, 101), default=50, metavar="1..100")
+    import_copy = sub.add_parser(
+        "rust-import-copy", help="Import normalized records into a new detached backup copy"
+    )
+    import_copy.add_argument(
+        "--snapshot", required=True, type=Path, help="Closed v3 portable backup"
+    )
+    import_copy.add_argument("--records", required=True, type=Path, help="Normalized JSON records")
+    import_copy.add_argument(
+        "--output", required=True, type=Path, help="New destination; never overwritten"
+    )
+    import_copy.add_argument(
+        "--rust-bin", required=True, type=Path, help="Absolute path to your trusted Rust writer"
+    )
     sync_plan = sub.add_parser("sync-plan", help="Check local sync need from a closed backup")
     sync_plan.add_argument(
         "--snapshot", type=Path, required=True, help="Closed portable backup; does not use --db"
@@ -290,6 +303,10 @@ def _preflight_errors(result):
 
 
 def execute(args, *, progress=None):
+    if args.command == "rust-import-copy":
+        from .rust_import_copy import import_copy
+
+        return import_copy(args.snapshot, args.records, args.output, args.rust_bin)
     if args.command == "sync-plan":
         from .rust_sync_bridge import sync_plan
 

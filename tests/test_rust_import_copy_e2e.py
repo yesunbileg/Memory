@@ -1,0 +1,155 @@
+"""Real Rust writer on a private output copy; no live ingest or provider."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from ai_memory.archive_files import backup_archive
+from ai_memory.store import Store
+
+ROOT = Path(__file__).resolve().parents[1]
+ORACLE = ROOT / "rust-core/tests/fixtures/import_writer_oracle.json"
+
+
+@pytest.fixture
+def writer():
+    configured = os.environ.get("AI_MEMORY_RUST_IMPORT_TEST_BIN")
+    if not configured:
+        pytest.skip("Set AI_MEMORY_RUST_IMPORT_TEST_BIN to the compiled Rust writer for real E2E")
+    binary = Path(configured)
+    assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
+    return binary
+
+
+def run_cli(tmp, source, records, output, writer):
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ai_memory",
+            "rust-import-copy",
+            "--snapshot",
+            str(source),
+            "--records",
+            str(records),
+            "--output",
+            str(output),
+            "--rust-bin",
+            str(writer),
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT))),
+            "AI_MEMORY_DB": str(tmp / "DEFAULT_ARCHIVE_MUST_NOT_OPEN.sqlite"),
+        },
+        cwd=tmp,
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+
+
+def state(path):
+    with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as conn:
+        return [
+            conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+            for table in ("conversations", "messages", "checkpoints")
+        ]
+
+
+def test_rust_copy_import_matches_exact_python_rows_and_detaches(tmp_path, writer):
+    fixture = json.loads(ORACLE.read_text())["input"]
+    fixture[0]["messages"][0]["text"] += " Монгол" * 1500
+    db = tmp_path / "live.sqlite"
+    backup = tmp_path / "closed # Монгол.sqlite"
+    with Store(db) as store:
+        original_id = store.archive_instance_id()
+        store.set_setting("notebook_id", "SYNTHETIC_PRIVATE_BINDING")
+        backup_archive(store, backup)
+    oracle = tmp_path / "python.sqlite"
+    with Store(oracle) as store:
+        for row in fixture:
+            store.ingest(row, reconcile_order=True)
+        python_backup = tmp_path / "python-backup.sqlite"
+        backup_archive(store, python_backup)
+    records = tmp_path / "synthetic.json"
+    records.write_text(json.dumps(fixture, ensure_ascii=False))
+    output = tmp_path / "result.sqlite"
+    before = {p: (p.stat().st_mode, p.read_bytes()) for p in (db, backup, records)}
+    result = run_cli(tmp_path, backup, records, output, writer)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not result.stderr and "PRIVATE" not in result.stdout
+    assert json.loads(result.stdout) == {
+        "created_copy": True,
+        "inserted": len(fixture),
+        "exact_replays": 0,
+    }
+    assert state(output) == state(python_backup)
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert {p: (p.stat().st_mode, p.read_bytes()) for p in before} == before
+    assert not list(tmp_path.glob(output.name + "-*"))
+    replay = tmp_path / "replay.sqlite"
+    old_output = output.read_bytes()
+    repeated = run_cli(tmp_path, output, records, replay, writer)
+    assert repeated.returncode == 0, (repeated.stdout, repeated.stderr)
+    assert json.loads(repeated.stdout) == {
+        "created_copy": True,
+        "inserted": 0,
+        "exact_replays": len(fixture),
+    }
+    assert output.read_bytes() == old_output
+    assert state(replay) == state(output)
+    with Store(output, existing=True) as store:
+        assert store.archive_instance_id() != original_id
+        assert store.get_setting("notebook_id") is None
+        assert store.get_setting("tui_auto_sync") is False
+    assert not (tmp_path / "DEFAULT_ARCHIVE_MUST_NOT_OPEN.sqlite").exists()
+
+
+def test_rust_copy_preflights_no_clobber_and_never_publishes_partial(tmp_path, writer):
+    fixture = json.loads(ORACLE.read_text())["input"]
+    base = tmp_path / "closed.sqlite"
+    with Store(tmp_path / "live.sqlite") as store:
+        store.ingest(fixture[0], reconcile_order=True)
+        backup_archive(store, base)
+    fixture[0]["messages"][0]["text"] += " EXPLICIT EDIT"
+    records = tmp_path / "packet.json"
+    records.write_text(json.dumps(list(reversed(fixture)), ensure_ascii=False))
+    collision = tmp_path / "existing.sqlite"
+    collision.write_bytes(b"ORIGINAL RETURN")
+    output = tmp_path / "incomplete.sqlite"
+    for name, error in [
+        (collision, "copy_destination_exists"),
+        (output, "requires_reconciliation"),
+    ]:
+        result = run_cli(tmp_path, base, records, name, writer)
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert json.loads(result.stdout)["error"]["code"] == error
+        assert not result.stderr and str(name) not in result.stdout
+    assert collision.read_bytes() == b"ORIGINAL RETURN" and not output.exists()
+    assert not list(tmp_path.glob(".memory-detached-import-*"))
+
+
+def test_bad_subprocess_reply_cannot_publish_output(tmp_path):
+    archive = tmp_path / "source.sqlite"
+    snapshot = tmp_path / "closed.sqlite"
+    with Store(archive) as store:
+        backup_archive(store, snapshot)
+    records = tmp_path / "records.json"
+    records.write_text(json.dumps(json.loads(ORACLE.read_text())["input"]))
+    fake = tmp_path / "synthetic-writer"
+    fake.write_text(
+        "#!/bin/sh\ncat >/dev/null\n"
+        """printf '%s\\n' '{"protocol_version":1,"inserted":2,"exact_replays":0}'\n"""
+    )
+    fake.chmod(0o700)
+    output = tmp_path / "must-not-publish.sqlite"
+    result = run_cli(tmp_path, snapshot, records, output, fake)
+    assert result.returncode == 1 and not result.stderr
+    assert json.loads(result.stdout)["error"]["code"] == "output_unverified"
+    assert not output.exists() and not list(tmp_path.glob(".memory-detached-import-*"))

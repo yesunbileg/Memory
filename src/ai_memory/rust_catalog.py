@@ -89,10 +89,9 @@ def _run_local_rust(
     child_errors: set[str],
     request: bytes | None = None,
     error_json: bool = False,
+    request_limit: int = select.PIPE_BUF,
 ) -> bytes:
-    # A fresh pipe accepts one atomic bounded request before we drain output.
-    # Do not write arbitrary data outside the selector's time limits.
-    if request is not None and len(request) > select.PIPE_BUF:
+    if request is not None and len(request) > request_limit:
         raise _BridgeError("rust_invalid_request")
     try:
         process = subprocess.Popen(
@@ -107,11 +106,15 @@ def _run_local_rust(
         raise _BridgeError("rust_binary_unavailable") from None
     complete = False
     try:
-        if request is not None:
-            with process.stdin as stdin, suppress(BrokenPipeError):
-                if os.write(stdin.fileno(), request) != len(request):
-                    raise _BridgeError("rust_process_failed")
         with process.stdout as stdout, process.stderr as stderr, selectors.DefaultSelector() as sel:
+            stdin = process.stdin
+            offset = 0
+            if stdin is not None:
+                if not request:
+                    stdin.close()
+                else:
+                    os.set_blocking(stdin.fileno(), False)
+                    sel.register(stdin, selectors.EVENT_WRITE)
             sel.register(stdout, selectors.EVENT_READ, (_MAX_STDOUT, bytearray()))
             sel.register(stderr, selectors.EVENT_READ, (_MAX_STDERR, bytearray()))
             out, err = (sel.get_key(stream).data[1] for stream in (stdout, stderr))
@@ -121,6 +124,19 @@ def _run_local_rust(
                 if remaining <= 0:
                     raise _BridgeError("rust_timeout")
                 for key, _ in sel.select(remaining):
+                    if key.fileobj is stdin:
+                        try:
+                            offset += os.write(key.fd, request[offset : offset + 8192])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            sel.unregister(stdin)
+                            stdin.close()
+                            continue
+                        if offset == len(request):
+                            sel.unregister(stdin)
+                            stdin.close()
+                        continue
                     cap, data = key.data
                     chunk = os.read(key.fd, min(8192, cap + 1 - len(data)))
                     if not chunk:
@@ -138,6 +154,8 @@ def _run_local_rust(
     except OSError:
         raise _BridgeError("rust_process_failed") from None
     finally:
+        if process.stdin is not None:
+            process.stdin.close()
         if not complete:
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
