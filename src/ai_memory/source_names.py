@@ -24,8 +24,7 @@ def docs_name(segment_id, part):
     number = _SEGMENT.fullmatch(segment_id)
     if not number:
         raise ValueError("Invalid segment ID")
-    name = f"Идэвхтэй чат {number[1]}"
-    return f"{name} · үргэлжлэл {part + 1}" if part else name
+    return f"Docs {number[1]}.{part + 1}"
 
 
 def _saved_name(store, key):
@@ -53,18 +52,18 @@ def set_markdown_submission_name(store, job):
         )
 
 
-def drive_document_name(store, segment_id, part, legacy, *, new):
-    """Keep a stable, archive-specific Drive name across uncertain creates."""
+def drive_creation_name(store, segment_id, part, *, new):
+    """Keep the temporary, archive-specific title until the Drive ID is saved."""
     key = f"docs-create-name:{segment_id}:{part}"
     if name := _saved_name(store, key):
         return name
-    if new and store.get_setting(ENABLED):
-        archive_id = store.archive_instance_id()[:12]
-        name = f"{docs_name(segment_id, 0)} · хэсэг {part + 1} · {archive_id}"
-        with store.connection:
-            _save_name(store, key, name)
-        return name
-    return legacy
+    archive_id = store.archive_instance_id()[:12]
+    if not new:
+        return f"AI Memory {archive_id} {segment_id} part {part + 1}"
+    name = f"{docs_name(segment_id, part)} · {archive_id}"
+    with store.connection:
+        _save_name(store, key, name)
+    return name
 
 
 def record_verified_name(store, source_id, title):
@@ -77,7 +76,7 @@ def matches_source_title(store, source_id, observed, original):
     return observed is not None and observed == _saved_name(store, _LABEL + source_id)
 
 
-def _targets(store, inventory, *, include_legacy):
+def _targets(store, inventory, *, include_legacy, docs_only=False):
     from .web_docs_publication import DOCS_SETTING
 
     db = store.connection
@@ -90,17 +89,25 @@ def _targets(store, inventory, *, include_legacy):
                 "SELECT source_id FROM google_docs_parts WHERE source_id IS NOT NULL"
             )
         }
-        for row in db.execute("""SELECT p.*,d.part_count FROM google_docs_parts p
+        # A part can already be indexed while a later part of the batch is pending.
+        for row in db.execute("""SELECT p.segment_id,p.part,p.source_id,p.document_id
+            FROM google_docs_parts p
             JOIN google_docs_publications d USING(segment_id)
             JOIN segments s ON s.id=p.segment_id
-            JOIN source_receipts r ON r.source_id=p.source_id AND r.segment_id=p.segment_id
-              AND r.revision=d.ready_revision
-            WHERE s.state!='retired' AND p.part<d.part_count"""):
+            JOIN registered_sources a ON a.source_id=p.source_id
+            WHERE s.state!='retired' AND p.document_id IS NOT NULL AND (
+                (p.part<d.part_count AND EXISTS (
+                    SELECT 1 FROM source_receipts r WHERE r.source_id=p.source_id
+                    AND r.segment_id=p.segment_id AND r.revision=d.ready_revision
+                )) OR (d.updating=1 AND p.written_hash=p.indexed_hash)
+            )"""):
             source = inventory.get(row["source_id"])
             number = _SEGMENT.fullmatch(row["segment_id"])
             if not source or not number or source.get("drive_document_id") != row["document_id"]:
                 continue
             names[source["id"]] = docs_name(row["segment_id"], row["part"])
+    if docs_only:
+        return names
     for row in db.execute("""SELECT m.* FROM source_map m JOIN segments s ON s.id=m.segment_id
         JOIN source_receipts r ON r.source_id=m.source_id AND r.segment_id=m.segment_id
           AND r.revision=m.revision
@@ -131,9 +138,9 @@ def _targets(store, inventory, *, include_legacy):
     return names
 
 
-async def apply_source_names(store, adapter, *, include_legacy=False):
+async def apply_source_names(store, adapter, *, include_legacy=False, docs_only=False):
     inventory = {source["id"]: source for source in await adapter.list_sources()}
-    desired = _targets(store, inventory, include_legacy=include_legacy)
+    desired = _targets(store, inventory, include_legacy=include_legacy, docs_only=docs_only)
     changed = {sid: name for sid, name in desired.items() if inventory[sid]["title"] != name}
     failures = {}
     for sid, name in changed.items():

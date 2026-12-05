@@ -195,13 +195,13 @@ class DocsPublisher:
         document_id = row["document_id"]
         if document_id and not row["creating"]:
             return document_id
-        title = source_names.drive_document_name(
-            self.store, segment_id, number, title, new=not document_id and not row["creating"]
-        )
         if not document_id:
+            creation_title = source_names.drive_creation_name(
+                self.store, segment_id, number, new=not row["creating"]
+            )
             if row["creating"]:
                 try:
-                    result = await self.client.call("find", title=title)
+                    result = await self.client.call("find", title=creation_title)
                 except DocsWebError:
                     raise DocsWebError("docs_web_create_uncertain") from None
                 candidates = result.get("ids", [])
@@ -215,7 +215,7 @@ class DocsPublisher:
                         (segment_id, number),
                     )
                 try:
-                    document_id = await self.client.create(title)
+                    document_id = await self.client.create(creation_title)
                 except DocsWebError as error:
                     if error.definitely_not_sent:
                         with self.db:
@@ -366,7 +366,6 @@ class DocsPublisher:
         if new_slots and total == 50:
             if not set(replaceable).intersection(registered).difference(covered):
                 raise DocsWebError("SpareSlotNeeded")
-        archive_id = self.store.archive_instance_id()[:12]
         with self.db:
             self.db.execute(
                 """INSERT INTO google_docs_publications(segment_id,updating) VALUES(?,1)
@@ -380,7 +379,7 @@ class DocsPublisher:
         sources = []
         verified_parts = []
         for number, part in enumerate(parts):
-            title = f"AI Memory {archive_id} {segment_id} part {number + 1}"
+            title = source_names.docs_name(segment_id, number)
             document_id = await self._document(segment_id, number, title)
             delta = DocumentJournal(self.store, self.client, document_id)
             wanted_hash = snapshot_sha256(part)
@@ -418,12 +417,7 @@ class DocsPublisher:
                     (wanted_hash, segment_id, number),
                 )
             row = self._part(segment_id, number)
-            display_title = (
-                source_names.docs_name(segment_id, number)
-                if self.store.get_setting(source_names.ENABLED)
-                else title
-            )
-            source_id, newly_linked = await self._source(row, document_id, display_title, inventory)
+            source_id, newly_linked = await self._source(row, document_id, title, inventory)
             if newly_linked or row["indexed_hash"] != wanted_hash:
                 self.progress("readiness", segment_id)
                 await self.notebook.refresh_document(

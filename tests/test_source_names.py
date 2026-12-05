@@ -90,18 +90,18 @@ async def test_new_docs_and_linked_sources_start_with_readable_titles(tmp_path):
     with Store(tmp_path / "db") as store:
         store.set_setting("notebook_id", "synthetic")
         enable_web_docs(store, 1)
-        store.set_setting(ENABLED, True)
         store.ingest(conversation())
         docs, remote = LostCreateResponse(), Notebook()
         engine = SyncEngine(
             store, SegmentBuilder(store), remote, tmp_path / "snapshots", docs_client=docs
         )
         assert (await engine.run_once())["blocked"]
-        assert next(iter(docs.titles.values())).startswith("Идэвхтэй чат 001 · хэсэг 1")
+        assert next(iter(docs.titles.values())).startswith("Docs 001.1 · ")
         make_retries_due(store)
         assert (await engine.run_once())["blocked"] == []
         assert len(docs.documents) == 1
-        assert next(iter(remote.sources.values()))["title"] == "Идэвхтэй чат 001"
+        assert list(docs.titles.values()) == ["Docs 001.1"]
+        assert next(iter(remote.sources.values()))["title"] == "Docs 001.1"
 
 
 async def test_docs_title_stays_valid_when_more_parts_are_added(tmp_path, monkeypatch):
@@ -124,8 +124,39 @@ async def test_docs_title_stays_valid_when_more_parts_are_added(tmp_path, monkey
             lambda text: [text[: len(text) // 2], text[len(text) // 2 :]],
         )
         assert (await engine.run_once())["blocked"] == []
-        assert remote.sources[first]["title"] == "Идэвхтэй чат 001"
+        assert remote.sources[first]["title"] == "Docs 001.1"
         assert {s["title"] for s in remote.sources.values()} == {
-            "Идэвхтэй чат 001",
-            "Идэвхтэй чат 001 · үргэлжлэл 2",
+            "Docs 001.1",
+            "Docs 001.2",
         }
+
+
+async def test_rename_linked_docs_including_an_indexed_part_of_an_unfinished_batch(tmp_path):
+    class RenameableNotebook(Notebook):
+        async def rename_source(self, source_id, title):
+            self.sources[source_id]["title"] = title
+
+    with Store(tmp_path / "db") as store:
+        store.set_setting("notebook_id", "synthetic")
+        enable_web_docs(store, 1)
+        store.ingest(conversation())
+        remote = RenameableNotebook()
+        engine = SyncEngine(
+            store, SegmentBuilder(store), remote, tmp_path / "snapshots", docs_client=Docs()
+        )
+        assert (await engine.run_once())["blocked"] == []
+        sid = next(iter(remote.sources))
+        old_title = "Идэвхтэй чат 001 · хэсэг 1 · archive"
+        remote.sources[sid]["title"] = old_title
+        remote.sources["foreign"] = {**remote.sources[sid], "title": old_title}
+        with store.connection:
+            store.connection.execute(
+                "UPDATE google_docs_publications SET updating=1, ready_revision=NULL, part_count=0"
+            )
+        assert await apply_source_names(store, remote, docs_only=True) == {
+            "renamed": 1,
+            "confirmed": 1,
+            "failed": [],
+        }
+        assert remote.sources[sid]["title"] == "Docs 001.1"
+        assert remote.sources["foreign"]["title"] == old_title

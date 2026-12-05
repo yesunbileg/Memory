@@ -63,7 +63,10 @@ def parser():
         help="Enable 30-day Markdown archiving and compact eligible NotebookLM sources",
     )
     sub.add_parser("docs-web-enable", help="Publish through linked Google Docs in the background")
-    sub.add_parser("source-names", help="Apply readable labels to NotebookLM sources")
+    source_names = sub.add_parser(
+        "source-names", help="Apply readable labels to NotebookLM sources"
+    )
+    source_names.add_argument("--docs-only", action="store_true", help="Rename linked Docs only")
     cleanup = sub.add_parser("cleanup-legacy", help="Review superseded sources from older archives")
     cleanup.add_argument(
         "--delete",
@@ -203,7 +206,7 @@ async def sync_archive(
                 await adapter.close()
 
 
-async def rename_notebook_sources(store):
+async def rename_notebook_sources(store, *, docs_only=False):
     from .archive_lock import archive_lock
     from .notebook import NotebookLMAdapter
     from .source_names import ENABLED, apply_source_names
@@ -214,8 +217,11 @@ async def rename_notebook_sources(store):
             raise PublicInputError("Connect NotebookLM before renaming sources")
         adapter = NotebookLMAdapter(notebook_id, store.get_setting("storage_path"))
         try:
-            result = await apply_source_names(store, adapter, include_legacy=True)
-            store.set_setting(ENABLED, True)
+            result = await apply_source_names(
+                store, adapter, include_legacy=not docs_only, docs_only=docs_only
+            )
+            if not docs_only:
+                store.set_setting(ENABLED, True)
             return result
         finally:
             await adapter.close()
@@ -421,7 +427,7 @@ def execute(args, *, progress=None):
         if args.command == "cleanup-legacy":
             return asyncio.run(cleanup_legacy_archive(store, args.delete))
         if args.command == "source-names":
-            return asyncio.run(rename_notebook_sources(store))
+            return asyncio.run(rename_notebook_sources(store, docs_only=args.docs_only))
         if args.command == "show":
             return store.get_conversation(args.conversation_id)
         return store.status()

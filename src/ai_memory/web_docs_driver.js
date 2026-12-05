@@ -250,7 +250,9 @@ async function confirmDocumentTitle(id, title) {
         }
       }
     }
-    if (creations[title] === id) delete creations[title];
+    for (const [creationTitle, createdId] of Object.entries(creations)) {
+      if (createdId === id) delete creations[creationTitle];
+    }
     return {status: "named"};
   } finally {
     if (!page.isClosed()) await page.close();
