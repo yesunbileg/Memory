@@ -19,6 +19,30 @@ use unicode_width::UnicodeWidthChar;
 const MAX_DRAFT: usize = 512;
 const IO: &str = "native_prompt_pilot_io";
 const HANDOFF_UNCERTAIN: &str = "Auto sync change unconfirmed. Check /auto; not retried.";
+const AUTO_USAGE: &str = "/auto, /auto on, /auto off";
+const AUTO_ON_HELD: &str = "Auto sync on unavailable in this pilot.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutoMode {
+    Status,
+    On,
+    Off,
+    Invalid,
+}
+
+// Match Textual's cmd_auto argument validation without promoting sync.
+fn auto_mode(args: &str) -> AutoMode {
+    let args = args.trim();
+    if args.is_empty() {
+        AutoMode::Status
+    } else if args.eq_ignore_ascii_case("on") {
+        AutoMode::On
+    } else if args.eq_ignore_ascii_case("off") {
+        AutoMode::Off
+    } else {
+        AutoMode::Invalid
+    }
+}
 
 fn readable(c: char) -> char {
     if c.is_control()
@@ -334,25 +358,29 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                         dashboard.truncate(5);
                         banner.clear();
                     }
-                    ("/auto", "") => {
-                        let enabled = owner.read(|tx| {
-                            Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')", [], |row| row.get::<_, bool>(0)).map_err(|_| IO)?)
-                        })?;
-                        banner = format!(
-                            "Auto sync {} · /auto off",
-                            if enabled {
-                                "асаалттай"
-                            } else {
-                                "унтраалттай"
-                            }
-                        );
-                    }
-                    ("/auto", arg) if arg.eq_ignore_ascii_case("off") => {
-                        counter += 1;
-                        banner = turn_auto_off(owner, counter)
-                            .map(|_| "Auto sync тохиргоо унтраалттай · NotebookLM-ээ /setup-аар холбоно уу".to_owned())
-                            .unwrap_or_else(|error| error.to_owned());
-                    }
+                    ("/auto", arg) => match auto_mode(arg) {
+                        AutoMode::Status => {
+                            let enabled = owner.read(|tx| {
+                                Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')", [], |row| row.get::<_, bool>(0)).map_err(|_| IO)?)
+                            })?;
+                            banner = format!(
+                                "Auto sync {} · /auto off",
+                                if enabled {
+                                    "асаалттай"
+                                } else {
+                                    "унтраалттай"
+                                }
+                            );
+                        }
+                        AutoMode::Off => {
+                            counter += 1;
+                            banner = turn_auto_off(owner, counter)
+                                .map(|_| "Auto sync тохиргоо унтраалттай · NotebookLM-ээ /setup-аар холбоно уу".to_owned())
+                                .unwrap_or_else(|error| error.to_owned());
+                        }
+                        AutoMode::On => banner = AUTO_ON_HELD.into(),
+                        AutoMode::Invalid => banner = AUTO_USAGE.into(),
+                    },
                     _ if name.starts_with('/') => {
                         banner = format!(
                             "Тодорхойгүй команд: {}",
@@ -375,6 +403,17 @@ fn split_prompt(text: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_arguments_match_textual_validation_without_enabling_sync() {
+        assert_eq!(auto_mode(""), AutoMode::Status);
+        assert_eq!(auto_mode("  "), AutoMode::Status);
+        assert_eq!(auto_mode(" ON "), AutoMode::On);
+        assert_eq!(auto_mode("oFf"), AutoMode::Off);
+        for invalid in ["yes", "off now", "on off", "off; /sync", "0", "оff"] {
+            assert_eq!(auto_mode(invalid), AutoMode::Invalid);
+        }
+    }
 
     #[test]
     fn cancelled_history_draft_cannot_be_resurrected() {
