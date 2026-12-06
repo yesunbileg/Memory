@@ -44,8 +44,14 @@ fn plan(r: &Request) -> Option<(Retry, &'static str)> {
         || deadline < 0.0
         || !matches!(
             r.stage.as_str(),
-            "pending" | "blocked" | "uploading" | "uncertain" | "registered"
-                | "processing" | "ready" | "cleanup"
+            "pending"
+                | "blocked"
+                | "uploading"
+                | "uncertain"
+                | "registered"
+                | "processing"
+                | "ready"
+                | "cleanup"
         )
     {
         return None;
@@ -54,15 +60,29 @@ fn plan(r: &Request) -> Option<(Retry, &'static str)> {
     // and cancellation are deliberately outside this retry-only wire.
     let action = match r.kind.as_str() {
         "auth_required" | "SourceQuota" => "retry_stop",
-        "rate_limited" | "processing_failed" | "not_ready" | "timeout"
-        | "network_error" | "upload_registration_unavailable"
-        | "upload_registration_failed" | "notebooklm_error"
-        | "failed_source_cleanup" | "SensitiveData" | "SnapshotError"
-        | "UploadUncertain" | "remote_missing" | "ConnectionError"
-        | "TimeoutError" | "CapacityError" | "operation_failed" => "retry_continue",
+        "rate_limited"
+        | "processing_failed"
+        | "not_ready"
+        | "timeout"
+        | "network_error"
+        | "upload_registration_unavailable"
+        | "upload_registration_failed"
+        | "notebooklm_error"
+        | "failed_source_cleanup"
+        | "SensitiveData"
+        | "SnapshotError"
+        | "UploadUncertain"
+        | "remote_missing"
+        | "ConnectionError"
+        | "TimeoutError"
+        | "CapacityError"
+        | "operation_failed" => "retry_continue",
         _ => return None,
     };
-    Some((retry(f64::from_bits(r.failed_at_bits), r.attempts).ok()?, action))
+    Some((
+        retry(f64::from_bits(r.failed_at_bits), r.attempts).ok()?,
+        action,
+    ))
 }
 
 fn apply(tx: &Transaction<'_>, r: &Request, next: Retry) -> Option<bool> {
@@ -98,10 +118,21 @@ fn apply(tx: &Transaction<'_>, r: &Request, next: Retry) -> Option<bool> {
                AND NOT EXISTS (SELECT 1 FROM main.sync_jobs h
                                WHERE h.segment_id=j.segment_id AND h.stage='missing')",
             params![
-                r.id, r.segment, r.revision, r.title, r.stage, r.attempts,
-                f64::from_bits(r.deadline_bits), r.error, r.failure_phase,
-                r.source, r.prior_sources, r.old_sources, next.attempts,
-                next.next_attempt, r.kind
+                r.id,
+                r.segment,
+                r.revision,
+                r.title,
+                r.stage,
+                r.attempts,
+                f64::from_bits(r.deadline_bits),
+                r.error,
+                r.failure_phase,
+                r.source,
+                r.prior_sources,
+                r.old_sources,
+                next.attempts,
+                next.next_attempt,
+                r.kind
             ],
         )
         .ok()?;
@@ -131,12 +162,23 @@ mod tests {
 
     fn request(stage: &str) -> Request {
         Request {
-            version: 1, archive: PathBuf::new(), device: 0, inode: 0,
-            id: 1, segment: "SEG-001".into(), revision: 2, title: "fixture".into(),
-            stage: stage.into(), attempts: 2, deadline_bits: 0.0_f64.to_bits(),
-            error: None, failure_phase: Some("finalize_uncertain".into()),
-            source: Some("fake-source".into()), prior_sources: Some("[]".into()),
-            old_sources: "[\"fake-old\"]".into(), failed_at_bits: 10.25_f64.to_bits(),
+            version: 1,
+            archive: PathBuf::new(),
+            device: 0,
+            inode: 0,
+            id: 1,
+            segment: "SEG-001".into(),
+            revision: 2,
+            title: "fixture".into(),
+            stage: stage.into(),
+            attempts: 2,
+            deadline_bits: 0.0_f64.to_bits(),
+            error: None,
+            failure_phase: Some("finalize_uncertain".into()),
+            source: Some("fake-source".into()),
+            prior_sources: Some("[]".into()),
+            old_sources: "[\"fake-old\"]".into(),
+            failed_at_bits: 10.25_f64.to_bits(),
             kind: "UploadUncertain".into(),
         }
     }
@@ -154,9 +196,20 @@ mod tests {
         .unwrap();
         db.execute(
             "INSERT INTO sync_jobs VALUES(?1,?2,?3,?4,?5,?6,0,NULL,?7,?8,?9,?10)",
-            params![r.id,r.segment,r.revision,r.title,r.stage,r.attempts,r.failure_phase,
-                    r.source,r.prior_sources,r.old_sources],
-        ).unwrap();
+            params![
+                r.id,
+                r.segment,
+                r.revision,
+                r.title,
+                r.stage,
+                r.attempts,
+                r.failure_phase,
+                r.source,
+                r.prior_sources,
+                r.old_sources
+            ],
+        )
+        .unwrap();
         db
     }
 
@@ -170,25 +223,56 @@ mod tests {
 
     #[test]
     fn retry_preserves_recovery_and_cleanup_witness_and_is_single_use() {
-        for stage in ["uploading", "uncertain", "registered", "processing", "ready", "cleanup"] {
+        for stage in [
+            "uploading",
+            "uncertain",
+            "registered",
+            "processing",
+            "ready",
+            "cleanup",
+        ] {
             let r = request(stage);
             let mut db = fixture(&r);
             assert!(write(&mut db, &r));
             assert!(!write(&mut db, &r)); // duplicate or lost acknowledgement
-            let actual = db.query_row(
-                "SELECT stage,attempts,next_attempt,error,failure_phase,new_source_id,
+            let actual = db
+                .query_row(
+                    "SELECT stage,attempts,next_attempt,error,failure_phase,new_source_id,
                         prior_source_ids,old_source_ids FROM sync_jobs",
-                [], |row| Ok((
-                    row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,f64>(2)?,
-                    row.get::<_,String>(3)?,row.get::<_,Option<String>>(4)?,
-                    row.get::<_,Option<String>>(5)?,row.get::<_,Option<String>>(6)?,
-                    row.get::<_,String>(7)?
-                ))
-            ).unwrap();
-            assert_eq!(actual, (
-                stage.to_owned(),3,130.25,r.kind,r.failure_phase,r.source,r.prior_sources,r.old_sources
-            ));
-            assert_eq!(db.query_row("SELECT count(*) FROM source_map", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, f64>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, String>(7)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                actual,
+                (
+                    stage.to_owned(),
+                    3,
+                    130.25,
+                    r.kind,
+                    r.failure_phase,
+                    r.source,
+                    r.prior_sources,
+                    r.old_sources
+                )
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM source_map", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
         }
     }
 
@@ -218,14 +302,25 @@ mod tests {
         ] {
             let mut db = fixture(&r);
             db.execute_batch(sql).unwrap();
-            assert!(!write(&mut db,&r), "{sql}");
-            assert_eq!(db.query_row("SELECT attempts FROM sync_jobs WHERE id=1", [], |row| row.get::<_,i64>(0)).unwrap(),2);
+            assert!(!write(&mut db, &r), "{sql}");
+            assert_eq!(
+                db.query_row("SELECT attempts FROM sync_jobs WHERE id=1", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+                2
+            );
         }
     }
 
     #[test]
     fn cancelled_manual_review_terminal_and_untrusted_diagnostic_have_no_plan() {
-        for kind in ["CancelledError", "docs_web_reconciliation_required", "raw provider text"] {
+        for kind in [
+            "CancelledError",
+            "docs_web_reconciliation_required",
+            "raw provider text",
+        ] {
             let mut r = request("processing");
             r.kind = kind.into();
             assert!(plan(&r).is_none());
@@ -241,9 +336,9 @@ mod tests {
         let mut db = fixture(&r);
         {
             let tx = db.transaction().unwrap();
-            assert_eq!(apply(&tx,&r,plan(&r).unwrap().0),Some(true));
+            assert_eq!(apply(&tx, &r, plan(&r).unwrap().0), Some(true));
         } // rollback before receipt
-        assert!(write(&mut db,&r));
-        assert!(!write(&mut db,&r));
+        assert!(write(&mut db, &r));
+        assert!(!write(&mut db, &r));
     }
 }
