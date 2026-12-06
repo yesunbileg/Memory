@@ -78,7 +78,7 @@ fn run() -> std::result::Result<(), &'static str> {
         return Ok(());
     }
     let mut owner =
-        IsolatedOwner::open_preprovisioned(&archive, uid).map_err(|_| "writer_start_refused")?;
+        IsolatedOwner::open_browser_service(&archive, uid).map_err(|_| "writer_start_refused")?;
     let listener =
         BrowserWriterListener::bind(&owner, &socket).map_err(|_| "writer_socket_refused")?;
     loop {

@@ -225,6 +225,23 @@ impl IsolatedOwner {
         Self::open_owned(root, uid, peer_uid)
     }
 
+    /// Shipping browser listener admission. Keep the directory fence from
+    /// the read-only eligibility check through opening the write connection.
+    /// Bound archives still require a separately reviewed production route.
+    pub fn open_browser_service(root: &Path, peer_uid: u32) -> Result<Self> {
+        let uid = geteuid().as_raw();
+        if !distinct_unprivileged(uid, peer_uid) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        Self::open_browser_service_owned(root, uid, peer_uid)
+    }
+
+    fn open_browser_service_owned(root: &Path, uid: u32, peer_uid: u32) -> Result<Self> {
+        let paths = Paths::open(root, uid)?;
+        read_snapshot(&paths, |_, _| ())?;
+        Self::open_owned_paths(paths, peer_uid)
+    }
+
     /// Check the explicit layout, schema and identity without binding a
     /// listener or committing any archive changes. This cannot prove that
     /// the selected client can connect, that provisioning used a fresh inode,
@@ -246,8 +263,12 @@ impl IsolatedOwner {
 
     fn open_owned(root: &Path, uid: u32, peer_uid: u32) -> Result<Self> {
         let paths = Paths::open(root, uid)?;
+        Self::open_owned_paths(paths, peer_uid)
+    }
+
+    fn open_owned_paths(paths: Paths, peer_uid: u32) -> Result<Self> {
         let db = Connection::open_with_flags(
-            root.join(DB),
+            paths.root.join(DB),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(storage)?;
@@ -760,6 +781,42 @@ mod tests {
             Err(DetachedImportError::UnsupportedArchive)
         );
         assert!(!socket.exists());
+    }
+
+    #[test]
+    fn browser_service_startup_rejects_bound_and_missing_identity_before_admission() {
+        let uid = geteuid().as_raw();
+        let peer_uid = uid.wrapping_add(1);
+
+        let eligible = Fixture::new();
+        assert!(matches!(
+            IsolatedOwner::open_browser_service(&eligible.0, uid),
+            Err(DetachedImportError::OwnerRequired)
+        ));
+        let owner = IsolatedOwner::open_browser_service_owned(&eligible.0, uid, peer_uid).unwrap();
+        assert_eq!(owner.describe_archive().unwrap(), INSTANCE);
+        assert_eq!(eligible.state(), (0, 0));
+
+        for (statement, expected) in [
+            (
+                "INSERT INTO settings VALUES ('notebook_id', '\"synthetic-notebook\"')",
+                DetachedImportError::UnsupportedState,
+            ),
+            (
+                "DELETE FROM settings WHERE key='archive_instance_id'",
+                DetachedImportError::UnsupportedArchive,
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let db = Connection::open(fixture.0.join(DB)).unwrap();
+            db.execute(statement, []).unwrap();
+            drop(db);
+            assert!(matches!(
+                IsolatedOwner::open_browser_service_owned(&fixture.0, uid, peer_uid),
+                Err(error) if error == expected
+            ));
+            assert_eq!(fixture.state(), (0, 0));
+        }
     }
 
     #[test]
