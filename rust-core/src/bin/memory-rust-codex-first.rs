@@ -3,7 +3,9 @@
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), &'static str> {
     use memory_rust_catalog::import_writer::codex_first_rollout::run_private_worker;
-    use memory_rust_catalog::import_writer::opencode_json_rollout::prepare_explicit_json_source;
+    use memory_rust_catalog::import_writer::opencode_json_rollout::{
+        prepare_explicit_json_source, select_explicit_opencode_source,
+    };
     use std::io::Write as _;
     let mut args = std::env::args().skip(1);
     let command = args.next();
@@ -31,6 +33,21 @@ fn run() -> Result<(), &'static str> {
             .ok_or("archive_scope_refused")?;
         let storage = storage.to_str().ok_or("archive_scope_refused")?;
         let result = serde_json::json!({"storage": storage, "session_id": session_id});
+        let mut stdout = std::io::stdout().lock();
+        return writeln!(stdout, "{result}").map_err(|_| "archive_scope_refused");
+    }
+    // Resolve the explicitly supplied source, without reading file contents
+    // or granting permission for a writer. Canonical path and donor kind only.
+    if command.as_deref() == Some("--private-opencode-select-source") {
+        let source = args.next().ok_or("archive_scope_refused")?;
+        if args.next().is_some() {
+            return Err("archive_scope_refused");
+        }
+        let (selected, sqlite_donor) =
+            select_explicit_opencode_source(std::path::Path::new(&source))
+                .ok_or("archive_scope_refused")?;
+        let selected = selected.to_str().ok_or("archive_scope_refused")?;
+        let result = serde_json::json!({"source": selected, "sqlite_donor": sqlite_donor});
         let mut stdout = std::io::stdout().lock();
         return writeln!(stdout, "{result}").map_err(|_| "archive_scope_refused");
     }

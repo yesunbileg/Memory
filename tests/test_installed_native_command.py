@@ -744,3 +744,98 @@ def test_installed_opencode_json_source_preparation_matches_python(tmp_path, mon
         refused = subprocess.run([helper, *args], capture_output=True, timeout=5)
         assert refused.returncode == 1
         assert refused.stdout == b"" and refused.stderr == b"archive_scope_refused\n"
+
+
+@pytest.mark.skipif(
+    os.environ.get("AI_MEMORY_REQUIRE_NATIVE_COMMAND") != "1",
+    reason="run in the installed Rust-first Linux wheel",
+)
+def test_installed_opencode_selected_source_matches_python(tmp_path, monkeypatch):
+    from ai_memory import rust_opencode_json as oracle
+    from ai_memory.collectors import selected_source
+
+    helper = Path(oracle.__file__).with_name("memory-rust-codex-first")
+    # Compare selection, not authorization to read or write the archive.
+    monkeypatch.setattr(oracle, "_private_dir", lambda path: None)
+    root = tmp_path.resolve()
+    project = root / "Монгол 🦀" / "storage" / "session" / "project"
+    project.mkdir(parents=True)
+    session = project / "ses_a.json"
+    session.write_bytes(b"synthetic JSON")
+    donor = root / "opencode.db"
+    donor.write_bytes(b"synthetic donor")
+    wrong = root / "wrong.json"
+    wrong.write_bytes(b"synthetic wrong layout")
+    alias = project / "ses_alias.json"
+    alias.symlink_to(session)
+    directory_alias = root / "alias"
+    directory_alias.symlink_to(project, target_is_directory=True)
+    donor_alias = root / "other"
+    donor_alias.mkdir()
+    (donor_alias / "opencode.db").symlink_to(donor)
+    bad_name = project / "ses_.json"
+    bad_name.write_bytes(b"synthetic invalid session name")
+    cases = [
+        str(session),
+        str(donor),
+        str(session.relative_to(root)),
+        "opencode.db",
+        "./opencode.db",
+        str(project / ".." / "project" / session.name),
+        str(project) + "//" + session.name,
+        str(alias),
+        str(directory_alias / session.name),
+        str(donor_alias / "opencode.db"),
+        str(wrong),
+        str(bad_name),
+        str(project / "ses_missing.json"),
+        str(root / "missing" / "opencode.db"),
+        str(root),
+        str(project / "not-a-session.txt"),
+    ]
+    monkeypatch.chdir(root)
+    for argument in cases:
+        supplied = Path(argument)
+        try:
+            if supplied.suffix != ".json" and supplied.name != "opencode.db":
+                raise ValueError
+            selected = selected_source(supplied)
+            is_sqlite = selected.name == "opencode.db"
+            if not is_sqlite:
+                oracle._layout(selected)
+            expected = {"source": str(selected), "sqlite_donor": is_sqlite}
+        except (OSError, ValueError):
+            expected = None
+        observed = subprocess.run(
+            [helper, "--private-opencode-select-source", argument],
+            cwd=root,
+            capture_output=True,
+            timeout=5,
+        )
+        if expected is None:
+            assert (observed.returncode, observed.stdout, observed.stderr) == (
+                1,
+                b"",
+                b"archive_scope_refused\n",
+            )
+        else:
+            assert observed.returncode == 0 and observed.stderr == b""
+            assert json.loads(observed.stdout) == expected
+
+    # Home expansion is deliberately outside this bounded native slice.
+    # No implicit user directory lookup or source creation is authorized.
+    for args in [
+        ["--private-opencode-select-source", "~/opencode.db"],
+        ["--private-opencode-select-source"],
+        ["--private-opencode-select-source", str(donor), "extra"],
+    ]:
+        refused = subprocess.run([helper, *args], capture_output=True, timeout=5)
+        assert (refused.returncode, refused.stdout, refused.stderr) == (
+            1,
+            b"",
+            b"archive_scope_refused\n",
+        )
+    assert session.read_bytes() == b"synthetic JSON"
+    assert donor.read_bytes() == b"synthetic donor"
+    assert alias.is_symlink() and directory_alias.is_symlink()
+    assert not (project / "ses_missing.json").exists()
