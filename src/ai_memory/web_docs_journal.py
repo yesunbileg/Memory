@@ -202,9 +202,13 @@ class DocumentJournal:
             record = self._load()
         return self.write_payload_bytes
 
-    async def matches_remote(self, text):
+    async def matches_remote(self, text, *, editor_only=False):
         known = snapshot_sha256(text)
-        actual = await self.provider.call("inspect", id=self.document_id, known=known)
+        inspect_editor = getattr(self.provider, "inspect_editor", None) if editor_only else None
+        if callable(inspect_editor):
+            actual = await inspect_editor(self.document_id, known)
+        else:
+            actual = await self.provider.call("inspect", id=self.document_id, known=known)
         received = actual.get("hash")
         if actual.get("status") == "ready" and received == known:
             return True

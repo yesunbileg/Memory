@@ -240,6 +240,10 @@ async function inspectDocument(id, known) {
   } catch {
     // Fall back to the editor when the export page could not be opened.
   }
+  return inspectEditor(id, known);
+}
+
+async function inspectEditor(id, known) {
   const {hash} = await currentModel(id);
   return {status: hash === known ? "ready" : "changed", hash};
 }
@@ -444,6 +448,7 @@ async function execute() {
   if (input.action === "close") return closeDocument(input.id);
   if (input.action === "check") return currentModel(input.id);
   if (input.action === "inspect") return inspectDocument(input.id, input.known);
+  if (input.action === "inspect_editor") return inspectEditor(input.id, input.known);
   if (input.action === "read_repair_base") return readRepairBase(input.id);
   const item = await openDocument(input.id);
   if (input.action === "prepare") {

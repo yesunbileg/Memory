@@ -131,7 +131,7 @@ fn rust_projection_matches_citations_and_refusals_from_real_stdio_sdk() {
         String::from_utf8_lossy(&result.stderr)
     );
     let cases: Vec<Value> = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(cases.len(), 5);
+    assert_eq!(cases.len(), 7);
     for case in &cases {
         assert_eq!(
             candidate::project(case),

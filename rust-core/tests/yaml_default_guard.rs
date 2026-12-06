@@ -71,3 +71,33 @@ fn credential_mapping_defaults_are_held_but_siblings_still_pass() {
         assert_eq!(has_unmasked_yaml_default(&safe_sibling), Ok(false), "{key}");
     }
 }
+
+#[test]
+fn complete_snapshot_at_cutoff_keeps_yaml_tail_semantics() {
+    let oracle: Value =
+        serde_json::from_str(include_str!("fixtures/yaml_default_python_oracle.json")).unwrap();
+    let cutoff = &oracle["cutoff"];
+    assert_eq!(
+        cutoff["size_bytes"].as_u64().unwrap(),
+        MAX_INPUT_BYTES as u64
+    );
+    let row = cutoff["row"].as_str().unwrap();
+    for case in cutoff["cases"].as_array().unwrap() {
+        let tail = case["tail"].as_str().unwrap();
+        for (offset, outcome) in case["holds"].as_array().unwrap().iter().enumerate() {
+            let size = MAX_INPUT_BYTES + offset;
+            let padding = size - tail.len();
+            let mut text = row.repeat(padding / row.len());
+            text.push_str(&" ".repeat(padding % row.len()));
+            text.push_str(tail);
+            assert_eq!(text.len(), size);
+            let python_hold = outcome.as_bool().unwrap();
+            let expected = if offset == 0 {
+                Ok(python_hold)
+            } else {
+                Err(ScanError::InputTooLarge)
+            };
+            assert_eq!(has_unmasked_yaml_default(&text), expected, "{size} bytes");
+        }
+    }
+}

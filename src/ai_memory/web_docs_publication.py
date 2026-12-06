@@ -284,24 +284,31 @@ class DocsPublisher:
         candidates = self._reconciliation_candidates(rows, allowed, inventory, blocked)
         inspect_many = getattr(self.client, "inspect_many", None)
         for batch in batched(candidates, MAX_INSPECT_BATCH if inspect_many else 1):
-            matches = [False] * len(batch)
+            matches = [None] * len(batch)
             if inspect_many and len(batch) > 1:
                 try:
-                    matches = await inspect_many(
+                    proofs = await inspect_many(
                         [
                             (journal.document_id, snapshot_sha256(text))
                             for _, _, journal, text in batch
                         ]
                     )
                 except DocsWebError:
-                    # The fast path only proves matches. Keep the prior,
-                    # authoritative route even when the entire batch failed.
                     pass
+                else:
+                    if (
+                        isinstance(proofs, list)
+                        and len(proofs) == len(batch)
+                        and all(type(proof) is bool for proof in proofs)
+                    ):
+                        matches = proofs
             for (row, mapping, journal, text), matched in zip(batch, matches, strict=True):
                 if matched is True:
                     continue
                 try:
-                    if await journal.matches_remote(text):
+                    # A negative export is not drift evidence. Skip only the
+                    # duplicate export, never the authoritative editor read.
+                    if await journal.matches_remote(text, editor_only=matched is False):
                         continue
                 except DocsWebError as error:
                     blocked.append(

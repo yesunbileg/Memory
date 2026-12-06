@@ -218,6 +218,8 @@ class _StdioFakeProvider(FakeProvider):
 _STDIO_CASES = {
     "grouped_exact_order_and_crlf",
     "stale_source_only",
+    "unreferenced_source_lost_during_ask",
+    "source_hash_changed_during_ask",
     "foreign_citation_poison",
     "compact_exact_passage_with_python_whitespace",
     "immutable_snapshot_checksum_mismatch",
@@ -323,6 +325,9 @@ async def generate(*, stdio=False):
             )
             if mode in ("passage_compact", "passage_legacy", "passage_masked"):
                 assert expected["sources"][0]["message_ids"] == [proof["rows"][0]["message_id"]]
+            elif mode in ("unreferenced_lost", "hash"):
+                assert expected["error"]["code"] == "unverified_sources"
+                assert set(expected) == {"error", "sync_status"}
             elif mode == "passage_invalid_utf8":
                 assert expected["error"]["code"] == "notebooklm_error"
             elif mode.startswith("passage_"):

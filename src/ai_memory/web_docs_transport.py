@@ -77,6 +77,9 @@ class WebDocsTransport:
             raise DocsWebError("docs_web_uncertain")
         return matches
 
+    async def inspect_editor(self, doc, known):
+        return await self.call("inspect_editor", id=doc, known=known)
+
     async def read_repair_base(self, doc):
         result, content = await self._operation("read_repair_base", {"id": doc})
         return {**result, "text": content}

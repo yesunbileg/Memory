@@ -133,6 +133,22 @@ def matrix_oracle():
     }
 
 
+def cutoff_oracle():
+    row = "é" * 63 + "\n"
+    cap = 2 * 1024 * 1024
+    cases = []
+    for literal in ["fictional phrase only", "*" * 21]:
+        tail = f'\napi_key:\n  default: "{literal}"\n'
+        results = []
+        for size in (cap, cap + 1):
+            count, spaces = divmod(size - len(tail.encode()), len(row.encode()))
+            text = row * count + " " * spaces + tail
+            assert len(text.encode()) == size
+            results.append(has_unmasked_yaml_default(text))
+        cases.append({"tail": tail, "holds": results})
+    return {"size_bytes": cap, "row": row, "cases": cases}
+
+
 def casefold_projection_sha256():
     # Normalized projection for ASCII substring queries. Use a sentinel for any
     # non-letter; adjacent separators are equivalent for ASCII substring
@@ -161,6 +177,7 @@ def main():
         "casefold_projection_sha256": casefold_projection_sha256(),
         "cases": [[name, text, has_unmasked_yaml_default(text)] for name, text in CASES.items()],
         "matrix": matrix_oracle(),
+        "cutoff": cutoff_oracle(),
     }
     expected = json.dumps(result, indent=2) + "\n"
     if args.check:

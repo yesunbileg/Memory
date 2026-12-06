@@ -375,5 +375,25 @@
     "cases": 12375,
     "holds": 1914,
     "outcomes_sha256": "e6bc4474290d3478039b0c78fc186743e37bed8bb144460cb306fe4f7174098c"
+  },
+  "cutoff": {
+    "size_bytes": 2097152,
+    "row": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\n",
+    "cases": [
+      {
+        "tail": "\napi_key:\n  default: \"fictional phrase only\"\n",
+        "holds": [
+          true,
+          true
+        ]
+      },
+      {
+        "tail": "\napi_key:\n  default: \"*********************\"\n",
+        "holds": [
+          false,
+          false
+        ]
+      }
+    ]
   }
 }

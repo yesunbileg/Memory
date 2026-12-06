@@ -71,10 +71,10 @@ function makeBrowser({ hash = input.before, revision = 7, recovery = false, pend
       };
     },
   };
-  async function run(action = "write") {
+  async function run(action = "write", payload = {}) {
     let result;
     await runInNewContext(`(async () => {\n${driver}\n})()`, {
-      input: { ...input, action, recover: recovery }, state, context, URL, URLSearchParams, Buffer,
+      input: { ...input, action, recover: recovery, ...payload }, state, context, URL, URLSearchParams, Buffer,
       console: { log: line => { result = JSON.parse(line.split('AI_MEMORY_DOCS_RESULT=')[1]); } },
     });
     return result;
@@ -266,3 +266,20 @@ for (const [ack, diagnostic] of [
     assert.equal(b.stats.fetches, ack === 'lost' ? 0 : 1);
   });
 }
+
+test('editor-only inspection reads the current model without repeating a text export', async () => {
+  const known = 'a'.repeat(64);
+  const b = makeBrowser({hash: known, cachedHash: 'stale cached hash'});
+  let exports = 0;
+  b.state.memoryDocsExportPage = {
+    isClosed: () => false,
+    evaluate: async () => { exports++; throw Error('unneeded repeated text export'); },
+  };
+  assert.deepEqual(await b.run('inspect_editor', {known}), {status: 'ready', hash: known});
+  assert.deepEqual(await b.run('inspect_editor', {known: 'b'.repeat(64)}),
+    {status: 'changed', hash: known});
+  assert.equal(exports, 0);
+  assert.equal(b.stats.reads, 2);
+  assert.equal(b.stats.closed, 2);
+  assert.equal(b.stats.posts.length, 0);
+});
