@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod archive_state_witness;
+pub mod archive_status;
 pub mod detector;
 pub mod import;
 pub mod import_resume;
@@ -12,6 +14,7 @@ pub mod show;
 pub mod storage;
 mod structural_ids;
 pub mod sync_batch;
+pub mod sync_cleanup;
 pub mod sync_decision;
 pub mod sync_journal;
 pub mod sync_queue;

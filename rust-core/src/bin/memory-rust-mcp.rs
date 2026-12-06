@@ -15,6 +15,9 @@ use std::{
 };
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+// The detached server supports its existing tool protocol on these historical
+// versions. Do not promise newer revisions the native transport has not ported.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", PROTOCOL_VERSION];
 const TOOL: &str = "memory_snapshot_counts";
 const SOURCE_TOOL: &str = "memory_snapshot_source_eligibility";
 
@@ -232,8 +235,13 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
         }
         "initialize" => {
             *phase = Phase::AwaitingInitialized;
+            let negotiated = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
+                .unwrap_or(PROTOCOL_VERSION);
             json!({
-                "protocolVersion":PROTOCOL_VERSION,
+                "protocolVersion":negotiated,
                 "capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"memory-rust-mcp","version":env!("CARGO_PKG_VERSION")},
             })

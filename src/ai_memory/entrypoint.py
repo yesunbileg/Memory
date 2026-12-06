@@ -1,4 +1,4 @@
-"""Cheap, fail-closed selection for a locally installed native show reader.
+"""Cheap, fail-closed selection for a locally installed native archive reader.
 
 The managed receipt was published by the offline installer after checking
 independently trusted, explicit bundle pins. Its owner and the running
@@ -12,6 +12,11 @@ import sys
 
 _FORMAT = 2
 _NAME = "memory-rust-cli"
+_STATUS_CAPABILITY = b"memory-rust-status-v1\n"
+_STATUS_SCOPE_UNPORTED = (
+    b'{"error": {"code": "native_status_scope_unported", "message": '
+    b'"This archive configuration is not yet supported by native status."}}\n'
+)
 _UNKNOWN_CHAT = (
     b'{"error": {"code": "invalid_configuration", "message": '
     b'"Invalid input or configuration; check the selected archive and command arguments."}}\n'
@@ -27,17 +32,19 @@ def managed_runtime():
 def _request(args):
     from pathlib import Path
 
-    if len(args) == 2 and args[0] == "show":
-        path, cid = os.environ.get("AI_MEMORY_DB", "data/conversations.sqlite"), args[1]
-    elif len(args) == 4 and args[0] == "--db" and args[2] == "show":
-        path, cid = args[1], args[3]
-    elif len(args) == 3 and args[0].startswith("--db=") and args[1] == "show":
-        path, cid = args[0][5:], args[2]
-    else:
+    default = os.environ.get("AI_MEMORY_DB", "data/conversations.sqlite")
+    path, command = default, args
+    if args and args[0] == "--db" and len(args) >= 2:
+        path, command = args[1], args[2:]
+    elif args and args[0].startswith("--db="):
+        path, command = args[0][5:], args[1:]
+    if not path or path.startswith("-"):
         return None
-    if not path or not cid or path.startswith("-") or cid.startswith("-"):
+    if command != ["status"] and not (
+        len(command) == 2 and command[0] == "show" and command[1] and not command[1].startswith("-")
+    ):
         return None
-    return Path(path).expanduser().absolute(), cid
+    return Path(path).expanduser().absolute(), command
 
 
 def _protected(path, uid):
@@ -201,9 +208,9 @@ def _unchanged(path, uid, before):
         return False
 
 
-def _archive_changed():
+def _archive_changed(command="show"):
     print(
-        '{"error":{"code":"native_show_archive_changed",'
+        '{"error":{"code":"native_' + command + '_archive_changed",'
         '"message":"Archive changed during the read; retry the command."}}'
     )
     return 1
@@ -215,16 +222,18 @@ def _native(args):
         or os.uname().machine != "x86_64"
         or not hasattr(os, "memfd_create")
         or os.geteuid() == 0
-        or "show" not in args
+        or ("show" not in args and "status" not in args)
     ):
         return None
+    import subprocess
     from contextlib import ExitStack
 
     try:
         request = _request(args)
         if request is None:
             return None
-        db, cid = request
+        db, command = request
+        verb = command[0]
         uid = os.geteuid()
         before = _protected(db, uid)
     except (OSError, RuntimeError, ValueError):
@@ -237,15 +246,11 @@ def _native(args):
         with ExitStack() as stack:
             descriptor = _sealed_native(managed_runtime(), uid, stack)
             if not _unchanged(db, uid, before):
-                return _archive_changed()
-            import subprocess
+                return _archive_changed(verb)
 
-            # After selecting this protected archive and executable, never
-            # retry via the legacy Store, which opens the database for writes.
-            selected = True
-            try:
-                result = subprocess.run(
-                    [_NAME, "--db", os.fspath(db), "show", cid],
+            def invoke(arguments):
+                return subprocess.run(
+                    [_NAME, *arguments],
                     executable=f"/proc/self/fd/{descriptor}",
                     pass_fds=(descriptor,),
                     env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
@@ -253,25 +258,50 @@ def _native(args):
                     check=False,
                     timeout=2,
                 )
+
+            if verb == "status":
+                # Previously installed v2 readers only know show. Probe the
+                # sealed executable without giving it an archive.
+                probe = invoke(["--supports-status"])
+                if not _unchanged(db, uid, before):
+                    return _archive_changed(verb)
+                if probe.returncode == -2:
+                    return 130
+                if probe.returncode != 0 or probe.stderr or probe.stdout != _STATUS_CAPABILITY:
+                    return None
+
+            # After selecting this protected archive and executable, never
+            # retry via the legacy Store, which opens the database for writes.
+            selected = True
+            try:
+                result = invoke(["--db", os.fspath(db), *command])
             except subprocess.TimeoutExpired:
                 pass
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         pass
+    except subprocess.TimeoutExpired:
+        # Status capability probe timed out before the native read began.
+        pass
     # Do not release the candidate's bytes or reopen via legacy until the
     # observed identities still match. Rust independently gates its own read.
     if not _unchanged(db, uid, before):
-        return _archive_changed()
+        return _archive_changed(verb)
     if result is not None and not result.stderr:
+        if verb == "status" and result.returncode == 1 and result.stdout == _STATUS_SCOPE_UNPORTED:
+            # This status scope was never admitted to native projection.
+            # Preserve the old CLI only for the verified reader's exact,
+            # content-free signal. Never fall back on errors or timeouts.
+            return None
         if result.returncode == -2:
             return 130
         if (result.returncode == 0 and result.stdout) or (
-            result.returncode == 1 and result.stdout == _UNKNOWN_CHAT
+            verb == "show" and result.returncode == 1 and result.stdout == _UNKNOWN_CHAT
         ):
             sys.stdout.buffer.write(result.stdout)
             return result.returncode
     if selected:
         print(
-            '{"error":{"code":"native_show_unavailable",'
+            '{"error":{"code":"native_' + verb + '_unavailable",'
             '"message":"The native reader could not complete this protected read. '
             'The archive was not reopened for writing."}}'
         )

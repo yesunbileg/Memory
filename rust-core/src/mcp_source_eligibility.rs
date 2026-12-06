@@ -1,13 +1,13 @@
 //! Aggregate the same local source scope as Python publication.allowed_sources.
 //! No provider/session identifiers, revision hashes, or source text leave SQLite.
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use memory_rust_catalog::archive_status::{optional_setting, truthy};
+use rusqlite::{Transaction, params};
 use serde_json::{Value, json};
 
 // Versioned alongside the Python publication policy. SDK parity fixtures use
 // the Python constant and include both current and previous policy receipts.
 const MASKING_POLICY: i64 = 3;
-const MAX_SETTING_BYTES: i64 = 64 * 1024;
 
 const BASIC_MAPPINGS: &str =
     "mappings AS (SELECT segment_id,source_id,revision FROM main.source_map)";
@@ -29,35 +29,6 @@ const DOCS_MAPPINGS: &str = "complete_docs AS (
     JOIN main.source_map m ON m.segment_id=p.segment_id AND m.revision=d.ready_revision
     WHERE p.part>0 AND p.part<d.part_count AND p.source_id IS NOT NULL
     )";
-
-pub(super) fn optional_setting(tx: &Transaction<'_>, key: &str) -> Option<Option<Value>> {
-    let row: Option<Option<String>> = tx
-        .query_row(
-            "SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=?2
-                         THEN value END
-             FROM main.settings WHERE key=?1",
-            params![key, MAX_SETTING_BYTES],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()?;
-    match row {
-        None => Some(None),
-        Some(Some(text)) => Some(Some(serde_json::from_str(&text).ok()?)),
-        Some(None) => None,
-    }
-}
-
-pub(super) fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-    }
-}
 
 pub(super) fn counts(tx: &Transaction<'_>, schema_version: i64) -> Option<Value> {
     let plan = optional_setting(tx, "cold_archive_plan")?.unwrap_or(Value::Null);

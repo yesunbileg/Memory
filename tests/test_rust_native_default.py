@@ -79,6 +79,8 @@ def test_default_show_uses_verified_frontend_only_for_protected_wal(tmp_path):
         )
         baseline = run("--db", db, "show", cid, home=home)
         assert baseline.returncode == 0, baseline.stdout
+        expected_status = run("--db", db, "status", home=home)
+        assert expected_status.returncode == 0, expected_status.stdout
         sidecars = [Path(f"{db}-{suffix}") for suffix in ("wal", "shm")]
         assert sidecars[0].stat().st_size > 32
         files = [db, *sidecars]
@@ -91,6 +93,12 @@ def test_default_show_uses_verified_frontend_only_for_protected_wal(tmp_path):
             assert (ordinary.returncode, ordinary.stdout, ordinary.stderr) == (
                 0,
                 baseline.stdout,
+                b"",
+            )
+            status = run("--db", db, "status", home=home)
+            assert (status.returncode, status.stdout, status.stderr) == (
+                0,
+                expected_status.stdout,
                 b"",
             )
             # Python Store's writable setup changes this to 0600.
