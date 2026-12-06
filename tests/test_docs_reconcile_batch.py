@@ -27,6 +27,7 @@ def test_bounded_browser_read_batch():
     "mode",
     [
         "ordinary",
+        "both_parts",
         "batch_error",
         "malformed",
         "no_editor",
@@ -89,6 +90,9 @@ async def test_managed_mirror_batch_retains_authoritative_repair(tmp_path, monke
         original = dict(docs.documents)
         clean, changed = original
         docs.documents[changed] += "\nunexpected edit"
+        if mode == "both_parts":
+            docs.documents[clean] += "\nunexpected edit"
+        revision = store.connection.execute("SELECT revision FROM segments").fetchone()[0]
         blocks = await engine._reconcile_mapped_sources()
         blocked_reasons = {
             "editor_error": "docs_web_unavailable",
@@ -109,16 +113,65 @@ async def test_managed_mirror_batch_retains_authoritative_repair(tmp_path, monke
             assert not docs.editor_inspections
         else:
             assert not docs.inspections
-            assert docs.editor_inspections == [changed]
+            assert docs.editor_inspections == (
+                [clean, changed] if mode == "both_parts" else [changed]
+            )
         # An editor-confirmed drift queues repair; reconciliation itself sends zero writes.
         assert len(docs.writes) == 2
         repair = mode != "editor_agrees" and mode not in blocked_reasons
         assert tuple(
             store.connection.execute("SELECT updating FROM google_docs_publications").fetchone()
         ) == (int(repair),)
+        assert store.connection.execute("SELECT revision FROM segments").fetchone()[
+            0
+        ] == revision + int(repair)
         if not repair:
             return
         assert (await engine.run_once())["completed"] == 1
         # Repair advances the multipart publication receipt on both parts.
         assert len(docs.writes) == 4
-        assert "unexpected edit" not in docs.documents[changed]
+        assert all("unexpected edit" not in text for text in docs.documents.values())
+
+
+async def test_editor_proof_cannot_queue_repair_for_changed_local_revision(tmp_path):
+    path = tmp_path / "archive.sqlite"
+
+    class ConcurrentDocs(Docs):
+        change_during_inspect = False
+
+        async def call(self, action, *, id, known=None):
+            proof = await super().call(action, id=id, known=known)
+            if action == "inspect" and self.change_during_inspect:
+                self.change_during_inspect = False
+                with Store(path) as other, other.connection:
+                    other.connection.execute("UPDATE segments SET revision=revision+1")
+            return proof
+
+    docs = ConcurrentDocs()
+    with Store(path) as store:
+        store.set_setting("notebook_id", "test-notebook")
+        store.ingest(conversation())
+        enable_web_docs(store, 3)
+        engine = SyncEngine(
+            store, SegmentBuilder(store), Notebook(), tmp_path / "sync", docs_client=docs
+        )
+        assert (await engine.run_once())["completed"] == 1
+        document_id = next(iter(docs.documents))
+        docs.documents[document_id] += "\nexternal edit"
+        docs.change_during_inspect = True
+        db = store.connection
+        old_revision = db.execute("SELECT revision FROM segments").fetchone()[0]
+        before_parts = db.execute("SELECT * FROM google_docs_parts").fetchall()
+        before_receipts = db.execute(
+            "SELECT * FROM checkpoints WHERE key LIKE 'docs-receipt:%'"
+        ).fetchall()
+        blocked = await engine._reconcile_mapped_sources()
+        assert db.execute("SELECT revision FROM segments").fetchone()[0] == old_revision + 1
+        assert db.execute("SELECT updating FROM google_docs_publications").fetchone()[0] == 0
+        assert db.execute("SELECT * FROM google_docs_parts").fetchall() == before_parts
+        assert (
+            db.execute("SELECT * FROM checkpoints WHERE key LIKE 'docs-receipt:%'").fetchall()
+            == before_receipts
+        )
+        assert [entry["reason"] for entry in blocked] == ["docs_web_uncertain"]
+        assert len(docs.writes) == 1

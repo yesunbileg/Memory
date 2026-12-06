@@ -267,12 +267,8 @@ class DocsPublisher:
         receipt = self._receipt(row["document_id"], part_hash)
         return f"{INDEX_RECEIPT_PREFIX}{receipt}\n{part}"
 
-    async def reconcile_mirrors(self, inventory):
-        """Queue repairs to current managed copies even if SQLite content is unchanged."""
-        from .publication import allowed_sources
-
-        allowed = allowed_sources(self.store)
-        rows = self.db.execute("""SELECT p.* FROM google_docs_parts p
+    def _stable_mirror_parts(self):
+        return self.db.execute("""SELECT p.* FROM google_docs_parts p
             JOIN google_docs_publications d USING(segment_id)
             WHERE d.updating=0 AND p.part<d.part_count AND p.document_id IS NOT NULL
                 AND p.written_hash=p.indexed_hash AND NOT EXISTS(
@@ -280,8 +276,16 @@ class DocsPublisher:
                     AND j.stage NOT IN ('done','superseded','missing')
                     AND j.error='docs_web_reconciliation_required'
                 ) ORDER BY p.segment_id,p.part""").fetchall()
+
+    async def reconcile_mirrors(self, inventory):
+        """Queue repairs to current managed copies even if SQLite content is unchanged."""
+        from .publication import allowed_sources
+
+        allowed = allowed_sources(self.store)
+        rows = self._stable_mirror_parts()
         blocked = []
         candidates = self._reconciliation_candidates(rows, allowed, inventory, blocked)
+        drift = {}
         inspect_many = getattr(self.client, "inspect_many", None)
         for batch in batched(candidates, MAX_INSPECT_BATCH if inspect_many else 1):
             matches = [None] * len(batch)
@@ -315,12 +319,40 @@ class DocsPublisher:
                         {"reason": failure_code(error), "document_segment": row["segment_id"]}
                     )
                     continue
-                with self.db:
-                    self._mark_repair(row)
-                    self.db.execute(
-                        "UPDATE segments SET revision=revision+1 WHERE id=? AND revision=?",
-                        (row["segment_id"], mapping["revision"]),
+                drift[row["segment_id"], row["part"]] = row, mapping, snapshot_sha256(text)
+
+        if drift:
+            # Provider reads await outside SQLite. Recheck the exact local
+            # evidence before queuing repair and prevent a concurrent writer
+            # from changing it between the recheck and the state transition.
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                current = [
+                    row
+                    for row in self._stable_mirror_parts()
+                    if (row["segment_id"], row["part"]) in drift
+                ]
+                rechecked = {
+                    (row["segment_id"], row["part"]): (row, mapping, snapshot_sha256(text))
+                    for row, mapping, _, text in self._reconciliation_candidates(
+                        current, allowed_sources(self.store), inventory, []
                     )
+                }
+                revisions = {}
+                for key, evidence in drift.items():
+                    segment_id, _ = key
+                    if rechecked.get(key) != evidence:
+                        blocked.append(
+                            {"reason": "docs_web_uncertain", "document_segment": segment_id}
+                        )
+                        continue
+                    row, mapping, _ = evidence
+                    self._mark_repair(row)
+                    revisions[segment_id] = mapping["revision"]
+                self.db.executemany(
+                    "UPDATE segments SET revision=revision+1 WHERE id=? AND revision=?",
+                    revisions.items(),
+                )
         return blocked
 
     def _reconciliation_candidates(self, rows, allowed, inventory, blocked):
@@ -329,6 +361,7 @@ class DocsPublisher:
             mapping = allowed.get(source_id)
             if (
                 not mapping
+                or mapping["segment_id"] != row["segment_id"]
                 or not mapping["content_hash"]
                 or mapping["source_revision"] != mapping["revision"]
                 or inventory.get(source_id, {}).get("drive_document_id") != document_id
