@@ -387,6 +387,10 @@ mod supersede_unsent_wire;
 mod finish_cleanup_wire;
 
 #[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/failure_journal_wire.rs"]
+mod failure_journal_wire;
+
+#[cfg(target_os = "linux")]
 #[path = "memory-rust-sync-clock/register_upload_wire.rs"]
 mod register_upload_wire;
 
@@ -664,6 +668,21 @@ fn main() -> ExitCode {
                     .as_deref()
                     .and_then(std::ffi::OsStr::to_str)
                     .and_then(|fd| supersede_unsent_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--record-sync-failure") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| failure_journal_wire::run(fd, io::stdout().lock()))
                     .is_some()
             {
                 ExitCode::SUCCESS
