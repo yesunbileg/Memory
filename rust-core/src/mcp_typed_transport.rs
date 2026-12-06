@@ -755,7 +755,7 @@ fn public(
             "tools/call"
                 if initialized
                     && params["name"].is_string()
-                    && request_params(params)
+                    && control_params(params_raw, false)
                     && optional(&params["arguments"], Value::is_object) =>
             {
                 match front.admit(id, false, started, |token| {
