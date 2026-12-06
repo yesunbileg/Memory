@@ -162,9 +162,8 @@ def validate(receipt, expected_exit, expected_error=None):
     payload = json.loads(stdout)
     assert isinstance(payload, dict)
     if expected_error is not None:
-        assert payload.get("error", payload.get("notebook", {}).get("error"))[
-            "code"
-        ] == expected_error
+        actual_error = payload.get("error") or payload.get("notebook", {}).get("error")
+        assert actual_error["code"] == expected_error
     else:
         assert "error" not in payload
     return payload
