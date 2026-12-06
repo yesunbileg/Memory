@@ -62,9 +62,14 @@ writes are part of this wave.
   verify the managed reader never reopens an already protected archive as a
   writable Python store after launch failure. Compare equivalent workloads
   at three sizes; do not expand default admission without measured parity.
-- [ ] **Integration:** run formatting, full Rust and Python suites, real SDK
+- [x] **Integration:** run formatting, full Rust and Python suites, real SDK
   and PTY tests, the Rust MSRV, and existing browser regression tests. Record
-  actual pass/skip counts and which production routes are still Python.
+  actual pass/skip counts and which production routes are still Python. —
+  Recorded 2026-12-06 in `docs/rust-integration-wave-2026-12-06.md`: fmt clean,
+  Rust 332/0 (+9 FFI), Python 3.12.16 full suite 1931 passed / 1 failed /
+  102 skipped (the failure is a sandbox kernel-locking artifact with recorded
+  evidence), browser 209/0. MSRV 1.85 declared but not runnable in the build
+  sandbox (toolchain downloads blocked) — CI must run the 1.85 toolchain.
 
 ### What is still required to switch production defaults
 
