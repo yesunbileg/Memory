@@ -418,9 +418,29 @@ mod tests {
 
         // Only bypass the distinct-UID deployment check for private
         // test storage. Exercise the exact production file/SQLite checks.
+        #[track_caller]
         fn owner(&self) -> IsolatedOwner {
             let uid = geteuid().as_raw();
             IsolatedOwner::open_owned(&self.0, uid, uid.wrapping_add(1)).unwrap()
+        }
+
+        #[track_caller]
+        fn reopen_after_drop(&self) -> IsolatedOwner {
+            let uid = geteuid().as_raw();
+            let limit = std::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                match IsolatedOwner::open_owned(&self.0, uid, uid.wrapping_add(1)) {
+                    Ok(owner) => return owner,
+                    // The test runner may fork another test child concurrently.
+                    // Its inherited descriptor can hold the same flock until
+                    // exec closes it. Only a restart after dropping our owner
+                    // tolerates that bounded Busy; production still never waits.
+                    Err(DetachedImportError::Busy) if std::time::Instant::now() < limit => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("could not reopen isolated test archive: {error:?}"),
+                }
+            }
         }
 
         fn state(&self) -> (usize, usize) {
@@ -503,7 +523,7 @@ mod tests {
         );
         assert_eq!(fixture.state(), before);
         drop(owner);
-        let mut restarted = fixture.owner();
+        let mut restarted = fixture.reopen_after_drop();
         assert_eq!(
             restarted
                 .commit_browser(INSTANCE, &self::packet()[1..])
