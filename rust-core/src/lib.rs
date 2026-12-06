@@ -8,6 +8,7 @@ pub mod import_resume;
 pub mod import_writer;
 pub mod mask_migration;
 pub mod mcp_input;
+pub mod native_discovery_envelope;
 pub mod partition;
 pub mod render;
 pub mod show;

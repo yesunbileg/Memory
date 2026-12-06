@@ -44,6 +44,7 @@ jobs:
           .venv/bin/python -m pytest -q \
             tests/test_rust_catalog_cli_e2e.py tests/test_rust_mcp_snapshot_sdk.py \
             tests/test_rust_mcp_status_sdk.py tests/test_rust_mcp_protocol_replay.py \
+            tests/test_rust_mcp_list_cursor.py \
             tests/test_rust_terminal_preview.py tests/test_rust_sync_plan_e2e.py \
             tests/test_rust_import_copy_e2e.py tests/test_rust_message_page_e2e.py \
             tests/test_archive_cli_writer_handoff.py tests/test_archive_writer_admission.py \
@@ -51,7 +52,7 @@ jobs:
             tests/test_tui_rust_progress.py tests/test_rust_native_default.py \
             tests/test_rust_sync_holds.py tests/test_rust_live_sync_clock.py \
             tests/test_native_wheel_build_helper.py tests/test_rust_status_cli_parity.py \
-            tests/test_managed_rust_status_route.py
+            tests/test_managed_rust_status_route.py tests/test_bundled_sync_cleanup.py
           AI_MEMORY_BUILD_SYNC_CLOCK="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN" uv build --wheel --out-dir "$RUNNER_TEMP/native-sync"
           uv venv --python 3.12 "$RUNNER_TEMP/native-sync/testenv"
           uv export --frozen --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/native-sync/requirements.txt"
@@ -64,6 +65,9 @@ jobs:
           AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
             cargo test --locked --manifest-path rust-core/Cargo.toml --lib \
             ordinary_opencode_cli_reuses_rust_receipt_without_reparse -- --ignored
+          AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test import_resume \
+            sqlite_database_stamps_match_python_and_drive_pinned_checkpoint_decisions -- --ignored --exact
           AI_MEMORY_MCP_CITATION_TEST_PYTHON="$PWD/.venv/bin/python" \
             cargo test --locked --manifest-path rust-core/Cargo.toml --test mcp_citation_candidate \
             rust_projection_matches_citations_and_refusals_from_real_stdio_sdk -- --ignored --exact

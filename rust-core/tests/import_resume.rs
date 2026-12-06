@@ -201,3 +201,162 @@ fn checkpoint_probe_matches_ordinary_python_collect_on_synthetic_archive() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires Python with Memory runtime dependencies"]
+fn sqlite_database_stamps_match_python_and_drive_pinned_checkpoint_decisions() {
+    use memory_rust_catalog::import_resume::{SourceStamp, fingerprint_opencode_database};
+    use std::process::Command;
+
+    let (fixture, mut owner, mut reader) = Fixture::new();
+    let directory = fixture.0.join("Монгол 🦀 \" \\ \t \u{7f}");
+    fs::create_dir(&directory).unwrap();
+    let database = directory.join("opencode.db");
+    let wal = directory.join("opencode.db-wal");
+    let mut source = Connection::open(&database).unwrap();
+    source
+        .execute_batch("CREATE TABLE fixture(body TEXT); PRAGMA journal_mode=WAL;")
+        .unwrap();
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let python = std::env::var_os("AI_MEMORY_IMPORT_RESUME_TEST_PYTHON")
+        .expect("set AI_MEMORY_IMPORT_RESUME_TEST_PYTHON to the test interpreter");
+    let capture = |include_wal: bool| {
+        let metadata = fs::metadata(&database).unwrap();
+        let wal_metadata = include_wal.then(|| fs::metadata(&wal).unwrap());
+        let candidate = fingerprint_opencode_database(
+            SourceStamp {
+                path: &database,
+                metadata: &metadata,
+            },
+            wal_metadata.as_ref().map(|metadata| SourceStamp {
+                path: &wal,
+                metadata,
+            }),
+        )
+        .unwrap();
+        for selected in [&database, &directory] {
+            let output = Command::new(&python)
+                .args([
+                    "-c",
+                    "from pathlib import Path; from ai_memory.importer import _fingerprint; import sys; p=Path(sys.argv[1]); print(_fingerprint('opencode', p, p, '', False))",
+                ])
+                .arg(selected)
+                .env("PYTHONPATH", core.parent().unwrap().join("src"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            assert_eq!(
+                candidate,
+                std::str::from_utf8(&output.stdout).unwrap().trim()
+            );
+        }
+        candidate
+    };
+
+    assert!(!wal.exists());
+    let original = capture(false);
+    let key = format!("opencode:{ACCOUNT}:{}", database.display());
+    owner
+        .execute(
+            "INSERT INTO main.checkpoints VALUES(?1,?2)",
+            params![key, original],
+        )
+        .unwrap();
+    let earlier = reader.transaction().unwrap();
+    pin(&earlier);
+    assert_eq!(
+        probe_opencode_source_checkpoint(&earlier, ACCOUNT, &database, &original),
+        Ok(CheckpointMatch::ExactMatch)
+    );
+
+    let change = source.transaction().unwrap();
+    change
+        .execute("INSERT INTO fixture VALUES('change')", [])
+        .unwrap();
+    change.commit().unwrap();
+    let refreshed = capture(true);
+    assert_ne!(original, refreshed);
+    let update = owner.transaction().unwrap();
+    update
+        .execute(
+            "UPDATE main.checkpoints SET value=?1 WHERE key=?2",
+            params![refreshed, key],
+        )
+        .unwrap();
+    update.rollback().unwrap();
+    assert_eq!(
+        probe_opencode_source_checkpoint(&earlier, ACCOUNT, &database, &refreshed),
+        Ok(CheckpointMatch::NeedsImport)
+    );
+    earlier.rollback().unwrap();
+    let fresh = reader.transaction().unwrap();
+    pin(&fresh);
+    assert_eq!(
+        probe_opencode_source_checkpoint(&fresh, ACCOUNT, &database, &refreshed),
+        Ok(CheckpointMatch::NeedsImport)
+    );
+    fresh.rollback().unwrap();
+
+    owner
+        .execute(
+            "UPDATE main.checkpoints SET value=?1 WHERE key=?2",
+            params![refreshed, key],
+        )
+        .unwrap();
+    let fresh = reader.transaction().unwrap();
+    pin(&fresh);
+    assert_eq!(
+        probe_opencode_source_checkpoint(&fresh, ACCOUNT, &database, &refreshed),
+        Ok(CheckpointMatch::ExactMatch)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn opencode_database_stamps_require_matching_regular_file_paths() {
+    use memory_rust_catalog::import_resume::{SourceStamp, fingerprint_opencode_database};
+
+    let (fixture, _owner, _reader) = Fixture::new();
+    let database = fixture.0.join("opencode.db");
+    fs::write(&database, []).unwrap();
+    let metadata = fs::metadata(&database).unwrap();
+    let stamp = || SourceStamp {
+        path: &database,
+        metadata: &metadata,
+    };
+    assert_eq!(
+        fingerprint_opencode_database(stamp(), None).unwrap().len(),
+        64
+    );
+    assert_eq!(
+        fingerprint_opencode_database(
+            stamp(),
+            Some(SourceStamp {
+                path: &fixture.0.join("other/opencode.db-wal"),
+                metadata: &metadata,
+            })
+        ),
+        Err("invalid_source_stamp")
+    );
+    assert_eq!(
+        fingerprint_opencode_database(
+            SourceStamp {
+                path: Path::new("opencode.db"),
+                metadata: &metadata,
+            },
+            None,
+        ),
+        Err("invalid_source_stamp")
+    );
+    assert_eq!(
+        fingerprint_opencode_database(
+            SourceStamp {
+                path: &database,
+                metadata: &fs::metadata(&fixture.0).unwrap(),
+            },
+            None,
+        ),
+        Err("invalid_source_stamp")
+    );
+}

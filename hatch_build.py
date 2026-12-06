@@ -1,5 +1,6 @@
 """Include the already built Rust scheduler in the Linux distribution wheel."""
 
+import json
 import os
 import platform
 import sqlite3
@@ -47,6 +48,36 @@ def _probe(binary: Path, path: Path, policy: int, mode: str, expected: bytes) ->
         raise ValueError("The bundled sync clock did not follow its protocol")
 
 
+def _probe_cleanup(binary: Path, directory: Path) -> None:
+    predecessor = {"id": "old", "owned": True, "present": True, "replacement": False}
+    for links, expected in (
+        ([], {"status": "ok", "steps": [{"kind": "verify_delete_then_detach", "id": "old"}]}),
+        (
+            [{"source_id": "new", "expected_document_id": "doc", "observed_document_id": None}],
+            {"status": "hold", "reason": "unverified_replacement_link"},
+        ),
+    ):
+        result = subprocess.run(
+            [binary, "--plan-cleanup"],
+            input=json.dumps({"predecessors": [predecessor], "drive_links": links}).encode("ascii"),
+            cwd=directory,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+            capture_output=True,
+            check=False,
+            timeout=2,
+        )
+        try:
+            if (
+                not result.returncode
+                and not result.stderr
+                and json.loads(result.stdout) == expected
+            ):
+                continue
+        except (UnicodeError, ValueError):
+            pass
+        raise ValueError("The bundled sync planner did not follow its protocol")
+
+
 def _check_protocol(binary: Path, root: Path) -> None:
     # Only a trusted, locally built artifact should be supplied: the hook runs
     # it to check compatibility, not to attest its origin or commit.
@@ -66,6 +97,7 @@ def _check_protocol(binary: Path, root: Path) -> None:
                         )
                     _probe(binary, path, policy, "auto", b"due 0.0\n")
                     _probe(binary, path, policy, "prepare", b"prepare\n")
+                    _probe_cleanup(binary, path.parent)
     except (OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         raise ValueError("Cannot verify the bundled sync clock protocol") from error
 

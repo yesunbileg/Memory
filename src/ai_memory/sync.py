@@ -28,6 +28,7 @@ from .private_io import sync_directory, write_private_text
 from .publication import forget_inventory_omission, observe_inventory
 from .revisions import OutboundSnapshotConflict
 from .rust_live_sync_clock import needs_local_preparation
+from .rust_sync_cleanup import CleanupPlanUnavailable, plan_cleanup
 from .rust_sync_holds import upload_holds
 from .rust_sync_reconcile import MAX_CANDIDATES, Evidence, select_reconciliation
 from .rust_sync_retry import rust_retry
@@ -1345,33 +1346,9 @@ class SyncEngine:
                 old_ids.extend(json.loads(previous["old_source_ids"]))
                 if previous["new_source_id"]:
                     old_ids.append(previous["new_source_id"])
-        # A known link may be usable for retrieval with sparse inventory.
-        # Deleting an owned predecessor demands positive replacement identity.
-        if any(
-            old_id in sources and old_id not in replacement_ids and self._owns(old_id)
-            for old_id in old_ids
-        ):
-            expected_links = (
-                (source_id, part["document_id"]) for source_id, part in docs_parts.items()
-            )
-            if finishing_archive and self.store.get_setting(DOCS_SETTING):
-                # For hybrid compaction, retirement belongs to the whole plan,
-                # not just the keeper. Check every verified Docs replacement,
-                # including all parts of non-keeper children.
-                expected_links = db.execute(
-                    """SELECT source_id,document_id FROM google_docs_parts
-                    WHERE source_id IN (SELECT value FROM json_each(?))""",
-                    (json.dumps(replacement_ids),),
-                )
-            if any(
-                not document_id
-                or sources.get(source_id, {}).get("drive_document_id") != document_id
-                for source_id, document_id in expected_links
-            ):
-                raise NotebookLMError(
-                    "Replacement identity unverified; predecessors retained",
-                    "docs_web_link_uncertain",
-                )
+        cleanup_steps = self._plan_predecessor_cleanup(
+            old_ids, replacement_ids, sources, docs_parts, finishing_archive
+        )
         with db:
             submitted = source_names.submitted_markdown_name(self.store, job)
             actual = sources.get(job["new_source_id"], {}).get("title")
@@ -1382,20 +1359,18 @@ class SyncEngine:
                    WHERE source_id=? AND segment_id=? AND revision=? AND remote_state!='ready'""",
                 [(time.time(), sid, job["segment_id"], job["revision"]) for sid in replacement_ids],
             )
-        if old_ids:
-            present = set(sources)
-            for old_id in dict.fromkeys(old_ids):
-                if not self._owns(old_id) or old_id in replacement_ids:
-                    continue
-                if old_id in present:
-                    await self._delete_verified(old_id)
-                with db:
-                    db.execute("DELETE FROM source_map WHERE source_id=?", (old_id,))
-                    if self.docs_client is not None:
-                        db.execute(
-                            "UPDATE google_docs_parts SET source_id=NULL,indexed_hash=NULL WHERE source_id=?",
-                            (old_id,),
-                        )
+        for delete_remote, old_id in cleanup_steps:
+            if not self._owns(old_id):
+                continue
+            if delete_remote:
+                await self._delete_verified(old_id)
+            with db:
+                db.execute("DELETE FROM source_map WHERE source_id=?", (old_id,))
+                if self.docs_client is not None:
+                    db.execute(
+                        "UPDATE google_docs_parts SET source_id=NULL,indexed_hash=NULL WHERE source_id=?",
+                        (old_id,),
+                    )
         with db:
             db.execute(
                 "UPDATE sync_jobs SET stage='done',error=NULL,failure_phase=NULL,next_attempt=0 WHERE id=?",
@@ -1413,6 +1388,77 @@ class SyncEngine:
                 db.execute("DELETE FROM settings WHERE key=?", (cold_archive.PLAN,))
         path.unlink(missing_ok=True)
         return True
+
+    def _plan_predecessor_cleanup(self, old_ids, replacement_ids, sources, docs_parts, finishing):
+        if not old_ids:
+            return ()
+        if type(old_ids) is not list or any(not isinstance(sid, str) or not sid for sid in old_ids):
+            raise SnapshotError("Predecessor cleanup observation is invalid")
+        replacements = set(replacement_ids)
+        candidates = [
+            {
+                "id": sid,
+                "owned": self._owns(sid),
+                "present": sid in sources,
+                "replacement": sid in replacements,
+            }
+            for sid in dict.fromkeys(old_ids)
+        ]
+        destructive = any(
+            item["owned"] and item["present"] and not item["replacement"] for item in candidates
+        )
+        links = []
+        if destructive:
+            expected_links = (
+                (source_id, part["document_id"]) for source_id, part in docs_parts.items()
+            )
+            if finishing and self.store.get_setting(DOCS_SETTING):
+                # Retirement belongs to the whole hybrid plan; check every
+                # verified Docs replacement, not just the keeper's parts.
+                expected_links = self.store.connection.execute(
+                    """SELECT source_id,document_id FROM google_docs_parts
+                    WHERE source_id IN (SELECT value FROM json_each(?))""",
+                    (json.dumps(replacement_ids),),
+                )
+            links = [
+                {
+                    "source_id": sid,
+                    "expected_document_id": expected,
+                    "observed_document_id": sources.get(sid, {}).get("drive_document_id"),
+                }
+                for sid, expected in expected_links
+            ]
+        try:
+            native = plan_cleanup(candidates, links)
+        except CleanupPlanUnavailable:
+            raise SnapshotError("Bundled predecessor cleanup proof unavailable") from None
+
+        if native is None:
+            # Compatibility for a portable wheel with no native helper.
+            reason = (
+                "unverified_replacement_link"
+                if any(
+                    not link["expected_document_id"]
+                    or link["observed_document_id"] != link["expected_document_id"]
+                    for link in links
+                )
+                else None
+            )
+            steps = [
+                (item["present"], item["id"])
+                for item in candidates
+                if item["owned"] and not item["replacement"]
+            ]
+        else:
+            steps, reason = native
+        if reason == "unverified_replacement_link":
+            raise NotebookLMError(
+                "Replacement identity unverified; predecessors retained",
+                "docs_web_link_uncertain",
+            )
+        if reason:
+            raise SnapshotError("Predecessor cleanup observation is invalid")
+        return steps
 
     async def _drain_queue(self, result, changed, *, segment_ids=None):
         db = self.store.connection

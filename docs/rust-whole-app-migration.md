@@ -37,12 +37,18 @@ not by itself evidence that a non-Rust implementation must remain.
 
 | Boundary | Evidence today | Required for lift |
 | --- | --- | --- |
-| CLI / runtime | Pinned Rust `show` and local `status` for qualified archives. The old runtime declines the new capability without opening the archive. | Native ordinary CLI entry and parity on remaining commands and installations; enumerate and eliminate every fallback. |
+| CLI / runtime | Pinned Rust `show` and local `status` for qualified archives, including NotebookLM-bound archives with no mappings or Docs. The old runtime declines the new capability without opening the archive. | Native ordinary CLI entry and parity on remaining commands and installations; enumerate and eliminate every fallback. |
 | Archive / privacy | Detached writer, mask migration and typed state witness on synthetic copies. | One authenticated writer for all routes; deny legacy access, prove crash recovery, durable acknowledgements and rollback before switching any live writer. |
-| Sync / providers | Local Rust clock and verified planner/recovery slices; Python still executes the live sync state machine. | Rust owns queue, readiness, retries, recovery and retirement; compare fake provider effects before any separately authorized real-provider qualification. Preserve unknown outcomes without replay. |
+| Sync / providers | Local Rust clock and the bundled native predecessor cleanup decision: verified with 105 fake-provider effect cases. Python still executes the live sync state machine and transport effects. | Rust owns queue, readiness, retries, recovery and retirement; compare fake provider effects before any separately authorized real-provider qualification. Preserve unknown outcomes without replay. |
 | MCP | Rust snapshot tools and offline stdio protocol replay. | Ordinary live endpoint and NotebookLM adapter parity, including citations, ready sources, privacy and bounded errors. |
 | TUI | Rust terminal prototype and selected native progress. | Native normal launcher with archive/profile controls, sync commands, cancellations and progress in narrow and wide PTYs. |
 | Browser / native bridge | Existing browser extension and local installer stay in use. | Move feasible logic and native host to Rust. Leave only the required [thin Chromium bridge](rust-browser-boundary.md), not archive policy, in JS. |
+
+The packaged wheel probes both the original Rust clock protocol and the
+cleanup plan protocol before accepting that binary. A portable install
+without the helper temporarily keeps the Python compatibility decision.
+A malformed reply from an installed helper is a hold, not permission to
+delete or retry through the compatibility path.
 
 A module's tests passing is not the whole app passing. The final Rust Anything
 lift requires zero general fallbacks plus all supported commands and required

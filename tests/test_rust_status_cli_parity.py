@@ -105,11 +105,16 @@ def authored(store, state):
 
 
 @pytest.mark.parametrize("state", ["empty", "dot", "local", "mixed", "retry", "diagnostics"])
-def test_detached_status_matches_ordinary_python_bytes(native, tmp_path, state):
+@pytest.mark.parametrize("notebook_bound", [False, True])
+def test_detached_status_matches_ordinary_python_bytes(native, tmp_path, state, notebook_bound):
     snapshot = tmp_path / "snapshot.sqlite"
     reference = tmp_path / "reference.sqlite"
     with Store(tmp_path / "owner.sqlite") as owner:
         authored(owner, state)
+        if notebook_bound:
+            owner.set_setting("notebook_id", "SYNTHETIC_PRIVATE_NOTEBOOK")
+            owner.set_setting("storage_path", str(tmp_path / "SYNTHETIC_PRIVATE_TOKEN_FILE"))
+            owner.set_setting("notebook_identity", {"account": "SYNTHETIC_PRIVATE_ACCOUNT"})
         backup_archive(owner, snapshot)
     shutil.copyfile(snapshot, reference)
     before = snapshot.read_bytes(), snapshot.stat().st_mode
@@ -117,6 +122,7 @@ def test_detached_status_matches_ordinary_python_bytes(native, tmp_path, state):
     assert python.returncode == 0, python.stdout + python.stderr
     actual = candidate(native, snapshot)
     assert result(actual) == result(python)
+    assert json.loads(actual.stdout)["notebook_configured"] is notebook_bound
     assert b"SYNTHETIC_PRIVATE" not in actual.stdout
     assert (snapshot.read_bytes(), snapshot.stat().st_mode) == before
     assert not list(tmp_path.glob("snapshot.sqlite-*"))
@@ -134,7 +140,6 @@ def test_missing_status_preserves_stdout_stderr_and_exit(native, tmp_path):
 @pytest.mark.parametrize(
     ("setting", "value", "scope_unported"),
     [
-        ("notebook_id", "SYNTHETIC_PRIVATE_VALUE", True),
         ("docs_web_session", "background", True),
         ("docs_web_session", 7, True),
         ("notebook_id", {"SYNTHETIC_PRIVATE_VALUE": True}, False),
@@ -174,9 +179,6 @@ def test_protected_wal_status_uses_committed_snapshot_only(native, tmp_path, sco
     with Store(archive) as owner:
         owner.connection.execute("PRAGMA wal_autocheckpoint=0")
         authored(owner, "mixed")
-        backup_archive(owner, reference)
-        python = oracle(reference)
-        assert python.returncode == 0
         if scope == "bound":
             owner.set_setting("notebook_id", "SYNTHETIC_PRIVATE_NOTEBOOK")
         elif scope == "malformed":
@@ -187,9 +189,14 @@ def test_protected_wal_status_uses_committed_snapshot_only(native, tmp_path, sco
                 "INSERT INTO source_map SELECT id,'SYNTHETIC_PRIVATE_SOURCE',revision FROM segments"
             )
             owner.connection.commit()
+        backup_archive(owner, reference)
+        python = oracle(reference)
+        assert python.returncode == 0
         owner.connection.execute("BEGIN IMMEDIATE")
         if scope == "local":
             owner.connection.execute("DELETE FROM messages")
+        elif scope == "bound":
+            owner.connection.execute("DELETE FROM settings WHERE key='notebook_id'")
         owner.connection.execute(
             "INSERT INTO checkpoints VALUES('capture-conflict:uncommitted','{}')"
         )
@@ -200,7 +207,7 @@ def test_protected_wal_status_uses_committed_snapshot_only(native, tmp_path, sco
         protected.chmod(0o500)
         try:
             actual = candidate(native, archive, "--db")
-            if scope == "local":
+            if scope in {"local", "bound"}:
                 assert result(actual) == result(python)
             elif scope == "malformed":
                 assert actual.returncode == 1

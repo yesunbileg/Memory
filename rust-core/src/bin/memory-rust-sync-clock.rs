@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Read-only scheduling decision for an existing SQLite WAL archive.
+//! Read-only scheduling and replacement cleanup decisions.
 
-use std::{env, process::ExitCode, time::Duration};
+use std::{env, io, process::ExitCode, time::Duration};
 
 use memory_rust_catalog::valid_archive;
 use rusqlite::{Connection, OpenFlags, Transaction};
@@ -146,7 +146,158 @@ fn run() -> Option<Answer> {
     }
 }
 
+// This mode reads observations only. The caller retains ownership checks,
+// journal transitions, and all network and archive effects.
+mod cleanup_wire {
+    use std::{
+        fmt,
+        io::{Read, Write},
+        marker::PhantomData,
+    };
+
+    use memory_rust_catalog::sync_cleanup::{DriveLink, Hold, Predecessor, Step, plan};
+    use serde::{
+        Deserialize, Deserializer,
+        de::{MapAccess, Visitor, value::MapAccessDeserializer},
+    };
+    use serde_json::json;
+
+    const MAX_BYTES: usize = 1024 * 1024;
+    const MAX_ITEMS: usize = 1024;
+    const MAX_ID_BYTES: usize = 256;
+
+    // Derived structs can otherwise also decode positional JSON arrays. Keep
+    // this protocol objects-only while retaining unknown/duplicate field checks.
+    fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+        struct Object<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        d.deserialize_map(Object(PhantomData))
+    }
+
+    #[derive(Deserialize)]
+    struct Request(#[serde(deserialize_with = "object")] Input);
+    #[derive(Deserialize)]
+    struct Old(#[serde(deserialize_with = "object")] Candidate);
+    #[derive(Deserialize)]
+    struct Link(#[serde(deserialize_with = "object")] Document);
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        predecessors: Vec<Old>,
+        drive_links: Vec<Link>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Candidate {
+        id: String,
+        owned: bool,
+        present: bool,
+        replacement: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Document {
+        source_id: String,
+        expected_document_id: Option<String>,
+        observed_document_id: Option<String>,
+    }
+
+    fn valid_id(id: &str) -> bool {
+        id.len() <= MAX_ID_BYTES && !id.chars().any(char::is_control)
+    }
+
+    pub fn run(input: impl Read, mut output: impl Write) -> Option<()> {
+        let mut data = Vec::new();
+        input
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+        let Request(input) = serde_json::from_slice(&data).ok()?;
+        if input.predecessors.len() > MAX_ITEMS || input.drive_links.len() > MAX_ITEMS {
+            return None;
+        }
+        let mut predecessors = Vec::with_capacity(input.predecessors.len());
+        for Old(source) in &input.predecessors {
+            if source.id.is_empty() || !valid_id(&source.id) {
+                return None;
+            }
+            predecessors.push(Predecessor {
+                id: &source.id,
+                owned: source.owned,
+                present: source.present,
+                replacement: source.replacement,
+            });
+        }
+        let mut drive_links = Vec::with_capacity(input.drive_links.len());
+        for Link(link) in &input.drive_links {
+            let expected = link.expected_document_id.as_deref();
+            let observed = link.observed_document_id.as_deref();
+            if link.source_id.is_empty()
+                || !valid_id(&link.source_id)
+                || !expected.into_iter().chain(observed).all(valid_id)
+            {
+                return None;
+            }
+            drive_links.push(DriveLink {
+                source_id: &link.source_id,
+                expected_document_id: expected,
+                observed_document_id: observed,
+            });
+        }
+        let answer = match plan(&predecessors, &drive_links) {
+            Ok(steps) => {
+                let steps: Vec<_> = steps
+                    .into_iter()
+                    .map(|step| {
+                        let (kind, id) = match step {
+                            Step::VerifyDeleteThenDetach(id) => ("verify_delete_then_detach", id),
+                            Step::DetachAbsent(id) => ("detach_absent", id),
+                        };
+                        json!({"kind": kind, "id": id})
+                    })
+                    .collect();
+                json!({"status": "ok", "steps": steps})
+            }
+            Err(reason) => {
+                let reason = match reason {
+                    Hold::InvalidObservation => "invalid_observation",
+                    Hold::UnverifiedReplacementLink => "unverified_replacement_link",
+                };
+                json!({"status": "hold", "reason": reason})
+            }
+        };
+        serde_json::to_writer(&mut output, &answer).ok()?;
+        output.write_all(b"\n").ok()?;
+        output.flush().ok()
+    }
+}
+
 fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--plan-cleanup") {
+        if args.next().is_some()
+            || cleanup_wire::run(io::stdin().lock(), io::stdout().lock()).is_none()
+        {
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Some(Answer::Idle) => println!("idle"),
         Some(Answer::Due(value)) if value.is_finite() && value >= 0.0 => println!("due {value:?}"),

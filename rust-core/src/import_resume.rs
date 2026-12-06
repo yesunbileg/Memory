@@ -65,3 +65,93 @@ pub fn probe_opencode_source_checkpoint(
         CheckpointMatch::NeedsImport
     })
 }
+
+/// File identity captured by the caller's existing source-selection policy.
+/// This does not open, resolve, or stat paths and is not a stability proof.
+#[cfg(unix)]
+pub struct SourceStamp<'a> {
+    pub path: &'a Path,
+    pub metadata: &'a std::fs::Metadata,
+}
+
+/// Hash an OpenCode SQLite source and its optional WAL in collector order.
+/// The caller must resolve and stat both inputs under its own source guard and
+/// ensure these stamps are still current before relying on a match.
+#[cfg(unix)]
+pub fn fingerprint_opencode_database(
+    database: SourceStamp<'_>,
+    wal: Option<SourceStamp<'_>>,
+) -> Result<String, &'static str> {
+    use sha2::{Digest, Sha256};
+
+    let database_path = source_path(database.path)?;
+    if database.path.file_name().and_then(|part| part.to_str()) != Some("opencode.db") {
+        return Err("invalid_source_stamp");
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"[");
+    hash_stamp(&mut hash, database_path, database.metadata)?;
+    if let Some(wal) = wal {
+        let path = source_path(wal.path)?;
+        if path.strip_suffix("-wal") != Some(database_path) {
+            return Err("invalid_source_stamp");
+        }
+        hash.update(b", ");
+        hash_stamp(&mut hash, path, wal.metadata)?;
+    }
+    hash.update(b"]");
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(unix)]
+fn source_path(path: &Path) -> Result<&str, &'static str> {
+    path.to_str()
+        .filter(|value| {
+            path.is_absolute() && value.len() <= MAX_PATH_BYTES && !value.contains('\0')
+        })
+        .ok_or("invalid_source_stamp")
+}
+
+#[cfg(unix)]
+fn hash_stamp(
+    hash: &mut sha2::Sha256,
+    path: &str,
+    metadata: &std::fs::Metadata,
+) -> Result<(), &'static str> {
+    use sha2::Digest;
+    use std::os::unix::fs::MetadataExt;
+
+    if !metadata.is_file() {
+        return Err("invalid_source_stamp");
+    }
+    // Python json.dumps ensure_ascii=True emits DEL as an escape and
+    // non-BMP code points as two lowercase UTF-16 escapes.
+    hash.update(b"[\"");
+    for ch in path.chars() {
+        match ch {
+            '"' => hash.update(b"\\\""),
+            '\\' => hash.update(b"\\\\"),
+            '\u{8}' => hash.update(b"\\b"),
+            '\u{c}' => hash.update(b"\\f"),
+            '\n' => hash.update(b"\\n"),
+            '\r' => hash.update(b"\\r"),
+            '\t' => hash.update(b"\\t"),
+            ' '..='~' => hash.update([ch as u8]),
+            _ => {
+                let mut buffer = [0; 2];
+                for unit in ch.encode_utf16(&mut buffer) {
+                    hash.update(format!("\\u{unit:04x}").as_bytes());
+                }
+            }
+        }
+    }
+    let ns = |sec: i64, fraction: i64| i128::from(sec) * 1_000_000_000 + i128::from(fraction);
+    hash.update(format!(
+        "\", {}, {}, {}, {}]",
+        metadata.ino(),
+        metadata.size(),
+        ns(metadata.mtime(), metadata.mtime_nsec()),
+        ns(metadata.ctime(), metadata.ctime_nsec()),
+    ));
+    Ok(())
+}

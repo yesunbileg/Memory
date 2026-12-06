@@ -1,4 +1,4 @@
-//! Bounded local status for a validated, unbound and unmapped archive.
+//! Bounded local status for a validated and unmapped archive.
 //! The caller owns the pinned read-only snapshot and any admission checks.
 
 use crate::{CatalogCounts, CatalogResult, catalog_counts};
@@ -177,6 +177,18 @@ pub fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Value> {
     }
     // The Python binding loads this setting even on an unbound archive.
     optional_setting(tx, "notebook_login_profile")?;
+    local_projection(tx, counts, false)
+}
+
+// Unlike MCP memory_status and CLI check, ordinary CLI status calls
+// Store.status directly. It never opens the NotebookLM client or examines
+// its login storage. For an unmapped archive the binding affects only this
+// projection's notebook_configured field.
+fn local_projection(
+    tx: &Transaction<'_>,
+    counts: CatalogCounts,
+    notebook_bound: bool,
+) -> Option<Value> {
     // Import diagnostics may carry raw fields; do not echo or silently
     // discard them. Sync preflight diagnostics expose only safe codes.
     if optional_setting(tx, "import_failures")?
@@ -232,7 +244,7 @@ pub fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Value> {
         "sync_preflight_errors":preflight_errors,
         "import_failures":[],
         "sync_status":if pending {"pending"} else {"no_sources"},
-        "notebook_configured":false,
+        "notebook_configured":notebook_bound,
     }))
 }
 
@@ -359,7 +371,7 @@ pub fn cli_pretty(tx: &Transaction<'_>, live: bool) -> CatalogResult<Vec<u8>> {
         Some(Value::Number(session)) if session.as_u64().is_some_and(|number| number > 0) => true,
         Some(_) => return Err(UNAVAILABLE),
     };
-    if counts.mapped_sources != 0 || notebook_bound || docs_bound {
+    if counts.mapped_sources != 0 || docs_bound {
         return Err(SCOPE_UNPORTED);
     }
     // The ordinary allowed_sources query reads this setting even when there
@@ -372,7 +384,12 @@ pub fn cli_pretty(tx: &Transaction<'_>, live: bool) -> CatalogResult<Vec<u8>> {
     {
         return Err(UNAVAILABLE);
     }
-    let status = snapshot(tx, counts).ok_or(UNAVAILABLE)?;
+    let status = if notebook_bound {
+        local_projection(tx, counts, true)
+    } else {
+        snapshot(tx, counts)
+    }
+    .ok_or(UNAVAILABLE)?;
     let rows = status["sync_errors"].as_array().ok_or(UNAVAILABLE)?;
     if rows.windows(2).any(|pair| {
         pair[0]["segment_id"] == pair[1]["segment_id"]

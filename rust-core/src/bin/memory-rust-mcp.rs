@@ -249,7 +249,13 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
         _ if *phase != Phase::Ready => {
             return Some(error(id, -32002, "Session not initialized"));
         }
-        "tools/list" if params.keys().all(|key| key == "_meta") => {
+        // The complete tool list fits in one page. MCP SDKs can represent
+        // an omitted first-page cursor as explicit null; no cursor is issued.
+        "tools/list"
+            if params
+                .iter()
+                .all(|(key, value)| key == "_meta" || (key == "cursor" && value.is_null())) =>
+        {
             let mut tools = vec![tool_schema()];
             if data.sources.is_some() {
                 tools.push(source_schema());
