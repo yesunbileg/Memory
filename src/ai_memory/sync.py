@@ -16,7 +16,7 @@ from . import cold_archive, source_names
 from .archive_files import prune_completed_snapshots
 from .archive_lock import archive_lock
 from .diagnostics import failure_code
-from .notebook import NotebookLMError
+from .notebook import NotebookLMError, validate_source_inventory
 from .privacy import (
     MASKING_POLICY,
     find_sensitive,
@@ -35,6 +35,7 @@ from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import LOCAL_ONLY_DOT_SEGMENTS_SQL, Store, digest
 from .sync_activity import progress_fields, sync_activity
 from .sync_schedule import read_hold_roots
+from .sync_timing import provider_timing, reconcile_timing
 from .web_docs_publication import DOCS_SETTING, docs_source_ownership, retain_docs_link_protection
 from .web_docs_transport import DocsReconciliationRequired
 
@@ -345,7 +346,7 @@ class SyncEngine:
             return None
         self._emit_progress("reconcile", job["segment_id"])
         try:
-            matches = [s for s in await self.adapter.list_sources() if s["id"] == source_id]
+            matches = [s for s in await self._list_sources() if s["id"] == source_id]
             if len(matches) != 1 or matches[0]["title"] != source_names.submitted_markdown_name(
                 self.store, job
             ):
@@ -499,7 +500,7 @@ class SyncEngine:
             return
         partial_id = job["new_source_id"]
         self._emit_progress("reconcile", job["segment_id"])
-        sources = await self.adapter.list_sources()
+        sources = await self._list_sources()
         partial = next((source for source in sources if source["id"] == partial_id), None)
         if partial and partial["title"] != source_names.submitted_markdown_name(self.store, job):
             mapped = self.store.connection.execute(
@@ -766,11 +767,17 @@ class SyncEngine:
                     (mapping["source_id"], mapping["segment_id"], mapping["revision"]),
                 )
 
+    async def _list_sources(self):
+        """Reject ambiguous inventory before recording readiness or acting on absence."""
+        with provider_timing("notebook_inventory"):
+            sources = await self.adapter.list_sources()
+        return validate_source_inventory(sources)
+
     async def _reconcile_mapped_sources(self):
         if not self.store.connection.execute("SELECT 1 FROM source_map LIMIT 1").fetchone():
             return []
         # An inventory exception is unknown state, never proof of absence.
-        sources = {source["id"]: source for source in await self.adapter.list_sources()}
+        sources = {source["id"]: source for source in await self._list_sources()}
         self._queue_unready_sources(observe_inventory(self.store, list(sources.values())))
         if self.docs_client is not None:
             from .web_docs_publication import DocsPublisher
@@ -880,7 +887,7 @@ class SyncEngine:
         except Exception as exc:
             if failure_code(exc) != "remote_missing":
                 raise
-        if any(source["id"] == source_id for source in await self.adapter.list_sources()):
+        if any(source["id"] == source_id for source in await self._list_sources()):
             raise NotebookLMError(
                 "NotebookLM source removal is not yet confirmed.", "failed_source_cleanup"
             )
@@ -1093,7 +1100,10 @@ class SyncEngine:
                     raise SnapshotError("Pending snapshot failed its masking check")
                 if not job["new_source_id"]:
                     self._emit_progress("reconcile", job["segment_id"])
-                    sources = await self.adapter.list_sources()
+                    if job["stage"] in {"uploading", "uncertain"}:
+                        sources = await self.adapter.list_sources()
+                    else:
+                        sources = await self._list_sources()
                     excluded_ids = set(json.loads(job["old_source_ids"]))
                     old = list(
                         dict.fromkeys(
@@ -1131,7 +1141,7 @@ class SyncEngine:
                             for partial in terminal_partials:
                                 await self._delete_verified(partial["id"])
                             if terminal_partials:
-                                sources = await self.adapter.list_sources()
+                                sources = await self._list_sources()
                         if len(sources) >= 50:
                             raise SourceQuota(
                                 "No free upload slot; existing remote sources preserved"
@@ -1181,7 +1191,7 @@ class SyncEngine:
                 raise SnapshotError("No confirmed registration or matching source evidence")
             if job["stage"] == "ready":
                 self._emit_progress("readiness", job["segment_id"])
-                inventory = await self.adapter.list_sources()
+                inventory = await self._list_sources()
                 observed = next(
                     (source for source in inventory if source["id"] == job["new_source_id"]), None
                 )
@@ -1236,7 +1246,7 @@ class SyncEngine:
                 )
         self._emit_progress("cleanup", job["segment_id"])
         old_ids = json.loads(job["old_source_ids"])
-        sources = {s["id"]: s for s in await self.adapter.list_sources()}
+        sources = {s["id"]: s for s in await self._list_sources()}
         replacement_ids = [job["new_source_id"]]
         plan = self.store.get_setting(cold_archive.PLAN)
         # The keeper's revision can change after a missing-source hold. Its
@@ -1306,7 +1316,7 @@ class SyncEngine:
             rechecked = True
             self._emit_progress("cleanup", job["segment_id"])
         if rechecked and (docs_parts or finishing_archive):
-            sources = {source["id"]: source for source in await self.adapter.list_sources()}
+            sources = {source["id"]: source for source in await self._list_sources()}
             require_replacements()
             if any(sources[source_id].get("ready") is not True for source_id in docs_parts):
                 observe_inventory(self.store, list(sources.values()))
@@ -1543,7 +1553,7 @@ class SyncEngine:
                                 try:
                                     self._emit_progress("cleanup", job["segment_id"])
                                     present = {
-                                        source["id"] for source in await self.adapter.list_sources()
+                                        source["id"] for source in await self._list_sources()
                                     }
                                     if failed in present:
                                         await self._delete_verified(failed)
@@ -1669,7 +1679,7 @@ class SyncEngine:
             if self.store.get_setting(cold_archive.NEXT_CHECK, 0) > time.time():
                 return
             self._emit_progress("prepare")
-            plan = cold_archive.stage_replacement(self.builder, await self.adapter.list_sources())
+            plan = cold_archive.stage_replacement(self.builder, await self._list_sources())
             self.store.set_setting(cold_archive.NEXT_CHECK, time.time() + 86_400)
             if not plan:
                 return
@@ -1686,9 +1696,7 @@ class SyncEngine:
         await self._drain_queue(result, set(), segment_ids=children)
         if "cleanup" in plan or _has_outbound_conflict(result):
             return
-        inventory = {
-            source["id"] for source in await self.adapter.list_sources() if source.get("ready")
-        }
+        inventory = {source["id"] for source in await self._list_sources() if source.get("ready")}
         with db:
             db.execute("BEGIN IMMEDIATE")
             replacements = cold_archive.ready_replacements(self.store, plan)
@@ -1770,9 +1778,10 @@ class SyncEngine:
         else:
             self._emit_progress("prepare")
         try:
-            self._emit_progress("reconcile")
-            result["blocked"].extend(await self._reconcile_mapped_sources())
-            self._enqueue()
+            with reconcile_timing(automatic=self._automatic):
+                self._emit_progress("reconcile")
+                result["blocked"].extend(await self._reconcile_mapped_sources())
+                self._enqueue()
         except OutboundSnapshotConflict as exc:
             _record_outbound_conflict(result, exc)
             result["status"] = self.store.status()

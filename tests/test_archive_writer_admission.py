@@ -2,6 +2,10 @@
 
 import os
 import socket
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
 
 import pytest
 from test_archive_cli_writer_handoff import _build, _lease, _run, _selected
@@ -114,3 +118,54 @@ def test_uncommitted_wal_change_does_not_invalidate_committed_witness(tmp_path):
         finally:
             writer.connection.rollback()
         assert capture_writer_witness(path) == stable
+
+
+def test_witness_refuses_external_commit_then_revert_despite_identical_digest(
+    tmp_path, monkeypatch
+):
+    from ai_memory import archive_writer_admission as admission
+
+    path = tmp_path / "synthetic.sqlite"
+    with Store(path) as owner:
+        owner.archive_instance_id()
+        assert owner.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        stable = admission.capture_writer_witness(path)
+        calculate = admission._state
+
+        def snapshot_with_transient_commits(reader):
+            digest = calculate(reader)
+            assert digest == stable._digest
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    """
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO settings(key,value) VALUES('synthetic_transient','true')")
+    db.commit()
+    assert db.execute(
+        "SELECT count(*) FROM settings WHERE key='synthetic_transient'"
+    ).fetchone() == (1,)
+    db.execute("DELETE FROM settings WHERE key='synthetic_transient'")
+    db.commit()
+""",
+                    str(path),
+                ],
+                check=True,
+                timeout=10,
+            )
+            with closing(sqlite3.connect(path)) as fresh:
+                assert calculate(fresh) == stable._digest
+            return digest
+
+        with monkeypatch.context() as patch:
+            patch.setattr(admission, "_state", snapshot_with_transient_commits)
+            with pytest.raises(
+                admission.WriterAdmissionRefused, match="^archive_state_unverified$"
+            ):
+                admission.capture_writer_witness(path)
+        assert admission.capture_writer_witness(path) == stable

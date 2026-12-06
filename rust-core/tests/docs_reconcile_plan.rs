@@ -1,4 +1,6 @@
-/// Synthetic-only rehearsal. Never wired into the package or application.
+/// Synthetic-only rehearsal of SQLite candidate selection, with verified
+/// inventory/journals supplied to the Python oracle. This is not provider,
+/// journal, or mutation parity. Never wired into the package or application.
 use rusqlite::{Connection, OpenFlags, Transaction};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -14,7 +16,7 @@ fn plan(db: &Transaction<'_>, attested_sql: &str, limit: u32) -> Option<Vec<Valu
          SELECT p.segment_id,p.part,p.source_id,p.document_id,p.written_hash,a.revision,
                 count(*) OVER (PARTITION BY p.segment_id,p.part)
          FROM google_docs_parts p JOIN google_docs_publications d USING(segment_id)
-         JOIN attested a ON a.source_id=p.source_id
+         JOIN attested a ON a.source_id=p.source_id AND a.segment_id=p.segment_id
          WHERE d.updating=0 AND p.part<d.part_count AND p.document_id IS NOT NULL
            AND p.written_hash=p.indexed_hash AND a.content_hash <> ''
            AND a.source_revision=a.revision AND NOT EXISTS(

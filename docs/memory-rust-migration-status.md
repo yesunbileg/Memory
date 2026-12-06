@@ -241,3 +241,19 @@ The owner-safe live ranking prototype was not enabled: interleaved synthetic
 and 34.23 ms through the Rust child, including metadata transfer. The native
 closed-backup reader is a different path and does not have this row-transfer
 cost.
+
+## Measuring manual sync reconciliation
+
+To separate the slow “reconciling existing sources” step on a **normal,
+intended** sync run, start the launcher with `AI_MEMORY_SYNC_TRACE=1`
+(for example, `AI_MEMORY_SYNC_TRACE=1 ai-memory sync` with your usual options).
+The flag does not make sync read-only; do not run it just to inspect an
+unresolved publication. Automatic runs do not emit this diagnostic.
+
+One `memory_sync_reconcile` JSON line on stderr reports elapsed time and
+request counts for NotebookLM inventory, Docs batch export, editor-only
+checks, and individual proof (which can include a fallback). The remaining
+`local_and_enqueue_ms` includes local candidate selection and enqueueing;
+it is not upload time or a pure SQLite benchmark. No document IDs, account
+identifiers, text, paths, tokens or remote errors are printed. This instruments
+the existing Python reconciliation path and does not change Rust routing.

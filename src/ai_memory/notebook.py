@@ -93,6 +93,19 @@ class NotebookLMError(RuntimeError):
         self.source_id: str | None = None
 
 
+def validate_source_inventory(sources):
+    """Treat malformed or ambiguous observations as unknown, never absence."""
+    seen = set()
+    if not isinstance(sources, list):
+        raise NotebookLMError("NotebookLM inventory is not a source list.")
+    for source in sources:
+        source_id = source.get("id") if isinstance(source, dict) else None
+        if not isinstance(source_id, str) or not source_id or source_id in seen:
+            raise NotebookLMError("NotebookLM inventory contains invalid or repeated source IDs.")
+        seen.add(source_id)
+    return sources
+
+
 class NotebookLMAuthError(NotebookLMError):
     def __init__(self):
         super().__init__(

@@ -7,7 +7,9 @@ from uuid import uuid4
 
 from . import source_names
 from .diagnostics import PublicInputError, failure_code
+from .notebook import validate_source_inventory
 from .privacy import MASKING_POLICY, reject_unmasked_yaml_default, snapshot_sha256
+from .sync_timing import provider_timing
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_document
 from .web_docs_transport import MAX_INSPECT_BATCH, DocsReconciliationRequired, DocsWebError
@@ -223,6 +225,9 @@ class DocsPublisher:
         self.before_mutation = before_mutation
         self.write_payload_bytes = 0
 
+    async def _list_notebook_sources(self):
+        return validate_source_inventory(await self.notebook.list_sources())
+
     def _check_mutation(self):
         if self.before_mutation:
             self.before_mutation()
@@ -291,12 +296,12 @@ class DocsPublisher:
             matches = [None] * len(batch)
             if inspect_many and len(batch) > 1:
                 try:
-                    proofs = await inspect_many(
-                        [
-                            (journal.document_id, snapshot_sha256(text))
-                            for _, _, journal, text in batch
-                        ]
-                    )
+                    requests = [
+                        (journal.document_id, snapshot_sha256(text))
+                        for _, _, journal, text in batch
+                    ]
+                    with provider_timing("docs_batch_export"):
+                        proofs = await inspect_many(requests)
                 except DocsWebError:
                     pass
                 else:
@@ -474,7 +479,7 @@ class DocsPublisher:
                 # The source may be registered after the request loses its response.
                 linked = [
                     item
-                    for item in await self.notebook.list_sources()
+                    for item in await self._list_notebook_sources()
                     if item.get("drive_document_id") == document_id
                 ]
                 if len(linked) != 1:
@@ -499,7 +504,7 @@ class DocsPublisher:
                 # an independently observed, uniquely matching Drive source.
                 linked = [
                     item
-                    for item in await self.notebook.list_sources()
+                    for item in await self._list_notebook_sources()
                     if item.get("drive_document_id") == document_id
                 ]
                 if len(linked) != 1 or linked[0]["id"] != source_id:
@@ -548,7 +553,7 @@ class DocsPublisher:
     async def publish(self, segment_id, text, *, replaceable=()):
         reject_unmasked_yaml_default(text)
         parts = split_document(text)
-        inventory = await self.notebook.list_sources()
+        inventory = await self._list_notebook_sources()
         self._check_mutation()
         existing = self.db.execute(
             "SELECT * FROM google_docs_parts WHERE segment_id=? ORDER BY part", (segment_id,)

@@ -7,6 +7,7 @@ from contextlib import suppress
 from uuid import uuid4
 
 from .privacy import reject_unmasked_yaml_default, snapshot_sha256
+from .sync_timing import provider_timing
 from .web_docs_protocol import editor_commands
 from .web_docs_transport import DocsReconciliationRequired, DocsWebError
 from .web_text_delta import text_edits, utf16_length
@@ -206,9 +207,11 @@ class DocumentJournal:
         known = snapshot_sha256(text)
         inspect_editor = getattr(self.provider, "inspect_editor", None) if editor_only else None
         if callable(inspect_editor):
-            actual = await inspect_editor(self.document_id, known)
+            with provider_timing("docs_editor"):
+                actual = await inspect_editor(self.document_id, known)
         else:
-            actual = await self.provider.call("inspect", id=self.document_id, known=known)
+            with provider_timing("docs_single_proof"):
+                actual = await self.provider.call("inspect", id=self.document_id, known=known)
         if not isinstance(actual, dict):
             raise DocsWebError("docs_web_uncertain")
         received = actual.get("hash")
