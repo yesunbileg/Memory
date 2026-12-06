@@ -4,6 +4,18 @@ use serde_json::{Value, json};
 
 const SEED: &str = include_str!("fixtures/mask_migration_seed.sql");
 
+fn seed_journal_archive(db: &Connection) {
+    db.execute_batch(include_str!("fixtures/import_writer_v3.sql"))
+        .unwrap();
+    db.execute_batch("DELETE FROM settings WHERE key='receipt_key'")
+        .unwrap();
+    for table in ["segments", "settings", "outbound_revisions", "sync_jobs"] {
+        let prefix = format!("INSERT INTO \"{table}\" ");
+        db.execute_batch(SEED.lines().find(|line| line.starts_with(&prefix)).unwrap())
+            .unwrap();
+    }
+}
+
 #[test]
 fn pinned_preview_matches_real_python_archive_oracle_without_mutation() {
     let cases: Value =
@@ -125,15 +137,7 @@ fn migration_preview_stays_read_only_across_dispatch_crash_and_reopen() {
     fs::create_dir(&directory).unwrap();
     let path = directory.join("archive.sqlite");
     let mut db = Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("fixtures/import_writer_v3.sql"))
-        .unwrap();
-    db.execute_batch("DELETE FROM settings WHERE key='receipt_key'")
-        .unwrap();
-    for table in ["segments", "settings", "outbound_revisions", "sync_jobs"] {
-        let prefix = format!("INSERT INTO \"{table}\" ");
-        db.execute_batch(SEED.lines().find(|line| line.starts_with(&prefix)).unwrap())
-            .unwrap();
-    }
+    seed_journal_archive(&db);
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
         .unwrap();
     assert_eq!(preview(&mut db), (1, vec![]));
@@ -234,4 +238,121 @@ fn invalid_utf8_is_not_a_policy_migration_candidate() {
     let plan = plan_v4_preview(&tx);
     assert_eq!(plan.candidates, 0);
     assert_eq!(plan.holds, ["missing_v3_provenance"]);
+}
+
+#[test]
+fn superseded_ambiguous_revision_holds_pristine_successor_and_retains_both_snapshots() {
+    use memory_rust_catalog::sync_journal::{Attempt, Failure, Report, run};
+    use rusqlite::params;
+    use sha2::{Digest, Sha256};
+
+    fn snapshots(db: &Connection) -> Vec<(i64, i64, String, Vec<u8>)> {
+        db.prepare("SELECT revision,masking_policy,sha256,snapshot FROM outbound_revisions ORDER BY revision")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    for ambiguous in [false, true] {
+        let mut db = Connection::open("").unwrap();
+        seed_journal_archive(&db);
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL",
+        )
+        .unwrap();
+        let original = snapshots(&db).pop().unwrap();
+        if ambiguous {
+            assert_eq!(
+                run(
+                    &mut db,
+                    Attempt {
+                        job_id: 1,
+                        now: 10.0,
+                        masking_policy: 3,
+                        approved_bytes: &original.3,
+                        prior_sources: &[],
+                    },
+                    |_, bytes| {
+                        assert_eq!(bytes, original.3);
+                        Err(Failure::AckLost)
+                    },
+                )
+                .unwrap(),
+                Report::Held(Failure::AckLost),
+            );
+        }
+        let previous = db
+            .query_row(
+                "SELECT stage,prior_source_ids,error FROM sync_jobs WHERE id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            previous,
+            if ambiguous {
+                (
+                    "uncertain".into(),
+                    Some("[]".into()),
+                    Some("upload_uncertain".into()),
+                )
+            } else {
+                ("pending".into(), None, None)
+            }
+        );
+
+        // Simulate a later source revision on this disposable archive. Only the
+        // old job's stage changes; any durable publication evidence stays put.
+        // The independently computed marker is for the fixture's key, SEG-001/r2.
+        let successor = concat!(
+            "---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: ",
+            "0d0d1a8d11d0a97d51b763f5feb372fbb8febf4d019443704d7ce412e170e007",
+            "\n---\n\nSynthetic successor\n",
+        )
+        .as_bytes();
+        let digest = format!("{:x}", Sha256::digest(successor));
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            "UPDATE sync_jobs SET stage='superseded' WHERE id=1;
+                          UPDATE segments SET revision=2 WHERE id='SEG-001'",
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO outbound_revisions VALUES('SEG-001',2,3,?1,?2)",
+            params![digest, successor],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO sync_jobs(id,segment_id,revision,title) VALUES(2,'SEG-001',2,?1)",
+            [format!("SEG-001-r2-{}.md", &digest[..16])],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let retained = vec![original, (2, 3, digest, successor.to_vec())];
+        assert_eq!(snapshots(&db), retained);
+        db.execute_batch("PRAGMA query_only=ON").unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(snapshots(&tx), retained); // Pin the exact snapshot before planning.
+        let changes = tx.total_changes();
+        let plan = plan_v4_preview(&tx);
+        if ambiguous {
+            assert_eq!(plan.candidates, 0);
+            assert_eq!(plan.holds, ["not_proven_never_entered_upload"]);
+        } else {
+            assert_eq!(plan.candidates, 1);
+            assert!(plan.holds.is_empty());
+        }
+        assert_eq!(tx.total_changes(), changes);
+        tx.commit().unwrap();
+        assert_eq!(snapshots(&db), retained);
+    }
 }

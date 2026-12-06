@@ -6,6 +6,7 @@ import time
 
 from .cold_archive import PLAN
 from .diagnostics import PublicInputError
+from .notebook import validate_source_inventory
 from .privacy import MASKING_POLICY, snapshot_sha256
 from .source_names import matches_source_title
 from .web_docs_publication import DOCS_SETTING
@@ -152,7 +153,8 @@ def publication_status(store, *, sources=None):
 
 async def cleanup_legacy_sources(store, adapter, source_ids):
     """Preview old replacements and delete only explicitly selected source IDs."""
-    sources = {source["id"]: source for source in await adapter.list_sources()}
+    inventory = validate_source_inventory(await adapter.list_sources())
+    sources = {source["id"]: source for source in inventory}
     eligible = allowed_sources(store)
     recorded = store.connection.execute("""
         SELECT old.new_source_id AS source_id, old.segment_id, old.revision, old.title,
@@ -205,7 +207,8 @@ async def cleanup_legacy_sources(store, adapter, source_ids):
         await adapter.delete(sid)
     remaining = set(sources)
     if removals:
-        remaining = {source["id"] for source in await adapter.list_sources()}
+        verified = validate_source_inventory(await adapter.list_sources())
+        remaining = {source["id"] for source in verified}
         if remaining.intersection(removals):
             raise PublicInputError(
                 "NotebookLM still lists a selected legacy source. Run cleanup-legacy to check what remains."
@@ -291,6 +294,7 @@ def observe_inventory(store, sources):
     """Record provider-confirmed observations and return segments that need a readiness check."""
     db = store.connection
     now = time.time()
+    sources = validate_source_inventory(sources)
     inventory = {s["id"]: s for s in sources}
     available = {sid: source.get("ready") is True for sid, source in inventory.items()}
     expected = {}

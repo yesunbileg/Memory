@@ -341,7 +341,11 @@ def _save_failures(store: Store, source_id: str, summary: dict | None):
         remaining = [failure for failure in prior if failure.get("source_id") != source_id]
         if summary:
             remaining.append({"source_id": source_id, **summary})
+        # Do not invalidate another collector's archive view when a poll
+        # records exactly the same diagnostics.
         store.connection.execute(
-            "INSERT OR REPLACE INTO settings(key,value) VALUES('import_failures',?)",
+            """INSERT INTO settings(key,value) VALUES('import_failures',?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value
+               WHERE settings.value IS NOT excluded.value""",
             (json.dumps(remaining),),
         )
