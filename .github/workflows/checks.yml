@@ -146,6 +146,8 @@ jobs:
           AI_MEMORY_REQUIRE_NATIVE_COMMAND=1 AI_MEMORY_REQUIRE_BUNDLED_RUNTIME=1 testenv/bin/python -m pytest -q \
             "$GITHUB_WORKSPACE/tests/test_installed_native_command.py"
           cd "$GITHUB_WORKSPACE"
+          install -d -m 700 "$RUNNER_TEMP/private-memory-fixtures"
+          export TMPDIR="$RUNNER_TEMP/private-memory-fixtures"
           uv build --wheel --out-dir "$RUNNER_TEMP/portable-codex"
           uv venv --python 3.12 "$RUNNER_TEMP/portable-codex/venv"
           uv pip sync --python "$RUNNER_TEMP/portable-codex/venv/bin/python" --require-hashes "$RUNNER_TEMP/native-sync/base-requirements.txt"
@@ -154,37 +156,37 @@ jobs:
             "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
             "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
             --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" \
-            --work-parent "$RUNNER_TEMP"
+            --work-parent "$TMPDIR"
           PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_collect.py \
             "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
             "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
-            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python"
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR"
           PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_codex_scoped_local.py \
             "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
             "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
-            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python"
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR"
           PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_codex_scoped_local.py \
             "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
             "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
-            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --configured
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --configured --work-parent "$TMPDIR"
           for platform in opencode codex; do
             PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_configured_local.py \
               "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
               "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
-              --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" \
+              --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR" \
               --platform "$platform"
           done
           for version in 1 2; do
             PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_configured_local.py \
               "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
               "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
-              --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" \
+              --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR" \
               --multi-profile --sqlite-version "$version"
           done
           PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_large_donor.py \
             "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
             "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
-            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python"
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR"
           PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_local_lifecycle_hook.py \
             "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
             "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory"

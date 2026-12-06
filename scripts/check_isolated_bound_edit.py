@@ -16,7 +16,13 @@ import time
 from pathlib import Path
 
 from check_isolated_bound_append import (
-    CLIENT_UID, EXPECTED, PACKET, SERVICE_UID, credential, seed, snapshot,
+    CLIENT_UID,
+    EXPECTED,
+    PACKET,
+    SERVICE_UID,
+    credential,
+    seed,
+    snapshot,
 )
 
 HELPER = (

@@ -11,13 +11,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from test_store import conversation
+from test_sync import Remote
+
 from ai_memory.privacy import MASKING_POLICY, snapshot_sha256
 from ai_memory.publication import observe_inventory
 from ai_memory.segments import SegmentBuilder
 from ai_memory.store import Store
 from ai_memory.sync import SyncEngine
-from test_store import conversation
-from test_sync import Remote
 
 NOW = 1000.0
 CASES = (

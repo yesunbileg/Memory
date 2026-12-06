@@ -109,7 +109,7 @@ async def generate(directory):
             if status["unassigned_messages"]:
                 manual_due = 0
 
-            async def fake_run(_engine, **_options):
+            async def fake_run(_engine, *, docs=docs, **_options):
                 failures = [{"reason": "docs_web_auth_required"}] if docs == "auth_required" else []
                 return {"blocked": failures, "status": store.status()}
 

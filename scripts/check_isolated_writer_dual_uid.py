@@ -65,8 +65,11 @@ def rows(filename):
 def child_clients(socket_path, archive, expected_uid, action):
     # Deliberately import the actual client only after privilege drop.
     from ai_memory.isolated_browser_writer import (
-        BrowserWriterError, query_browser_writer_identity, read_browser_writer_show,
-        read_browser_writer_status, save_browser_packet,
+        BrowserWriterError,
+        query_browser_writer_identity,
+        read_browser_writer_show,
+        read_browser_writer_status,
+        save_browser_packet,
     )
 
     assert os.geteuid() == CLIENT_UID
