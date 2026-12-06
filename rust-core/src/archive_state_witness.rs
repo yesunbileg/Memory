@@ -308,7 +308,9 @@ mod private_capture {
         fn refuses_invalid_archive_identity() {
             let (fixture, writer) = Fixture::new();
             writer
-                .execute_batch("UPDATE settings SET value='\"bad\"' WHERE key='archive_instance_id'")
+                .execute_batch(
+                    "UPDATE settings SET value='\"bad\"' WHERE key='archive_instance_id'",
+                )
                 .unwrap();
             assert!(matches!(
                 capture_private_wal_witness(&fixture.path()),
