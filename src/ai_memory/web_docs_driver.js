@@ -178,8 +178,38 @@ async function exportMatches(page, {id, known}) {
       if (!response.ok || !response.headers.get("content-type")?.startsWith("text/plain")) {
         return null;
       }
+      if (!response.body) return null;
+      // Managed parts are at most one million UTF-16 units. Four MiB
+      // accommodates their UTF-8 and CRLF representation, while bounding
+      // memory even when several responses omit Content-Length.
+      const limit = 4 * 1024 * 1024;
+      const reader = response.body.getReader();
+      let bytes = new Uint8Array(4096);
+      let length = 0;
+      let finished = false;
+      try {
+        for (;;) {
+          const {done, value} = await reader.read();
+          if (done) {
+            finished = true;
+            break;
+          }
+          const nextLength = length + value.byteLength;
+          if (nextLength > limit) return null;
+          if (nextLength > bytes.length) {
+            const next = new Uint8Array(Math.min(limit, Math.max(nextLength, bytes.length * 2)));
+            next.set(bytes.subarray(0, length));
+            bytes = next;
+          }
+          bytes.set(value, length);
+          length = nextLength;
+        }
+      } finally {
+        if (!finished) await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
       const text = new TextDecoder("utf-8", {fatal: true})
-        .decode(await response.arrayBuffer()).replaceAll("\r\n", "\n");
+        .decode(bytes.subarray(0, length)).replaceAll("\r\n", "\n");
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
       return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     }, {id, authuser});
