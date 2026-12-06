@@ -160,3 +160,210 @@ fn invalid_archive_ids_and_inconsistent_heading_owner_defer_projection() {
         );
     }
 }
+
+#[test]
+fn digest_only_heading_projection_preserves_group_order_and_defers_ambiguous_proof() {
+    let oracle: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let case = &oracle[0];
+    let rows = case["segments"]["SEG-001"]["rows"].as_array().unwrap();
+    let proof: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            serde_json::json!([
+                format!("{index:064x}"),
+                row["conversation_id"],
+                row["message_id"],
+                index
+            ])
+        })
+        .collect();
+    let quotes: Vec<_> = (0..rows.len())
+        .rev()
+        .map(|index| format!("{index:064x}"))
+        .collect();
+    let mut packet =
+        serde_json::json!({"version":1,"segments":[proof],"references":[[0,quotes],null]});
+    let expected = case["expected"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| serde_json::json!([row["conversation_id"], row["message_ids"]]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        candidate::project_heading_digests(&packet),
+        Some(serde_json::json!({"version":1,"groups":[expected,[]]}))
+    );
+    packet["segments"][0][1][0] = packet["segments"][0][0][0].clone();
+    assert!(candidate::project_heading_digests(&packet).is_none());
+}
+
+#[test]
+fn scoped_headings_require_all_selected_receipts_and_correct_source_slots() {
+    let oracle: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let rows = oracle[0]["segments"]["SEG-001"]["rows"].as_array().unwrap();
+    let witnesses = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            serde_json::json!([
+                format!("{i:064x}"),
+                row["conversation_id"],
+                row["message_id"],
+                i
+            ])
+        })
+        .collect::<Vec<_>>();
+    let source = "a".repeat(64);
+    let other_source = "b".repeat(64);
+    let segment = "c".repeat(64);
+    let other_segment = "d".repeat(64);
+    let digest = format!("{:064x}", 0);
+    let packet = serde_json::json!({
+        "version":2,
+        "segments":[[segment,witnesses]],
+        "scope":[
+            [source,source,segment,segment,false],
+            [other_source,other_source,other_segment,other_segment,false],
+        ],
+        "references":[[0,[digest]]],
+    });
+    assert_eq!(
+        candidate::project_scoped_headings(packet.clone()),
+        Some(serde_json::json!({
+            "version":1,
+            "groups":[[[rows[0]["conversation_id"],[rows[0]["message_id"]]]]]
+        }))
+    );
+    for (path, value) in [
+        ("/scope/1/1", serde_json::json!("e".repeat(64))), // unreferenced selected receipt changed
+        ("/scope/0/3", serde_json::json!(other_segment)),  // changed proof segment
+        ("/scope/0/4", serde_json::json!(true)),           // stale cannot get message attribution
+        ("/references/0/0", serde_json::json!(1)), // citation cannot use another source's proof
+        ("/references/0/0", serde_json::json!(2)), // not in the selected scope
+    ] {
+        let mut tampered = packet.clone();
+        *tampered.pointer_mut(path).unwrap() = value;
+        assert!(
+            candidate::project_scoped_headings(tampered).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn compact_body_witness_requires_linked_snapshot_unique_slice_and_boundary() {
+    let oracle: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let row = &oracle[0]["segments"]["SEG-001"]["rows"][0];
+    let snapshot = "a".repeat(64);
+    let quote = "b".repeat(64);
+    let heading = "c".repeat(64);
+    let segment = "d".repeat(64);
+    let receipt = "e".repeat(64);
+    let packet = serde_json::json!({
+        "version":3,
+        "scope":[[receipt,receipt,segment,segment,false,snapshot,snapshot]],
+        "segments":[[segment,[[heading,row["conversation_id"],row["message_id"],0]]]],
+        "references":[[0,{
+            "snapshot":snapshot,"quote":quote,"length":26,"words":4,
+            "normalized_length":128,"snapshot_length":128,
+            "matches":[[3,quote]],
+            "candidates":[[heading,30,2,quote,[[16,70,"section"]]]]
+        }]]
+    });
+    assert_eq!(
+        candidate::project_scoped_headings(packet.clone()),
+        Some(serde_json::json!({
+            "version":1,
+            "groups":[[[row["conversation_id"],[row["message_id"]]]]]
+        }))
+    );
+    for (path, value) in [
+        (
+            "/references/0/1/snapshot",
+            serde_json::json!("f".repeat(64)),
+        ),
+        (
+            "/references/0/1/matches/0/1",
+            serde_json::json!("f".repeat(64)),
+        ),
+        ("/references/0/1/candidates/0/2", serde_json::json!(25)),
+        ("/references/0/1/candidates/0/4/0/1", serde_json::json!(127)),
+    ] {
+        let mut bad = packet.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(candidate::project_scoped_headings(bad).is_none(), "{path}");
+    }
+    let mut combined = packet.clone();
+    combined["version"] = 5.into();
+    combined["sync_health"] = serde_json::json!({"coverage":[[4096,4096]],"eligible":1});
+    let result = candidate::project_scoped_headings(combined.clone()).unwrap();
+    assert_eq!(result["sync_status"], "up_to_date");
+    assert_eq!(result["groups"][0][0][1][0], row["message_id"]);
+    combined["sync_health"] = serde_json::json!({"job":1});
+    assert!(candidate::project_scoped_headings(combined).is_none());
+
+    let mut not_at_boundary = packet;
+    not_at_boundary["references"][0][1]["candidates"][0][4][0][2] = serde_json::json!("none");
+    assert_eq!(
+        candidate::project_scoped_headings(not_at_boundary),
+        Some(serde_json::json!({"version":1,"groups":[[]]}))
+    );
+}
+
+#[test]
+fn health_metadata_is_pending_only_and_requires_a_real_witness() {
+    let oracle: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let row = &oracle[0]["segments"]["SEG-001"]["rows"][0];
+    let hash = "a".repeat(64);
+    let segment = "b".repeat(64);
+    let receipt = "c".repeat(64);
+    let mut packet = serde_json::json!({
+        "version":4,
+        "scope":[[receipt,receipt,segment,segment,false]],
+        "segments":[[segment,[[hash,row["conversation_id"],row["message_id"],0]]]],
+        "references":[[0,[hash]]],
+        "sync_health":{"job":1},
+    });
+    let valid = candidate::project_scoped_headings(packet.clone()).unwrap();
+    assert_eq!(valid["sync_status"], "pending");
+    for invalid in [
+        serde_json::json!({"job":0}),
+        serde_json::json!({"job":10}),
+        serde_json::json!({"segment":[1,false,false,false]}),
+        serde_json::json!({"segment":[0,true,false,false]}),
+        serde_json::json!({"sync_status":"pending"}),
+    ] {
+        packet["sync_health"] = invalid;
+        assert!(candidate::project_scoped_headings(packet.clone()).is_none());
+    }
+}
+
+#[test]
+fn coverage_health_requires_bounded_complete_non_overcounting_rows() {
+    let oracle: Vec<Value> = serde_json::from_str(FIXTURE).unwrap();
+    let row = &oracle[0]["segments"]["SEG-001"]["rows"][0];
+    let hash = "a".repeat(64);
+    let segment = "b".repeat(64);
+    let receipt = "c".repeat(64);
+    let mut packet = serde_json::json!({
+        "version":4,
+        "scope":[[receipt,receipt,segment,segment,false]],
+        "segments":[[segment,[[hash,row["conversation_id"],row["message_id"],0]]]],
+        "references":[[0,[hash]]],
+        "sync_health":{"coverage":[[4096,4096],[7,7]],"eligible":1},
+    });
+    assert_eq!(
+        candidate::project_scoped_headings(packet.clone()).unwrap()["sync_status"],
+        "up_to_date"
+    );
+    packet["sync_health"]["coverage"][1][1] = 6.into();
+    assert_eq!(
+        candidate::project_scoped_headings(packet.clone()).unwrap()["sync_status"],
+        "pending"
+    );
+    packet["sync_health"]["coverage"][1][1] = 8.into();
+    assert!(candidate::project_scoped_headings(packet.clone()).is_none());
+    packet["sync_health"]["coverage"] = serde_json::json!([[4095, 4095]]);
+    assert!(candidate::project_scoped_headings(packet).is_none());
+}

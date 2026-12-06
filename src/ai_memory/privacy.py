@@ -6,8 +6,28 @@ text in the local archive.
 
 import hashlib
 import re
-from collections import Counter
+from bisect import bisect_left
+from collections import Counter, defaultdict
 from math import log2
+
+from . import (
+    clean_prose,
+    rust_assignment_guard,
+    rust_assignment_mask,
+    rust_cookie_guard,
+    rust_entropy_proof,
+    rust_env_profile,
+    rust_json_profile,
+    rust_mask_pair,
+    rust_mask_shape,
+    rust_mixed_profiles,
+    rust_pem_guard,
+    rust_provider_guard,
+    rust_provider_url,
+    rust_residual_proof,
+    rust_yaml_guard,
+    rust_yaml_profile,
+)
 
 # Increment for any change to the outbound field allowlist or masking semantics.
 MASKING_POLICY = 3
@@ -37,6 +57,8 @@ _PROVIDER_TOKEN = (
     r"|AKIA[A-Z0-9]{16}"
     r")(?![A-Za-z0-9_-])"
 )
+
+_PROVIDER_TOKEN_BYTES = re.compile(_PROVIDER_TOKEN.encode("ascii"))
 
 PATTERNS = {
     "private_key": re.compile(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"),
@@ -184,6 +206,7 @@ _MONGOLIAN_PROSE = re.compile(
 )
 _EXPRESSION = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:\s*\(|\s*\[|\.[A-Za-z_])")
 _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN (?P<label>(?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----")
+_PRIVATE_KEY_END = re.compile(r"-----END (?P<label>(?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----")
 _TERMINAL_PUNCTUATION = ".,!?)]}"
 _EXPRESSION_SUFFIX = re.compile(
     r"[ \t]*(?:===|!==|==|!=|<=|>=|&&|\|\||\?\?|\+|-|\*|/|%|\?(?=[ \t]*\S)|"
@@ -282,6 +305,34 @@ def _private_key_payload_spans(text: str) -> list[tuple[int, int]]:
         if end_start > begin.end():
             spans.append((begin.end(), end_start))
     return spans
+
+
+def _private_key_payload_union(text: str) -> list[tuple[int, int]]:
+    """Indexed equivalent of the legacy PEM spans followed by interval union."""
+    endings: dict[str, list[int]] = defaultdict(list)
+    marker = "-----END "
+    cursor = 0
+    while (at := text.find(marker, cursor)) >= 0:
+        match = _PRIVATE_KEY_END.match(text, at)
+        if match:
+            endings[match["label"]].append(at)
+        # Do not advance across the complete match: the same dashes may
+        # introduce another exact END marker with different semantics.
+        cursor = at + len(marker)
+    merged: list[tuple[int, int]] = []
+    for begin in _PRIVATE_KEY_BEGIN.finditer(text):
+        options = endings.get(begin["label"], ())
+        at = bisect_left(options, begin.end())
+        open_key = at == len(options)
+        start, end = (begin.start(), len(text)) if open_key else (begin.end(), options[at])
+        if start < end:
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        if open_key:
+            break
+    return merged
 
 
 def _is_fully_masked(text: str, span: tuple[int, int]) -> bool:
@@ -627,6 +678,12 @@ def _entropy_spans(text: str):
     # prose without digits cannot contribute any entropy findings.
     if not _DIGIT.search(text):
         return
+    if (
+        _LONG_TOKEN.pattern == rust_entropy_proof.PYTHON_TOKEN_PATTERN
+        and _LONG_TOKEN.flags == re.UNICODE
+        and rust_entropy_proof.no_possible_candidates(text)
+    ):
+        return
     public = iter(_PUBLIC_KEY.finditer(text))
     public_key = next(public, None)
     item_end, skip_item = 0, False
@@ -654,29 +711,109 @@ def _entropy_spans(text: str):
             yield start, end
 
 
+def _clean_prose_scope(text: str) -> bool | None:
+    if (
+        MASKING_POLICY != clean_prose.MASKING_POLICY
+        or getattr(_LONG_TOKEN, "pattern", None) != rust_entropy_proof.PYTHON_TOKEN_PATTERN
+        or getattr(_LONG_TOKEN, "flags", None) != re.UNICODE
+    ):
+        return None
+    return clean_prose.entropy_only(text)
+
+
+def _residual_proof_grammar() -> bytes:
+    # A native no-hit can skip the Python detector only for the exact v3
+    # grammatical surface audited by the native class proof. This is an
+    # additional guard against regex/hint drift without a policy epoch.
+    patterns = (
+        *PATTERNS.values(),
+        _ASSIGNMENT_CANDIDATE,
+        _ASSIGNMENT,
+        _PROSE_ASSIGNMENT,
+        _SUBSCRIPT_ASSIGNMENT,
+        _MONGOLIAN_ASSIGNMENT,
+        _MONGOLIAN_PROSE,
+        _PRIVATE_KEY_BEGIN,
+        _PRIVATE_KEY_END,
+        _LONG_TOKEN,
+    )
+    rules = (
+        tuple(PATTERNS),
+        tuple((pattern.pattern, int(pattern.flags)) for pattern in patterns),
+        tuple(_TOKEN_HINTS.items()),
+        _CREDENTIAL_SUFFIXES,
+        _PROSE_CANDIDATES,
+        _PROSE_OPERATORS,
+    )
+    return hashlib.sha256(repr(rules).encode("utf-8")).digest()
+
+
 def find_sensitive(text: str) -> list[str]:
+    if (
+        (
+            MASKING_POLICY == rust_mixed_profiles.MASKING_POLICY
+            and rust_mixed_profiles.is_verified_masked_profile(text)
+        )
+        or (
+            MASKING_POLICY == rust_env_profile.MASKING_POLICY
+            and rust_env_profile.is_verified_masked_profile(text)
+        )
+        or (
+            MASKING_POLICY == rust_json_profile.MASKING_POLICY
+            and rust_json_profile.is_verified_masked_profile(text)
+        )
+        or (
+            MASKING_POLICY == rust_yaml_profile.MASKING_POLICY
+            and rust_yaml_profile.is_verified_masked_profile(text)
+        )
+    ):
+        return []
+    if (
+        MASKING_POLICY == rust_residual_proof.MASKING_POLICY
+        and rust_residual_proof.clear_prose(text)
+        and _residual_proof_grammar() == rust_residual_proof.POLICY_GRAMMAR
+    ):
+        return []
+    prose = _clean_prose_scope(text)
+    if prose is not None:
+        if prose and next(_entropy_spans(text), None) is not None:
+            return ["credential_entropy"]
+        return []
     findings = []
     folded = text.casefold()
     for label, pattern in _token_patterns(text, folded):
+        if label == "google_cookie" and rust_cookie_guard.has_unmasked_cookie(text):
+            findings.append(label)
+            continue
+        if label == "api_key" and rust_provider_guard.has_unmasked_token(text, _TOKEN_HINTS[label]):
+            findings.append(label)
+            continue
         for match in pattern.finditer(text):
             span = _token_span(match)
             if _requires_mask(text, span):
                 findings.append(label)
                 break
 
-    for pattern in _assignment_patterns(text, folded):
-        found = False
-        for assignment in pattern.finditer(text):
-            name = _assignment_name(assignment, pattern)
-            spans = _assignment_value_spans(text, assignment, name) if name else None
-            if spans and any(_requires_mask(text, span) for span in spans):
-                found = True
+    if rust_assignment_guard.has_unmasked_assignment(text):
+        findings.append("credential_assignment")
+    else:
+        for pattern in _assignment_patterns(text, folded):
+            found = False
+            for assignment in pattern.finditer(text):
+                name = _assignment_name(assignment, pattern)
+                spans = _assignment_value_spans(text, assignment, name) if name else None
+                if spans and any(_requires_mask(text, span) for span in spans):
+                    found = True
+                    break
+            if found:
+                findings.append("credential_assignment")
                 break
-        if found:
-            findings.append("credential_assignment")
-            break
 
-    if any(not _is_fully_masked(text, span) for span in _private_key_payload_spans(text)):
+    first_pem_marker = text.find("-----BEGIN ")
+    if first_pem_marker >= 0 and (
+        rust_pem_guard.has_unmasked_payload(text, first_pem_marker)
+        or any(not _is_fully_masked(text, span) for span in _private_key_payload_spans(text))
+    ):
         findings.append("private_key")
     if next(_entropy_spans(text), None) is not None:
         findings.append("credential_entropy")
@@ -725,6 +862,30 @@ _YAML_QUOTED_DEFAULT = re.compile(
 )
 
 
+# Routing hint only: omitted shapes still go through the established parser.
+# Bound the search so prose full of "default" doesn't start a helper or cause
+# another full document parse. CPython's literal search skips unrelated text.
+_YAML_NATIVE_TAIL = re.compile(r"""[ \t]*:[ \t]*["'][^*<"'\r\n]""")
+
+
+def _has_native_yaml_hint(folded: str) -> bool:
+    for keyword in ("default", "example"):
+        cursor = 0
+        for _ in range(16):
+            at = folded.find(keyword, cursor)
+            if at < 0:
+                break
+            cursor = at + len(keyword)
+            if at > 0 and folded[at - 1] in " \t" and _YAML_NATIVE_TAIL.match(folded, cursor):
+                # Ordinary LF/CR sites only; Python still handles other separators.
+                begin = at - 1
+                while begin > 0 and folded[begin - 1] in " \t":
+                    begin -= 1
+                if begin > 0 and folded[begin - 1] in "\r\n":
+                    return True
+    return False
+
+
 class SensitiveData(RuntimeError):
     """A deliberately content-free refusal before publication."""
 
@@ -736,6 +897,13 @@ def has_unmasked_yaml_default(text: str) -> bool:
         hint in folded for hint in ("password", "secret", "api")
     ):
         return False
+    if (
+        len(text) >= rust_yaml_guard.MIN_CHARS
+        and _has_native_yaml_hint(folded)
+        and rust_yaml_guard.blocks_publication(text)
+    ):
+        return True
+    # A native no-hit or unavailable helper never bypasses the established gate.
     credential_indents: list[int] = []
     for line in text.splitlines():
         content = line.lstrip(" \t")
@@ -774,17 +942,47 @@ def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
             previous_start, previous_end = merged[-1]
             merged[-1] = (previous_start, max(previous_end, end))
 
+    batch_masks = {}
+    if len(merged) >= 2 and sum(end - start for start, end in merged) >= rust_mask_shape.MIN_CHARS:
+        candidates = [
+            (index, start, end)
+            for index, (start, end) in enumerate(merged)
+            if rust_mask_shape.MIN_BATCH_SPAN_CHARS <= end - start < rust_mask_shape.MIN_CHARS
+            and _LINE_END.search(text, start, end)
+        ]
+        total = sum(end - start for _, start, end in candidates)
+        if len(candidates) >= 2 and rust_mask_shape.MIN_CHARS <= total <= rust_mask_shape.MAX_CHARS:
+            masks = rust_mask_shape.render_masks(
+                [(end - start, _LINE_END.finditer(text[start:end])) for _, start, end in candidates]
+            )
+            if masks is not None:
+                batch_masks = dict(zip((index for index, _, _ in candidates), masks, strict=True))
+
     parts = []
     cursor = 0
-    for start, end in merged:
+    for index, (start, end) in enumerate(merged):
         parts.append(text[cursor:start])
+        if index in batch_masks:
+            parts.append(batch_masks[index])
+            cursor = end
+            continue
         value = text[start:end]
-        parts.append(
-            _MASKED_CHARACTER.sub("*", value) if _LINE_END.search(value) else "*" * len(value)
-        )
+        if _LINE_END.search(value):
+            applied = rust_mask_shape.render_mask(len(value), _LINE_END.finditer(value))
+            parts.append(applied if applied is not None else _MASKED_CHARACTER.sub("*", value))
+        else:
+            parts.append("*" * len(value))
         cursor = end
     parts.append(text[cursor:])
     return "".join(parts)
+
+
+def _redaction_assignment_spans(text: str, pattern: re.Pattern[str], start: int = 0):
+    for assignment in pattern.finditer(text, start):
+        name = _assignment_name(assignment, pattern)
+        found = _assignment_value_spans(text, assignment, name) if name else None
+        if found:
+            yield from (span for span in found if _requires_mask(text, span))
 
 
 def redact_sensitive(text: str) -> str:
@@ -798,24 +996,243 @@ def redact_sensitive(text: str) -> str:
     fallback so the upload gate is not left with an unmaskable value. This is a
     bounded detector, not comprehensive secret detection.
     """
+    if MASKING_POLICY == rust_mixed_profiles.MASKING_POLICY:
+        masked_profile = rust_mixed_profiles.mask_complete_profile(text)
+        if masked_profile is not None:
+            return masked_profile
+    if MASKING_POLICY == rust_env_profile.MASKING_POLICY:
+        masked_profile = rust_env_profile.mask_complete_profile(text)
+        if masked_profile is not None:
+            return masked_profile
+    if MASKING_POLICY == rust_json_profile.MASKING_POLICY:
+        masked_profile = rust_json_profile.mask_complete_profile(text)
+        if masked_profile is not None:
+            return masked_profile
+    if MASKING_POLICY == rust_yaml_profile.MASKING_POLICY:
+        masked_profile = rust_yaml_profile.mask_complete_profile(text)
+        if masked_profile is not None:
+            return masked_profile
+    prose = _clean_prose_scope(text)
+    if prose is not None:
+        return _mask_spans(text, list(_entropy_spans(text))) if prose else text
     spans: list[tuple[int, int]] = []
     folded = text.casefold()
 
-    for _, pattern in _token_patterns(text, folded):
+    rendering_source = text
+    cookie_pattern = None
+    patterns = dict(_token_patterns(text, folded))
+    assignment_patterns = tuple(_assignment_patterns(text, folded))
+    assignment_plan = (
+        rust_assignment_mask.plan(
+            text,
+            (lambda source, cut: _redaction_assignment_spans(source, _ASSIGNMENT, cut))
+            if _ASSIGNMENT in assignment_patterns
+            else None,
+            patterns,
+            _requires_mask,
+            folded,
+            (lambda source, cut: _redaction_assignment_spans(source, _SUBSCRIPT_ASSIGNMENT, cut))
+            if _SUBSCRIPT_ASSIGNMENT in assignment_patterns
+            else None,
+            (lambda source, cut: _redaction_assignment_spans(source, _MONGOLIAN_PROSE, cut))
+            if _MONGOLIAN_PROSE in assignment_patterns
+            else None,
+            (lambda source, cut: _redaction_assignment_spans(source, _PROSE_ASSIGNMENT, cut))
+            if _PROSE_ASSIGNMENT in assignment_patterns
+            else None,
+            (lambda source, cut: _redaction_assignment_spans(source, _MONGOLIAN_ASSIGNMENT, cut))
+            if _MONGOLIAN_ASSIGNMENT in assignment_patterns
+            else None,
+        )
+        if MASKING_POLICY == rust_assignment_mask.MASKING_POLICY
+        and (
+            _ASSIGNMENT in assignment_patterns
+            or (
+                "api_key" in patterns
+                and (
+                    _SUBSCRIPT_ASSIGNMENT in assignment_patterns
+                    or _MONGOLIAN_PROSE in assignment_patterns
+                    or _MONGOLIAN_ASSIGNMENT in assignment_patterns
+                    or _PROSE_ASSIGNMENT in assignment_patterns
+                    or not rust_assignment_mask.TOKEN_LABELS.isdisjoint(patterns)
+                )
+            )
+        )
+        else None
+    )
+    covered_assignments = False
+    covered_subscripts = False
+    covered_mongolian_prose = False
+    covered_mongolian_direct = False
+    covered_english_prose = False
+    used_assignment_plan = False
+    native_source = None
+    native_labels = set()
+    if "api_key" in patterns and "google_cookie" in patterns:
+        if "credential_query" in patterns:
+            native_source = rust_mask_pair.mask_tail_triple(
+                text,
+                _TOKEN_HINTS["api_key"],
+                _PROVIDER_TOKEN_BYTES,
+                patterns["google_cookie"],
+                patterns["credential_query"],
+                _requires_mask,
+            )
+            if native_source is not None:
+                native_labels.add("credential_query")
+        if native_source is None:
+            native_source = rust_mask_pair.mask_tail_pair(
+                text,
+                _TOKEN_HINTS["api_key"],
+                _PROVIDER_TOKEN_BYTES,
+                patterns["google_cookie"],
+                _requires_mask,
+            )
+        if native_source is not None:
+            rendering_source = native_source
+            native_labels.update(("api_key", "google_cookie"))
+    single_batch_attempt = False
+    if (
+        assignment_plan is not None
+        and "api_key" in patterns
+        and "api_key" not in native_labels
+        and (
+            assignment_plan.assignments
+            or assignment_plan.subscripts
+            or assignment_plan.mongolian_prose
+            or assignment_plan.mongolian_direct
+            or assignment_plan.english_prose
+            or assignment_plan.token_labels != frozenset({"url_password"})
+        )
+    ):
+        single_batch_attempt = (
+            assignment_plan.mongolian_prose
+            or assignment_plan.mongolian_direct
+            or assignment_plan.english_prose
+            or not assignment_plan.token_labels.isdisjoint(
+                ("url_password", "credential_query", "credential_default")
+            )
+        )
+        combined = rust_assignment_mask.mask_with_provider(
+            text,
+            _TOKEN_HINTS["api_key"],
+            _PROVIDER_TOKEN_BYTES,
+            assignment_plan,
+            _ASSIGNMENT,
+            _requires_mask,
+        )
+        if combined is not None:
+            rendering_source = combined
+            used_assignment_plan = True
+            covered_assignments = assignment_plan.assignments
+            covered_subscripts = assignment_plan.subscripts
+            covered_mongolian_prose = assignment_plan.mongolian_prose
+            covered_mongolian_direct = assignment_plan.mongolian_direct
+            covered_english_prose = assignment_plan.english_prose
+            native_labels.add("api_key")
+            if assignment_plan.token_labels:
+                native_labels.update(assignment_plan.token_labels)
+        elif single_batch_attempt:
+            # A rejected mixed receipt returns to the original Python
+            # policy rather than starting another helper for each family.
+            assignment_plan = None
+    if (
+        "api_key" in patterns
+        and "api_key" not in native_labels
+        and not single_batch_attempt
+        and "url_password" in patterns
+        and "google_cookie" not in patterns
+    ):
+        native_url = rust_provider_url.mask_provider_url_tail(
+            text,
+            _TOKEN_HINTS["api_key"],
+            _PROVIDER_TOKEN_BYTES,
+            patterns["url_password"],
+            _requires_mask,
+        )
+        if native_url is not None:
+            rendering_source = native_url
+            native_labels.update(("api_key", "url_password"))
+    if assignment_plan is not None and not used_assignment_plan and assignment_plan.token_labels:
+        if assignment_plan.assignments:
+            masked = rust_assignment_mask.mask_standalone(
+                text, rendering_source, assignment_plan, _ASSIGNMENT, _requires_mask
+            )
+            if masked is not None:
+                rendering_source = masked
+                covered_assignments = True
+                covered_subscripts = assignment_plan.subscripts
+                covered_mongolian_prose = assignment_plan.mongolian_prose
+                covered_mongolian_direct = assignment_plan.mongolian_direct
+                covered_english_prose = assignment_plan.english_prose
+                native_labels.update(assignment_plan.token_labels)
+        else:
+            # A token-only receipt does not get a new standalone spawn.
+            assignment_plan = None
+    for label, pattern in patterns.items():
+        if label in native_labels:
+            continue
+        if label == "google_cookie":
+            cookie_pattern = pattern
+            continue
+        if label == "api_key" and not single_batch_attempt:
+            masked = rust_provider_guard.mask_token_tail(
+                text, _TOKEN_HINTS[label], _PROVIDER_TOKEN_BYTES
+            )
+            if masked is not None:
+                rendering_source = masked
+                continue
         spans.extend(
             span
             for match in pattern.finditer(text)
             if _requires_mask(text, span := _token_span(match))
         )
 
-    for pattern in _assignment_patterns(text, folded):
-        for assignment in pattern.finditer(text):
-            name = _assignment_name(assignment, pattern)
-            assignment_spans = _assignment_value_spans(text, assignment, name) if name else None
-            if assignment_spans:
-                spans.extend(span for span in assignment_spans if _requires_mask(text, span))
+    if cookie_pattern is not None:
+        masked = rust_cookie_guard.mask_cookie_tail(
+            text, rendering_source, cookie_pattern, _requires_mask
+        )
+        if masked is not None:
+            rendering_source = masked
+        else:
+            spans.extend(
+                span
+                for match in cookie_pattern.finditer(text)
+                if _requires_mask(text, span := _token_span(match))
+            )
 
-    spans.extend(_private_key_payload_spans(text))
+    if (
+        assignment_plan is not None
+        and assignment_plan.assignments
+        and not covered_assignments
+        and not assignment_plan.token_labels
+    ):
+        masked = rust_assignment_mask.mask_standalone(
+            text, rendering_source, assignment_plan, _ASSIGNMENT, _requires_mask
+        )
+        if masked is not None:
+            rendering_source = masked
+            covered_assignments = assignment_plan.assignments
+            covered_subscripts = assignment_plan.subscripts
+            covered_mongolian_prose = assignment_plan.mongolian_prose
+            covered_mongolian_direct = assignment_plan.mongolian_direct
+            covered_english_prose = assignment_plan.english_prose
+    for pattern in assignment_patterns:
+        if (
+            (pattern is _ASSIGNMENT and covered_assignments)
+            or (pattern is _SUBSCRIPT_ASSIGNMENT and covered_subscripts)
+            or (pattern is _MONGOLIAN_PROSE and covered_mongolian_prose)
+            or (pattern is _MONGOLIAN_ASSIGNMENT and covered_mongolian_direct)
+            or (pattern is _PROSE_ASSIGNMENT and covered_english_prose)
+        ):
+            continue
+        spans.extend(_redaction_assignment_spans(text, pattern))
+
+    pem = rust_pem_guard.mask_pem_tail(text, rendering_source, _private_key_payload_union)
+    if pem is None:
+        spans.extend(_private_key_payload_spans(text))
+    else:
+        rendering_source = pem
     spans.extend(_entropy_spans(text))
 
-    return _mask_spans(text, spans)
+    return _mask_spans(rendering_source, spans)

@@ -1,16 +1,27 @@
 #![forbid(unsafe_code)]
 
+pub mod archive_clock;
 pub mod archive_state_witness;
 pub mod archive_status;
+#[cfg(unix)]
+pub mod backup_archive;
+pub mod browser_capture_normalize;
 pub mod detector;
 pub mod import;
 pub mod import_resume;
 pub mod import_writer;
+#[cfg(target_os = "linux")]
+pub mod init_archive;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod isolated_service_read;
 pub mod mask_migration;
 pub mod mcp_input;
 pub mod native_discovery_envelope;
 pub mod partition;
 pub mod render;
+#[cfg(target_os = "linux")]
+pub mod restore_archive;
 pub mod show;
 pub mod storage;
 mod structural_ids;

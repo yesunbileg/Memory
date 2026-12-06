@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! An opt-in MCP stdio server for local responses from a closed Memory snapshot.
+//! Opt-in MCP stdio for closed snapshots, protected WAL, or a reviewed local service.
 //! Also provides a private bounded input gate for the Python MCP gateway.
 
 use memory_rust_catalog::{
@@ -13,6 +13,16 @@ use std::{
     path::Path,
     process::ExitCode,
 };
+
+#[cfg(target_os = "linux")]
+use memory_rust_catalog::{isolated_service_read, live_counts};
+#[cfg(target_os = "linux")]
+use std::{path::PathBuf, time::Duration};
+#[cfg(target_os = "linux")]
+type CatalogResult<T> = Result<T, &'static str>;
+#[cfg(target_os = "linux")]
+#[path = "../catalog_views/live_show.rs"]
+mod live_show;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 // The detached server supports its existing tool protocol on these historical
@@ -28,11 +38,99 @@ mod snapshot_status;
 #[path = "../mcp_source_eligibility.rs"]
 mod source_eligibility;
 
+#[allow(dead_code)] // Only the digest-only exact-heading projection runs in production.
+#[path = "../mcp_citation_candidate.rs"]
+mod citation_candidate;
+
+#[path = "../mcp_citation_worker.rs"]
+mod citation_worker;
+
+#[path = "../mcp_stdio_relay.rs"]
+mod stdio_relay;
+
+#[cfg(target_os = "linux")]
+#[path = "../mcp_typed_transport.rs"]
+mod typed_transport;
+
 struct Snapshot {
     counts: CatalogCounts,
     // None disables the tool; Some(None) fails closed for unreadable source state.
     sources: Option<Option<Value>>,
     status: Option<Value>,
+}
+
+enum Server {
+    Snapshot(Snapshot),
+    #[cfg(target_os = "linux")]
+    ProtectedLive(live_show::ProtectedArchive),
+    #[cfg(target_os = "linux")]
+    ReviewedService(ReviewedService),
+}
+
+#[cfg(target_os = "linux")]
+struct ReviewedService {
+    endpoint: PathBuf,
+    uid: u32,
+    archive_identity: String,
+}
+
+#[cfg(target_os = "linux")]
+impl ReviewedService {
+    fn status(&self) -> CatalogResult<Value> {
+        let raw = isolated_service_read::request(
+            &self.endpoint,
+            self.uid,
+            &self.archive_identity,
+            isolated_service_read::Kind::McpLocalStatus,
+            Duration::from_secs(2),
+        )?;
+        let status = serde_json::from_str(&raw).map_err(|_| "isolated_writer_reply_invalid")?;
+        snapshot_status::local_status(status).ok_or("isolated_writer_reply_invalid")
+    }
+}
+
+#[cfg(target_os = "linux")]
+const LIVE_STATUS_UNAVAILABLE: &str = "local_status_unavailable";
+
+#[cfg(target_os = "linux")]
+fn protected_status(tx: &rusqlite::Transaction<'_>) -> CatalogResult<Value> {
+    let counts = live_counts(tx)?;
+    snapshot_status::snapshot(tx, counts).ok_or(LIVE_STATUS_UNAVAILABLE)
+}
+
+#[cfg(target_os = "linux")]
+fn leased_status_batch(packet: Value) -> Option<Value> {
+    let object = packet.as_object()?;
+    if object.len() != 5 || object.get("version")?.as_u64()? != 1 {
+        return None;
+    }
+    let operation = object.get("operation")?.as_str()?;
+    if !matches!(operation, "status" | "deny" | "archive-status") {
+        return None;
+    }
+    let path = object.get("path")?.as_str()?;
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return None;
+    }
+    let device = object.get("device")?.as_u64()?;
+    let inode = object.get("inode")?.as_u64()?;
+    if operation == "archive-status" {
+        let result = live_show::inspect_leased_identity(Path::new(path), (device, inode), |tx| {
+            let raw = memory_rust_catalog::archive_status::cli_pretty(tx, true)?;
+            serde_json::from_slice::<Value>(&raw).map_err(|_| LIVE_STATUS_UNAVAILABLE)
+        })
+        .ok()?;
+        return Some(json!({"version":1,"result":result}));
+    }
+    let status =
+        live_show::inspect_leased_identity(Path::new(path), (device, inode), protected_status)
+            .ok()?;
+    let result = if operation == "deny" {
+        snapshot_denial::not_configured(&status["sync_status"])
+    } else {
+        status
+    };
+    Some(json!({"version":1,"result":result}))
 }
 
 const MAX_FRAME: usize = 64 * 1024;
@@ -189,7 +287,7 @@ fn tool_result(data: Value) -> Value {
     })
 }
 
-fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value> {
+fn dispatch(phase: &mut Phase, message: Value, data: &Server) -> Option<Value> {
     let Some(obj) = message.as_object() else {
         return Some(error(&Value::Null, -32600, "Invalid Request"));
     };
@@ -256,28 +354,142 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
                 .iter()
                 .all(|(key, value)| key == "_meta" || (key == "cursor" && value.is_null())) =>
         {
-            let mut tools = vec![tool_schema()];
-            if data.sources.is_some() {
-                tools.push(source_schema());
-            }
-            if data.status.is_some() {
-                tools.push(snapshot_status::schema());
-                tools.extend(snapshot_denial::schemas());
-            }
+            let tools = match data {
+                Server::Snapshot(data) => {
+                    let mut tools = vec![tool_schema()];
+                    if data.sources.is_some() {
+                        tools.push(source_schema());
+                    }
+                    if data.status.is_some() {
+                        tools.push(snapshot_status::schema());
+                        tools.extend(snapshot_denial::schemas());
+                    }
+                    tools
+                }
+                #[cfg(target_os = "linux")]
+                Server::ProtectedLive(_) => native_local_schemas(
+                    "Inspect ordinary Memory status in a protected, unbound local WAL archive. No provider is contacted.",
+                    "Returns the ordinary retrieval denial for this protected, unbound local WAL archive. No question is sent and no answer or citation is retrieved.",
+                ),
+                #[cfg(target_os = "linux")]
+                Server::ReviewedService(_) => native_local_schemas(
+                    "Inspect unbound local archive status through the reviewed isolated service. No provider is contacted.",
+                    "Reports local retrieval availability only. No question is sent to the reviewed isolated service or any provider, and no answer or citation is retrieved.",
+                ),
+            };
             json!({"tools":tools})
         }
-        "tools/call" if is_call(params, TOOL) => counts_result(data.counts),
-        "tools/call" if is_call(params, SOURCE_TOOL) && data.sources.is_some() => {
+        "tools/call" => match data {
+            Server::Snapshot(data) => match snapshot_call(params, data) {
+                Ok(result) => result,
+                Err((code, message)) => return Some(error(id, code, message)),
+            },
+            #[cfg(target_os = "linux")]
+            Server::ProtectedLive(archive) => match local_call(
+                params,
+                || archive.inspect(protected_status),
+                LIVE_STATUS_UNAVAILABLE,
+                "Protected local status is unavailable.",
+                false,
+            ) {
+                Ok(result) => result,
+                Err((code, message)) => return Some(error(id, code, message)),
+            },
+            #[cfg(target_os = "linux")]
+            Server::ReviewedService(service) => match local_call(
+                params,
+                || service.status(),
+                "isolated_local_scope_unavailable",
+                "The reviewed archive is unavailable or outside this local-only service scope.",
+                true,
+            ) {
+                Ok(result) => result,
+                Err((code, message)) => return Some(error(id, code, message)),
+            },
+        },
+        _ => return Some(error(id, -32602, "Invalid params")),
+    };
+    Some(response(id, result))
+}
+
+type CallResult = Result<Value, (i32, &'static str)>;
+const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
+
+#[cfg(target_os = "linux")]
+fn native_local_schemas(status: &str, refusal: &str) -> Vec<Value> {
+    let mut schema = snapshot_status::schema();
+    schema["description"] = json!(status);
+    let mut tools = vec![schema];
+    tools.extend(snapshot_denial::schemas().map(|mut tool| {
+        tool["description"] = json!(refusal);
+        tool
+    }));
+    tools
+}
+
+#[cfg(target_os = "linux")]
+fn local_call(
+    params: &Map<String, Value>,
+    status: impl FnOnce() -> CatalogResult<Value>,
+    unavailable_code: &str,
+    unavailable_message: &str,
+    reviewed: bool,
+) -> CallResult {
+    let tool = params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| names_call(params, name))
+        .ok_or(INVALID_PARAMS)?;
+    let known = tool == snapshot_status::TOOL || snapshot_denial::TOOLS.contains(&tool);
+    if !reviewed && !known {
+        return Err(INVALID_PARAMS);
+    }
+    if reviewed
+        && params
+            .get("_meta")
+            .is_some_and(|v| !(v.is_null() || v.is_object()))
+    {
+        return Err(INVALID_PARAMS);
+    }
+    let no_args = json!({});
+    let arguments = match params.get("arguments") {
+        None => &no_args,
+        Some(value) if reviewed && value.is_null() => &no_args,
+        Some(value) if value.is_object() => value,
+        _ => return Err(INVALID_PARAMS),
+    };
+    // The scoped endpoint has the same tool-level unknown-name and empty
+    // argument handling as the SDK; neither needs a service request.
+    let output = match mcp_input::validate(tool, arguments) {
+        // A real current-scope read is required for every valid call, even
+        // retrieval refusals. Do not cache a previous unbound state.
+        Ok(_) => match status() {
+            Ok(status) if tool == snapshot_status::TOOL => status,
+            Ok(status) => snapshot_denial::not_configured(&status["sync_status"]),
+            Err(_) => json!({"error":{
+                "code":unavailable_code,
+                "message":unavailable_message,
+            }}),
+        },
+        Err(error) => json!({"error":{"code":error.code,"message":error.message}}),
+    };
+    Ok(tool_result(output))
+}
+
+fn snapshot_call(params: &Map<String, Value>, data: &Snapshot) -> CallResult {
+    let result = match () {
+        () if is_call(params, TOOL) => counts_result(data.counts),
+        () if is_call(params, SOURCE_TOOL) && data.sources.is_some() => {
             let Some(Some(sources)) = &data.sources else {
-                return Some(error(id, -32603, "Snapshot source eligibility unavailable"));
+                return Err((-32603, "Snapshot source eligibility unavailable"));
             };
             tool_result(sources.clone())
         }
-        "tools/call" if names_call(params, snapshot_status::TOOL) && data.status.is_some() => {
+        () if names_call(params, snapshot_status::TOOL) && data.status.is_some() => {
             let no_args = json!({});
             let arguments = params.get("arguments").unwrap_or(&no_args);
             if !arguments.is_object() {
-                return Some(error(id, -32602, "Invalid params"));
+                return Err(INVALID_PARAMS);
             }
             let status = match mcp_input::validate(snapshot_status::TOOL, arguments) {
                 Ok(_) => data.status.clone().expect("checked above"),
@@ -285,17 +497,17 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
             };
             tool_result(status)
         }
-        "tools/call" if data.status.is_some() => {
+        () if data.status.is_some() => {
             let Some(tool) = snapshot_denial::TOOLS
                 .into_iter()
                 .find(|tool| names_call(params, tool))
             else {
-                return Some(error(id, -32602, "Invalid params"));
+                return Err(INVALID_PARAMS);
             };
             let no_args = json!({});
             let arguments = params.get("arguments").unwrap_or(&no_args);
             if !arguments.is_object() {
-                return Some(error(id, -32602, "Invalid params"));
+                return Err(INVALID_PARAMS);
             }
             let status = data.status.as_ref().expect("checked above");
             tool_result(snapshot_denial::deny(
@@ -304,9 +516,9 @@ fn dispatch(phase: &mut Phase, message: Value, data: &Snapshot) -> Option<Value>
                 &status["sync_status"],
             ))
         }
-        _ => return Some(error(id, -32602, "Invalid params")),
+        _ => return Err(INVALID_PARAMS),
     };
-    Some(response(id, result))
+    Ok(result)
 }
 
 fn send(output: &mut impl Write, message: Value) -> io::Result<()> {
@@ -314,7 +526,7 @@ fn send(output: &mut impl Write, message: Value) -> io::Result<()> {
     output.flush()
 }
 
-fn serve(mut input: impl BufRead, mut output: impl Write, data: Snapshot) -> io::Result<ExitCode> {
+fn serve(mut input: impl BufRead, mut output: impl Write, data: Server) -> io::Result<ExitCode> {
     let mut bytes = Vec::new();
     let mut phase = Phase::New;
     loop {
@@ -383,6 +595,91 @@ fn validate_request(mut input: impl Read) -> Option<Value> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mode = args.next();
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--stdio-typed-v2")
+    {
+        let trace_fd = match (args.next(), args.next()) {
+            (None, None) => None,
+            (Some(value), None) => match value.to_str().and_then(|value| value.parse::<i32>().ok())
+            {
+                Some(fd) if fd >= 3 => Some(fd),
+                _ => return ExitCode::from(2),
+            },
+            _ => return ExitCode::from(2),
+        };
+        return typed_transport::serve(trace_fd);
+    }
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--isolated-socket")
+    {
+        let parsed = (|| {
+            let [path, uid_flag, uid, instance_flag, instance] =
+                args.collect::<Vec<_>>().try_into().ok()?;
+            if uid_flag != "--isolated-service-uid" || instance_flag != "--isolated-archive-id" {
+                return None;
+            }
+            Some(ReviewedService {
+                endpoint: path.into(),
+                uid: uid.to_str()?.parse().ok()?,
+                archive_identity: instance.into_string().ok()?,
+            })
+        })();
+        let Some(service) = parsed else {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        };
+        if service.status().is_err() {
+            eprintln!("isolated_local_scope_unavailable");
+            return ExitCode::FAILURE;
+        }
+        return stdio(Server::ReviewedService(service));
+    }
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--stdio-stream-v1")
+    {
+        let trace_fd = match (args.next(), args.next()) {
+            (None, None) => None,
+            (Some(value), None) => match value.to_str().and_then(|s| s.parse::<i32>().ok()) {
+                Some(fd) if fd >= 3 => Some(fd),
+                _ => return ExitCode::from(2),
+            },
+            _ => return ExitCode::from(2),
+        };
+        return stdio_relay::stream(trace_fd);
+    }
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--stdio-relay-v1")
+    {
+        let (Some(python), Some(archive), None) = (args.next(), args.next(), args.next()) else {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        };
+        return stdio_relay::serve(Path::new(&python), Path::new(&archive));
+    }
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--mcp-isolated-protocol")
+        && args.next().is_none()
+    {
+        return match writeln!(io::stdout().lock(), "memory-rust-mcp-isolated-v1") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+    if mode.as_deref().is_some_and(|mode| mode == "--mcp-protocol") && args.next().is_none() {
+        return match writeln!(io::stdout().lock(), "memory-rust-mcp-v1") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     if mode
         .as_deref()
         .is_some_and(|mode| mode == "--validate-input-v1")
@@ -396,6 +693,151 @@ fn main() -> ExitCode {
         }
         eprintln!("invalid_request");
         return ExitCode::from(2);
+    }
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--local-read-worker-v1")
+        && args.next().is_none()
+    {
+        return match citation_worker::run(
+            io::stdin().lock(),
+            io::stdout().lock(),
+            citation_worker::ARCHIVE_HELLO,
+            leased_status_batch,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--citation-worker-v1")
+        && args.next().is_none()
+    {
+        return match citation_worker::run(
+            io::stdin().lock(),
+            io::stdout().lock(),
+            citation_worker::HELLO,
+            citation_candidate::project_scoped_headings,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+    if mode.as_deref().is_some_and(|mode| {
+        mode == "--project-heading-citations-v1"
+            || mode == "--project-heading-citations-v2"
+            || mode == "--project-heading-citations-v3"
+    }) && args.next().is_none()
+    {
+        let expected_version = match mode.as_deref().and_then(|mode| mode.to_str()) {
+            Some("--project-heading-citations-v1") => 1,
+            Some("--project-heading-citations-v2") => 2,
+            _ => 3,
+        };
+        const MAX_CITATION_PACKET: usize = 192 * 1024;
+        let mut packet = Vec::new();
+        let input = io::stdin()
+            .lock()
+            .take((MAX_CITATION_PACKET + 1) as u64)
+            .read_to_end(&mut packet);
+        if input.is_ok() && packet.len() <= MAX_CITATION_PACKET {
+            if let Some(projected) =
+                serde_json::from_slice::<Value>(&packet)
+                    .ok()
+                    .and_then(|value| {
+                        if value.get("version").and_then(Value::as_u64) != Some(expected_version) {
+                            return None;
+                        }
+                        if expected_version != 1 {
+                            citation_candidate::project_scoped_headings(value)
+                        } else {
+                            citation_candidate::project_heading_digests(&value)
+                        }
+                    })
+            {
+                return match send(&mut io::stdout().lock(), projected) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => ExitCode::FAILURE,
+                };
+            }
+        }
+        eprintln!("citation_projection_deferred");
+        return ExitCode::FAILURE;
+    }
+    // Private installed-gateway route: the caller keeps its validated Store
+    // open for the whole child lifetime. No tool input or credentials travel
+    // across this bridge. Read the binding and status in one WAL snapshot.
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--leased-local-v1")
+    {
+        let (Some(path), Some(operation), None) = (args.next(), args.next(), args.next()) else {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        };
+        if path.is_empty()
+            || (operation != "status" && operation != "deny" && operation != "archive-status")
+        {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        }
+        let output = live_show::inspect_leased(Path::new(&path), |tx| {
+            if operation == "archive-status" {
+                // Only local metrics. The gateway still performs remote
+                // inventory verification and owns the whole binding lifecycle.
+                let raw = memory_rust_catalog::archive_status::cli_pretty(tx, true)?;
+                let result: Value =
+                    serde_json::from_slice(&raw).map_err(|_| LIVE_STATUS_UNAVAILABLE)?;
+                return Ok(json!({"version": 1, "result": result}));
+            }
+            let status = protected_status(tx)?;
+            let result = if operation == "deny" {
+                snapshot_denial::not_configured(&status["sync_status"])
+            } else {
+                status
+            };
+            Ok(json!({"version": 1, "result": result}))
+        });
+        return match output {
+            Ok(response) => match send(&mut io::stdout().lock(), response) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            },
+            Err(_) => {
+                eprintln!("{LIVE_STATUS_UNAVAILABLE}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--protected-live-status")
+    {
+        let Some(path) = args.next().filter(|path| !path.is_empty()) else {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        };
+        if args.next().is_some() {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        }
+        let archive = match live_show::ProtectedArchive::new(path.into()).and_then(|archive| {
+            archive.inspect(protected_status)?;
+            Ok(archive)
+        }) {
+            Ok(archive) => archive,
+            Err(_) => {
+                eprintln!("{LIVE_STATUS_UNAVAILABLE}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return stdio(Server::ProtectedLive(archive));
     }
     let Some(path) = mode
         .filter(|arg| arg == "--snapshot")
@@ -433,12 +875,54 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match serve(io::stdin().lock(), io::stdout().lock(), snapshot) {
+    stdio(Server::Snapshot(snapshot))
+}
+
+fn stdio(server: Server) -> ExitCode {
+    match serve(io::stdin().lock(), io::stdout().lock(), server) {
         Ok(code) => code,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("transport_failed");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod local_call_tests {
+    use super::*;
+
+    #[test]
+    fn reviewed_stdio_normalizes_null_but_requires_fresh_scope_for_valid_tools() {
+        let args = json!({"name":"memory_status","arguments":null,"_meta":null});
+        let calls = std::cell::Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            Err("held")
+        };
+        let reply = local_call(args.as_object().unwrap(), check, "held", "Held.", true).unwrap();
+        assert_eq!(reply["structuredContent"]["error"]["code"], "held");
+        assert_eq!(calls.get(), 1);
+        assert!(local_call(args.as_object().unwrap(), check, "held", "Held.", false).is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn reviewed_stdio_unknown_tool_is_redacted_without_service_access() {
+        let ask = |args: Value| {
+            local_call(
+                args.as_object().unwrap(),
+                || panic!("invalid request must not access local service"),
+                "held",
+                "Held.",
+                true,
+            )
+        };
+        let result = ask(json!({"name":"SYNTHETIC_UNKNOWN_TOOL","arguments":null})).unwrap();
+        assert_eq!(result["structuredContent"]["error"]["code"], "unknown_tool");
+        assert!(!result.to_string().contains("SYNTHETIC_UNKNOWN_TOOL"));
+        assert!(ask(json!({"name":"memory_status","arguments":[]})).is_err());
+        assert!(ask(json!({"name":"memory_status","_meta":"invalid"})).is_err());
     }
 }

@@ -54,12 +54,16 @@ pub(super) fn schemas() -> [Value; 2] {
 pub(super) fn deny(tool: &str, arguments: &Value, sync_status: &Value) -> Value {
     match mcp_input::validate(tool, arguments) {
         Err(error) => json!({"error":{"code":error.code,"message":error.message}}),
-        Ok(_) => json!({
-            "error":{
-                "code":"not_configured",
-                "message":"Configure a notebook with ai-memory init.",
-            },
-            "sync_status":sync_status,
-        }),
+        Ok(_) => not_configured(sync_status),
     }
+}
+
+pub(super) fn not_configured(sync_status: &Value) -> Value {
+    json!({
+        "error":{
+            "code":"not_configured",
+            "message":"Configure a notebook with ai-memory init.",
+        },
+        "sync_status":sync_status,
+    })
 }

@@ -16,9 +16,17 @@ track the move to a Rust local core. The [experimental Rust catalog](rust-core/R
 reads a detached portable backup. It does not replace the live archive, CLI,
 TUI, or provider transport.
 
-The checked Linux x86-64 CI artifact `ai-memory-native-wheel-linux-x86_64`
-includes the Rust scheduler. Install that wheel in place of the portable
-wheel to make the ordinary automatic capture/background/TUI sync gate read
+The Linux x86-64 wheel in the checked `ai-memory-build` CI artifact installs
+`ai-memory` and `mem` as Rust executables. Enrolled, supported read-only
+terminal sessions stay in Rust; other terminal sessions hand off to the
+installed compatibility UI. To build that same wheel locally, run
+`bash scripts/build_linux_wheel.sh` with `uv` and the
+pinned Rust toolchain available. The portable source/editable install is
+still supported for development and other platforms. For a private `uv pip`
+installation of the native wheel, use `--link-mode copy` so the installed
+optional workers can verify their owner-private files independently of the
+package cache. The native wheel makes
+the ordinary automatic capture/background/TUI sync gate read
 the live archive and decide in Rust, without a runtime flag. It reads one
 committed SQLite snapshot and never contacts a provider or authorizes an
 upload. The portable install, unsupported native reads and an active
@@ -35,6 +43,17 @@ tmp="$(mktemp src/ai_memory/.sync-clock.XXXXXX)"
 install -m 755 rust-core/target/release/memory-rust-sync-clock "$tmp"
 mv -f -- "$tmp" src/ai_memory/memory-rust-sync-clock
 ```
+
+The native wheel handles supported initialization, `status`, `show`,
+`auto status` and the local `auto off` update directly on owner-private Linux
+archives. It can back up a qualified archive under the cooperative lock and
+restore a closed v3 backup without the compatibility script. Qualified current
+pending snapshots are retained in a private recovery directory; their old
+provider ownership is not transferred. Older backups and unsupported recovery
+layouts retain their existing restore path.
+Some commands, provider adapters and parts of the terminal interface still
+use Python. See [runtime ownership](docs/rust-whole-app-migration.md) for the
+supported boundaries. A native launcher does not mean those paths are fully Rust.
 
 On Linux x86-64, an independently pinned CI runtime TAR can be installed
 offline into a new directory under a private parent (owner only, mode 0700):
@@ -86,9 +105,25 @@ The demo imports **synthetic** Codex and OpenCode histories through the actual d
 
 ## Terminal interface
 
-After `uv sync --frozen`, run `./scripts/mem` from the checkout. The launcher
-uses the installed `.venv` without resolving dependencies or downloading anything
-at startup. To make `mem` available from any directory on Linux, link the launcher
+For the regular Linux x86-64 install, choose the Rust-first wheel. Install its
+`tui` extra for commands that still use the Textual compatibility UI, then
+point `mem` at your existing archive. No checkout is required for a built wheel.
+
+```bash
+python -m pip install '/path/to/ai_memory_archive-version-platform.whl[tui]'
+mem --db /absolute/path/to/conversations.sqlite
+```
+
+A wheel built with the Linux native terminal helper also supports
+`mem --rust-archive --db /absolute/path/to/protected.sqlite` without the
+`tui` extra. This is only a read-only browser for an already protected WAL
+archive; use ordinary `mem` for writable archives, sync, and NotebookLM.
+Do not change your working archive's permissions to use protected mode.
+
+From a Linux x86-64 checkout, [install the native wheel into the checkout environment](docs/local-testing.mn.md#1-кодоо-шинэчлэх).
+`./scripts/mem` then executes the installed Rust launcher. A portable editable
+checkout uses the checkout's Python entry point. Startup never resolves
+dependencies or downloads anything. To make `mem` available from any directory on Linux, link the launcher
 into your user bin directory.
 
 ```bash
@@ -97,8 +132,9 @@ ln -s "$(realpath scripts/mem)" ~/.local/bin/mem
 mem
 ```
 
-The TUI uses `data/conversations.sqlite` in the checkout. Use `--db PATH` for a
-different archive. Press `Ctrl+P` for commands or open the **Урсгал** tab to see
+The checkout TUI uses `data/conversations.sqlite` in the checkout. Installed
+`mem` defaults to `data/conversations.sqlite` relative to its working directory,
+like `ai-memory`. Use `--db PATH` or `AI_MEMORY_DB` to select an existing archive. Press `Ctrl+P` for commands or open the **Урсгал** tab to see
 how capture, NotebookLM sync and questions fit together.
 
 For first-time setup, sign into NotebookLM in Brave, then use `/setup` to

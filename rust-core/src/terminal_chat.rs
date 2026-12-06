@@ -6,6 +6,9 @@ use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 
+#[path = "terminal_search_casefold.rs"]
+mod terminal_search_casefold;
+
 pub const MAX_ITEMS: usize = 50;
 const MAX_BODY_CHARS: usize = 2_048;
 const MAX_BACK_PAGES: usize = 50;
@@ -41,6 +44,157 @@ impl Key {
     }
 }
 
+/// Local-only commands shared with the Python mem client. No network or
+/// mutation command is dispatched by the detached terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchiveCommand {
+    Chats,
+    Search(ArchiveSearch),
+    Provider(Provider),
+    Help,
+    Exit,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    ChatGpt,
+    Claude,
+    Gemini,
+    Codex,
+    OpenCode,
+}
+
+impl Provider {
+    pub fn platform(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "chatgpt",
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+}
+
+impl ArchiveCommand {
+    pub fn decode(value: &[u8]) -> Option<Self> {
+        let raw = std::str::from_utf8(value).ok()?.trim();
+        let command = raw.strip_prefix('/')?.trim_start_matches('/');
+        let (name, query) = command.split_once(' ').unwrap_or((command, ""));
+        Some(match name.to_ascii_lowercase().as_str() {
+            "chats" | "archive" => match ArchiveSearch::new(query) {
+                Some(search) => Self::Search(search),
+                None => Self::Chats,
+            },
+            "chatgpt" => Self::Provider(Provider::ChatGpt),
+            "claude" => Self::Provider(Provider::Claude),
+            "gemini" => Self::Provider(Provider::Gemini),
+            "codex" => Self::Provider(Provider::Codex),
+            "opencode" => Self::Provider(Provider::OpenCode),
+            "help" => Self::Help,
+            "exit" | "quit" => Self::Exit,
+            _ => Self::Unknown,
+        })
+    }
+}
+
+/// Search local title / provider / project only; a detached snapshot does not
+/// calculate Textual's live publication labels or relative-date categories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveSearch(String);
+
+impl ArchiveSearch {
+    fn new(value: &str) -> Option<Self> {
+        let folded = casefold(value.trim_matches(python_whitespace));
+        (!folded.is_empty()).then_some(Self(folded))
+    }
+
+    pub fn matches(&self, id: &str, title: &str, platform: &str, project: &str) -> bool {
+        let title = python_metadata(title);
+        let title = if title.is_empty() { id } else { &title };
+        let provider = python_metadata(platform);
+        let project = python_metadata(project);
+        casefold(&format!("{title} {provider} · {project}")).contains(&self.0)
+    }
+}
+
+fn python_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}')
+}
+
+fn python_metadata(value: &str) -> String {
+    let safe: String = value
+        .chars()
+        .filter_map(|ch| match ch {
+            '\r' => Some('\n'),
+            '\u{0}'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{7f}'..='\u{9f}' => None,
+            _ => Some(ch),
+        })
+        .collect();
+    safe.split(python_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[doc(hidden)]
+pub fn casefold(text: &str) -> String {
+    use terminal_search_casefold::{EXPANSIONS, SIMPLE};
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let cp = u32::from(ch);
+        let i = SIMPLE.partition_point(|&(_, last, _, _)| last < cp);
+        let folded_simple = SIMPLE.get(i).and_then(|&(first, _, step, delta)| {
+            if cp >= first && (cp - first) % step == 0 {
+                cp.checked_add_signed(delta).and_then(char::from_u32)
+            } else {
+                None
+            }
+        });
+        if let Some(mapped) = folded_simple {
+            folded.push(mapped);
+            continue;
+        }
+        match EXPANSIONS.binary_search_by_key(&ch, |pair| pair.0) {
+            Ok(index) => folded.push_str(EXPANSIONS[index].1),
+            Err(_) => folded.push(ch),
+        }
+    }
+    folded
+}
+
+pub fn render_archive_help(width: usize, height: usize) -> String {
+    screen(
+        [
+            "Memory | archive help",
+            "/chats [query], /archive:",
+            "  search title/provider/project",
+            "/chatgpt, /claude, /gemini:",
+            "  open a provider archive",
+            "/codex, /opencode: provider",
+            "/help: show these commands",
+            "/exit, /quit: leave",
+            "j/k: move  Enter: open",
+            "Only local backup commands.",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        width.clamp(32, 120),
+        height.clamp(10, 80),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageRequest {
     pub chat_id: String,
@@ -57,6 +211,7 @@ struct ChatRow {
     id: String,
     epoch_seconds: f64,
     message_count: i64,
+    revision: i64,
     labels: Option<ChatLabels>,
 }
 
@@ -123,6 +278,8 @@ pub struct ChatNavigator {
     has_more_chats: bool,
     selected: usize,
     reader: Option<Reader>,
+    provider: Option<Provider>,
+    search_results: bool,
 }
 
 impl ChatNavigator {
@@ -140,6 +297,7 @@ impl ChatNavigator {
                 id: row.id.clone(),
                 epoch_seconds: row.epoch_seconds,
                 message_count: row.message_count,
+                revision: row.revision,
                 labels: None,
             });
         }
@@ -148,7 +306,19 @@ impl ChatNavigator {
             has_more_chats: page.has_more,
             selected: 0,
             reader: None,
+            provider: None,
+            search_results: false,
         })
+    }
+
+    pub fn provider(mut self, provider: Provider) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    pub fn search_results(mut self) -> Self {
+        self.search_results = true;
+        self
     }
 
     /// Only annotate an item already present in the verified chronology page.
@@ -170,6 +340,10 @@ impl ChatNavigator {
             platform: single_line(platform, 48),
             account: single_line(account, 96),
         });
+    }
+
+    pub fn selected_revision(&self) -> Option<i64> {
+        self.chats.get(self.selected).map(|row| row.revision)
     }
 
     pub fn key(&mut self, key: Key) -> Option<Effect> {
@@ -273,12 +447,21 @@ impl ChatNavigator {
         if let Some(reader) = &self.reader {
             return render_reader(reader, &self.chats[self.selected], width, height);
         }
-        let mut lines = vec![
-            "Memory | archived chats".to_owned(),
-            "j/k: select  Enter: open  q: quit".to_owned(),
-        ];
+        let header = if self.search_results {
+            "Memory | archive search".to_owned()
+        } else {
+            self.provider.map_or_else(
+                || "Memory | archived chats".to_owned(),
+                |provider| format!("Memory | {} archived chats", provider.label()),
+            )
+        };
+        let mut lines = vec![header, "j/k: select  Enter: open  q: quit".to_owned()];
         if self.chats.is_empty() {
-            lines.push("No archived conversations.".into());
+            lines.push(if self.search_results {
+                "No matching conversations.".into()
+            } else {
+                "No archived conversations.".into()
+            });
         } else {
             let more = if self.has_more_chats {
                 " (first page)"

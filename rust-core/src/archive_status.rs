@@ -1,4 +1,4 @@
-//! Bounded local status for a validated and unmapped archive.
+//! Bounded local status for validated unmapped and current Markdown archives.
 //! The caller owns the pinned read-only snapshot and any admission checks.
 
 use crate::{CatalogCounts, CatalogResult, catalog_counts};
@@ -248,6 +248,168 @@ fn local_projection(
     }))
 }
 
+// Mirror the Python publication policy for a strictly current subset. Do
+// not reconstruct stale snapshots from Markdown or infer receipt ownership.
+const MARKDOWN_MASKING_POLICY: i64 = 3;
+const MAX_CURRENT_MAPPINGS: i64 = 1024;
+
+fn current_markdown(
+    tx: &Transaction<'_>,
+    counts: CatalogCounts,
+    notebook_bound: bool,
+) -> CatalogResult<Value> {
+    if !(1..=MAX_CURRENT_MAPPINGS).contains(&counts.mapped_sources)
+        || tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                           WHERE name IN ('google_docs_parts','google_docs_publications'))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| UNAVAILABLE)?
+    {
+        return Err(SCOPE_UNPORTED);
+    }
+
+    let mut query = tx
+        .prepare(
+            "SELECT CASE WHEN length(CAST(m.segment_id AS BLOB)) <= 36 THEN m.segment_id END,
+                    m.revision,r.verified_at
+             FROM main.source_map m
+             JOIN main.segments s ON s.id=m.segment_id AND s.revision=m.revision
+             JOIN main.source_receipts r ON r.source_id=m.source_id
+               AND r.segment_id=m.segment_id AND r.revision=m.revision
+             JOIN main.outbound_revisions o ON o.segment_id=m.segment_id AND o.revision=m.revision
+               AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
+             WHERE s.state!='retired' AND s.content_hash!=''
+               AND r.masking_policy=?1 AND r.remote_state='ready'
+               AND NOT EXISTS(SELECT 1 FROM main.sync_jobs h
+                              WHERE h.segment_id=s.id AND h.stage='missing')
+             ORDER BY m.segment_id",
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    let mut inventory = Vec::new();
+    let mut cursor = query
+        .query([MARKDOWN_MASKING_POLICY])
+        .map_err(|_| UNAVAILABLE)?;
+    while let Some(row) = cursor.next().map_err(|_| UNAVAILABLE)? {
+        let segment: String = row.get(0).map_err(|_| UNAVAILABLE)?;
+        let revision: i64 = row.get(1).map_err(|_| UNAVAILABLE)?;
+        let verified_at: f64 = row.get(2).map_err(|_| UNAVAILABLE)?;
+        if !segment.strip_prefix("SEG-").is_some_and(|digits| {
+            (3..=32).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        }) || revision < 1
+            || !verified_at.is_finite()
+            || verified_at < 0.0
+        {
+            return Err(UNAVAILABLE);
+        }
+        inventory.push(json!({
+            "segment_id":segment, "revision":revision, "state":"ready", "verified_at":verified_at,
+        }));
+    }
+    if inventory.len() as i64 != counts.mapped_sources {
+        // At least one mapper needs the legacy stale, missing, staged, or
+        // unverified inventory behavior. Do not report only the ready rows.
+        return Err(SCOPE_UNPORTED);
+    }
+
+    let mut status = local_projection(tx, counts, notebook_bound).ok_or(UNAVAILABLE)?;
+    // Python unions message identities across all eligible current segments.
+    // A duplicated membership must not inflate a conversation's ready count.
+    let ready: i64 = tx
+        .query_row(
+            "WITH published AS (
+                 SELECT DISTINCT sm.message_id FROM main.segment_messages sm
+                 JOIN main.source_map m ON m.segment_id=sm.segment_id
+             )
+             SELECT count(*) FROM main.conversations c
+             WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
+                 AND EXISTS (SELECT 1 FROM main.messages msg WHERE msg.conversation_id=c.id)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM main.messages msg
+                     WHERE msg.conversation_id=c.id
+                     AND NOT EXISTS (SELECT 1 FROM published p WHERE p.message_id=msg.id)
+                 )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    let pending_conversations = status["pending_conversations"]
+        .as_i64()
+        .and_then(|total| total.checked_sub(ready))
+        .filter(|total| *total >= 0)
+        .ok_or(UNAVAILABLE)?;
+    let pending_segments = counts
+        .active_segments
+        .checked_sub(counts.mapped_sources)
+        .filter(|total| *total >= 0)
+        .ok_or(UNAVAILABLE)?;
+    status["sources"] = json!(counts.mapped_sources);
+    status["last_verified_remote"] = json!({
+        "managed_sources": inventory, "eligible_sources": counts.mapped_sources,
+    });
+    status["ready_conversations"] = json!(ready);
+    status["pending_conversations"] = json!(pending_conversations);
+    status["pending_segments"] = json!(pending_segments);
+    status["sync_status"] = json!(if pending_conversations != 0
+        || pending_segments != 0
+        || counts.pending_jobs != 0
+    {
+        "pending"
+    } else {
+        "up_to_date"
+    });
+    Ok(status)
+}
+
+// Ordinary CLI status reports these five local counters. It does not
+// inspect provider documents or use journal payloads, and without any source
+// map rows neither the primary nor the secondary Docs CTE can be eligible.
+fn unmapped_docs(tx: &Transaction<'_>, counts: CatalogCounts) -> CatalogResult<Value> {
+    let journal_tables: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM main.sqlite_schema WHERE type='table'
+               AND name IN ('google_docs_parts','google_docs_publications')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    if journal_tables != 2 {
+        return Err(SCOPE_UNPORTED);
+    }
+
+    let mut status = local_projection(tx, counts, true).ok_or(UNAVAILABLE)?;
+    let (documents, written, indexed, updating, held): (i64, i64, i64, i64, i64) = tx
+        .query_row(
+            "SELECT count(p.document_id),count(p.written_hash),
+                    count(CASE WHEN p.written_hash=p.indexed_hash THEN 1 END),
+                    (SELECT count(*) FROM main.google_docs_publications WHERE updating=1),
+                    (SELECT count(*) FROM main.sync_jobs WHERE failure_phase='google_docs_cutover')
+             FROM main.google_docs_parts p
+             JOIN main.segments s ON s.id=p.segment_id WHERE s.state!='retired'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    status["google_docs"] = json!({
+        "documents": documents,
+        "written_parts": written,
+        "indexed_parts": indexed,
+        "updating_segments": updating,
+        "unconfirmed_legacy_uploads": held,
+    });
+    Ok(status)
+}
+
 const UNAVAILABLE: &str = "native_status_unavailable";
 pub const SCOPE_UNPORTED: &str = "native_status_scope_unported";
 const STATUS_FIELDS: &[&str] = &[
@@ -267,8 +429,17 @@ const STATUS_FIELDS: &[&str] = &[
     "import_failures",
     "sync_status",
     "notebook_configured",
+    "google_docs",
+];
+const DOCS_FIELDS: &[&str] = &[
+    "documents",
+    "written_parts",
+    "indexed_parts",
+    "updating_segments",
+    "unconfirmed_legacy_uploads",
 ];
 const REMOTE_FIELDS: &[&str] = &["managed_sources", "eligible_sources"];
+const MANAGED_FIELDS: &[&str] = &["segment_id", "revision", "state", "verified_at"];
 const JOB_FIELDS: &[&str] = &["segment_id", "reason", "attempts", "next_attempt", "stage"];
 const PREFLIGHT_FIELDS: &[&str] = &["reason"];
 
@@ -292,8 +463,10 @@ fn pretty(out: &mut String, value: &Value, order: &[&str], depth: usize) -> Cata
                 out.push_str(": ");
                 let child_order = match *key {
                     "last_verified_remote" => REMOTE_FIELDS,
+                    "managed_sources" => MANAGED_FIELDS,
                     "sync_errors" => JOB_FIELDS,
                     "sync_preflight_errors" => PREFLIGHT_FIELDS,
+                    "google_docs" => DOCS_FIELDS,
                     _ => &[],
                 };
                 pretty(
@@ -371,7 +544,7 @@ pub fn cli_pretty(tx: &Transaction<'_>, live: bool) -> CatalogResult<Vec<u8>> {
         Some(Value::Number(session)) if session.as_u64().is_some_and(|number| number > 0) => true,
         Some(_) => return Err(UNAVAILABLE),
     };
-    if counts.mapped_sources != 0 || docs_bound {
+    if docs_bound && (counts.mapped_sources != 0 || !notebook_bound) {
         return Err(SCOPE_UNPORTED);
     }
     // The ordinary allowed_sources query reads this setting even when there
@@ -382,14 +555,21 @@ pub fn cli_pretty(tx: &Transaction<'_>, live: bool) -> CatalogResult<Vec<u8>> {
         .as_ref()
         .is_some_and(truthy)
     {
-        return Err(UNAVAILABLE);
+        return Err(if docs_bound || counts.mapped_sources != 0 {
+            SCOPE_UNPORTED
+        } else {
+            UNAVAILABLE
+        });
     }
-    let status = if notebook_bound {
-        local_projection(tx, counts, true)
+    let status = if docs_bound {
+        unmapped_docs(tx, counts)?
+    } else if counts.mapped_sources != 0 {
+        current_markdown(tx, counts, notebook_bound)?
+    } else if notebook_bound {
+        local_projection(tx, counts, true).ok_or(UNAVAILABLE)?
     } else {
-        snapshot(tx, counts)
-    }
-    .ok_or(UNAVAILABLE)?;
+        snapshot(tx, counts).ok_or(UNAVAILABLE)?
+    };
     let rows = status["sync_errors"].as_array().ok_or(UNAVAILABLE)?;
     if rows.windows(2).any(|pair| {
         pair[0]["segment_id"] == pair[1]["segment_id"]
@@ -400,7 +580,8 @@ pub fn cli_pretty(tx: &Transaction<'_>, live: bool) -> CatalogResult<Vec<u8>> {
         return Err(UNAVAILABLE);
     }
     let mut out = String::new();
-    pretty(&mut out, &status, STATUS_FIELDS, 0)?;
+    let fields = &STATUS_FIELDS[..STATUS_FIELDS.len() - usize::from(!docs_bound)];
+    pretty(&mut out, &status, fields, 0)?;
     out.push('\n');
     Ok(out.into_bytes())
 }

@@ -84,3 +84,35 @@ def test_repair_never_creates_missing_archive(tmp_path):
     with pytest.raises(PublicInputError, match="archive identity"):
         native.register(missing, EXTENSION_ID, "brave", tmp_path / "browser", repair=True)
     assert not missing.exists()
+
+
+def test_repair_second_launcher_failure_restores_first_without_touching_other_edit(
+    tmp_path, monkeypatch
+):
+    db, browser, descriptor, _ = registration(tmp_path)
+    host = descriptor.parent / "host"
+    discover = descriptor.parent / "discovery"
+    before = host.read_bytes()
+    external = b"synthetic later edit; repair must not overwrite\n"
+    manifests = {
+        item: item.read_bytes() for item in (browser / "NativeMessagingHosts").glob("*.json")
+    }
+    descriptor_bytes = descriptor.read_bytes()
+    replace = native._replace_launcher
+
+    def injected(path, previous, replacement):
+        if path == discover and b"replacement-env" in replacement:
+            discover.write_bytes(external)
+            raise OSError("synthetic second replacement failure")
+        replace(path, previous, replacement)
+
+    monkeypatch.setattr(native, "_replace_launcher", injected)
+    monkeypatch.setattr(
+        native.sys, "executable", str(tmp_path / "replacement-env" / "bin" / "python")
+    )
+    with pytest.raises(OSError, match="synthetic second replacement failure"):
+        native.register(db, EXTENSION_ID, "brave", browser, repair=True)
+    assert host.read_bytes() == before
+    assert discover.read_bytes() == external
+    assert descriptor.read_bytes() == descriptor_bytes
+    assert {item: item.read_bytes() for item in manifests} == manifests

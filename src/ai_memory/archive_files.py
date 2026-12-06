@@ -183,11 +183,80 @@ def _snapshots(db):
         yield title, text
 
 
+def _run_native_backup(binary, store, path):
+    import stat
+    import subprocess
+
+    from .revisions import SCHEMA_VERSION
+
+    db = store.connection
+    failure = "The verified native backup could not complete; no backup was published"
+    changed = "Archive changed during backup; no backup was published"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _require_no_sqlite_sidecars(path)
+    if path.exists() or path.is_symlink():
+        raise PublicInputError("Destination already exists; select a new path")
+    with tempfile.TemporaryDirectory(prefix=".memory-backup-stage-", dir=path.parent) as work:
+        stage = Path(work).resolve() / "candidate.sqlite"
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        with db:
+            # An ordinary SQLite read transaction pins the WAL/SHM already
+            # owned by Store. The native reader uses its own pinned snapshot.
+            db.execute("BEGIN")
+            db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+            try:
+                result = subprocess.run(
+                    [binary, "--owner-backup-staging", store.path, stage],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+                    timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                raise PublicInputError(failure) from None
+            if (result.returncode, result.stdout, result.stderr) != (
+                0,
+                b"memory-rust-backup-v1\n",
+                b"",
+            ):
+                raise PublicInputError(failure)
+        # With both read transactions closed, notice any intervening commit
+        # before publication, including writers outside our cooperative lock.
+        if db.execute("PRAGMA data_version").fetchone()[0] != version:
+            raise PublicInputError(changed)
+        try:
+            record = stage.lstat()
+        except OSError:
+            raise PublicInputError(failure) from None
+        if (
+            not stat.S_ISREG(record.st_mode)
+            or record.st_uid != os.geteuid()
+            or stat.S_IMODE(record.st_mode) != 0o600
+            or record.st_nlink != 1
+            or not record.st_size
+        ):
+            raise PublicInputError(failure)
+        _require_no_sqlite_sidecars(path)
+        try:
+            os.link(stage, path)
+        except FileExistsError:
+            raise PublicInputError("Destination already exists; select a new path") from None
+    return {"backup": str(path), "schema": SCHEMA_VERSION}
+
+
 def backup_archive(store, destination):
+    from ._native_helpers import bundled_helper
     from .archive_lock import archive_lock
     from .revisions import SCHEMA_VERSION
 
+    try:
+        native = bundled_helper("memory-rust-cli")
+    except ValueError:
+        raise PublicInputError("Bundled Memory backup helper unavailable") from None
     with archive_lock(store.path):
+        if native is not None:
+            return _run_native_backup(native, store, Path(destination).expanduser().absolute())
         db = store.connection
         # Keep validation and sqlite3_backup pinned to the same WAL snapshot.
         with db:
@@ -247,13 +316,45 @@ def _detach_restored_archive(store):
 
 
 def restore_archive(destination, backup):
+    from ._native_helpers import bundled_helper
     from .revisions import SCHEMA_VERSION
     from .store import Store
 
+    try:
+        native = bundled_helper("memory-rust-cli")
+    except ValueError:
+        raise PublicInputError("Bundled Memory restore helper unavailable") from None
+
     def restored_status(candidate):
         # SQLite quick_check alone can't detect missing application tables.
+        if native is not None:
+            import subprocess
+
+            # Retain the existing v2 schema upgrade on this private copy.
+            # There is no competing Python writer during the native rekey.
+            with Store(candidate, existing=True):
+                pass
+            failure = "The native restore could not disconnect the staged copy"
+            try:
+                result = subprocess.run(
+                    [native, "--owner-detach-restore-staging", candidate.resolve()],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                    env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                raise PublicInputError(failure) from None
+            if (result.returncode, result.stdout, result.stderr) != (
+                0,
+                b"memory-rust-restore-v1\n",
+                b"",
+            ):
+                raise PublicInputError(failure)
         with Store(candidate, existing=True) as restored:
-            _detach_restored_archive(restored)
+            if native is None:
+                _detach_restored_archive(restored)
             status = restored.status()
             if restored.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
                 raise PublicInputError("Could not finalize disconnected archive copy")
@@ -282,7 +383,21 @@ def restore_archive(destination, backup):
                 sync_dir = work / "prior-sync"
                 sync_dir.mkdir(mode=0o700, exist_ok=True)
                 write_private_text(sync_dir / title, text)
-            status = _publish_database(db, path, inspect_copy=restored_status)
+            if native is None:
+                status = _publish_database(db, path, inspect_copy=restored_status)
+            else:
+                with tempfile.TemporaryDirectory(
+                    prefix=".memory-restore-stage-", dir=path.parent
+                ) as staging:
+                    staged = Path(staging) / "restore.sqlite"
+                    status = _publish_database(db, staged, inspect_copy=restored_status)
+                    _require_no_sqlite_sidecars(path)
+                    try:
+                        os.link(staged, path)
+                    except FileExistsError:
+                        raise PublicInputError(
+                            "Destination already exists; select a new path"
+                        ) from None
     except BaseException:
         if owned:
             shutil.rmtree(work)

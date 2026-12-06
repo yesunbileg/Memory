@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
+from .rust_sync_inventory_inprocess import hold_graph_entry
 from .rust_sync_retry import RETRY_BIN_ENV
 
 _SEGMENT = re.compile(r"SEG-[0-9]{3,20}\Z")
@@ -26,9 +27,40 @@ def _python_holds(roots, edges):
     return held
 
 
-def upload_holds(roots, edges, *, native=True):
+def _scalar_holds(roots, edges):
+    if not edges or len(edges) > 50 or len(roots) > 50:
+        return None
+    entry = hold_graph_entry()
+    if entry is None:
+        return None
+    ordinals = dict.fromkeys(roots)
+    for parent, child in edges:
+        ordinals.setdefault(parent)
+        ordinals.setdefault(child)
+    if len(ordinals) > 50:
+        return None
+    ordinals = {segment: i for i, segment in enumerate(ordinals)}
+    root_mask = sum(1 << ordinals[segment] for segment in roots)
+    packed = [0] * 10
+    for row, (parent, child) in enumerate(edges):
+        ordinal = ordinals[parent] | (ordinals[child] << 6)
+        packed[row // 5] |= ordinal << ((row % 5) * 12)
+    answer = entry(len(ordinals), root_mask, len(edges), *packed)
+    if answer >> len(ordinals) or root_mask & ~answer:
+        return None
+    held = {segment for segment, i in ordinals.items() if answer & (1 << i)}
+    # Native receipt may deny additional work but cannot miss a held
+    # descendant. Restore exact portable policy on malformed evidence.
+    return held if all(parent not in held or child in held for parent, child in edges) else None
+
+
+def upload_holds(roots, edges, *, native=True, use_inprocess=False):
     if not roots:
         return set()
+    if use_inprocess:
+        held = _scalar_holds(roots, edges)
+        if held is not None:
+            return held
     configured = os.environ.get(RETRY_BIN_ENV) if native else None
     if configured and len(roots) <= 1024 and len(edges) <= 2048:
         nodes = roots | {node for edge in edges for node in edge}

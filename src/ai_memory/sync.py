@@ -9,14 +9,14 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import ExitStack, nullcontext, suppress
 from pathlib import Path
 
 from . import cold_archive, source_names
 from .archive_files import prune_completed_snapshots
 from .archive_lock import archive_lock
 from .diagnostics import failure_code
-from .notebook import NotebookLMError, validate_source_inventory
+from .notebook import NotebookLMAdapter, NotebookLMError, validate_source_inventory
 from .privacy import (
     MASKING_POLICY,
     find_sensitive,
@@ -25,13 +25,32 @@ from .privacy import (
     snapshot_sha256,
 )
 from .private_io import sync_directory, write_private_text
-from .publication import forget_inventory_omission, observe_inventory
+from .publication import forget_inventory_omission, observe_inventory, ordinary_unready_cleanup
 from .revisions import OutboundSnapshotConflict
 from .rust_live_sync_clock import needs_local_preparation
-from .rust_sync_cleanup import CleanupPlanUnavailable, plan_cleanup
+from .rust_sync_adopt_retained import adopt_retained
+from .rust_sync_claim_markdown import MarkdownWriterPool, claim_markdown
+from .rust_sync_cleanup import CleanupPlanUnavailable, plan_cleanup, plan_markdown_cleanup
+from .rust_sync_dispatch_journal import (
+    BATCH_BLOCKING,
+    MANUAL_REVIEW,
+    RETRYABLE,
+    native_dispatch,
+    native_failure,
+)
+from .rust_sync_finish_cleanup import finish_cleanup
 from .rust_sync_holds import upload_holds
+from .rust_sync_inventory_inprocess import (
+    inventory_planner_available,
+    inventory_planner_loaded,
+    prepare_inventory_planner,
+)
+from .rust_sync_link_ready import link_ready_source
+from .rust_sync_queue_order import plan_queue
 from .rust_sync_reconcile import MAX_CANDIDATES, Evidence, select_reconciliation
+from .rust_sync_register_upload import record_upload_registration
 from .rust_sync_retry import rust_retry
+from .rust_sync_supersede_unsent import supersede_unsent
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import LOCAL_ONLY_DOT_SEGMENTS_SQL, Store, digest
 from .sync_activity import progress_fields, sync_activity
@@ -117,6 +136,11 @@ def republish(store, segment_id):
 
 
 class SyncEngine:
+    # Developer-only injection point. Spawning the scoped Rust transaction
+    # for this existing batch made local preparation slower in release.
+    _fresh_outbound_writer = None
+    _fresh_outbound_prewarmer = None
+
     def __init__(
         self,
         store: Store,
@@ -128,6 +152,7 @@ class SyncEngine:
         docs_client=None,
     ):
         self.store, self.builder, self.adapter = store, builder, adapter
+        self._markdown_writer_pool = None
         self.output_dir = Path(output_dir)
         self.progress = progress
         self._activity = None
@@ -474,7 +499,15 @@ class SyncEngine:
             edges.update(
                 (parent, child) for parent in plan["parents"] for child in plan["children"]
             )
-        return upload_holds(roots, edges, native=native) | local_only
+        return (
+            upload_holds(
+                roots,
+                edges,
+                native=native,
+                use_inprocess=self.docs_client is None and inventory_planner_loaded(),
+            )
+            | local_only
+        )
 
     def _migrate_mapped_sources(self, held):
         """Schedule a replacement when an older archive mapped an unredacted source."""
@@ -532,34 +565,62 @@ class SyncEngine:
             old_source_ids=json.dumps(old_ids),
         )
 
-    def _enqueue(self, *, segment_ids=None):
+    def _enqueue_entries(self, segment_ids):
+        db = self.store.connection
+        # An identified attempt may need an already-staged successor to
+        # receive cleanup ownership. Preparing it is not permission to send.
+        held = self._legacy_upload_holds(include_identified=False) | self._local_only_dot_segments()
+        plan = self.store.get_setting(cold_archive.PLAN)
+        parents = set(plan["parents"]) if plan else set()
+        rows = db.execute(
+            """SELECT s.* FROM segments s LEFT JOIN source_map sm ON s.id=sm.segment_id
+               WHERE s.state!='retired' AND s.content_hash!=''
+                 AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id AND j.stage='missing')
+                 AND (sm.source_id IS NULL OR sm.revision!=s.revision) ORDER BY s.rowid"""
+        ).fetchall()
+        for row in rows:
+            if (
+                row["id"] in held
+                or row["id"] in parents
+                or (segment_ids is not None and row["id"] not in segment_ids)
+            ):
+                continue
+            existing = db.execute(
+                "SELECT * FROM sync_jobs WHERE segment_id=? AND revision=?",
+                (row["id"], row["revision"]),
+            ).fetchone()
+            yield row, existing
+
+    def _enqueue(self, *, segment_ids=None, prewarmed_writer=None):
         db = self.store.connection
         if segment_ids is None:
             self._migrate_mapped_sources(
                 self._legacy_upload_holds() | self._local_only_dot_segments()
             )
+
+        def use_prewarmed(_store, candidates, prepare, write):
+            return prewarmed_writer.claim(candidates, prepare, write)
+
+        writer = use_prewarmed if prewarmed_writer is not None else self._fresh_outbound_writer
+        if (
+            writer is not None
+            and segment_ids is None
+            and self.docs_client is None
+            and type(self.builder) is SegmentBuilder
+        ):
+            native = writer(
+                self.store,
+                lambda: self._enqueue_entries(segment_ids),
+                self._prepare_snapshot,
+                self._write_snapshot,
+            )
+            if native is True:
+                return
+            if native is False:
+                raise SnapshotError("Fresh outbound batch commit was not confirmed")
         with db:
             db.execute("BEGIN IMMEDIATE")
-            # An identified attempt may need an already-staged successor to
-            # receive cleanup ownership. Preparing it is not permission to send.
-            held = (
-                self._legacy_upload_holds(include_identified=False)
-                | self._local_only_dot_segments()
-            )
-            plan = self.store.get_setting(cold_archive.PLAN)
-            parents = set(plan["parents"]) if plan else set()
-            for row in db.execute("""SELECT s.* FROM segments s LEFT JOIN source_map sm ON s.id=sm.segment_id
-                WHERE s.state!='retired' AND s.content_hash!='' AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id AND j.stage='missing') AND (sm.source_id IS NULL OR sm.revision!=s.revision) ORDER BY s.rowid""").fetchall():
-                if (
-                    row["id"] in held
-                    or row["id"] in parents
-                    or (segment_ids is not None and row["id"] not in segment_ids)
-                ):
-                    continue
-                existing = db.execute(
-                    "SELECT * FROM sync_jobs WHERE segment_id=? AND revision=?",
-                    (row["id"], row["revision"]),
-                ).fetchone()
+            for row, existing in self._enqueue_entries(segment_ids):
                 if existing:
                     if (
                         existing["stage"] in ("pending", "blocked")
@@ -676,6 +737,7 @@ class SyncEngine:
             self._emit_progress,
             on_write=self._ack_docs_payload,
             before_mutation=protect_publication,
+            pending_claim=(segment, revision, job["id"], job["title"], sha),
         )
         plan = self.store.get_setting(cold_archive.PLAN)
         quota_predecessors = list(old)
@@ -739,17 +801,22 @@ class SyncEngine:
         # Keep the failed ID until its replacement is verified.
         self._carry_old_sources(mapping["segment_id"], [mapping["source_id"]])
 
-    def _queue_unready_sources(self, segment_ids):
+    def _queue_unready_sources(self, segment_ids, *, use_inprocess=False):
         if not segment_ids:
             return
         # Any part can make the publication unavailable. The job stays anchored
         # to its primary mapping so cleanup checks the complete revision.
         db = self.store.connection
         with db:
-            for mapping in db.execute(
+            if use_inprocess and not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            mappings = db.execute(
                 "SELECT * FROM source_map WHERE segment_id IN (SELECT value FROM json_each(?))",
                 (json.dumps(sorted(segment_ids)),),
-            ).fetchall():
+            ).fetchall()
+            if use_inprocess and ordinary_unready_cleanup(db, mappings):
+                return
+            for mapping in mappings:
                 db.execute(
                     """INSERT OR IGNORE INTO sync_jobs
                     (segment_id,revision,title,stage,new_source_id)
@@ -778,8 +845,27 @@ class SyncEngine:
         if not self.store.connection.execute("SELECT 1 FROM source_map LIMIT 1").fetchone():
             return []
         # An inventory exception is unknown state, never proof of absence.
-        sources = {source["id"]: source for source in await self._list_sources()}
-        self._queue_unready_sources(observe_inventory(self.store, list(sources.values())))
+        load = None
+        use_inprocess = False
+        if self.docs_client is None and not self.store.get_setting(DOCS_SETTING):
+            use_inprocess = inventory_planner_loaded()
+            if not use_inprocess and inventory_planner_available():
+                # Overlap the optional loader with the existing independent
+                # provider read. Never add a wait to the reconciliation path.
+                load = asyncio.create_task(asyncio.to_thread(prepare_inventory_planner))
+        try:
+            sources = {source["id"]: source for source in await self._list_sources()}
+        finally:
+            if load is not None:
+                if not load.done():
+                    load.cancel()
+                elif not load.cancelled():
+                    with suppress(Exception):
+                        use_inprocess = load.result()
+        self._queue_unready_sources(
+            observe_inventory(self.store, list(sources.values()), use_inprocess=use_inprocess),
+            use_inprocess=use_inprocess,
+        )
         if self.docs_client is not None:
             from .web_docs_publication import DocsPublisher
 
@@ -839,7 +925,14 @@ class SyncEngine:
                 evidence.append(Evidence.EXACT_CLAIMED)
             else:
                 evidence.append(Evidence.EXACT_UNCLAIMED)
-        selected = select_reconciliation(evidence)
+        selected = select_reconciliation(
+            evidence,
+            use_inprocess=(
+                self.docs_client is None
+                and inventory_planner_loaded()
+                and not self.store.get_setting(DOCS_SETTING)
+            ),
+        )
         if selected is None:
             raise UploadUncertain("Could not prove exactly one upload; no retry or deletion")
         return candidates[selected]
@@ -893,20 +986,39 @@ class SyncEngine:
                 "NotebookLM source removal is not yet confirmed.", "failed_source_cleanup"
             )
 
-    async def _upload_and_record(self, job, path, old_ids, payload_bytes):
+    async def _upload_and_record(
+        self, job, path, old_ids, payload_bytes, snapshot_sha, *, transport=None
+    ):
         db = self.store.connection
         title = source_names.submitted_markdown_name(self.store, job)
-        before = db.execute(
-            "SELECT prior_source_ids FROM sync_jobs WHERE id=?", (job["id"],)
-        ).fetchone()[0]
+        claim = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
+        before = claim["prior_source_ids"]
         prior_ids = set(json.loads(before or "[]"))
+        native_registration_failed = False
 
         def new_registration(source_id):
             return isinstance(source_id, str) and bool(source_id) and source_id not in prior_ids
 
         def record_before_transfer(source_id):
+            nonlocal native_registration_failed
             if not new_registration(source_id) or job["new_source_id"] is not None:
                 raise UploadUncertain("File registration did not return a new source identity")
+            native = (
+                record_upload_registration(self.store, claim, source_id, title, snapshot_sha)
+                if transport is None
+                else record_upload_registration(
+                    self.store, claim, source_id, title, snapshot_sha, transport=transport
+                )
+            )
+            if native is False:
+                # The SDK wraps callback errors and may attach the rejected ID.
+                # An unconfirmed native outcome cannot be salvaged as a fresh
+                # ID in the exception path or permit another upload.
+                native_registration_failed = True
+                raise UploadUncertain("File registration did not durably match the upload claim")
+            if native is True:
+                job["new_source_id"] = source_id
+                return
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if self._source_id_reserved(source_id):
@@ -929,11 +1041,32 @@ class SyncEngine:
             elapsed = time.monotonic() - started
             if not new_registration(source_id) or (tracked and source_id != job["new_source_id"]):
                 raise UploadUncertain("Upload returned an unverified source identity")
-            self._record_registration(job, source_id, old_ids)
+            if transport is None:
+                self._record_registration(job, source_id, old_ids)
         except Exception as exc:
             # notebooklm-py carries registration IDs on partial upload failures.
-            partial = job["new_source_id"] or getattr(exc, "source_id", None)
-            definitely_not_sent = getattr(exc, "definitely_not_sent", False)
+            partial = (
+                None
+                if native_registration_failed
+                else job["new_source_id"] or getattr(exc, "source_id", None)
+            )
+            definitely_not_sent = not native_registration_failed and getattr(
+                exc, "definitely_not_sent", False
+            )
+            if (
+                transport is not None
+                and not native_registration_failed
+                and not definitely_not_sent
+                and partial == job["new_source_id"]
+                and new_registration(partial)
+                and (body_failure := failure_code(exc)) in {"timeout", "network_error"}
+            ):
+                settled = transport.finish_body(partial, failure=body_failure)
+                if settled is True:
+                    # The existing failure scheduler still owns retry timing.
+                    raise
+                if settled is False:
+                    raise _DispatchDeferred("Markdown upload failure was not confirmed") from None
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 reserved_elsewhere = isinstance(partial, str) and (
@@ -963,11 +1096,27 @@ class SyncEngine:
                         ),
                     )
             raise
+        if transport is not None:
+            final = transport.finish_body(source_id)
+            if final is False:
+                # Keep the exact earlier registered ID. A restart independently
+                # checks readiness/content; neither side repeats the upload body.
+                raise _DispatchDeferred("Markdown upload completion was not confirmed")
+            if final is None:
+                self._record_registration(job, source_id, old_ids)
+            else:
+                job.update(new_source_id=source_id, old_source_ids=json.dumps(old_ids))
         self._ack_payload(payload_bytes, elapsed)
 
-    async def _finish_registration_before_stopping(self, job, path, old_ids, payload_bytes):
+    async def _finish_registration_before_stopping(
+        self, job, path, old_ids, payload_bytes, snapshot_sha, *, transport=None
+    ):
         # Keep the lock and adapter until the in-flight write has recorded its outcome.
-        operation = asyncio.create_task(self._upload_and_record(job, path, old_ids, payload_bytes))
+        operation = asyncio.create_task(
+            self._upload_and_record(
+                job, path, old_ids, payload_bytes, snapshot_sha, transport=transport
+            )
+        )
         try:
             await asyncio.shield(operation)
         except asyncio.CancelledError:
@@ -1018,6 +1167,11 @@ class SyncEngine:
             raise OutboundSnapshotConflict(job["segment_id"])
 
     async def _process(self, job) -> bool:
+        with ExitStack() as resources:
+            return await self._process_scoped(job, resources)
+
+    async def _process_scoped(self, job, resources) -> bool:
+        adopted_transport = None
         db = self.store.connection
         job = dict(job)
         if self._contains_local_only_dot(job["segment_id"]):
@@ -1032,11 +1186,17 @@ class SyncEngine:
             and not job["new_source_id"]
             and (current["revision"] != job["revision"] or current["state"] == "retired")
         ):
-            old_ids = json.loads(job["old_source_ids"])
-            if old_ids and not self._carry_old_sources(job["segment_id"], old_ids):
-                raise SnapshotError("Stale upload cleanup has no active replacement job")
-            with db:
-                db.execute("UPDATE sync_jobs SET stage='superseded' WHERE id=?", (job["id"],))
+            native = (
+                supersede_unsent(self.store, job, current) if self.docs_client is None else None
+            )
+            if native is False:
+                raise _DispatchDeferred("Stale unsent revision supersession was not confirmed")
+            if native is None:
+                old_ids = json.loads(job["old_source_ids"])
+                if old_ids and not self._carry_old_sources(job["segment_id"], old_ids):
+                    raise SnapshotError("Stale upload cleanup has no active replacement job")
+                with db:
+                    db.execute("UPDATE sync_jobs SET stage='superseded' WHERE id=?", (job["id"],))
             path.unlink(missing_ok=True)
             return False
         if job["stage"] in ("uploading", "processing", "uncertain", "registered", "ready"):
@@ -1102,7 +1262,26 @@ class SyncEngine:
                 if not job["new_source_id"]:
                     self._emit_progress("reconcile", job["segment_id"])
                     if job["stage"] in {"uploading", "uncertain"}:
-                        sources = await self.adapter.list_sources()
+                        load = None
+                        if (
+                            self.docs_client is None
+                            and not job["new_source_id"]
+                            and not inventory_planner_loaded()
+                            and inventory_planner_available()
+                            and not self.store.get_setting(DOCS_SETTING)
+                        ):
+                            # Reuse the pre-existing independent listing. No
+                            # provider validation or additional wait is moved.
+                            load = asyncio.create_task(asyncio.to_thread(prepare_inventory_planner))
+                        try:
+                            sources = await self.adapter.list_sources()
+                        finally:
+                            if load is not None:
+                                if not load.done():
+                                    load.cancel()
+                                elif not load.cancelled():
+                                    with suppress(Exception):
+                                        load.result()
                     else:
                         sources = await self._list_sources()
                     excluded_ids = set(json.loads(job["old_source_ids"]))
@@ -1115,7 +1294,27 @@ class SyncEngine:
                         new_id = await self._prove_uncertain_registration(
                             job, sources, text, excluded_ids
                         )
-                        self._record_registration(job, new_id, old, adopted=True)
+                        if (
+                            self.docs_client is None
+                            and type(self.adapter) is NotebookLMAdapter
+                            and current["revision"] == job["revision"]
+                            and current["state"] != "retired"
+                        ):
+                            adopted_transport = resources.enter_context(
+                                adopt_retained(
+                                    self.store, job, new_id, old, text, self.adapter.notebook_id
+                                )
+                            )
+                        if adopted_transport == "conflict":
+                            raise UploadUncertain(
+                                "Earlier upload evidence changed before reconciliation"
+                            )
+                        if adopted_transport is False:
+                            raise _DispatchDeferred("Retained source adoption was not confirmed")
+                        if adopted_transport is None:
+                            self._record_registration(job, new_id, old, adopted=True)
+                        else:
+                            job.update(new_source_id=new_id, old_source_ids=json.dumps(old))
                         finalize_uncertain = True
                     else:
                         # Account for foreign sources too, and reserve the 50th slot for replacement.
@@ -1163,29 +1362,64 @@ class SyncEngine:
                             write_private_text(upload_path, text)
                             # File size is the staged UTF-8 payload, not transport bytes.
                             payload_bytes = upload_path.stat().st_size
-                            with db:
-                                db.execute("BEGIN IMMEDIATE")
-                                if self._pending_snapshot_changed(job["id"]):
-                                    raise SnapshotError("Pending segment changed before upload")
-                                if job["segment_id"] in self._dispatch_upload_holds(native=False):
-                                    # Recheck after awaiting remote inventory, on the same
-                                    # transaction that would claim an outbound attempt.
-                                    raise _DispatchDeferred
-                                raw = text.encode("utf-8")
-                                self._check_outbound_approval(job, raw, snapshot_sha256(raw))
-                                source_names.set_markdown_submission_name(self.store, job)
-                                db.execute(
-                                    "UPDATE sync_jobs SET stage='uploading',old_source_ids=?,prior_source_ids=?,failure_phase=NULL WHERE id=?",
-                                    (
-                                        json.dumps(old),
-                                        json.dumps([s["id"] for s in sources]),
-                                        job["id"],
-                                    ),
+                            raw = text.encode("utf-8")
+                            approved_sha = snapshot_sha256(raw)
+                            inventory_ids = [source["id"] for source in sources]
+                            lease = (
+                                claim_markdown(
+                                    self.store,
+                                    job,
+                                    raw,
+                                    approved_sha,
+                                    old,
+                                    inventory_ids,
+                                    self.adapter.notebook_id,
+                                    self._markdown_writer_pool,
                                 )
-                            self._emit_progress("upload", job["segment_id"])
-                            await self._finish_registration_before_stopping(
-                                job, upload_path, old, payload_bytes
+                                if self.docs_client is None
+                                and type(self.adapter) is NotebookLMAdapter
+                                else nullcontext(None)
                             )
+                            with lease as transport:
+                                if transport is False:
+                                    if self._pending_snapshot_changed(job["id"]):
+                                        raise SnapshotError("Pending segment changed before upload")
+                                    self._check_outbound_approval(job, raw, approved_sha)
+                                    raise _DispatchDeferred(
+                                        "Markdown upload claim was not confirmed"
+                                    )
+                                if transport is None:
+                                    with db:
+                                        db.execute("BEGIN IMMEDIATE")
+                                        if self._pending_snapshot_changed(job["id"]):
+                                            raise SnapshotError(
+                                                "Pending segment changed before upload"
+                                            )
+                                        if job["segment_id"] in self._dispatch_upload_holds(
+                                            native=False
+                                        ):
+                                            # Recheck after awaiting remote inventory, on the same
+                                            # transaction that would claim an outbound attempt.
+                                            raise _DispatchDeferred
+                                        self._check_outbound_approval(job, raw, approved_sha)
+                                        source_names.set_markdown_submission_name(self.store, job)
+                                        db.execute(
+                                            "UPDATE sync_jobs SET stage='uploading',old_source_ids=?,prior_source_ids=?,failure_phase=NULL WHERE id=?",
+                                            (
+                                                json.dumps(old),
+                                                json.dumps([s["id"] for s in sources]),
+                                                job["id"],
+                                            ),
+                                        )
+                                self._emit_progress("upload", job["segment_id"])
+                                await self._finish_registration_before_stopping(
+                                    job,
+                                    upload_path,
+                                    old,
+                                    payload_bytes,
+                                    approved_sha,
+                                    transport=transport,
+                                )
             if not (
                 self._has_registration(job["new_source_id"]) or self._adopted(job["new_source_id"])
             ):
@@ -1203,6 +1437,7 @@ class SyncEngine:
                 ready = observed.get("ready") is True
             else:
                 ready = False
+            needs_ready_checkpoint = not ready and not finalize_uncertain
             if not ready:
                 with db:
                     db.execute(
@@ -1215,36 +1450,53 @@ class SyncEngine:
                 # registration across retries; explicit terminal failures are
                 # reconciled separately by the batch.
                 await self.adapter.wait_ready(job["new_source_id"])
-                if not finalize_uncertain:
-                    # Preserve the ordinary acknowledged-readiness checkpoint.
-                    with db:
-                        db.execute(
-                            "UPDATE sync_jobs SET stage='ready',error=NULL,failure_phase=NULL WHERE id=?",
-                            (job["id"],),
-                        )
             # For a previously ambiguous send, keep the fence until the
             # readiness proof and mapping commit together.
-            with db:
-                if current["revision"] != job["revision"] or current["state"] == "retired":
-                    if not self._carry_old_sources(
-                        job["segment_id"],
-                        [job["new_source_id"], *json.loads(job["old_source_ids"])],
-                    ):
-                        raise SnapshotError("Replacement cleanup pending")
+            native_linked = None
+            if (
+                self.docs_client is None
+                and current["revision"] == job["revision"]
+                and current["state"] != "retired"
+            ):
+                native_linked = (
+                    link_ready_source(self.store, job, checkpoint=needs_ready_checkpoint)
+                    if adopted_transport is None
+                    else link_ready_source(self.store, job, transport=adopted_transport)
+                )
+            if native_linked is None and needs_ready_checkpoint:
+                # Unsupported bindings/schema keep the same durable
+                # readiness checkpoint before their portable link step.
+                with db:
                     db.execute(
-                        "UPDATE sync_jobs SET stage='superseded',error=NULL,failure_phase=NULL WHERE id=?",
+                        "UPDATE sync_jobs SET stage='ready',error=NULL,failure_phase=NULL WHERE id=?",
                         (job["id"],),
                     )
-                    return False
-                self.store.attest_source(job["new_source_id"], job["segment_id"], job["revision"])
-                db.execute(
-                    "INSERT OR REPLACE INTO source_map(segment_id,source_id,revision) VALUES(?,?,?)",
-                    (job["segment_id"], job["new_source_id"], job["revision"]),
-                )
-                db.execute(
-                    "UPDATE sync_jobs SET stage='cleanup',error=NULL,failure_phase=NULL WHERE id=?",
-                    (job["id"],),
-                )
+            if native_linked is False:
+                raise _DispatchDeferred("Ready source linkage was not confirmed")
+            if native_linked is None:
+                with db:
+                    if current["revision"] != job["revision"] or current["state"] == "retired":
+                        if not self._carry_old_sources(
+                            job["segment_id"],
+                            [job["new_source_id"], *json.loads(job["old_source_ids"])],
+                        ):
+                            raise SnapshotError("Replacement cleanup pending")
+                        db.execute(
+                            "UPDATE sync_jobs SET stage='superseded',error=NULL,failure_phase=NULL WHERE id=?",
+                            (job["id"],),
+                        )
+                        return False
+                    self.store.attest_source(
+                        job["new_source_id"], job["segment_id"], job["revision"]
+                    )
+                    db.execute(
+                        "INSERT OR REPLACE INTO source_map(segment_id,source_id,revision) VALUES(?,?,?)",
+                        (job["segment_id"], job["new_source_id"], job["revision"]),
+                    )
+                    db.execute(
+                        "UPDATE sync_jobs SET stage='cleanup',error=NULL,failure_phase=NULL WHERE id=?",
+                        (job["id"],),
+                    )
         self._emit_progress("cleanup", job["segment_id"])
         old_ids = json.loads(job["old_source_ids"])
         sources = {s["id"]: s for s in await self._list_sources()}
@@ -1371,6 +1623,16 @@ class SyncEngine:
                         "UPDATE google_docs_parts SET source_id=NULL,indexed_hash=NULL WHERE source_id=?",
                         (old_id,),
                     )
+        native_finished = (
+            finish_cleanup(self.store, job)
+            if self.docs_client is None and not finishing_archive and not plan
+            else None
+        )
+        if native_finished is False:
+            raise _DispatchDeferred("Cleanup completion was not confirmed")
+        if native_finished is True:
+            path.unlink(missing_ok=True)
+            return True
         with db:
             db.execute(
                 "UPDATE sync_jobs SET stage='done',error=NULL,failure_phase=NULL,next_attempt=0 WHERE id=?",
@@ -1404,6 +1666,18 @@ class SyncEngine:
             }
             for sid in dict.fromkeys(old_ids)
         ]
+        if (
+            type(self.adapter) is NotebookLMAdapter
+            and self.docs_client is None
+            and not (docs_parts or finishing)
+        ):
+            try:
+                native = plan_markdown_cleanup(candidates)
+            except CleanupPlanUnavailable:
+                raise SnapshotError("Bundled predecessor cleanup proof unavailable") from None
+            if native is not None:
+                steps, _ = native
+                return steps
         destructive = any(
             item["owned"] and item["present"] and not item["replacement"] for item in candidates
         )
@@ -1463,29 +1737,70 @@ class SyncEngine:
     async def _drain_queue(self, result, changed, *, segment_ids=None):
         db = self.store.connection
         # Reconciliation/cleanup for retired parents always finishes before later uploads.
-        jobs = db.execute("""SELECT * FROM sync_jobs j WHERE stage NOT IN ('done','superseded','missing') AND NOT EXISTS (SELECT 1 FROM sync_jobs hold WHERE hold.segment_id=j.segment_id AND hold.stage='missing')
-            ORDER BY CASE WHEN stage IN ('uploading','uncertain','registered','processing','ready','cleanup') THEN 0
-            WHEN EXISTS(SELECT 1 FROM segment_parents p WHERE p.segment_id=j.segment_id) THEN 1 ELSE 2 END,id""").fetchall()
-        if segment_ids is not None:
-            jobs = [job for job in jobs if job["segment_id"] in segment_ids]
+        jobs = plan_queue(
+            db,
+            segment_ids,
+            use_inprocess=self.docs_client is None and inventory_planner_loaded(),
+        )
+        if jobs is None:
+            rows = db.execute("""SELECT id,segment_id FROM sync_jobs j WHERE stage NOT IN ('done','superseded','missing') AND NOT EXISTS (SELECT 1 FROM sync_jobs hold WHERE hold.segment_id=j.segment_id AND hold.stage='missing')
+                ORDER BY CASE WHEN stage IN ('uploading','uncertain','registered','processing','ready','cleanup') THEN 0
+                WHEN EXISTS(SELECT 1 FROM segment_parents p WHERE p.segment_id=j.segment_id) THEN 1 ELSE 2 END,id""")
+            jobs = [
+                row["id"] for row in rows if segment_ids is None or row["segment_id"] in segment_ids
+            ]
         if jobs:
             self._batch_serial += 1
             self._batch = [0, len(jobs), 0]
             self._emit_progress("reconcile")
+        previous_pool = self._markdown_writer_pool
+        pool = (
+            MarkdownWriterPool()
+            if len(jobs) > 1
+            and self.docs_client is None
+            and type(self.adapter) is NotebookLMAdapter
+            else None
+        )
+        dispatch_load = None
+        if (
+            len(jobs) > 1
+            and self.docs_client is None
+            and not inventory_planner_loaded()
+            and inventory_planner_available()
+            and not self.store.get_setting(DOCS_SETTING)
+        ):
+            # The first dispatch retains the established helper. Optional FFI
+            # startup overlaps the queue's already-authorized provider waits.
+            dispatch_load = asyncio.create_task(asyncio.to_thread(prepare_inventory_planner))
         try:
-            return await self._drain_batch(result, changed, jobs)
+            with pool if pool is not None else nullcontext():
+                self._markdown_writer_pool = pool
+                return await self._drain_batch(result, changed, jobs)
         finally:
+            if dispatch_load is not None:
+                if not dispatch_load.done():
+                    dispatch_load.cancel()
+                elif not dispatch_load.cancelled():
+                    with suppress(Exception):
+                        dispatch_load.result()
+            self._markdown_writer_pool = previous_pool
             self._batch = None
 
     async def _drain_batch(self, result, changed, jobs):
         db = self.store.connection
         held = self._dispatch_upload_holds()
         reported_cutovers = set()
-        for job in jobs:
+        for job_id in jobs:
             cancelled = False
             try:
-                job = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
-                if job is None or job["stage"] in ("done", "superseded", "missing"):
+                job = db.execute(
+                    """SELECT * FROM sync_jobs j WHERE id=?
+                    AND stage NOT IN ('done','superseded','missing')
+                    AND NOT EXISTS (SELECT 1 FROM sync_jobs hold
+                        WHERE hold.segment_id=j.segment_id AND hold.stage='missing')""",
+                    (job_id,),
+                ).fetchone()
+                if job is None:
                     continue
                 if self._contains_local_only_dot(job["segment_id"]):
                     result["blocked"].append(
@@ -1537,21 +1852,32 @@ class SyncEngine:
                         ).fetchone()
                         is not None
                     )
-                if (
+                automatic_review_hold = bool(
                     self._automatic
                     and db.execute(
                         """SELECT 1 FROM sync_jobs WHERE segment_id=? AND error=?
                        AND stage NOT IN ('done','superseded','missing')""",
                         (job["segment_id"], DocsReconciliationRequired.code_value),
                     ).fetchone()
-                ):
-                    result["deferred"] += 1
-                    continue
-                if (
-                    not review
-                    and job["next_attempt"] > time.time()
-                    and not self._pending_snapshot_changed(job["id"])
-                ):
+                )
+                now = time.time()
+                # Avoid a second local lookup unless changed bytes can matter.
+                # The predicate observes SQLite; the child decides eligibility.
+                waiting = not review and job["next_attempt"] > now
+                changed_snapshot = (
+                    waiting and not automatic_review_hold and self._pending_snapshot_changed(job_id)
+                )
+                permitted = native_dispatch(
+                    job,
+                    now,
+                    changed=changed_snapshot,
+                    review=review,
+                    hold=automatic_review_hold,
+                    use_inprocess=self.docs_client is None and inventory_planner_loaded(),
+                )
+                if permitted is None:
+                    permitted = not automatic_review_hold and (not waiting or changed_snapshot)
+                if not permitted:
                     result["deferred"] += 1
                     continue
                 try:
@@ -1612,7 +1938,37 @@ class SyncEngine:
                                 except Exception:
                                     # Retry cleanup without discarding a committed source.
                                     kind = "failed_source_cleanup"
+                    disposition = RETRYABLE
                     if isinstance(exc, DocsReconciliationRequired):
+                        disposition = MANUAL_REVIEW
+                    elif isinstance(exc, SourceQuota) or kind in {
+                        "auth_required",
+                        "docs_web_auth_required",
+                    }:
+                        disposition = BATCH_BLOCKING
+                    failed_at, previous_attempts = time.time(), job["attempts"]
+                    journal = native_failure(
+                        disposition,
+                        failed_at,
+                        previous_attempts,
+                        use_inprocess=self.docs_client is None and inventory_planner_loaded(),
+                    )
+                    if journal is None:
+                        if disposition == MANUAL_REVIEW:
+                            journal = ("review", None, None)
+                        else:
+                            retry = rust_retry(failed_at, previous_attempts)
+                            if retry is None:
+                                retry = (
+                                    previous_attempts + 1,
+                                    failed_at + min(3600, 30 * 2 ** min(previous_attempts, 7)),
+                                )
+                            action = (
+                                "retry_stop" if disposition == BATCH_BLOCKING else "retry_continue"
+                            )
+                            journal = (action, *retry)
+                    action, attempts, next_attempt = journal
+                    if action == "review":
                         with db:
                             db.execute(
                                 """UPDATE sync_jobs SET error=?,failure_phase=?
@@ -1628,16 +1984,8 @@ class SyncEngine:
                         )
                         logger.warning("Sync %s: %s (%s)", job["segment_id"], kind, exc.observation)
                         continue
-                    # The optional child computes only scheduling arithmetic.
-                    # No provider operation or persisted stage is replayed here.
-                    failed_at = time.time()
-                    previous_attempts = job["attempts"]
-                    receipt = rust_retry(failed_at, previous_attempts)
-                    if receipt is None:
-                        attempts = previous_attempts + 1
-                        next_attempt = failed_at + min(3600, 30 * 2 ** min(previous_attempts, 7))
-                    else:
-                        attempts, next_attempt = receipt
+                    # The native policy chooses the journal action. The archive
+                    # owner still persists it and never replays the provider call.
                     with db:
                         db.execute(
                             """UPDATE sync_jobs SET attempts=attempts+1,next_attempt=?,error=? WHERE id=?""",
@@ -1658,10 +2006,7 @@ class SyncEngine:
                         next_attempt,
                         failure["attempts"],
                     )
-                    if isinstance(exc, SourceQuota) or kind in {
-                        "auth_required",
-                        "docs_web_auth_required",
-                    }:
+                    if action == "retry_stop":
                         return "blocked"
             except asyncio.CancelledError:
                 cancelled = True
@@ -1824,10 +2169,22 @@ class SyncEngine:
         else:
             self._emit_progress("prepare")
         try:
-            with reconcile_timing(automatic=self._automatic):
-                self._emit_progress("reconcile")
-                result["blocked"].extend(await self._reconcile_mapped_sources())
-                self._enqueue()
+            prewarmer = self._fresh_outbound_prewarmer
+            worker = (
+                prewarmer(self.store, require_inventory=True)
+                if prewarmer is not None
+                and self.docs_client is None
+                and type(self.builder) is SegmentBuilder
+                else None
+            )
+            with worker if worker is not None else nullcontext():
+                with reconcile_timing(automatic=self._automatic):
+                    self._emit_progress("reconcile")
+                    result["blocked"].extend(await self._reconcile_mapped_sources())
+                    if worker is None:
+                        self._enqueue()
+                    else:
+                        self._enqueue(prewarmed_writer=worker)
         except OutboundSnapshotConflict as exc:
             _record_outbound_conflict(result, exc)
             result["status"] = self.store.status()

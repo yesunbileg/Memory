@@ -154,6 +154,18 @@ def collect_into(
     from .collectors import codex_rollout_files, codex_thread_metadata, collect, selected_source
 
     platform = platform.lower()
+    if platform == "codex":
+        from .rust_codex_first import collect_reviewed_codex
+
+        reviewed = collect_reviewed_codex(store, path, account)
+        if reviewed is not None:
+            return reviewed
+    elif platform == "opencode":
+        from .rust_opencode_json import collect_wheel_opencode
+
+        reviewed = collect_wheel_opencode(store, path, account)
+        if reviewed is not None:
+            return reviewed
     # Hash the selected source even when it is missing or inaccessible. Its
     # identity stays stable across failure/recovery, without retaining its path.
     path = Path(path).expanduser().absolute()

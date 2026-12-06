@@ -1,0 +1,1159 @@
+//! Evaluated typed provider bridge. Public RPC identities and protocol frames
+//! stay in Rust; the authenticated in-process application's private peer sees
+//! only validated {token, name, arguments} calls and token cancellation.
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::Shutdown,
+    os::{fd::AsFd, unix::net::UnixStream},
+    process::ExitCode,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 4 * 1024 * 1024;
+const MAX_ACTIVE: usize = 32;
+const MAX_TOOLS: usize = 64;
+const MAX_CONTROLS: usize = 16;
+const MAX_CONTROL_BURST: usize = 4;
+// Sum retained public IDs and not-yet-dispatched private bytes. The bounded
+// reader and current writer each have at most one additional bounded frame.
+const MAX_STAGED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INTEGER_ID_DIGITS: usize = 4300;
+const MAX_RESYNC: usize = 16 * 1024 * 1024;
+const MAX_LARGE_RESULT: usize = 16 * 1024 * 1024;
+const MAX_LARGE_RETAINED: usize = 24 * 1024 * 1024;
+const RESULT_CHUNK: usize = 64 * 1024;
+const LATEST: &str = "2025-11-25";
+const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", LATEST];
+
+fn line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
+    bytes.clear();
+    if input.take(LIMIT as u64 + 1).read_until(b'\n', bytes)? == 0 {
+        return Ok(false);
+    }
+    if bytes.len() > LIMIT || !bytes.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid frame size",
+        ));
+    }
+    Ok(true)
+}
+
+// Called after the bounded reader found a prefix without a newline. Never
+// inspect or buffer the discarded bytes, and never mistake them for a frame.
+fn resync(input: &mut impl BufRead) -> io::Result<bool> {
+    let mut remaining = MAX_RESYNC;
+    while remaining > 0 {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        let available = chunk.len().min(remaining);
+        if let Some(end) = chunk[..available].iter().position(|byte| *byte == b'\n') {
+            input.consume(end + 1);
+            return Ok(true);
+        }
+        input.consume(available);
+        remaining -= available;
+    }
+    Ok(false)
+}
+
+fn private_frame(value: &Value) -> serde_json::Result<Option<Vec<u8>>> {
+    let mut frame = serde_json::to_vec(value)?;
+    if frame.len() >= LIMIT {
+        return Ok(None);
+    }
+    frame.push(b'\n');
+    Ok(Some(frame))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum PublicId {
+    Text(String),
+    Integer(Box<RawValue>),
+}
+
+impl PartialEq for PublicId {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a.get() == b.get(),
+            _ => false,
+        }
+    }
+}
+
+fn public_id(raw: Option<&&RawValue>) -> Result<Option<PublicId>, ()> {
+    let Some(raw) = raw else { return Ok(None) };
+    let lexeme = raw.get();
+    if lexeme.starts_with('"') {
+        return serde_json::from_str::<String>(lexeme)
+            .map(|decoded| Some(PublicId::Text(decoded)))
+            .map_err(|_| ());
+    }
+    let digits = lexeme.strip_prefix('-').unwrap_or(lexeme);
+    // RawValue already checked the JSON grammar. SDK integer identifiers
+    // exclude bools, floats, exponents, objects and arrays; never coerce them.
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(None);
+    }
+    if digits.len() > MAX_INTEGER_ID_DIGITS {
+        return Err(());
+    }
+    // CPython's int model normalizes JSON -0; its cancellation can use either
+    // spelling, while a text identifier "0" remains a distinct key.
+    let exact = if lexeme == "-0" {
+        serde_json::from_str::<&RawValue>("0")
+            .map_err(|_| ())?
+            .to_owned()
+    } else {
+        (*raw).to_owned()
+    };
+    Ok(Some(PublicId::Integer(exact)))
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PublicResponse<'a> {
+    Result {
+        jsonrpc: &'static str,
+        id: &'a PublicId,
+        result: Value,
+    },
+    Error {
+        jsonrpc: &'static str,
+        id: &'a PublicId,
+        error: Value,
+    },
+}
+
+fn tool_failure<'a>(id: &'a PublicId, code: &str, message: &str) -> PublicResponse<'a> {
+    let body = json!({"error":{
+        "code":code,
+        "message":message
+    }});
+    result(
+        id,
+        json!({
+            "content":[{"type":"text","text":body.to_string()}],
+            "structuredContent":body,"isError":true
+        }),
+    )
+}
+
+fn send(output: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *output, value)?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+fn invalid(id: &PublicId) -> PublicResponse<'_> {
+    PublicResponse::Error {
+        jsonrpc: "2.0",
+        id,
+        error: json!({
+            "code":-32602,"message":"Invalid request parameters","data":""
+        }),
+    }
+}
+
+fn overloaded(id: &PublicId) -> PublicResponse<'_> {
+    PublicResponse::Error {
+        jsonrpc: "2.0",
+        id,
+        error: json!({"code":-32000,"message":"Too many pending requests; retry after an earlier request completes"}),
+    }
+}
+
+fn unsupported(id: &PublicId) -> PublicResponse<'_> {
+    PublicResponse::Error {
+        jsonrpc: "2.0",
+        id,
+        error: json!({
+            "code":-32601,"message":"Method not found"
+        }),
+    }
+}
+
+fn cancelled_reply(id: &PublicId) -> PublicResponse<'_> {
+    PublicResponse::Error {
+        jsonrpc: "2.0",
+        id,
+        error: json!({
+            "code":0,"message":"Request cancelled"
+        }),
+    }
+}
+
+fn shape_id(value: &Value) -> bool {
+    value.is_string() || value.is_i64() || value.is_u64()
+}
+
+fn optional(value: &Value, predicate: fn(&Value) -> bool) -> bool {
+    value.is_null() || predicate(value)
+}
+
+fn request_params(params: &Value) -> bool {
+    optional(params, Value::is_object)
+        && optional(&params["task"], Value::is_object)
+        && optional(&params["task"]["ttl"], |ttl| ttl.is_i64() || ttl.is_u64())
+        && optional(&params["_meta"], Value::is_object)
+        && optional(&params["_meta"]["progressToken"], |token| {
+            shape_id(token)
+                || token.is_boolean()
+                || token.as_f64().is_some_and(|value| value.fract() == 0.0)
+        })
+}
+
+fn fields(raw: &str) -> Option<HashMap<String, &RawValue>> {
+    match raw.as_bytes().first() {
+        Some(b'{') => serde_json::from_str(raw).ok(),
+        _ if raw == "null" => Some(HashMap::new()),
+        _ => None,
+    }
+}
+
+fn optional_raw(
+    object: &HashMap<String, &RawValue>,
+    name: &str,
+    predicate: impl FnOnce(&str) -> bool,
+) -> bool {
+    object
+        .get(name)
+        .is_none_or(|raw| raw.get() == "null" || predicate(raw.get()))
+}
+
+fn raw_integer(raw: &str) -> Option<bool> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(digits.len() <= MAX_INTEGER_ID_DIGITS)
+}
+
+fn raw_string(raw: &str) -> bool {
+    raw.starts_with('"') && serde_json::from_str::<String>(raw).is_ok()
+}
+
+fn progress_token(raw: &str) -> bool {
+    if raw_string(raw) || matches!(raw, "true" | "false") {
+        return true;
+    }
+    if let Some(bounded) = raw_integer(raw) {
+        return bounded;
+    }
+    // The pinned SDK's lax integer alternative admits fractional notation
+    // only if it resolves to an integral float strictly inside signed i64.
+    raw.parse::<f64>().is_ok_and(|n| {
+        let upper = (1u64 << 63) as f64;
+        n > -upper && n < upper && n.fract() == 0.0
+    })
+}
+
+fn control_params(raw: &str, list: bool) -> bool {
+    let Some(params) = fields(raw) else {
+        return false;
+    };
+    optional_raw(&params, "task", |task| {
+        fields(task)
+            .is_some_and(|task| optional_raw(&task, "ttl", |ttl| raw_integer(ttl) == Some(true)))
+    }) && optional_raw(&params, "_meta", |meta| {
+        fields(meta).is_some_and(|meta| optional_raw(&meta, "progressToken", progress_token))
+    }) && (!list || optional_raw(&params, "cursor", raw_string))
+}
+
+fn result(id: &PublicId, result: Value) -> PublicResponse<'_> {
+    PublicResponse::Result {
+        jsonrpc: "2.0",
+        id,
+        result,
+    }
+}
+
+fn malformed() -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/message","params":{
+        "level":"error","logger":"mcp.server.exception_handler","data":"Internal Server Error"
+    }})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateReply<'a> {
+    token: u64,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    cancelled: Option<bool>,
+    result_too_large: Option<bool>,
+    valid_request: Option<bool>,
+    result_begin: Option<usize>,
+    result_chunk: Option<usize>,
+}
+
+impl<'a> PrivateReply<'a> {
+    fn payload(&self) -> io::Result<ReplyKind<'a>> {
+        match (
+            self.result,
+            self.cancelled,
+            self.result_too_large,
+            self.valid_request,
+            self.result_begin,
+            self.result_chunk,
+        ) {
+            (Some(raw), None, None, None, None, None) if raw.get().starts_with('{') => {
+                Ok(ReplyKind::Result(raw))
+            }
+            (None, Some(true), None, None, None, None) => Ok(ReplyKind::Cancelled),
+            (None, None, Some(true), None, None, None) => Ok(ReplyKind::Oversized),
+            (None, None, None, Some(valid), None, None) => Ok(ReplyKind::Control(valid)),
+            (None, None, None, None, Some(size), None) => Ok(ReplyKind::Begin(size)),
+            (None, None, None, None, None, Some(size)) => Ok(ReplyKind::Chunk(size)),
+            _ => Err(io::Error::other("bad private result")),
+        }
+    }
+}
+
+enum ReplyKind<'a> {
+    Result(&'a RawValue),
+    Cancelled,
+    Oversized,
+    InvalidLarge,
+    Control(bool),
+    Begin(usize),
+    Chunk(usize),
+}
+
+struct LargeReply {
+    expected: usize,
+    received: usize,
+    payload: Option<Vec<u8>>,
+}
+
+enum ChunkProgress {
+    More,
+    Finished(Option<Vec<u8>>),
+}
+
+#[derive(Default)]
+struct LargeInbox {
+    replies: HashMap<u64, LargeReply>,
+    retained: usize,
+}
+
+impl LargeInbox {
+    fn begin(&mut self, token: u64, expected: usize, cancelled: bool) -> io::Result<()> {
+        if !(1..=MAX_LARGE_RESULT).contains(&expected) || self.replies.contains_key(&token) {
+            return Err(io::Error::other("invalid private result size"));
+        }
+        let payload = if !cancelled && self.retained + expected <= MAX_LARGE_RETAINED {
+            self.retained += expected;
+            Some(Vec::with_capacity(expected))
+        } else {
+            None
+        };
+        self.replies.insert(
+            token,
+            LargeReply {
+                expected,
+                received: 0,
+                payload,
+            },
+        );
+        Ok(())
+    }
+
+    fn drop_reply(&mut self, token: u64) -> Option<Vec<u8>> {
+        let reply = self.replies.remove(&token)?;
+        if reply.payload.is_some() {
+            self.retained -= reply.expected;
+        }
+        reply.payload
+    }
+
+    fn chunk(
+        &mut self,
+        token: u64,
+        size: usize,
+        input: &mut impl Read,
+        scratch: &mut [u8],
+    ) -> io::Result<ChunkProgress> {
+        let reply = self
+            .replies
+            .get_mut(&token)
+            .ok_or_else(|| io::Error::other("private chunk without manifest"))?;
+        if size == 0 || size > scratch.len() || size > reply.expected - reply.received {
+            return Err(io::Error::other("invalid private chunk size"));
+        }
+        if let Some(payload) = reply.payload.as_mut() {
+            // Keep the full response private until validation, but read directly
+            // into its bounded destination rather than copy through scratch.
+            let before = payload.len();
+            payload.resize(before + size, 0);
+            input.read_exact(&mut payload[before..])?;
+        } else {
+            input.read_exact(&mut scratch[..size])?;
+        }
+        reply.received += size;
+        if reply.received == reply.expected {
+            Ok(ChunkProgress::Finished(self.drop_reply(token)))
+        } else {
+            Ok(ChunkProgress::More)
+        }
+    }
+}
+
+// RawValue preserves whitespace, but MCP stdio must emit exactly one line.
+// Validate the complete received object before writing any public bytes.
+fn validate_large(payload: &[u8]) -> Option<&RawValue> {
+    if payload.first() != Some(&b'{') || payload.contains(&b'\n') || payload.contains(&b'\r') {
+        return None;
+    }
+    serde_json::from_slice(payload).ok()
+}
+
+#[derive(Serialize)]
+struct PublicResult<'a> {
+    jsonrpc: &'static str,
+    id: &'a PublicId,
+    result: &'a RawValue,
+}
+
+struct Entry {
+    id: PublicId,
+    id_bytes: usize,
+    classify: bool,
+    active: bool,
+    cancelled: bool,
+    emitting: bool,
+    started: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Pending {
+    sequence: u64,
+    calls: HashMap<u64, Entry>,
+    tooling: VecDeque<(u64, Vec<u8>)>,
+    controls: VecDeque<(u64, Vec<u8>)>,
+    cancels: VecDeque<u64>,
+    active_tools: usize,
+    tools_count: usize,
+    controls_count: usize,
+    controls_since_tool: usize,
+    retained_bytes: usize,
+    closed: bool,
+}
+
+impl Pending {
+    fn remove(&mut self, token: u64) -> Option<Entry> {
+        let entry = self.calls.remove(&token)?;
+        self.retained_bytes -= entry.id_bytes;
+        if entry.classify {
+            self.controls_count -= 1;
+        } else {
+            self.tools_count -= 1;
+            if entry.active {
+                self.active_tools -= 1;
+            }
+        }
+        Some(entry)
+    }
+}
+
+#[derive(Default)]
+struct Front {
+    state: Mutex<Pending>,
+    changed: Condvar,
+}
+
+enum Admission {
+    Accepted,
+    Invalid,
+    Full,
+}
+
+impl Front {
+    fn lock(&self) -> io::Result<MutexGuard<'_, Pending>> {
+        self.state.lock().map_err(|_| io::Error::other("pending"))
+    }
+
+    fn admit(
+        &self,
+        id: &PublicId,
+        classify: bool,
+        started: Option<Instant>,
+        frame: impl FnOnce(u64) -> Value,
+    ) -> io::Result<Admission> {
+        let mut state = self.lock()?;
+        if state.calls.values().any(|entry| entry.id == *id) {
+            return Ok(Admission::Invalid);
+        }
+        if state.closed
+            || (!classify && state.tools_count == MAX_TOOLS)
+            || (classify && state.controls_count == MAX_CONTROLS)
+        {
+            return Ok(Admission::Full);
+        }
+        let sequence = state
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("sequence exhausted"))?;
+        let Some(frame) = private_frame(&frame(sequence))? else {
+            return Ok(Admission::Invalid);
+        };
+        let id_bytes = match id {
+            PublicId::Text(text) => text.len(),
+            PublicId::Integer(integer) => integer.get().len(),
+        };
+        if state.retained_bytes + frame.len() + id_bytes > MAX_STAGED_BYTES {
+            return Ok(Admission::Full);
+        }
+        state.sequence = sequence;
+        state.retained_bytes += frame.len() + id_bytes;
+        state.calls.insert(
+            sequence,
+            Entry {
+                id: id.clone(),
+                id_bytes,
+                classify,
+                active: false,
+                cancelled: false,
+                emitting: false,
+                started,
+            },
+        );
+        if classify {
+            state.controls_count += 1;
+            state.controls.push_back((sequence, frame));
+        } else {
+            state.tools_count += 1;
+            state.tooling.push_back((sequence, frame));
+        }
+        self.changed.notify_one();
+        Ok(Admission::Accepted)
+    }
+
+    fn cancel(&self, id: &PublicId) -> io::Result<Option<PublicId>> {
+        let mut state = self.lock()?;
+        let Some((token, active)) = state
+            .calls
+            .iter()
+            .find(|(_, entry)| {
+                entry.id == *id && !entry.cancelled && !entry.classify && !entry.emitting
+            })
+            .map(|(token, entry)| (*token, entry.active))
+        else {
+            return Ok(None);
+        };
+        if active {
+            state.calls.get_mut(&token).expect("present").cancelled = true;
+            state.cancels.push_back(token);
+            self.changed.notify_one();
+            return Ok(None);
+        }
+        // Staged requests never touch the provider. Return their public
+        // cancellation immediately without replaying them through Python.
+        let index = state
+            .tooling
+            .iter()
+            .position(|(queued, _)| *queued == token)
+            .ok_or_else(|| io::Error::other("staged request absent"))?;
+        let (_, frame) = state.tooling.remove(index).expect("checked index");
+        state.retained_bytes -= frame.len();
+        Ok(state.remove(token).map(|entry| entry.id))
+    }
+
+    fn next(&self) -> io::Result<Option<Vec<u8>>> {
+        let mut state = self.lock()?;
+        loop {
+            if state.closed {
+                return Ok(None);
+            }
+            if let Some(token) = state.cancels.pop_front() {
+                return Ok(private_frame(&json!({"op":"cancel","token":token}))?);
+            }
+            let tool_ready = state.active_tools < MAX_ACTIVE && !state.tooling.is_empty();
+            let classify = !state.controls.is_empty()
+                && (!tool_ready || state.controls_since_tool < MAX_CONTROL_BURST);
+            let queued = if classify {
+                state.controls_since_tool = (state.controls_since_tool + 1).min(MAX_CONTROL_BURST);
+                state.controls.pop_front()
+            } else if tool_ready {
+                state.controls_since_tool = 0;
+                state.tooling.pop_front()
+            } else {
+                None
+            };
+            if let Some((token, frame)) = queued {
+                state.retained_bytes -= frame.len();
+                state
+                    .calls
+                    .get_mut(&token)
+                    .ok_or_else(|| io::Error::other("unpaired request"))?
+                    .active = true;
+                if !classify {
+                    state.active_tools += 1;
+                }
+                return Ok(Some(frame));
+            }
+            state = self
+                .changed
+                .wait(state)
+                .map_err(|_| io::Error::other("pending"))?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.lock() {
+            state.closed = true;
+            self.changed.notify_all();
+        }
+    }
+}
+
+fn private_output(mut peer: UnixStream, front: &Front) -> io::Result<()> {
+    while let Some(frame) = front.next()? {
+        peer.write_all(&frame)?;
+    }
+    Ok(())
+}
+
+fn public(
+    mut input: impl BufRead,
+    front: &Front,
+    init: Value,
+    tools: &RawValue,
+    profiling: bool,
+) -> io::Result<()> {
+    let mut initialized = false;
+    let mut bytes = Vec::new();
+    loop {
+        match line(&mut input, &mut bytes) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                send(&mut io::stdout().lock(), &malformed())?;
+                if bytes.last() == Some(&b'\n') || resync(&mut input)? {
+                    continue;
+                }
+                // No delimiter within the recoverable tail budget.
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+        let started = profiling.then(Instant::now);
+        let Ok(message) = serde_json::from_slice::<HashMap<String, &RawValue>>(&bytes) else {
+            send(&mut io::stdout().lock(), &malformed())?;
+            continue;
+        };
+        let jsonrpc = message
+            .get("jsonrpc")
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+        let method = message
+            .get("method")
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+        let params_raw = message.get("params").map(|raw| raw.get()).unwrap_or("null");
+        let Ok(id) = public_id(message.get("id")) else {
+            send(&mut io::stdout().lock(), &malformed())?;
+            continue;
+        };
+        if jsonrpc.as_deref() != Some("2.0")
+            || method.is_none()
+            || !(params_raw == "null" || params_raw.starts_with('{'))
+        {
+            send(&mut io::stdout().lock(), &malformed())?;
+            continue;
+        }
+        let method = method.as_deref().expect("checked");
+        // Cancellation's public target uses the same lossless strict ID
+        // decoder as the original request. Do not send either ID to Python.
+        if id.is_none() && method == "notifications/cancelled" {
+            if let Ok(params) = serde_json::from_str::<HashMap<String, &RawValue>>(params_raw) {
+                let Ok(target) = public_id(params.get("requestId")) else {
+                    send(&mut io::stdout().lock(), &malformed())?;
+                    continue;
+                };
+                let reason_ok = params.get("reason").is_none_or(|raw| {
+                    raw.get() == "null" || serde_json::from_str::<String>(raw.get()).is_ok()
+                });
+                let meta_ok = params
+                    .get("_meta")
+                    .is_none_or(|raw| raw.get() == "null" || raw.get().starts_with('{'));
+                if let Some(target) = target.filter(|_| reason_ok && meta_ok) {
+                    if let Some(cancelled) = front.cancel(&target)? {
+                        send(&mut io::stdout().lock(), &cancelled_reply(&cancelled))?;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(id) = id.as_ref() {
+            if matches!(method, "ping" | "tools/list") {
+                let list = method == "tools/list";
+                let mut output = io::stdout().lock();
+                if (list && !initialized) || !control_params(params_raw, list) {
+                    send(&mut output, &invalid(id))?;
+                } else if list {
+                    send(
+                        &mut output,
+                        &PublicResult {
+                            jsonrpc: "2.0",
+                            id,
+                            result: tools,
+                        },
+                    )?;
+                } else {
+                    send(&mut output, &result(id, json!({})))?;
+                }
+                continue;
+            }
+        }
+        let Ok(params) = serde_json::from_str::<Value>(params_raw) else {
+            send(&mut io::stdout().lock(), &malformed())?;
+            continue;
+        };
+        let Some(id) = id.as_ref() else {
+            if method == "notifications/initialized" && optional(&params["_meta"], Value::is_object)
+            {
+                initialized = true;
+            }
+            continue;
+        };
+        let params = &params;
+        let response = match method {
+            "initialize"
+                if request_params(params)
+                    && params["protocolVersion"].is_string()
+                    && params["capabilities"].is_object()
+                    && params["clientInfo"]["name"].is_string()
+                    && params["clientInfo"]["version"].is_string() =>
+            {
+                let wanted = params["protocolVersion"].as_str().expect("checked");
+                let mut reply = init.clone();
+                reply["protocolVersion"] = json!(if VERSIONS.contains(&wanted) {
+                    wanted
+                } else {
+                    LATEST
+                });
+                initialized = true;
+                result(id, reply)
+            }
+            "tools/call"
+                if initialized
+                    && params["name"].is_string()
+                    && request_params(params)
+                    && optional(&params["arguments"], Value::is_object) =>
+            {
+                match front.admit(id, false, started, |token| {
+                    json!({
+                        "op":"call","token":token,"name":params["name"],
+                        "arguments":params["arguments"].as_object().cloned().unwrap_or_default(),
+                    })
+                })? {
+                    Admission::Accepted => continue,
+                    Admission::Invalid => invalid(id),
+                    Admission::Full => overloaded(id),
+                }
+            }
+            method
+                if initialized
+                    && !matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") =>
+            {
+                // Pydantic's exact URL, literal and method-specific validation
+                // matters only for these unimplemented control requests. The
+                // private peer returns a Boolean, never a public ID or error.
+                match front.admit(id, true, started, |token| {
+                    json!({
+                        "op":"classify","token":token,"method":method,"params":params,
+                    })
+                })? {
+                    Admission::Accepted => continue,
+                    Admission::Invalid => invalid(id),
+                    Admission::Full => overloaded(id),
+                }
+            }
+            _ => invalid(id),
+        };
+        send(&mut io::stdout().lock(), &response)?;
+    }
+}
+
+fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
+    let profiling = trace.is_some();
+    // Only an inherited anonymous connection can release the stdio gate.
+    let mut peer = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+    peer.set_read_timeout(Some(Duration::from_millis(350)))?;
+    peer.set_write_timeout(Some(Duration::from_millis(350)))?;
+    peer.write_all(b"memory-mcp-typed-v2\n")?;
+    let mut input = BufReader::new(peer);
+    let mut bytes = Vec::new();
+    if !line(&mut input, &mut bytes)? {
+        return Err(io::Error::other("gate closed"));
+    }
+    let startup: Value = serde_json::from_slice(&bytes)?;
+    let init = &startup["initialize"];
+    let tools = &startup["tool_list"];
+    if startup["version"] != 2
+        || init["serverInfo"]["name"] != "AI Memory"
+        || !init["capabilities"]["tools"].is_object()
+        || tools["tools"]
+            .as_array()
+            .is_none_or(|tools| tools.len() != 3)
+    {
+        return Err(io::Error::other("bad private bootstrap"));
+    }
+    input.get_ref().set_read_timeout(None)?;
+    input.get_ref().set_write_timeout(None)?;
+    let peer = input.get_ref().try_clone()?;
+    let writer_peer = peer.try_clone()?;
+    let front = Arc::new(Front::default());
+    let public_state = front.clone();
+    let writer_state = front.clone();
+    // Tools are fixed by the private boot frame for this connection. Retain
+    // one validated serialization rather than clone the schema on every page.
+    let (init, tools) = (init.clone(), serde_json::value::to_raw_value(tools)?);
+    thread::spawn(move || {
+        let _ = public(io::stdin().lock(), &public_state, init, &tools, profiling);
+        public_state.close();
+        let _ = peer.shutdown(Shutdown::Write);
+    });
+    thread::spawn(move || {
+        if let Ok(writer) = writer_peer.try_clone() {
+            let _ = private_output(writer, &writer_state);
+        }
+        writer_state.close();
+        let _ = writer_peer.shutdown(Shutdown::Write);
+    });
+    let mut large = LargeInbox::default();
+    let mut scratch = vec![0u8; RESULT_CHUNK];
+    while line(&mut input, &mut bytes)? {
+        let decode_started = profiling.then(Instant::now);
+        let reply: PrivateReply<'_> = serde_json::from_slice(&bytes)?;
+        let token = reply.token;
+        let completed;
+        let payload = match reply.payload()? {
+            ReplyKind::Begin(size) => {
+                let state = front.lock()?;
+                let entry = state
+                    .calls
+                    .get(&token)
+                    .filter(|entry| entry.active && !entry.classify && !entry.emitting)
+                    .ok_or_else(|| io::Error::other("private manifest without a tool"))?;
+                large.begin(token, size, entry.cancelled)?;
+                continue;
+            }
+            ReplyKind::Chunk(size) => match large.chunk(token, size, &mut input, &mut scratch)? {
+                ChunkProgress::More => continue,
+                ChunkProgress::Finished(None) => ReplyKind::Oversized,
+                ChunkProgress::Finished(Some(chunked)) => {
+                    completed = chunked;
+                    match validate_large(&completed) {
+                        Some(raw) => ReplyKind::Result(raw),
+                        None => ReplyKind::InvalidLarge,
+                    }
+                }
+            },
+            ReplyKind::Cancelled => {
+                large.drop_reply(token);
+                ReplyKind::Cancelled
+            }
+            payload if !large.replies.contains_key(&token) => payload,
+            _ => return Err(io::Error::other("conflicting chunked result")),
+        };
+        let mut state = front.lock()?;
+        if let Some(entry) = state.calls.get_mut(&token) {
+            if !entry.active
+                || entry.emitting
+                || entry.classify != matches!(payload, ReplyKind::Control(_))
+            {
+                return Err(io::Error::other("unexpected reply kind"));
+            }
+            if entry.cancelled
+                && matches!(
+                    payload,
+                    ReplyKind::Result(_) | ReplyKind::Oversized | ReplyKind::InvalidLarge
+                )
+            {
+                continue;
+            }
+            let start = entry.started;
+            let output_started = profiling.then(Instant::now);
+            let id = entry.id.clone();
+            let cancelled = entry.cancelled;
+            entry.emitting = true;
+            // Keep ownership to reject duplicate IDs until stdout completes,
+            // but do not hold the admission lock across the client's read.
+            drop(state);
+            match (payload, cancelled) {
+                (ReplyKind::Cancelled, true) => {
+                    send(&mut io::stdout().lock(), &cancelled_reply(&id))?
+                }
+                (ReplyKind::Oversized, false) => send(
+                    &mut io::stdout().lock(),
+                    &tool_failure(
+                        &id,
+                        "mcp_result_too_large",
+                        "This result exceeds the transport limit. Try a narrower request.",
+                    ),
+                )?,
+                (ReplyKind::InvalidLarge, false) => send(
+                    &mut io::stdout().lock(),
+                    &tool_failure(
+                        &id,
+                        "mcp_result_invalid",
+                        "The tool result could not be delivered.",
+                    ),
+                )?,
+                (ReplyKind::Result(raw), false) => send(
+                    &mut io::stdout().lock(),
+                    &PublicResult {
+                        jsonrpc: "2.0",
+                        id: &id,
+                        result: raw,
+                    },
+                )?,
+                (ReplyKind::Control(true), false) => {
+                    send(&mut io::stdout().lock(), &unsupported(&id))?
+                }
+                (ReplyKind::Control(false), false) => {
+                    send(&mut io::stdout().lock(), &invalid(&id))?
+                }
+                _ => return Err(io::Error::other("unexpected control reply")),
+            }
+            front.lock()?.remove(token);
+            front.changed.notify_one();
+            if let (Some(trace), Some(start), Some(decode), Some(output)) =
+                (trace.as_mut(), start, decode_started, output_started)
+            {
+                let row = format!(
+                    "{{\"typed_phase\":\"rust\",\"token\":{},\"total_ns\":{},\"reply_parse_ns\":{},\"stdout_ns\":{}}}\n",
+                    token,
+                    start.elapsed().as_nanos(),
+                    output.duration_since(decode).as_nanos(),
+                    output.elapsed().as_nanos(),
+                );
+                let _ = trace.write_all(row.as_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn serve(trace_fd: Option<i32>) -> ExitCode {
+    std::panic::set_hook(Box::new(|_| {}));
+    let trace = trace_fd.and_then(|fd| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(format!("/proc/self/fd/{fd}"))
+            .ok()
+    });
+    if run(trace).is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_result_must_be_one_valid_object_on_one_public_line() {
+        assert!(validate_large(br#"{"content":"escaped \n newline"}"#).is_some());
+        assert!(validate_large(b"{\n\"content\":[]}").is_none());
+        assert!(validate_large(b"{\r\"content\":[]}").is_none());
+        assert!(validate_large(b"{}{}").is_none());
+        assert!(validate_large(b"{\"missing\":}").is_none());
+        assert!(validate_large(b"[]").is_none());
+    }
+
+    #[test]
+    fn large_reply_assembly_is_per_token_and_exact() {
+        let mut inbox = LargeInbox::default();
+        let mut scratch = [0u8; 8];
+        inbox.begin(1, 8, false).unwrap();
+        inbox.begin(2, 2, false).unwrap();
+        assert!(inbox.begin(1, 1, false).is_err());
+        assert!(matches!(
+            inbox
+                .chunk(1, 4, &mut &b"{\"a\""[..], &mut scratch)
+                .unwrap(),
+            ChunkProgress::More
+        ));
+        assert!(matches!(
+            inbox.chunk(2, 2, &mut &b"{}"[..], &mut scratch).unwrap(),
+            ChunkProgress::Finished(Some(payload)) if payload == b"{}"
+        ));
+        assert!(inbox.chunk(1, 5, &mut io::empty(), &mut scratch).is_err());
+        assert!(matches!(
+            inbox.chunk(1, 4, &mut &b": 1}"[..], &mut scratch).unwrap(),
+            ChunkProgress::Finished(Some(payload)) if payload == b"{\"a\": 1}"
+        ));
+        assert_eq!(inbox.retained, 0);
+    }
+
+    #[test]
+    fn large_reply_budget_and_cancel_do_not_hold_other_slots() {
+        let mut inbox = LargeInbox::default();
+        inbox.begin(1, MAX_LARGE_RESULT, false).unwrap();
+        inbox.begin(2, MAX_LARGE_RESULT, false).unwrap();
+        assert_eq!(inbox.retained, MAX_LARGE_RESULT);
+        assert!(inbox.replies[&2].payload.is_none());
+        inbox.drop_reply(1);
+        assert_eq!(inbox.retained, 0);
+        inbox.begin(3, MAX_LARGE_RESULT, true).unwrap();
+        assert!(inbox.replies[&3].payload.is_none());
+        inbox.begin(4, MAX_LARGE_RESULT, false).unwrap();
+        assert_eq!(inbox.retained, MAX_LARGE_RESULT);
+        assert!(inbox.begin(5, MAX_LARGE_RESULT + 1, false).is_err());
+    }
+
+    #[test]
+    fn control_bursts_cannot_starve_queued_tools() {
+        let front = Front::default();
+        for i in 0..8 {
+            let id = PublicId::Text(format!("control-{i}"));
+            assert!(matches!(
+                front
+                    .admit(
+                        &id,
+                        true,
+                        None,
+                        |token| json!({"op":"classify","token":token})
+                    )
+                    .unwrap(),
+                Admission::Accepted
+            ));
+        }
+        let tool = PublicId::Text("tool".into());
+        assert!(matches!(
+            front
+                .admit(
+                    &tool,
+                    false,
+                    None,
+                    |token| json!({"op":"call","token":token})
+                )
+                .unwrap(),
+            Admission::Accepted
+        ));
+        for _ in 0..MAX_CONTROL_BURST {
+            let packet: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
+            assert_eq!(packet["op"], "classify");
+        }
+        let packet: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
+        assert_eq!(packet["op"], "call");
+    }
+
+    #[test]
+    fn staged_byte_limit_is_reusable_without_sending_cancelled_work() {
+        let front = Front::default();
+        let large = "x".repeat(3 * 1024 * 1024);
+        let one = PublicId::Text("one".into());
+        let two = PublicId::Text("two".into());
+        let three = PublicId::Text("three".into());
+        let frame = |token| json!({"op":"call","token":token,"padding":large});
+        assert!(matches!(
+            front.admit(&one, false, None, frame).unwrap(),
+            Admission::Accepted
+        ));
+        assert!(matches!(
+            front.admit(&two, false, None, frame).unwrap(),
+            Admission::Accepted
+        ));
+        assert!(matches!(
+            front.admit(&three, false, None, frame).unwrap(),
+            Admission::Full
+        ));
+        assert!(front.cancel(&one).unwrap().as_ref() == Some(&one));
+        assert!(matches!(
+            front.admit(&three, false, None, frame).unwrap(),
+            Admission::Accepted
+        ));
+        let packet: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
+        assert_eq!(packet["token"], 2);
+        let packet: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
+        assert_eq!(packet["token"], 3);
+        assert!(front.lock().unwrap().retained_bytes <= MAX_STAGED_BYTES);
+        front.close();
+        assert!(front.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn strict_public_ids_keep_numeric_and_text_correlations_distinct() {
+        fn id(text: &str) -> Option<PublicId> {
+            let raw: &RawValue = serde_json::from_str(text).unwrap();
+            public_id(Some(&raw)).unwrap()
+        }
+        assert!(id("-0") == id("0"));
+        assert!(id(r#""0""#) != id("0"));
+        assert!(id(r#""0""#) == id(r#""0""#));
+        let huge = "18446744073709551616";
+        let known = id(huge).unwrap();
+        assert_eq!(serde_json::to_string(&known).unwrap(), huge);
+        assert!(id(huge) != id("18446744073709551617"));
+        for invalid in ["true", "null", "1.0", "-0.0", "1E4", "{}", "[]"] {
+            assert!(id(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn borrowed_private_result_remains_one_validated_public_frame() {
+        let bytes =
+            r#"{"token":3,"result":{"text":"\n{invalid}","unicode":"🐧","n":1}}"#.as_bytes();
+        let wire: PrivateReply<'_> = serde_json::from_slice(bytes).unwrap();
+        let ReplyKind::Result(raw) = wire.payload().unwrap() else {
+            panic!("tool result");
+        };
+        let id = PublicId::Text("typed:3".into());
+        let mut output = Vec::new();
+        send(
+            &mut output,
+            &PublicResult {
+                jsonrpc: "2.0",
+                id: &id,
+                result: raw,
+            },
+        )
+        .unwrap();
+        assert_eq!(output.iter().filter(|byte| **byte == b'\n').count(), 1);
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["id"], "typed:3");
+        assert_eq!(reply["result"]["unicode"], "🐧");
+        assert!(
+            serde_json::from_slice::<PrivateReply<'_>>(
+                br#"{"token":3,"result":{},"cancelled":true,"unexpected":1}"#
+            )
+            .is_err()
+        );
+        let invalid: PrivateReply<'_> =
+            serde_json::from_slice(br#"{"token":3,"result":[]}"#).unwrap();
+        assert!(invalid.payload().is_err());
+    }
+
+    #[test]
+    fn resync_preserves_next_frame_without_treating_tails_as_requests() {
+        let mut input = BufReader::with_capacity(4, "untrusted-tail\n{}\n".as_bytes());
+        assert!(resync(&mut input).unwrap());
+        let mut next = String::new();
+        input.read_line(&mut next).unwrap();
+        assert_eq!(next, "{}\n");
+    }
+
+    #[test]
+    fn resync_stops_at_the_tail_budget_without_allocating_the_tail() {
+        let mut input = BufReader::new(
+            io::repeat(b'x')
+                .take(MAX_RESYNC as u64)
+                .chain(&[b'\n', b'a'][..]),
+        );
+        assert!(!resync(&mut input).unwrap());
+        let mut left = Vec::new();
+        assert_eq!(input.read_to_end(&mut left).unwrap(), 2);
+        assert_eq!(left, b"\na");
+    }
+}

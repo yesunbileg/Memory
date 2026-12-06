@@ -3,7 +3,19 @@
 import fcntl
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+
+_HELD_ARCHIVE_LOCKS = ContextVar("memory_held_archive_locks", default=())
+
+
+def current_archive_lock_fd(path):
+    """Borrow the current caller's cooperative lock FD for a synchronous worker."""
+    lock_path = Path(str(Path(path).expanduser().resolve()) + ".sync.lock")
+    for held_path, lease in reversed(_HELD_ARCHIVE_LOCKS.get()):
+        if held_path == lock_path and lease[0] is not None:
+            return lease[0]
+    return None
 
 
 class ArchiveBusyError(RuntimeError):
@@ -26,9 +38,13 @@ def archive_lock(path: Path | str):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ArchiveBusyError("Another archive operation or sync worker is active") from exc
+        lease = [fd]
+        active = _HELD_ARCHIVE_LOCKS.set((*_HELD_ARCHIVE_LOCKS.get(), (lock_path, lease)))
         try:
             yield
         finally:
+            lease[0] = None
+            _HELD_ARCHIVE_LOCKS.reset(active)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)

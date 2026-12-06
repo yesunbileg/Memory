@@ -152,7 +152,7 @@ fn normalized_rows(db: &Connection) -> Value {
     })
 }
 
-fn assert_python_parity(db: &Connection) {
+pub(super) fn assert_python_parity(db: &Connection) {
     let oracle: Value = serde_json::from_str(ORACLE).unwrap();
     assert_eq!(normalized_rows(db), oracle["expected"]);
 }
@@ -546,3 +546,54 @@ fn crash_child() {
 
 #[path = "opencode_receipt_rehearsal.rs"]
 mod opencode_receipt_rehearsal;
+
+#[test]
+fn ordinary_browser_post_commit_fence_loss_is_not_portable_and_exact_replay_is_unchanged() {
+    use super::{OrdinaryBrowserError, apply_ordinary_local_browser_packet};
+    use std::cell::Cell;
+
+    let (_fixture, mut db) = Fixture::new();
+    let instance = "a".repeat(32);
+    db.execute(
+        "INSERT OR REPLACE INTO settings VALUES ('archive_instance_id',?1)",
+        [serde_json::to_string(&instance).unwrap()],
+    )
+    .unwrap();
+    let source = json!({
+        "source": "chatgpt-web", "adapter": "chatgpt-web", "archive_instance_id": instance,
+        "conversations": [{
+            "externalId": "independent-thread", "provider": "openai",
+            "metadata": {"url": "https://chatgpt.com/c/independent-thread",
+                         "accountId": "acct", "capturePrincipal": ["user", "acct"]},
+            "messages": [{"role":"user", "content":"synthetic", "createdAt":1700000000000_i64,
+                          "metadata":{"id":"stable"},
+                          "parts":[{"id":"p-1","type":"text","text":"synthetic"}]}],
+        }],
+    });
+    let wire = serde_json::to_vec(&source).unwrap();
+    let records =
+        crate::browser_capture_normalize::normalize_direct_chatgpt_capture(&wire).unwrap();
+    let observed = Cell::new(0);
+    let starting = state(&db);
+    let result = apply_ordinary_local_browser_packet(&mut db, &instance, &records, || {
+        observed.set(observed.get() + 1);
+        // Gate 4 is the first check after SQLite's confirmed COMMIT.
+        if observed.get() == 4 {
+            Err(Error::OwnerRequired)
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(observed.get(), 4);
+    assert_eq!(result, Err(OrdinaryBrowserError::Unconfirmed));
+    let committed = state(&db);
+    assert_eq!((committed.0, committed.1), (starting.0 + 1, starting.1 + 1));
+    let replay = apply_ordinary_local_browser_packet(&mut db, &instance, &records, || Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (replay.created, replay.updated, replay.unchanged),
+        (0, 0, 1)
+    );
+    assert_eq!(state(&db), committed);
+}

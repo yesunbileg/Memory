@@ -24,6 +24,9 @@ docs = [
 login = [
     { name = "notebooklm-py", extra = ["cookies"] },
 ]
+tui = [
+    { name = "textual" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -40,8 +43,9 @@ requires-dist = [
     { name = "notebooklm-py", specifier = "==0.8.6" },
     { name = "notebooklm-py", extras = ["cookies"], marker = "extra == 'login'", specifier = "==0.8.6" },
     { name = "playwright", marker = "extra == 'docs'", specifier = "==1.62.0" },
+    { name = "textual", marker = "extra == 'tui'", specifier = "==8.2.8" },
 ]
-provides-extras = ["login", "docs"]
+provides-extras = ["login", "docs", "tui"]
 
 [package.metadata.requires-dev]
 dev = [

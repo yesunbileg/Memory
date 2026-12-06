@@ -12,7 +12,7 @@ uv sync --frozen
 python3 config/install_hooks.py --db "$PWD/data/conversations.sqlite"
 ```
 
-The integration calls the installed `ai-memory` executable. Keep the checkout, virtual environment and archive available at their configured paths. If you move them, run the setup command again. It records paths under `~/.config/ai-memory/hooks.json`. Use `--account NAME` to match a non-default account label used for your manual imports. The installer runs on your machine. Updating the repository elsewhere does not install or enable anything in your personal clients.
+For the Rust-first Linux installation, [install the native wheel in the same environment](local-testing.mn.md#1-кодоо-шинэчлэх) after syncing dependencies. The integration calls the installed `ai-memory` executable. Keep the checkout, virtual environment and archive available at their configured paths. If you move them, run the setup command again. It records paths under `~/.config/ai-memory/hooks.json`. Use `--account NAME` to match a non-default account label used for your manual imports. The installer runs on your machine. Updating the repository elsewhere does not install or enable anything in your personal clients.
 
 ## Codex
 
@@ -52,3 +52,37 @@ mem --db "$PWD/data/conversations.sqlite"
 ```
 
 An event can only save what its client has already written. If a turn is missing, check the client loaded the integration, the machine has access to the configured paths and the event completed. Repeated native message IDs are deduplicated. A configured notebook and enabled automatic sync allow captures to wake the publisher. Use `/auto off` to pause automatic publication. For missed events or historical data, run an explicit [one-time import](../README.md#import-existing-histories-once).
+
+### Native local lifecycle intake on Linux
+
+The installed native wheel can handle a first `hook codex` Stop or
+`hook opencode` idle event without Python or Node when it targets the
+private default archive under the `local` account. It admits first writes
+in an empty transcript archive and an exact replay of the sole matching
+session. Codex requires a
+closed, standalone, canonical unindexed JSONL rollout; OpenCode requires a
+closed, standalone canonical v1/v2 SQLite donor with exactly one session.
+The event's session ID must match the source; event text is not archived.
+An ephemeral Codex Stop can also succeed without writing a transcript.
+
+The Hook writer uses the existing archive lock and one SQLite transaction
+to verify the schema, inode and safe local scope. A stored NotebookLM ID
+qualifies only with explicit auto-sync off and no queued, mapped, registered
+or other local evidence of provider activity. The native success has the
+same empty stdout and exit 0 as the existing hook and does not wake the
+publisher. Unknown event encodings, indexed Codex rollouts, active or
+multi-session donors, custom accounts, updated or partial transcripts, and
+backfills still use the existing hook with the exact original stdin. Exact
+replays first verify the entire existing transcript, versions and Codex rank
+and order records, then retain Python's identical checkpoint replacement
+order (including row IDs) without revising the conversation. The hook does
+not store a donor fingerprint or source ownership receipt. A longer snapshot
+from a second path may match every old message, but that alone does not prove
+same-source suffix ownership. Once a concrete native
+transaction is selected, a changed source or storage failure does not
+switch writers.
+
+`scripts/check_wheel_local_lifecycle_hook.py NATIVE PORTABLE` compares the
+installed commands against disposable paired archives, including the
+16 MiB stdin boundary, unsupported events, foreign session IDs and
+configured archive refusal when work is already queued.

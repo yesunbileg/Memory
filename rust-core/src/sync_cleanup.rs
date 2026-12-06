@@ -35,6 +35,10 @@ pub enum Hold {
     UnverifiedReplacementLink,
 }
 
+pub const fn should_detach(owned: bool, replacement: bool) -> bool {
+    owned && !replacement
+}
+
 /// Preserve predecessor order and collapse identical repeated obligations.
 /// An owned, present predecessor requires explicit matching Drive IDs for
 /// every applicable replacement part. Missing disclosure is not identity proof.
@@ -55,7 +59,7 @@ pub fn plan<'a>(
             }
             continue;
         }
-        if !old.owned || old.replacement {
+        if !should_detach(old.owned, old.replacement) {
             continue;
         }
         if old.present {

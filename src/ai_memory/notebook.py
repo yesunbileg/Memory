@@ -41,8 +41,20 @@ def _private_sdk_logging():
 
         def safe_record(*args, **kwargs):
             record = previous(*args, **kwargs)
-            if _private_sdk_call.get() and record.name.partition(".")[0] in _sdk_log_namespaces:
-                record.msg = "NotebookLM SDK diagnostic withheld."
+            if not _private_sdk_call.get():
+                return record
+            # MCP's session validator calls module-level logging.warning, so
+            # the logger name is "root" even when the diagnostic contains a
+            # complete untrusted notification or Pydantic's rejected value.
+            mcp_session_root = record.name == "root" and record.pathname.replace(
+                "\\", "/"
+            ).endswith("/mcp/shared/session.py")
+            if mcp_session_root or record.name.partition(".")[0] in _sdk_log_namespaces:
+                record.msg = (
+                    "MCP SDK diagnostic withheld."
+                    if mcp_session_root
+                    else "NotebookLM SDK diagnostic withheld."
+                )
                 record.args = ()
                 record.exc_info = record.exc_text = record.stack_info = None
             return record

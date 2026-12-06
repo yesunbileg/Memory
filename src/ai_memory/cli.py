@@ -26,7 +26,9 @@ class _PrivateArgumentParser(argparse.ArgumentParser):
 
 
 def parser():
-    p = _PrivateArgumentParser(description="Lossless AI archive → NotebookLM → MCP")
+    p = _PrivateArgumentParser(
+        prog="ai-memory", description="Lossless AI archive → NotebookLM → MCP"
+    )
     p.add_argument(
         "--db", type=Path, default=Path(os.environ.get("AI_MEMORY_DB", "data/conversations.sqlite"))
     )
@@ -177,6 +179,16 @@ def parser():
         help="Refresh a verified existing host launcher after moving the Python environment",
     )
     connect.add_argument("--port", type=int, default=41770)
+    connect.add_argument(
+        "--reviewed-isolated-writer",
+        action="store_true",
+        help="Enroll a new browser host against a reviewed, preprovisioned Rust writer",
+    )
+    connect.add_argument("--isolated-socket", type=Path, help="Local reviewed writer socket")
+    connect.add_argument(
+        "--isolated-service-uid", type=int, help="Expected distinct Linux service UID"
+    )
+    connect.add_argument("--isolated-archive-id", help="Expected archive instance ID")
     sub.add_parser("mcp", help="Serve the three memory MCP tools over stdio")
     hook = sub.add_parser("hook", help="Import one completed session from a native hook on stdin")
     clients = hook.add_subparsers(dest="platform", required=True)
@@ -438,8 +450,11 @@ def execute(args, *, progress=None):
 
         return run_demo(args.output)
     if args.command == "mcp":
+        from .entrypoint import isolated_mcp_requested
         from .gateway import stdio_main
 
+        if isolated_mcp_requested():
+            raise PublicInputError("Reviewed isolated MCP requires the installed native command")
         asyncio.run(stdio_main(args.db))
         return None
     if args.command == "hook":
@@ -452,6 +467,36 @@ def execute(args, *, progress=None):
             )
             kick_sync(store)
         return None
+    if args.command == "connect":
+        socket_path = getattr(args, "isolated_socket", None)
+        service_uid = getattr(args, "isolated_service_uid", None)
+        archive_id = getattr(args, "isolated_archive_id", None)
+        reviewed = getattr(args, "reviewed_isolated_writer", False)
+        if reviewed or any(x is not None for x in (socket_path, service_uid, archive_id)):
+            if (
+                not reviewed
+                or socket_path is None
+                or service_uid is None
+                or not archive_id
+                or not args.extension_id
+                or args.repair_native
+                or args.port != 41770
+            ):
+                raise PublicInputError(
+                    "Reviewed writer enrollment requires the socket, service UID, "
+                    "archive ID and extension ID, without --repair-native or a custom port."
+                )
+            from .native import register_isolated
+
+            return register_isolated(
+                archive_id,
+                args.extension_id,
+                args.browser,
+                socket_path,
+                service_uid,
+                reviewed=True,
+                user_data_dir=args.browser_user_data_dir,
+            )
     if args.command == "connect" and args.repair_native and not args.extension_id:
         raise PublicInputError("--repair-native requires --extension-id.")
     if args.command == "connect" and args.extension_id:
@@ -575,6 +620,12 @@ def execute(args, *, progress=None):
                 kick_sync(store)
             return store.status()
         if args.command == "auto":
+            if args.mode == "status":
+                from .rust_cli_status import native_auto_status
+
+                status = native_auto_status(store)
+                if status is not None:
+                    return status
             if args.mode != "status":
                 from .auto_publish import kick_sync
 
@@ -590,7 +641,8 @@ def execute(args, *, progress=None):
             from .auto_publish import kick_sync
 
             result = collect_into(store, args.platform, args.path, args.account)
-            kick_sync(store)
+            if getattr(store, "_local_collect_no_publish", False) is not True:
+                kick_sync(store)
             return result
         if args.command == "preview":
             from .preview import preview
@@ -625,12 +677,28 @@ def execute(args, *, progress=None):
         if args.command == "source-names":
             return asyncio.run(rename_notebook_sources(store, docs_only=args.docs_only))
         if args.command == "show":
+            from .rust_cli_status import native_show
+
+            conversation = native_show(store, args.conversation_id)
+            if conversation is not None:
+                return conversation
             return store.get_conversation(args.conversation_id)
+        if args.command == "status":
+            from .rust_cli_status import native_status
+
+            report = native_status(store)
+            if report is not None:
+                return report
         return store.status()
 
 
 def main(argv=None, *, progress=None):
     args = parser().parse_args(argv)
+    if args.command == "mcp":
+        from .entrypoint import isolated_mcp_requested, refuse_compatibility_mcp
+
+        if isolated_mcp_requested():
+            return refuse_compatibility_mcp()
     try:
         result = execute(args, progress=progress) if progress else execute(args)
     except KeyboardInterrupt:

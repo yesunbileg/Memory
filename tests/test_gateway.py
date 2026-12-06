@@ -699,3 +699,192 @@ async def test_whitespace_remote_answer_is_a_structured_mcp_error(tmp_path):
     payload = decode(result)
     assert payload["error"]["code"] == "empty_answer"
     assert "answer" not in payload
+
+
+async def test_mcp_inventory_preload_never_waits_or_replays_the_provider(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from ai_memory import gateway
+
+    archive = tmp_path / "fixture.sqlite"
+    seed_archive(archive)
+    started = threading.Event()
+    release = threading.Event()
+    loaded = threading.Event()
+    events = []
+
+    def load():
+        started.set()
+        assert release.wait(timeout=15)
+        loaded.set()
+        return True
+
+    class Provider(SimulatedNotebook):
+        async def list_sources(self):
+            events.append("provider")
+            while len(events) == 3 and not started.is_set():
+                await asyncio.sleep(0.005)
+            return [{"id": "owned-source", "ready": True}] + [
+                {"id": f"fixture-{i}", "ready": i != 3 or len(events) == 7} for i in range(4)
+            ]
+
+    canonical = gateway.observe_inventory
+
+    def observe(store, inventory, *, use_inprocess):
+        events.append(use_inprocess)
+        return canonical(store, inventory)
+
+    monkeypatch.setattr(gateway, "inventory_planner_loaded", loaded.is_set)
+    monkeypatch.setattr(gateway, "inventory_planner_available", lambda: True)
+    monkeypatch.setattr(gateway, "prepare_inventory_planner", load)
+    monkeypatch.setattr(gateway, "observe_inventory", observe)
+    fake = Provider([{"source_id": "owned-source"}])
+    try:
+        async with (
+            asyncio.timeout(8),
+            create_connected_server_and_client_session(
+                gateway.create_server(archive, adapter=fake)
+            ) as client,
+        ):
+            first = await client.call_tool("memory_ask", {"question": "Synthetic lookup"})
+            assert not first.isError and not started.is_set()
+            assert events == ["provider", False]
+            second = await client.call_tool("memory_ask", {"question": "Synthetic lookup"})
+            assert second == first and started.is_set() and not loaded.is_set()
+            assert events == ["provider", False, "provider", False]
+            release.set()
+            while not loaded.is_set():
+                await asyncio.sleep(0.005)
+            third = await client.call_tool("memory_ask", {"question": "Synthetic lookup"})
+            assert third == first
+            assert events == ["provider", False, "provider", False, "provider", True]
+            fourth = await client.call_tool("memory_ask", {"question": "Synthetic lookup"})
+            assert fourth == first
+            assert events == [
+                "provider",
+                False,
+                "provider",
+                False,
+                "provider",
+                True,
+                "provider",
+                False,
+            ]
+    finally:
+        release.set()
+
+
+def test_native_mcp_mixed_inventory_gate_uses_the_paired_small_range():
+    from ai_memory.gateway import _small_mixed_inventory
+
+    assert not _small_mixed_inventory(None)
+    assert not _small_mixed_inventory(({"ready": True}, {"ready": False}, {"ready": True}))
+    for size in range(1, 10):
+        mixed = [{"ready": index != 0} for index in range(size)]
+        assert _small_mixed_inventory(mixed) == (3 <= size <= 8)
+        assert not _small_mixed_inventory([{"ready": True}] * size)
+        assert not _small_mixed_inventory([{"ready": False}] * size)
+        if size >= 3:
+            assert not _small_mixed_inventory([{"ready": index >= 2} for index in range(size)])
+    assert not _small_mixed_inventory([{"ready": True}, {"ready": False}, {"ready": 1}])
+    assert not _small_mixed_inventory([{"ready": True}, {"ready": False}, {}])
+
+
+async def test_native_status_inventory_rechecks_binding_before_any_observation(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from ai_memory import gateway, publication
+    from ai_memory.store import Store
+
+    archive = tmp_path / "status-fixture.sqlite"
+    seed_archive(archive)
+    started = threading.Event()
+    release = threading.Event()
+    loaded = threading.Event()
+    staged_inventory = asyncio.Event()
+    continue_inventory = asyncio.Event()
+    calls = []
+    observations = []
+
+    def load():
+        started.set()
+        assert release.wait(timeout=10)
+        loaded.set()
+        return True
+
+    class Provider(SimulatedNotebook):
+        async def list_sources(self):
+            calls.append("list")
+            if len(calls) == 2:
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+            elif len(calls) == 3:
+                staged_inventory.set()
+                await continue_inventory.wait()
+            count = 8 if len(calls) == 5 else 4
+            return [{"id": "owned-source", "ready": True}] + [
+                {"id": f"fixture-{i}", "ready": i != 3} for i in range(count)
+            ]
+
+    canonical = gateway.observe_inventory
+
+    def observe(store, inventory, *, use_inprocess):
+        observations.append(use_inprocess)
+        return canonical(store, inventory)
+
+    monkeypatch.setattr(gateway, "inventory_planner_loaded", loaded.is_set)
+    monkeypatch.setattr(gateway, "inventory_planner_available", lambda: True)
+    monkeypatch.setattr(gateway, "prepare_inventory_planner", load)
+    monkeypatch.setattr(gateway, "observe_inventory", observe)
+    monkeypatch.setattr(publication, "time", SimpleNamespace(time=lambda: 1770000000.0))
+    adapter = Provider()
+    try:
+        async with (
+            asyncio.timeout(8),
+            create_connected_server_and_client_session(
+                gateway.create_server(archive, adapter=adapter)
+            ) as client,
+        ):
+            first = await client.call_tool("memory_status", {})
+            assert first.structuredContent["notebook"] == {
+                "configured": True,
+                "connected": True,
+                "sources": 5,
+                "ready_sources": 4,
+            }
+            assert not started.is_set() and observations == [False]
+            second = await client.call_tool("memory_status", {})
+            assert second == first and started.is_set() and not loaded.is_set()
+            assert observations == [False, False]
+            release.set()
+            while not loaded.is_set():
+                await asyncio.sleep(0.005)
+            raced_task = asyncio.create_task(client.call_tool("memory_status", {}))
+            await staged_inventory.wait()
+            with Store(archive) as owner:
+                owner.set_setting(
+                    "notebook_identity", {"account": "synthetic", "checked_at": "reverified"}
+                )
+            continue_inventory.set()
+            raced = (await raced_task).structuredContent
+            assert not raced["notebook"]["connected"]
+            assert raced["notebook"]["error"]["code"] == "unverified_sources"
+            assert observations == [False, False]
+            confirmed = await client.call_tool("memory_status", {})
+            assert confirmed == first
+            assert calls == ["list"] * 4 and observations == [False, False, True]
+            larger = (await client.call_tool("memory_status", {})).structuredContent
+            assert larger["notebook"]["connected"] and larger["notebook"]["sources"] == 9
+            assert calls == ["list"] * 5 and observations == [False, False, True, False]
+    finally:
+        release.set()
+        continue_inventory.set()

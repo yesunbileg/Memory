@@ -1,4 +1,4 @@
-//! Pure, unshipped post-query experiment. Callers still own source eligibility,
+//! Pure post-query citation candidates and the bounded exact-heading bridge. Callers still own source eligibility,
 //! receipt/byte validation, masking, provider transport and citations end to end.
 //! No filesystem, archive, network, or IPC access. None means defer completely.
 
@@ -169,6 +169,280 @@ fn matched<'a>(passage: &str, index: &Headings<'a>) -> (Vec<HeadingHit<'a>>, boo
     (hits, try_passage)
 }
 
+type Groups<'a> = Vec<(&'a str, Vec<&'a str>)>;
+
+fn group_hits<'a>(hits: Vec<HeadingHit<'a>>, emitted_ids: &mut usize) -> Option<Groups<'a>> {
+    let mut groups: Groups<'a> = Vec::new();
+    let mut group_index = HashMap::new();
+    for (_, conversation, message) in hits {
+        *emitted_ids += 1;
+        if *emitted_ids > MAX_OUTPUT_MESSAGE_IDS {
+            return None;
+        }
+        let group = *group_index.entry(conversation).or_insert_with(|| {
+            groups.push((conversation, Vec::new()));
+            groups.len() - 1
+        });
+        groups[group].1.push(message);
+    }
+    Some(groups)
+}
+
+fn digest(value: &Value) -> Option<&str> {
+    let value = value.as_str()?;
+    message_id_is_canonical(value).then_some(value)
+}
+
+/// Exact heading matching only, with per-call HMAC digests replacing every raw
+/// heading and provider quote. The trusted parent owns scope and provenance;
+/// this projection cannot authorize retrieval or expand the evidence set.
+pub(super) fn project_heading_digests(packet: &Value) -> Option<Value> {
+    let root = packet.as_object()?;
+    if root.len() != 3 || root.get("version")?.as_u64()? != 1 {
+        return None;
+    }
+    let segments = root.get("segments")?.as_array()?;
+    let refs = root.get("references")?.as_array()?;
+    if segments.is_empty() || segments.len() > 16 || refs.is_empty() || refs.len() > MAX_REFERENCES
+    {
+        return None;
+    }
+    let mut rows = 0;
+    let mut indexes = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let values = segment.as_array()?;
+        rows += values.len();
+        if values.len() > 256 || rows > 512 {
+            return None;
+        }
+        let mut index = Headings::with_capacity(values.len());
+        let mut mids = HashSet::with_capacity(values.len());
+        let mut orders = HashSet::with_capacity(values.len());
+        for value in values {
+            let [hashed, cid, mid, order]: &[Value; 4] =
+                value.as_array()?.as_slice().try_into().ok()?;
+            let hashed = digest(hashed)?;
+            let cid = bounded(cid, MAX_STRING)?;
+            let mid = digest(mid)?;
+            let order = usize::try_from(order.as_u64()?).ok()?;
+            if order >= 256
+                || !structural_ids::canonical_conversation_id(cid)
+                || !mids.insert(mid)
+                || !orders.insert(order)
+                || index.insert(hashed, (order, cid, mid)).is_some()
+            {
+                return None;
+            }
+        }
+        indexes.push(index);
+    }
+    let mut emitted_ids = 0;
+    let mut output = Vec::with_capacity(refs.len());
+    let mut projected = 0;
+    for reference in refs {
+        if reference.is_null() {
+            projected += 1;
+            if projected > MAX_OUTPUT_SOURCES {
+                return None;
+            }
+            output.push(Vec::new());
+            continue;
+        }
+        let [slot, digests]: &[Value; 2] = reference.as_array()?.as_slice().try_into().ok()?;
+        let index = indexes.get(usize::try_from(slot.as_u64()?).ok()?)?;
+        let digests = digests.as_array()?;
+        if digests.is_empty() || digests.len() > 64 {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut hits = Vec::new();
+        for hashed in digests {
+            let hashed = digest(hashed)?;
+            if !seen.insert(hashed) {
+                return None;
+            }
+            if let Some(hit) = index.get(hashed) {
+                hits.push(*hit);
+            }
+        }
+        hits.sort_unstable();
+        let groups = group_hits(hits, &mut emitted_ids)?;
+        projected += groups.len().max(1);
+        if projected > MAX_OUTPUT_SOURCES {
+            return None;
+        }
+        output.push(groups);
+    }
+    Some(json!({"version":1,"groups":output}))
+}
+
+fn exact_sync_health(value: &Value) -> Option<&'static str> {
+    let proof = value.as_object()?;
+    if let Some(coverage) = proof.get("coverage") {
+        if proof.len() != 2 || !(1..=MAX_SOURCES as u64).contains(&proof.get("eligible")?.as_u64()?)
+        {
+            return None;
+        }
+        let chats = coverage.as_array()?;
+        if chats.is_empty() || chats.len() > 256 {
+            return None;
+        }
+        let mut waiting = false;
+        let mut total_messages = 0_u64;
+        for row in chats {
+            let [total, ready]: &[Value; 2] = row.as_array()?.as_slice().try_into().ok()?;
+            let (total, ready) = (total.as_u64()?, ready.as_u64()?);
+            if total == 0 || ready > total {
+                return None;
+            }
+            total_messages = total_messages.checked_add(total)?;
+            waiting |= ready < total;
+        }
+        if total_messages < 4096 {
+            return None;
+        }
+        return Some(if waiting { "pending" } else { "up_to_date" });
+    }
+    if proof.len() != 1 {
+        return None;
+    }
+    if let Some(phase) = proof.get("job") {
+        return (1..=9).contains(&phase.as_u64()?).then_some("pending");
+    }
+    let [state, missing, stale, empty]: &[Value; 4] = proof
+        .get("segment")?
+        .as_array()?
+        .as_slice()
+        .try_into()
+        .ok()?;
+    let marked = [missing.as_bool()?, stale.as_bool()?, empty.as_bool()?];
+    (matches!(state.as_u64()?, 1 | 2) && marked.contains(&true)).then_some("pending")
+}
+
+/// Correlate the opaque receipt witnesses and source slots selected by the
+/// canonical parent. A labelled heading proof can only be used for the same
+/// local segment as that source, and is never used for stale revisions.
+pub(super) fn project_scoped_headings(mut packet: Value) -> Option<Value> {
+    let root = packet.as_object_mut()?;
+    let version = root.get("version")?.as_u64()?;
+    let has_health = matches!(version, 4 | 5);
+    if root.len() != if has_health { 5 } else { 4 } || !matches!(version, 2..=5) {
+        return None;
+    }
+    let sync_status = if has_health {
+        let witness = root.remove("sync_health")?;
+        if version == 5 && witness.get("coverage").is_none() {
+            return None;
+        }
+        Some(exact_sync_health(&witness)?)
+    } else {
+        None
+    };
+    let mut segments = root.remove("segments")?;
+    let segments = segments.as_array_mut()?;
+    if segments.is_empty() || segments.len() > 16 {
+        return None;
+    }
+    let mut by_segment = HashMap::with_capacity(segments.len());
+    let mut proofs = Vec::with_capacity(segments.len());
+    for (slot, record) in segments.iter_mut().enumerate() {
+        let [tag, proof]: &mut [Value; 2] =
+            record.as_array_mut()?.as_mut_slice().try_into().ok()?;
+        if by_segment.insert(digest(tag)?.to_owned(), slot).is_some() {
+            return None;
+        }
+        proofs.push(proof.take());
+    }
+    let scope = root.remove("scope")?;
+    let scope = scope.as_array()?;
+    if scope.is_empty() || scope.len() > MAX_SOURCES {
+        return None;
+    }
+    let mut witnesses = HashSet::with_capacity(scope.len());
+    let mut sources = Vec::with_capacity(scope.len());
+    for source in scope {
+        let [
+            frozen,
+            current,
+            frozen_segment,
+            current_segment,
+            stale,
+            tail @ ..,
+        ] = source.as_array()?.as_slice()
+        else {
+            return None;
+        };
+        let snapshot = match (version, tail) {
+            (2 | 4, []) => None,
+            (3 | 5, [old, new]) if digest(old)? == digest(new)? => Some(digest(new)?),
+            _ => return None,
+        };
+        let frozen = digest(frozen)?;
+        let segment = digest(frozen_segment)?;
+        if frozen != digest(current)?
+            || segment != digest(current_segment)?
+            || !witnesses.insert(frozen)
+        {
+            return None;
+        }
+        sources.push((by_segment.get(segment).copied(), stale.as_bool()?, snapshot));
+    }
+    let mut refs = root.remove("references")?;
+    let refs = refs.as_array_mut()?;
+    if refs.is_empty() || refs.len() > MAX_REFERENCES {
+        return None;
+    }
+    let mut referenced_proofs = HashSet::new();
+    let mut matched = Vec::with_capacity(refs.len());
+    for reference in refs {
+        let [source, digests]: &mut [Value; 2] =
+            reference.as_array_mut()?.as_mut_slice().try_into().ok()?;
+        let (slot, stale, snapshot) = *sources.get(usize::try_from(source.as_u64()?).ok()?)?;
+        if digests.is_null() {
+            matched.push(Value::Null);
+        } else if !stale {
+            let slot = slot?;
+            referenced_proofs.insert(slot);
+            if digests.is_object() {
+                let hit = passage_match::compact_witness(digests, snapshot?)?;
+                matched.push(match hit {
+                    Some(witness) => {
+                        // A passage can only return an existing heading
+                        // witness from its own segment, not invent a row.
+                        if !proofs[slot].as_array()?.iter().any(|row| {
+                            row.get(0)
+                                .and_then(Value::as_str)
+                                .is_some_and(|heading| heading == witness)
+                        }) {
+                            return None;
+                        }
+                        json!([slot, [witness]])
+                    }
+                    None => Value::Null,
+                });
+            } else {
+                matched.push(json!([slot, digests.take()]));
+            }
+        } else {
+            return None;
+        }
+    }
+    if referenced_proofs.len() != proofs.len() {
+        return None;
+    }
+    let mut projected = serde_json::Map::new();
+    projected.insert("version".into(), Value::from(1));
+    projected.insert("segments".into(), Value::Array(proofs));
+    projected.insert("references".into(), Value::Array(matched));
+    let mut result = project_heading_digests(&Value::Object(projected))?;
+    if let Some(sync_status) = sync_status {
+        result
+            .as_object_mut()?
+            .insert("sync_status".into(), sync_status.into());
+    }
+    Some(result)
+}
+
 pub(super) fn project(packet: &Value) -> Option<Value> {
     let sync = packet.get("sync_status")?.as_str()?;
     if !matches!(sync, "pending" | "no_sources" | "up_to_date") {
@@ -256,7 +530,7 @@ pub(super) fn project(packet: &Value) -> Option<Value> {
     let mut emitted_ids = 0;
     for (reference, source) in refs {
         let stale = source.stale();
-        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut groups = Vec::new();
         if let Some(passage) = reference.quote.filter(|v| !v.is_empty() && !stale) {
             let index = match indexes.entry(source.segment) {
                 std::collections::hash_map::Entry::Occupied(index) => index.into_mut(),
@@ -293,18 +567,7 @@ pub(super) fn project(packet: &Value) -> Option<Value> {
                     }
                 }
             }
-            let mut group_index = HashMap::new();
-            for (_, conversation, message) in hits {
-                emitted_ids += 1;
-                if emitted_ids > MAX_OUTPUT_MESSAGE_IDS {
-                    return None;
-                }
-                let group = *group_index.entry(conversation).or_insert_with(|| {
-                    groups.push((conversation, Vec::new()));
-                    groups.len() - 1
-                });
-                groups[group].1.push(message);
-            }
+            groups = group_hits(hits, &mut emitted_ids)?;
         }
         let projected_count = groups.len().max(1);
         passage_bytes += reference.quote.map_or(0, str::len) * projected_count;

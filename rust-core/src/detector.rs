@@ -10,10 +10,15 @@ use std::ops::Range;
 mod entropy;
 
 pub use entropy::{EntropyPreview, scan_entropy};
+mod contextual_default;
+mod english_prose;
 mod legacy_password;
 mod literal_password;
+mod mongolian_prose;
+pub(crate) mod prose_negative;
 mod python312_word_ranges;
 mod sql_password;
+mod subscript_password;
 mod yaml_guard;
 
 pub use yaml_guard::has_unmasked_yaml_default;
@@ -181,22 +186,52 @@ fn provider_end(b: &[u8]) -> Option<usize> {
     }
 }
 
-fn provider_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+fn provider_matches(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     let b = text.as_bytes();
     let mut cursor = 0;
-    while cursor < b.len() {
-        let boundary = cursor == 0 || !token_char(b[cursor - 1]);
-        if let Some(bytes) = boundary.then(|| provider_end(&b[cursor..])).flatten() {
-            let end = cursor + bytes;
-            if b.get(end).is_none_or(|&ch| !token_char(ch)) {
-                add(out, Category::ProviderToken, cursor, end)?;
-                cursor = end;
-                continue;
+    std::iter::from_fn(move || {
+        while cursor < b.len() {
+            let boundary = cursor == 0 || !token_char(b[cursor - 1]);
+            if let Some(bytes) = boundary.then(|| provider_end(&b[cursor..])).flatten() {
+                let end = cursor + bytes;
+                if b.get(end).is_none_or(|&ch| !token_char(ch)) {
+                    let span = cursor..end;
+                    cursor = end;
+                    return Some(span);
+                }
             }
+            cursor += 1;
         }
-        cursor += 1;
+        None
+    })
+}
+
+fn provider_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
+    for span in provider_matches(text) {
+        add(out, Category::ProviderToken, span.start, span.end)?;
     }
     Ok(())
+}
+
+/// A match in these explicit provider formats always requires masking.
+/// No format can be a placeholder, an existing mask, or a short fixture.
+pub fn has_unmasked_provider_token(text: &str) -> Result<bool, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    Ok(provider_matches(text).next().is_some())
+}
+
+/// All exact provider matches in a bounded UTF-8 snapshot, in source order.
+pub fn provider_token_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let spans: Vec<_> = provider_matches(text).take(MAX_CANDIDATES + 1).collect();
+    if spans.len() > MAX_CANDIDATES {
+        return Err(ScanError::TooManyCandidates);
+    }
+    Ok(spans)
 }
 
 fn webhook_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
@@ -284,6 +319,25 @@ fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), Sc
     Ok(())
 }
 
+/// Exact scoped query-value matches except the policy's short contextual
+/// literals, which must still be qualified by the caller's legacy oracle.
+pub fn credential_query_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut spans = Vec::new();
+    credential_query_spans(text, &mut spans)?;
+    Ok(spans
+        .into_iter()
+        .map(|candidate| candidate.byte_range())
+        .filter(|range| {
+            let value = &text[range.clone()];
+            !matches!(value.chars().take(9).count(), 4 | 8)
+                && yaml_guard::value_requires_mask(value)
+        })
+        .collect())
+}
+
 /// Match CPython 3.12 regex \w, which uses alphanumeric characters and '_'.
 /// Rust's broader Unicode Alphabetic property includes certain marks that
 /// Python treats as boundaries. The table is pinned to Python 3.12's Unicode
@@ -369,6 +423,25 @@ fn url_password_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanEr
     Ok(())
 }
 
+/// Exact URL-userinfo value spans covered by the bounded CPython 3.12 slice.
+/// Short contextual values must be handled by the legacy policy.
+pub fn url_password_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut candidates = Vec::new();
+    url_password_spans(text, &mut candidates)?;
+    Ok(candidates
+        .into_iter()
+        .map(|candidate| candidate.byte_range())
+        .filter(|range| {
+            let value = &text[range.clone()];
+            !matches!(value.chars().take(9).count(), 4 | 8)
+                && yaml_guard::value_requires_mask(value)
+        })
+        .collect())
+}
+
 fn google_cookie_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
     const PREFIXES: [&str; 5] = [
         "__Secure-1PSID=",
@@ -401,6 +474,35 @@ fn google_cookie_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanE
         }
     }
     Ok(())
+}
+
+fn qualified_cookie_candidates(
+    text: &str,
+) -> Result<impl Iterator<Item = Range<usize>> + '_, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut spans = Vec::new();
+    google_cookie_spans(text, &mut spans)?;
+    Ok(spans
+        .into_iter()
+        .map(|candidate| candidate.byte_range())
+        .filter(move |range| {
+            let value = &text[range.clone()];
+            !matches!(value.chars().take(9).count(), 4 | 8)
+                && yaml_guard::value_requires_mask(value)
+        }))
+}
+
+/// Definite Google-cookie matches under the CPython 3.12 masking oracle.
+/// Four/eight scalar values need the caller's short-literal context check;
+/// do not give a positive verdict from those values alone.
+pub fn google_cookie_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    Ok(qualified_cookie_candidates(text)?.collect())
+}
+
+pub fn has_unmasked_google_cookie(text: &str) -> Result<bool, ScanError> {
+    Ok(qualified_cookie_candidates(text)?.next().is_some())
 }
 
 fn jwt_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
@@ -447,31 +549,41 @@ fn database_flag_span(line: &str) -> Option<Range<usize>> {
         .into_iter()
         .filter_map(|name| command.strip_prefix(name))
         .find_map(|tail| tail.strip_prefix(inline_space))?;
-    // The regex consumes at least one separator after the command *and*
-    // another whitespace immediately before -p. Stop the option scan at
-    // the first line end or excluded shell separator.
-    let gap_end = options
-        .find(['\r', '\n', ';', '|'])
-        .unwrap_or(options.len());
-    for (offset, triple) in options.as_bytes()[..gap_end].windows(3).enumerate() {
-        if !matches!(triple[0], b' ' | b'\t') || &triple[1..] != b"-p" {
-            continue;
+    // Python first greedily consumes every horizontal separator following
+    // the command. If that prevents a match, it backtracks only as far as
+    // one separator. A later valid flag thus wins over one adjacent to the
+    // command when the greedy branch has a match (even after literal '&').
+    let scan = |options: &str| {
+        let gap_end = options
+            .find(['\r', '\n', ';', '|'])
+            .unwrap_or(options.len());
+        for (offset, triple) in options.as_bytes()[..gap_end].windows(3).enumerate() {
+            if !matches!(triple[0], b' ' | b'\t') || &triple[1..] != b"-p" {
+                continue;
+            }
+            let start = offset + 3;
+            let tail = &options[start..];
+            let Some(first) = tail.chars().next() else {
+                continue;
+            };
+            if python_whitespace(first) || matches!(first, '$' | '\'' | '"' | '`' | ';' | '&' | '|')
+            {
+                continue;
+            }
+            let len = tail
+                .find(|ch: char| python_whitespace(ch) || matches!(ch, ';' | '&' | '|'))
+                .unwrap_or(tail.len());
+            let offset_in_line = line.len() - options.len();
+            return Some(offset_in_line + start..offset_in_line + start + len);
         }
-        let start = offset + 3;
-        let tail = &options[start..];
-        let Some(first) = tail.chars().next() else {
-            continue;
-        };
-        if python_whitespace(first) || matches!(first, '$' | '\'' | '"' | '`' | ';' | '&' | '|') {
-            continue;
-        }
-        let len = tail
-            .find(|ch: char| python_whitespace(ch) || matches!(ch, ';' | '&' | '|'))
-            .unwrap_or(tail.len());
-        let offset_in_line = line.len() - options.len();
-        return Some(offset_in_line + start..offset_in_line + start + len);
-    }
-    None
+        None
+    };
+    let greedy = options.trim_start_matches(inline_space);
+    scan(greedy).or_else(|| {
+        (greedy.len() != options.len())
+            .then(|| scan(options))
+            .flatten()
+    })
 }
 
 fn database_flag_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
@@ -556,6 +668,105 @@ fn pem_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
         }
     }
     Ok(())
+}
+
+/// Merge all private-key payload spans as the production masker does,
+/// including a malformed opener consuming its entire remaining message.
+pub fn private_key_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut spans = Vec::new();
+    pem_spans(text, &mut spans)?;
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for candidate in spans {
+        let range = candidate.byte_range();
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    Ok(merged)
+}
+
+/// Detect unmasked payload in this one PEM family, with the same nested/open
+/// behavior as the Python publication gate. A negative result is not a clean
+/// snapshot verdict; future versions may support additional key syntax.
+pub fn has_unmasked_private_key(text: &str) -> Result<bool, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut spans = Vec::new();
+    pem_spans(text, &mut spans)?;
+    Ok(spans.iter().any(|candidate| {
+        text.as_bytes()[candidate.byte_range()]
+            .iter()
+            .any(|&byte| !matches!(byte, b'*' | b'\r' | b'\n'))
+    }))
+}
+
+/// Positive residual evidence for complete, simple password assignment lines.
+pub fn has_unmasked_simple_password(text: &str) -> Result<bool, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    literal_password::has_definite_line(text)
+}
+
+/// One bounded positive check for the two supported assignment subsets.
+pub fn has_unmasked_bounded_assignment(text: &str) -> Result<bool, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    Ok(literal_password::has_definite_bearer_line(text)
+        || literal_password::has_definite_line(text)?)
+}
+
+/// Replacement ranges for the qualified standalone assignments and explicit token families.
+pub fn bounded_assignment_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut spans = literal_password::definite_ranges(text)?;
+    subscript_password::append(text, &mut spans)?;
+    mongolian_prose::append(text, &mut spans)?;
+    english_prose::append(text, &mut spans)?;
+    contextual_default::append(text, &mut spans)?;
+    let mut tokens = Vec::new();
+    database_flag_spans(text, &mut tokens)?;
+    // Coarse, case-insensitive P cue avoids the SQL scan on typical tails.
+    // Under Python re.IGNORECASE, P has no other Unicode spelling.
+    if text
+        .as_bytes()
+        .iter()
+        .any(|&byte| matches!(byte, b'p' | b'P'))
+    {
+        sql_password::spans(text, &mut tokens)?;
+    }
+    legacy_password::spans(text, &mut tokens)?;
+    webhook_spans(text, &mut tokens)?;
+    url_password_spans(text, &mut tokens)?;
+    credential_query_spans(text, &mut tokens)?;
+    jwt_spans(text, &mut tokens)?;
+    for candidate in tokens {
+        let range = candidate.byte_range();
+        let value = &text[range.clone()];
+        if !value.bytes().all(|byte| byte == b'*') {
+            spans.push(range);
+        }
+    }
+    spans.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in spans {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    Ok(merged)
 }
 
 /// Advisory raw match locations for explicit classes. Python must still apply

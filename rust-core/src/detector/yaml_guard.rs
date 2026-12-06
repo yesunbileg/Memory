@@ -154,6 +154,15 @@ fn ascii_casefold_fragment(ch: char) -> &'static [u8] {
 }
 
 fn has_credential_hint(text: &str) -> bool {
+    // The normal lowercase spelling is already casefolded. Avoid allocating a
+    // second full document for simple inputs, retaining the exact projected
+    // Unicode fallback when the literal form isn't present.
+    if ["password", "secret", "api"]
+        .iter()
+        .any(|hint| text.contains(hint))
+    {
+        return true;
+    }
     let mut projection = Vec::with_capacity(text.len());
     for ch in text.chars() {
         projection.extend_from_slice(ascii_casefold_fragment(ch));

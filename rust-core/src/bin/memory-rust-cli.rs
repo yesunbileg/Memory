@@ -7,6 +7,14 @@
 mod live_show;
 #[cfg(target_os = "linux")]
 use memory_rust_catalog::show::live_show_pretty;
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-cli/installed_command.rs"]
+mod installed_command;
+#[path = "memory-rust-cli/segment_plan.rs"]
+mod segment_plan;
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-cli/service_read.rs"]
+mod service_read;
 
 use memory_rust_catalog::{archive_status, storage::inspect_detached_snapshot};
 use std::{
@@ -24,6 +32,8 @@ const ABSENT: &str = "{\n  \"error\": {\n    \"code\": \"archive_not_found\",\n 
 const UNAVAILABLE: &str = "{\"error\": {\"code\": \"native_show_unavailable\", \"message\": \"This native show requires a protected existing WAL archive. Use the separately installed Python command for an ordinary archive.\"}}\n";
 
 const STATUS_SCOPE_UNPORTED: &str = "{\"error\": {\"code\": \"native_status_scope_unported\", \"message\": \"This archive configuration is not yet supported by native status.\"}}\n";
+#[cfg(target_os = "linux")]
+const SHOW_SCOPE_UNPORTED: &str = "{\"error\":{\"code\":\"native_show_scope_unported\"}}\n";
 const STATUS_UNAVAILABLE: &str = "{\"error\": {\"code\": \"native_status_unavailable\", \"message\": \"This archive does not qualify for the native status reader.\"}}\n";
 const USAGE: &str = "usage: memory-rust-cli --db PATH {show ID|status}\n       memory-rust-cli --snapshot PATH status";
 
@@ -59,6 +69,21 @@ fn absolute_file(path: &Path) -> io::Result<PathBuf> {
     Ok(parent.join(leaf))
 }
 
+#[cfg(target_os = "linux")]
+fn auto_projection(tx: &rusqlite::Transaction<'_>) -> Result<Vec<u8>, &'static str> {
+    let enabled = archive_status::optional_setting(tx, "tui_auto_sync")
+        .ok_or("archive_unavailable")?
+        == Some(serde_json::Value::Bool(true));
+    let bound = archive_status::optional_setting(tx, "notebook_id")
+        .ok_or("archive_unavailable")?
+        .as_ref()
+        .is_some_and(archive_status::truthy);
+    Ok(format!(
+        "{{\n  \"automatic_publication\": {enabled},\n  \"notebook_configured\": {bound}\n}}\n"
+    )
+    .into_bytes())
+}
+
 fn status_projection(
     tx: &rusqlite::Transaction<'_>,
     live: bool,
@@ -85,6 +110,10 @@ fn status(path: &Path, detached: bool) -> ExitCode {
             Err("native_status_unavailable")
         }
     };
+    status_reply(result)
+}
+
+fn status_reply(result: Result<Option<Vec<u8>>, &'static str>) -> ExitCode {
     match result {
         Ok(Some(encoded)) => output(&encoded, ExitCode::SUCCESS),
         Ok(None) => output(STATUS_SCOPE_UNPORTED.as_bytes(), ExitCode::FAILURE),
@@ -92,8 +121,120 @@ fn status(path: &Path, detached: bool) -> ExitCode {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn staged_backup(archive: &Path, stage: &Path) -> ExitCode {
+    let result = absolute_file(archive)
+        .map_err(|_| "archive_unavailable")
+        .and_then(|archive| {
+            live_show::inspect_leased(&archive, |tx| {
+                memory_rust_catalog::backup_archive::backup_pinned(tx, stage).map(|_| ())
+            })
+        });
+    match result {
+        Ok(()) => output(b"memory-rust-backup-v1\n", ExitCode::SUCCESS),
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args == ["--native-launcher-protocol"] {
+        return output(b"ai-memory-native-launcher-v3\n", ExitCode::SUCCESS);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(code) = service_read::from_args(&args) {
+        return code;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(code) = installed_command::main_if_installed(&args) {
+        return code;
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, archive, stage] = args.as_slice() {
+        if mode == "--owner-backup-staging" {
+            return staged_backup(Path::new(archive), Path::new(stage));
+        }
+        if mode == "--owner-show" {
+            let Some(id) = stage.to_str() else {
+                return output(SHOW_SCOPE_UNPORTED.as_bytes(), ExitCode::FAILURE);
+            };
+            let result = absolute_file(Path::new(archive))
+                .map_err(|_| "archive_unavailable")
+                .and_then(|archive| {
+                    live_show::inspect_leased(&archive, |tx| match live_show_pretty(tx, id) {
+                        Ok(data) => Ok(Some(data)),
+                        Err(
+                            "chat_missing"
+                            | "invalid_show_id"
+                            | "show_too_large"
+                            | "unsupported_show_value",
+                        ) => Ok(None),
+                        Err(error) => Err(error),
+                    })
+                });
+            return match result {
+                Ok(Some(data)) => output(&data, ExitCode::SUCCESS),
+                Ok(None) => output(SHOW_SCOPE_UNPORTED.as_bytes(), ExitCode::FAILURE),
+                Err(_) => output(UNAVAILABLE.as_bytes(), ExitCode::FAILURE),
+            };
+        }
+    }
+    if args == ["--plan-segment-membership"] {
+        return if segment_plan::serve().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if args == ["--render-masked-outbound"] {
+        use memory_rust_catalog::render::{MAX_OWNER_PACKET, render_masked_owner_packet};
+        use std::io::Read;
+        let mut packet = Vec::new();
+        if io::stdin()
+            .lock()
+            .take(MAX_OWNER_PACKET as u64 + 1)
+            .read_to_end(&mut packet)
+            .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
+        return match render_masked_owner_packet(&packet) {
+            Ok(markdown) => output(markdown.as_bytes(), ExitCode::SUCCESS),
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+    if args == ["--package-cli-protocol"] {
+        return output(b"memory-rust-cli-v7\n", ExitCode::SUCCESS);
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, archive] = args.as_slice() {
+        if mode == "--owner-detach-restore-staging" {
+            return match memory_rust_catalog::restore_archive::detach_staged_restore(Path::new(
+                archive,
+            )) {
+                Ok(()) => output(b"memory-rust-restore-v1\n", ExitCode::SUCCESS),
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        if mode == "--owner-auto-status" {
+            let answer = absolute_file(Path::new(archive))
+                .map_err(|_| "archive_unavailable")
+                .and_then(|archive| live_show::inspect_leased(&archive, auto_projection));
+            return match answer {
+                Ok(bytes) => output(&bytes, ExitCode::SUCCESS),
+                Err(_) => output(STATUS_UNAVAILABLE.as_bytes(), ExitCode::FAILURE),
+            };
+        }
+        if mode == "--owner-status" {
+            return status_reply(
+                absolute_file(Path::new(archive))
+                    .map_err(|_| "archive_unavailable")
+                    .and_then(|archive| {
+                        live_show::inspect_leased(&archive, |tx| status_projection(tx, true))
+                    }),
+            );
+        }
+    }
     if args == ["--supports-status"] {
         return output(b"memory-rust-status-v1\n", ExitCode::SUCCESS);
     }

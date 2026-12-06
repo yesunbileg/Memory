@@ -15,7 +15,15 @@ SOURCE_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 TITLE = "test.md"
 
 
-def synthetic_sdk(monkeypatch, events, *, pause_start=None):
+def synthetic_sdk(
+    monkeypatch,
+    events,
+    *,
+    pause_start=None,
+    after_finalize=None,
+    register_identity=None,
+    notebook_sources=None,
+):
     async def simulated_google(request):
         command = request.headers.get("x-goog-upload-command")
         if command == "start":
@@ -29,14 +37,19 @@ def synthetic_sdk(monkeypatch, events, *, pause_start=None):
                 },
             )
         if command == "upload, finalize":
-            events.append(await request.aread())
+            raw = await request.aread()
+            events.append(raw)
+            if after_finalize is not None:
+                await after_finalize(request, raw)
             return httpx.Response(200, content=b"OK")
         method = request.url.params.get("rpcids")
         if method == RPCMethod.GET_NOTEBOOK.value:
-            data = [["Synthetic notebook", [], "notebook-1"]]
+            sources = notebook_sources() if notebook_sources is not None else []
+            data = [["Synthetic notebook", sources, "notebook-1"]]
         elif method == RPCMethod.ADD_SOURCE_FILE.value:
             events.append("register")
-            data = [[[[SOURCE_ID], TITLE, [None, None, None, None, 0]]]]
+            ident = register_identity() if register_identity is not None else SOURCE_ID
+            data = [[[[ident], TITLE, [None, None, None, None, 0]]]]
         else:
             raise AssertionError(f"Unexpected synthetic request: {request.url.path}")
         chunk = json.dumps(["wrb.fr", method, json.dumps(data), None, None])

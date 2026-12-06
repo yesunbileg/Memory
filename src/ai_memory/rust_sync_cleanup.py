@@ -6,6 +6,7 @@ import stat
 import subprocess
 
 from . import rust_live_sync_clock
+from .rust_sync_inventory_inprocess import resident_cleanup_planner
 
 _MAX_WIRE_BYTES = 1024 * 1024
 _MAX_ITEMS = 1024
@@ -77,3 +78,25 @@ def plan_cleanup(candidates, links):
         if step != {"kind": expected, "id": source_id}:
             raise CleanupPlanUnavailable
     return allowed, None
+
+
+def plan_markdown_cleanup(candidates):
+    """Use scoped opaque ordinals, never sending source IDs to the scalar ABI."""
+    if not 1 <= len(candidates) <= 50:
+        return None
+    call = resident_cleanup_planner()
+    if call is None:
+        return None
+    # Caller provides unique IDs and bool observations from the same locked
+    # inventory and ownership checks used by the full wire protocol.
+    owned = replacement = 0
+    for index, row in enumerate(candidates):
+        owned |= int(row["owned"]) << index
+        replacement |= int(row["replacement"]) << index
+    detach = call(len(candidates), owned, replacement)
+    if detach != (owned & ~replacement):
+        # Never turn an invalid native receipt into portable delete authority.
+        raise CleanupPlanUnavailable
+    return [
+        (row["present"], row["id"]) for index, row in enumerate(candidates) if detach & (1 << index)
+    ], None

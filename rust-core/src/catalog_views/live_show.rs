@@ -106,7 +106,7 @@ fn protected_ancestors(parent: &Path, uid: u32) -> CatalogResult<()> {
     Ok(())
 }
 
-fn archive(path: &Path, uid: u32) -> CatalogResult<Archive> {
+fn archive(path: &Path, uid: u32, allow_empty_wal: bool) -> CatalogResult<Archive> {
     if !path.is_absolute() {
         return Err(UNPROTECTED);
     }
@@ -123,7 +123,7 @@ fn archive(path: &Path, uid: u32) -> CatalogResult<Archive> {
     let db = private_file(path, uid, UNAVAILABLE)?;
     let wal = private_file(&companion(path, "-wal"), uid, NO_SIDECARS)?;
     let shm = private_file(&companion(path, "-shm"), uid, NO_SIDECARS)?;
-    if wal.len() < 32 || shm.len() == 0 {
+    if (wal.len() < 32 && !(allow_empty_wal && wal.len() == 0)) || shm.len() == 0 {
         return Err(NO_SIDECARS);
     }
     match fs::symlink_metadata(companion(path, "-journal")) {
@@ -165,8 +165,13 @@ fn require_wal_header(path: &Path, expected: Identity) -> CatalogResult<()> {
     Ok(())
 }
 
-fn same_archive(path: &Path, uid: u32, expected: &Archive) -> CatalogResult<()> {
-    match archive(path, uid) {
+fn same_archive(
+    path: &Path,
+    uid: u32,
+    expected: &Archive,
+    allow_empty_wal: bool,
+) -> CatalogResult<()> {
+    match archive(path, uid, allow_empty_wal) {
         Ok(current) if &current == expected => Ok(()),
         _ => Err(CHANGED),
     }
@@ -180,6 +185,7 @@ fn sql_failure(error: rusqlite::Error) -> &'static str {
     }
 }
 
+#[allow(dead_code)] // The CLI uses this one-shot entry point.
 pub fn inspect<T>(
     path: &Path,
     id: &str,
@@ -188,22 +194,330 @@ pub fn inspect<T>(
 ) -> CatalogResult<T> {
     let deadline = Instant::now() + READ_BUDGET;
     let uid = unprivileged_uid()?;
-    let expected = archive(path, uid)?;
+    let expected = archive(path, uid, false)?;
+    if require_protected_files {
+        require_readonly(&expected)?;
+    }
+    inspect_expected(path, uid, &expected, deadline, false, |tx| project(tx, id))
+}
+
+/// A trusted synchronous compatibility parent keeps an ordinary SQLite
+/// connection open while this worker runs. It is safe to read an empty WAL
+/// under that lease; the committed data can be on the main database pages.
+/// This function checks scope and identities, but cannot establish the lease.
+#[allow(dead_code)] // Only linked into selected binary targets.
+pub fn inspect_leased<T>(
+    path: &Path,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> CatalogResult<T> {
+    let deadline = Instant::now() + READ_BUDGET;
+    let uid = unprivileged_uid()?;
+    let expected = archive(path, uid, true)?;
+    inspect_expected(path, uid, &expected, deadline, true, project)
+}
+
+/// Additionally require the archive identity observed by the trusted parent
+/// holding the SQLite lease for this request. Never retain it across calls.
+#[allow(dead_code)] // Only linked into the MCP worker.
+pub fn inspect_leased_identity<T>(
+    path: &Path,
+    identity: (u64, u64),
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> CatalogResult<T> {
+    let deadline = Instant::now() + READ_BUDGET;
+    let uid = unprivileged_uid()?;
+    let expected = archive(path, uid, true)?;
+    if (expected.db.device, expected.db.inode) != identity {
+        return Err(CHANGED);
+    }
+    inspect_expected(path, uid, &expected, deadline, true, project)
+}
+
+fn require_readonly(expected: &Archive) -> CatalogResult<()> {
     // A standalone front end has no trusted caller to hold its ordinary
-    // archive lease. Compile/probe only the no-write-permissions case.
-    if require_protected_files
-        && [expected.directory, expected.db, expected.wal, expected.shm]
-            .iter()
-            .any(|file| file.mode & 0o222 != 0)
+    // archive lease. Only admit the no-write-permissions case.
+    if [expected.directory, expected.db, expected.wal, expected.shm]
+        .iter()
+        .any(|file| file.mode & 0o222 != 0)
     {
         return Err("live_show_owner_lease_required");
     }
+    Ok(())
+}
+
+/// Session-bound identity for an unprivileged, explicitly protected WAL read.
+/// This is not a lease, and does not defend against a hostile archive owner.
+#[allow(dead_code)] // Only the standalone MCP binary holds a session.
+pub struct ProtectedArchive {
+    path: PathBuf,
+    uid: u32,
+    expected: Archive,
+}
+
+#[allow(dead_code)]
+impl ProtectedArchive {
+    pub fn new(path: PathBuf) -> CatalogResult<Self> {
+        let uid = unprivileged_uid()?;
+        let expected = archive(&path, uid, false)?;
+        require_readonly(&expected)?;
+        Ok(Self {
+            path,
+            uid,
+            expected,
+        })
+    }
+
+    pub fn inspect<T>(
+        &self,
+        project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+    ) -> CatalogResult<T> {
+        inspect_expected(
+            &self.path,
+            self.uid,
+            &self.expected,
+            Instant::now() + READ_BUDGET,
+            false,
+            project,
+        )
+    }
+}
+
+/// Ordinary CLI mode: SQLite itself holds the read lease on an app-owned WAL
+/// archive. On a cold archive, a query-only SQLite connection owns the empty
+/// companion lifecycle so SQLite can remove files on final close. The
+/// projection always uses an independently read-only connection and never
+/// requests application writes, migrations or journal changes.
+/// `None` is preflight only. After the live view is selected, a failure must
+/// not reopen a differently identified archive via a compatibility process.
+#[allow(dead_code)]
+pub fn inspect_cli_owner<T>(
+    path: &Path,
+    reject_intervening_commits: bool,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
+    let uid = unprivileged_uid().ok()?;
+    let parent = path.parent()?;
+    protected_ancestors(parent, uid).ok()?;
+    let dir = parent.symlink_metadata().ok()?;
+    if !parent.is_absolute()
+        || parent.canonicalize().ok().as_deref() != Some(parent)
+        || !dir.is_dir()
+        || dir.uid() != uid
+        || dir.mode() & 0o022 != 0
+        || dir.mode() & 0o200 == 0
+    {
+        return None;
+    }
+    let owned = private_file(path, uid, UNAVAILABLE).ok()?;
+    if owned.mode() & 0o600 != 0o600 {
+        return None;
+    }
+    let db = Identity::from(&owned);
+    let directory = Identity::from(&dir);
+    require_wal_header(path, db).ok()?;
+    let companion_identity = |tail| {
+        let file = companion(path, tail);
+        match private_file(&file, uid, NO_SIDECARS) {
+            Ok(entry) => Some(Some(Identity::from(&entry))),
+            Err(NO_SIDECARS) => Some(None),
+            Err(_) => None,
+        }
+    };
+    let before = (companion_identity("-wal")?, companion_identity("-shm")?);
+    if before.0.is_some() != before.1.is_some()
+        || !matches!(
+            companion(path, "-journal").symlink_metadata(),
+            Err(error) if error.kind() == ErrorKind::NotFound
+        )
+    {
+        return None;
+    }
+    let result: CatalogResult<T> = (|| {
+        let _cold_owner = if before.0.is_none() {
+            let owner = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(sql_failure)?;
+            owner.busy_timeout(BUSY_WAIT).map_err(sql_failure)?;
+            owner
+                .execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
+                .map_err(sql_failure)?;
+            if Identity::from(&private_file(path, uid, UNAVAILABLE)?) != db
+                || Identity::from(&parent.symlink_metadata().map_err(|_| CHANGED)?) != directory
+            {
+                return Err(CHANGED);
+            }
+            owner
+                .query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
+                .map_err(sql_failure)?;
+            Some(owner)
+        } else {
+            None
+        };
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut connection = Connection::open_with_flags(path, flags).map_err(sql_failure)?;
+        let deadline = Instant::now() + READ_BUDGET;
+        connection.busy_timeout(BUSY_WAIT).map_err(sql_failure)?;
+        connection.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        connection
+            .execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
+            .map_err(sql_failure)?;
+        let version = if reject_intervening_commits {
+            Some(
+                connection
+                    .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+                    .map_err(sql_failure)?,
+            )
+        } else {
+            None
+        };
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sql_failure)?;
+        tx.query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
+            .map_err(sql_failure)?;
+        let actual = archive(path, uid, true)?;
+        if actual.db != db
+            || actual.directory != directory
+            || before.0.is_some_and(|receipt| receipt != actual.wal)
+            || before.1.is_some_and(|receipt| receipt != actual.shm)
+        {
+            return Err(CHANGED);
+        }
+        memory_rust_catalog::valid_archive(&tx)?;
+        let output = project(&tx)?;
+        same_archive(path, uid, &actual, true)?;
+        tx.rollback().map_err(|_| UNAVAILABLE)?;
+        same_archive(path, uid, &actual, true)?;
+        if let Some(version) = version {
+            let observed = connection
+                .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+                .map_err(sql_failure)?;
+            if version != observed {
+                return Err(CHANGED);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("live_show_timeout");
+        }
+        Ok(output)
+    })();
+    match result {
+        // The compatibility owner may initialize an older schema. Do not
+        // select it after an identity error, lock loss, or projection failure.
+        Err("unsupported_schema" | "not_memory_archive") => None,
+        other => Some(other),
+    }
+}
+
+/// Disabling publication is a local setting update, not a sync or a provider
+/// action. The installed CLI uses this narrow WAL writer only for auto off.
+#[allow(dead_code)]
+pub fn disable_cli_auto<T>(
+    path: &Path,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
+    let uid = unprivileged_uid().ok()?;
+    let directory = path.parent()?;
+    protected_ancestors(directory, uid).ok()?;
+    let parent = directory.symlink_metadata().ok()?;
+    let owned = private_file(path, uid, UNAVAILABLE).ok()?;
+    if !directory.is_absolute()
+        || directory.canonicalize().ok().as_deref() != Some(directory)
+        || !parent.is_dir()
+        || parent.uid() != uid
+        || parent.mode() & 0o222 != 0o200
+        || owned.mode() & 0o600 != 0o600
+    {
+        return None;
+    }
+    let owner = Identity::from(&owned);
+    let parent_id = Identity::from(&parent);
+    require_wal_header(path, owner).ok()?;
+    let sides = ["-wal", "-shm"].map(|suffix| {
+        match private_file(&companion(path, suffix), uid, NO_SIDECARS) {
+            Ok(data) => Some(Some(Identity::from(&data))),
+            Err(NO_SIDECARS) => Some(None),
+            Err(_) => None,
+        }
+    });
+    let [Some(wal), Some(shm)] = sides else {
+        return None;
+    };
+    if wal.is_some() != shm.is_some()
+        || !matches!(
+            companion(path, "-journal").symlink_metadata(),
+            Err(error) if error.kind() == ErrorKind::NotFound
+        )
+    {
+        return None;
+    }
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    db.busy_timeout(BUSY_WAIT).ok()?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")
+        .ok()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .ok()?;
+    let observed = match archive(path, uid, true) {
+        Ok(value)
+            if value.db == owner
+                && value.directory == parent_id
+                && wal.is_none_or(|before| before == value.wal)
+                && shm.is_none_or(|before| before == value.shm) =>
+        {
+            value
+        }
+        _ => return Some(Err(CHANGED)),
+    };
+    memory_rust_catalog::valid_archive(&tx).ok()?;
+    if tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type IN ('view','trigger')
+             OR (type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%'))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .ok()?
+    {
+        return None;
+    }
+    Some((|| {
+        tx.execute(
+            "INSERT INTO main.settings(key,value) VALUES('tui_auto_sync','false')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value
+             WHERE settings.value IS NOT excluded.value",
+            [],
+        )
+        .map_err(sql_failure)?;
+        let output = project(&tx)?;
+        same_archive(path, uid, &observed, true)?;
+        tx.commit().map_err(|_| "auto_disable_unconfirmed")?;
+        same_archive(path, uid, &observed, true)?;
+        Ok(output)
+    })())
+}
+
+fn inspect_expected<T>(
+    path: &Path,
+    uid: u32,
+    expected: &Archive,
+    deadline: Instant,
+    allow_empty_wal: bool,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> CatalogResult<T> {
+    same_archive(path, uid, expected, allow_empty_wal)?;
     require_wal_header(path, expected.db)?;
 
     // No CREATE, URI or immutable flags. SQLite retains normal WAL locking.
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let mut connection = Connection::open_with_flags(path, flags).map_err(sql_failure)?;
-    same_archive(path, uid, &expected)?;
+    same_archive(path, uid, expected, allow_empty_wal)?;
     connection
         .busy_timeout(BUSY_WAIT)
         .map_err(|_| UNAVAILABLE)?;
@@ -219,12 +533,12 @@ pub fn inspect<T>(
         transaction
             .query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
             .map_err(sql_failure)?;
-        let output = project(&transaction, id)?;
-        same_archive(path, uid, &expected)?;
+        let output = project(&transaction)?;
+        same_archive(path, uid, expected, allow_empty_wal)?;
         transaction.rollback().map_err(|_| UNAVAILABLE)?;
         Ok(output)
     })();
-    same_archive(path, uid, &expected)?;
+    same_archive(path, uid, expected, allow_empty_wal)?;
     if Instant::now() >= deadline {
         return Err("live_show_timeout");
     }

@@ -15,18 +15,71 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/archive_picker.rs"]
+mod archive_picker;
+
+#[cfg(target_os = "linux")]
 #[path = "memory-rust-terminal/chat_session.rs"]
 mod chat_session;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/prompt_pilot.rs"]
+mod prompt_pilot;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/inline_reader.rs"]
+mod inline_reader;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/installed_mem.rs"]
+mod installed_mem;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/leased_transcript.rs"]
+mod leased_transcript;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/local_flow.rs"]
+mod local_flow;
+
+#[cfg(target_os = "linux")]
+#[path = "../catalog_views/live_show.rs"]
+mod live_show;
 
 #[cfg(target_os = "linux")]
 #[path = "../catalog_views/messages.rs"]
 mod messages;
 
 #[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/service_shell.rs"]
+mod service_shell;
+
+#[cfg(target_os = "linux")]
 #[path = "memory-rust-terminal/sync_monitor.rs"]
 mod sync_monitor;
 
-const USAGE: &str = "Usage: memory-rust-terminal --snapshot PATH [--limit 1..100] [--width 32..120] [--demo-progress]\n       memory-rust-terminal --watch-sync ARCHIVE (Linux; read-only monitor)\n\n--snapshot needs a closed backup. Browse up to 50 chats in a Linux terminal;\nredirect stdin or stdout for the metadata-only preview.";
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/owned_sync.rs"]
+mod owned_sync;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/configured_connect.rs"]
+mod configured_connect;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/provider_picker.rs"]
+mod provider_picker;
+
+#[path = "memory-rust-terminal/job_frame.rs"]
+mod job_frame;
+
+#[path = "memory-rust-terminal/help_frame.rs"]
+mod help_frame;
+
+#[path = "memory-rust-terminal/provider_view.rs"]
+mod provider_view;
+
+const USAGE: &str = "Usage: memory-rust-terminal --snapshot PATH [--limit 1..100] [--width 32..120] [--demo-progress]\n       memory-rust-terminal --protected-live ABSOLUTE_PATH (Linux; protected WAL, tty only)\n       memory-rust-terminal --watch-sync ARCHIVE (Linux; read-only monitor)\n\n--snapshot needs a closed backup. Browse up to 50 chats in a Linux terminal;\nredirect stdin or stdout for the metadata-only preview.";
 
 struct Request {
     snapshot: PathBuf,
@@ -113,9 +166,336 @@ fn parse_limit(limit: &str) -> Option<usize> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args == ["--mem-native-launcher-protocol"] {
+        println!("memory-rust-mem-launcher-v1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(code) = installed_mem::dispatch_if_installed(&args) {
+        return code;
+    }
     if args.len() == 1 && args[0] == "--help" {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--isolated-socket" || arg == "--probe-isolated-socket")
+    {
+        return match if args[0] == "--isolated-socket" {
+            service_shell::run(&args[1..])
+        } else {
+            service_shell::probe(&args[1..])
+        } {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 1 && args[0] == "--terminal-protocol" {
+        println!("memory-rust-terminal 7");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 2 && args[0] == "--inline-reader-v1" {
+        let result = args[1]
+            .to_str()
+            .ok_or("invalid_reader_packet")
+            .and_then(inline_reader::run);
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 3 && args[0] == "--provider-picker-v1" {
+        let result = args[1]
+            .to_str()
+            .zip(args[2].to_str())
+            .ok_or("invalid_provider_picker")
+            .and_then(|(request, result)| provider_picker::run(request, result));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 3
+        && matches!(
+            args[0].to_str(),
+            Some("--enrolled-snapshot-probe" | "--enrolled-snapshot")
+        )
+    {
+        let probe = args[0] == "--enrolled-snapshot-probe";
+        let result = args[2]
+            .to_str()
+            .ok_or("invalid_enrollment_stamp")
+            .and_then(|stamp| {
+                let path = std::path::Path::new(&args[1]);
+                if probe {
+                    chat_session::probe_enrolled(path, stamp)
+                } else {
+                    chat_session::run_enrolled(path, stamp)
+                }
+            });
+        return match result {
+            Ok(()) => {
+                if probe {
+                    println!("memory-rust-enrolled-archive 1");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--archive-search-protocol" {
+        println!("memory-rust-archive-search 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--command-palette-protocol" {
+        println!("memory-rust-command-palette 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--citation-picker-protocol" {
+        println!("memory-rust-citation-picker 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 2 && args[0] == "--citation-passage-v1" {
+        let result = args[1]
+            .to_str()
+            .ok_or("invalid_citation_passage")
+            .and_then(inline_reader::run_passage);
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 3
+        && matches!(
+            args[0].to_str(),
+            Some("--archive-search-v1" | "--command-palette-v1" | "--citation-picker-v1")
+        )
+    {
+        let mode = match args[0].to_str() {
+            Some("--archive-search-v1") => archive_picker::Mode::Archive,
+            Some("--command-palette-v1") => archive_picker::Mode::Commands,
+            _ => archive_picker::Mode::Sources,
+        };
+        let result = args[1]
+            .to_str()
+            .zip(args[2].to_str())
+            .ok_or("invalid_archive_picker")
+            .and_then(|(request, result)| archive_picker::run(request, result, mode));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--owned-sync-protocol" {
+        println!("memory-rust-owned-sync 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 3 && args[0] == "--owned-sync-v1" {
+        let result = args[1]
+            .to_str()
+            .zip(args[2].to_str())
+            .ok_or("invalid_owned_sync")
+            .and_then(|(updates, result)| owned_sync::run(updates, result));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 1 && args[0] == "--sync-frame-v1" {
+        let result = job_frame::run().and_then(|bytes| {
+            io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|_| "output_unavailable")
+        });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--help-terminal-protocol" {
+        println!("memory-rust-help-terminal 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 2 && args[0] == "--help-terminal-v1" {
+        return match args[1]
+            .to_str()
+            .ok_or("invalid_help_frame")
+            .and_then(help_frame::interactive)
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--local-flow-protocol" {
+        println!("memory-rust-local-flow 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--configured-flow-protocol" {
+        println!("memory-rust-configured-flow 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--configured-connect-protocol" {
+        println!("memory-rust-configured-connect 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 3
+        && matches!(
+            args[0].to_str(),
+            Some("--configured-connect-v1" | "--configured-flow-v1")
+        )
+    {
+        let result = args[1]
+            .to_str()
+            .zip(args[2].to_str())
+            .ok_or("invalid_configured_connect")
+            .and_then(|(updates, result)| {
+                configured_connect::run(updates, result, args[0] == "--configured-flow-v1")
+            });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--local-connect-protocol" {
+        println!("memory-rust-local-connect 1");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 3 && (args[0] == "--local-flow-v1" || args[0] == "--local-connect-v1") {
+        let result = args[1]
+            .to_str()
+            .zip(args[2].to_str())
+            .ok_or("invalid_local_flow")
+            .and_then(|(request, result)| {
+                local_flow::run(request, result, args[0] == "--local-connect-v1")
+            });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 1 && args[0] == "--help-frame-v1" {
+        let result = help_frame::run().and_then(|bytes| {
+            io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|_| "output_unavailable")
+        });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 1 && args[0] == "--provider-view-v1" {
+        let result = provider_view::run().and_then(|bytes| {
+            io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|_| "output_unavailable")
+        });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 4 && args[0] == "--leased-transcript" {
+        let result = args[2]
+            .to_str()
+            .zip(args[3].to_str())
+            .ok_or("invalid_arguments")
+            .and_then(|(cid, revision)| {
+                leased_transcript::render(std::path::Path::new(&args[1]), cid, revision)
+            })
+            .and_then(|bytes| {
+                io::stdout()
+                    .lock()
+                    .write_all(&bytes)
+                    .map_err(|_| "output_unavailable")
+            });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 2 && args[0] == "--protected-live" {
+        #[cfg(target_os = "linux")]
+        let result = if chat_session::interactive() {
+            chat_session::run_protected(PathBuf::from(&args[1]), 50, None)
+        } else {
+            Err("protected_terminal_requires_tty")
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result: Result<(), &str> = Err("protected_terminal_requires_linux");
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if args.len() == 2 && args[0] == "--watch-sync" {
         #[cfg(target_os = "linux")]

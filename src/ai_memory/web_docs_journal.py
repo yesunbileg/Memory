@@ -7,6 +7,8 @@ from contextlib import suppress
 from uuid import uuid4
 
 from .privacy import reject_unmasked_yaml_default, snapshot_sha256
+from .rust_docs_claim_pending import claim_docs_pending
+from .rust_docs_confirm_write import confirm_docs_write
 from .sync_timing import provider_timing
 from .web_docs_protocol import editor_commands
 from .web_docs_transport import DocsReconciliationRequired, DocsWebError
@@ -57,7 +59,17 @@ def _next_target(before, after):
 
 
 class DocumentJournal:
-    def __init__(self, store, provider, document_id, *, on_write=None, before_mutation=None):
+    def __init__(
+        self,
+        store,
+        provider,
+        document_id,
+        *,
+        on_write=None,
+        before_mutation=None,
+        pending_claim=None,
+    ):
+        self.store = store
         self.db = store.connection
         self.provider = provider
         self.document_id = document_id
@@ -66,6 +78,7 @@ class DocumentJournal:
         self.repaired = False
         self.on_write = on_write
         self.before_mutation = before_mutation
+        self.pending_claim = pending_claim
 
     def _check_mutation(self):
         if self.before_mutation:
@@ -146,6 +159,7 @@ class DocumentJournal:
             raise DocsReconciliationRequired(
                 "prior_revision" if digest == before else "other_revision"
             )
+        return digest, revision
 
     async def preflight_pending(self):
         """Observe a held part before any other part of a batch can be changed."""
@@ -166,7 +180,9 @@ class DocumentJournal:
         """A fresh editor read can confirm a save; it cannot authorize a replay."""
         after = record["pending"]["text"]
         reject_unmasked_yaml_default(after)
-        await self._prove_pending_hash(snapshot_sha256(record["text"]), snapshot_sha256(after))
+        remote_sha, remote_revision = await self._prove_pending_hash(
+            snapshot_sha256(record["text"]), snapshot_sha256(after)
+        )
         # Discard any in-memory packet for this now-proved write before a
         # later approved revision reuses the editor. Close is never a save.
         try:
@@ -176,7 +192,13 @@ class DocumentJournal:
         self._check_mutation()
         if self._load() != record:
             raise DocsReconciliationRequired("journal_changed")
-        self._save({"text": after})
+        adopted = confirm_docs_write(
+            self.store, self.document_id, record, remote_sha, remote_revision
+        )
+        if isinstance(adopted, str):
+            raise DocsReconciliationRequired(adopted)
+        if adopted is None:
+            self._save({"text": after})
 
     async def sync(self, text):
         self.write_payload_bytes = 0
@@ -197,8 +219,19 @@ class DocumentJournal:
             if prepared.get("status") != "ready":
                 raise DocsWebError("docs_web_conflict")
             self._check_mutation()
-            record["pending"] = {"id": uuid4().hex, "text": _next_target(record["text"], text)}
-            self._save(record)
+            pending = {"id": uuid4().hex, "text": _next_target(record["text"], text)}
+            claimed = (
+                claim_docs_pending(
+                    self.store, self.document_id, record, pending, self.pending_claim
+                )
+                if self.pending_claim is not None and self.before_mutation is not None
+                else None
+            )
+            if isinstance(claimed, str):
+                raise DocsReconciliationRequired(claimed)
+            record["pending"] = pending
+            if claimed is None:
+                self._save(record)
             await self._send(record)
             record = self._load()
         return self.write_payload_bytes

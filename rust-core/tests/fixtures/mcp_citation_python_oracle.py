@@ -185,7 +185,7 @@ class FakeProvider:
 
 
 @asynccontextmanager
-async def _client(path, adapter, *, stdio):
+async def _client(path, adapter, *, stdio, native_body=False):
     if not stdio:
         async with create_connected_server_and_client_session(
             create_server(path, adapter=adapter)
@@ -198,7 +198,12 @@ async def _client(path, adapter, *, stdio):
     scenario.write_text(json.dumps([adapter.mode, adapter.payload]), encoding="utf-8")
     params = StdioServerParameters(
         command=sys.executable,
-        args=[str(Path(__file__).resolve()), "--serve-synthetic", str(path), str(scenario)],
+        args=[
+            str(Path(__file__).resolve()),
+            "--serve-synthetic-body" if native_body else "--serve-synthetic",
+            str(path),
+            str(scenario),
+        ],
         env={"PYTHONPATH": os.environ["PYTHONPATH"]},
     )
     async with asyncio.timeout(15), stdio_client(params) as streams:
@@ -226,7 +231,7 @@ _STDIO_CASES = {
 }
 
 
-async def generate(*, stdio=False):
+async def generate(*, stdio=False, body_suite=False, native_body=False):
     scenarios = {
         "grouped_exact_order_and_crlf": ("normal", 0),
         "spoofed_header_withheld": ("spoof", 1),
@@ -253,10 +258,15 @@ async def generate(*, stdio=False):
         "immutable_snapshot_checksum_mismatch": ("passage_bad_hash", 11),
         "immutable_snapshot_hash_matches_invalid_utf8": ("passage_invalid_utf8", 11),
     }
+    if body_suite:
+        scenarios["compact_mixed_heading_and_body"] = ("passage_compact", 12)
     output = []
     with tempfile.TemporaryDirectory() as tmp:
         for name, (mode, choice) in scenarios.items():
-            if stdio and name not in _STDIO_CASES:
+            if body_suite:
+                if not mode.startswith("passage_"):
+                    continue
+            elif stdio and name not in _STDIO_CASES:
                 continue
             path = Path(tmp) / f"{name}.sqlite"
             proof, frozen = seed(path, mode)
@@ -303,9 +313,13 @@ async def generate(*, stdio=False):
                     "answer": answer,
                     "references": [ref(quote)],
                 },
+                {
+                    "answer": answer,
+                    "references": [ref(lines[0]), ref(quote)],
+                },
             ]
             adapter = FakeProvider(path, candidates[choice], mode)
-            async with _client(path, adapter, stdio=stdio) as client:
+            async with _client(path, adapter, stdio=stdio, native_body=native_body) as client:
                 actual = await client.call_tool("memory_ask", {"question": "Generated test input?"})
                 expected = actual.structuredContent
                 assert expected == json.loads(actual.content[0].text)
@@ -336,14 +350,28 @@ async def generate(*, stdio=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--serve-synthetic"]:
+    if sys.argv[1:2] in (["--serve-synthetic"], ["--serve-synthetic-body"]):
         path, scenario = map(Path, sys.argv[2:])
         mode, payload = json.loads(scenario.read_text(encoding="utf-8"))
-        asyncio.run(stdio_main(path, adapter=_StdioFakeProvider(path, payload, mode)))
+        asyncio.run(
+            stdio_main(
+                path,
+                adapter=_StdioFakeProvider(path, payload, mode),
+                native_body_proof=sys.argv[1] == "--serve-synthetic-body",
+                native_citation_worker=False,  # explicit wire oracle for the one-shot decoder
+            )
+        )
     else:
+        body = any(flag in sys.argv for flag in ("--body-stdio-oracle", "--body-stdio-parity"))
         print(
             json.dumps(
-                asyncio.run(generate(stdio="--stdio-parity" in sys.argv)),
+                asyncio.run(
+                    generate(
+                        stdio=body or "--stdio-parity" in sys.argv,
+                        body_suite=body,
+                        native_body="--body-stdio-parity" in sys.argv,
+                    )
+                ),
                 indent=2,
                 ensure_ascii=False,
             )

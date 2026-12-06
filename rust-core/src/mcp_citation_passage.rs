@@ -1,6 +1,6 @@
-//! Pure synthetic parity for the ordinary masked immutable snapshot fallback.
-//! Trusted Python projections supply raw-candidate text and the exact masked
-//! body/heading; verify the stored bytes before attributing an excerpt.
+//! Exact immutable-snapshot passage rules. The synthetic oracle exercises
+//! the byte-based comparison; the installed qualification path consumes
+//! only bounded content-free compact-block witnesses from the trusted parent.
 
 use super::{HeadingHit, Headings, Source, bounded};
 use serde_json::Value;
@@ -131,4 +131,90 @@ impl Snapshot {
         }
         Some(None)
     }
+}
+
+/// Verify a trusted parent's content-free proof of the same compact block
+/// conditions. Digests commit to actual matched quote slices; the trusted
+/// caller measures offsets against the SHA-verified immutable snapshot with
+/// its canonical Unicode/masking behavior. This consumes no private text.
+pub(super) fn compact_witness<'a>(proof: &'a Value, snapshot: &str) -> Option<Option<&'a str>> {
+    let object = proof.as_object()?;
+    if object.len() != 8 || super::digest(object.get("snapshot")?)? != snapshot {
+        return None;
+    }
+    let quote = super::digest(object.get("quote")?)?;
+    let length = object.get("length")?.as_u64()?;
+    let words = object.get("words")?.as_u64()?;
+    let normal_size = object.get("normalized_length")?.as_u64()?;
+    let snapshot_size = object.get("snapshot_length")?.as_u64()?;
+    if normal_size > MAX_SNAPSHOT_BYTES as u64 + 2
+        || snapshot_size > MAX_SNAPSHOT_BYTES as u64
+        || length > 8192
+        || words > length
+    {
+        return None;
+    }
+    let hits = object.get("matches")?.as_array()?;
+    let candidates = object.get("candidates")?.as_array()?;
+    if hits.len() > 2 || candidates.len() > 64 || (hits.len() != 1 && !candidates.is_empty()) {
+        return None;
+    }
+    if length < 24 || words < 4 {
+        return (hits.is_empty() && candidates.is_empty()).then_some(None);
+    }
+    let mut previous = 0;
+    for entry in hits {
+        let [start, actual]: &[Value; 2] = entry.as_array()?.as_slice().try_into().ok()?;
+        let start = start.as_u64()?;
+        let end = start.checked_add(length)?;
+        if start < previous || end > normal_size || super::digest(actual)? != quote {
+            return None;
+        }
+        previous = end;
+    }
+    let mut selected = None;
+    let mut seen = std::collections::HashSet::new();
+    for candidate in candidates {
+        let [heading, body_size, quote_start, digest, spans]: &[Value; 5] =
+            candidate.as_array()?.as_slice().try_into().ok()?;
+        let heading = super::digest(heading)?;
+        let body_size = body_size.as_u64()?;
+        let quote_end = quote_start.as_u64()?.checked_add(length)?;
+        let spans = spans.as_array()?;
+        if !seen.insert(heading)
+            || body_size > MAX_BODY as u64
+            || quote_end > body_size
+            || super::digest(digest)? != quote
+            || spans.is_empty()
+            || spans.len() > 2
+        {
+            return None;
+        }
+        let mut previous = 0;
+        let mut block_length = None;
+        let mut boundary = false;
+        for span in spans {
+            let [start, end, next]: &[Value; 3] = span.as_array()?.as_slice().try_into().ok()?;
+            let (start, end) = (start.as_u64()?, end.as_u64()?);
+            if start < previous
+                || start >= end
+                || end > snapshot_size
+                || block_length.is_some_and(|n| n != end - start)
+            {
+                return None;
+            }
+            block_length = Some(end - start);
+            previous = end;
+            boundary = match next.as_str()? {
+                "section" if snapshot_size - end >= 3 => true,
+                "end" => true,
+                "none" => false,
+                _ => return None,
+            };
+        }
+        if selected.is_none() && spans.len() == 1 && boundary {
+            selected = Some(heading);
+        }
+    }
+    Some(selected)
 }

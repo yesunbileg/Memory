@@ -1,4 +1,7 @@
-//! Experimental, detached SQLite writer for a deliberately narrow import scope.
+//! SQLite writes for a deliberately narrow normalized import scope.
+
+#[cfg(target_os = "linux")]
+pub mod isolated_owner;
 
 use crate::import::{
     ImportError, PreparedConversation, PreparedMessage, prepare_normalized_packet,
@@ -405,13 +408,22 @@ fn prepare_packet(normalized: &[Value]) -> Result<Vec<PreparedConversation<'_>>>
     Ok(conversations)
 }
 
-// Owns neither connection nor commit. In production this is private to the
-// validated DELETE transaction below; only synthetic unit tests borrow WAL.
+// Owns neither connection nor commit. Callers establish their own boundary,
+// verify the archive, and retain the transaction until success or rollback.
 fn apply_prepared(
     tx: &Transaction<'_>,
     conversations: &[PreparedConversation<'_>],
 ) -> Result<DetachedImportSummary> {
     offline_state(tx)?;
+    apply_exact_prepared_rows(tx, conversations)
+}
+
+// Core does not authorize archive state. Production callers always enter
+// through apply_prepared; the synthetic bound test deliberately does not.
+fn apply_exact_prepared_rows(
+    tx: &Transaction<'_>,
+    conversations: &[PreparedConversation<'_>],
+) -> Result<DetachedImportSummary> {
     let mut summary = DetachedImportSummary::default();
     for c in conversations {
         require_no_alternate(tx, &c.id)?;
@@ -527,3 +539,385 @@ pub fn apply_detached_import(
 #[cfg(test)]
 #[path = "import_writer_wal_tests.rs"]
 mod synthetic_wal_tests;
+
+/// A fingerprint observed by the caller around capture of one explicitly
+/// selected OpenCode source. The caller owns source selection and stability
+/// checks; this token is not evidence that the source still exists.
+pub struct DetachedOpenCodeCheckpoint<'a> {
+    pub account: &'a str,
+    pub selected_path: &'a std::path::Path,
+    pub expected: Option<&'a str>,
+    pub fingerprint: &'a str,
+}
+
+/// Apply an OpenCode insert/exact-prefix append and advance its source ledger
+/// in one detached transaction. Same fingerprint is an unchanged source
+/// (including a retry after a lost successful response); another observed
+/// value causes reconciliation without writing. The caller must satisfy
+/// all the same ownership constraints as [apply_detached_import].
+pub fn apply_detached_opencode_source(
+    connection: &mut Connection,
+    normalized: &[Value],
+    checkpoint: DetachedOpenCodeCheckpoint<'_>,
+) -> Result<Option<DetachedImportSummary>> {
+    use rusqlite::{OptionalExtension, types::Value as SqlValue};
+
+    let valid_hash = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let path = checkpoint
+        .selected_path
+        .to_str()
+        .filter(|value| {
+            checkpoint.selected_path.is_absolute() && value.len() <= 8192 && !value.contains('\0')
+        })
+        .ok_or(DetachedImportError::RequiresReconciliation)?;
+    if checkpoint.account.is_empty()
+        || checkpoint.account.len() > 1024
+        || checkpoint.account.contains('\0')
+        || !valid_hash(checkpoint.fingerprint)
+        || checkpoint.expected.is_some_and(|value| !valid_hash(value))
+    {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+
+    let key = format!("opencode:{}:{path}", checkpoint.account);
+    owner(connection)?;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    offline_state(&tx)?;
+    let stored: Option<SqlValue> = tx
+        .query_row(
+            "SELECT value FROM main.checkpoints WHERE key=?1 COLLATE BINARY",
+            [&key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    let observed = match &stored {
+        None => None,
+        Some(SqlValue::Text(value)) => Some(value.as_str()),
+        Some(_) => return Err(DetachedImportError::RequiresReconciliation),
+    };
+    if observed == Some(checkpoint.fingerprint) {
+        tx.rollback().map_err(storage)?;
+        return Ok(None);
+    }
+    if observed != checkpoint.expected {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+
+    let conversations = prepare_packet(normalized)?;
+    if conversations
+        .iter()
+        .any(|record| record.platform != "opencode" || record.account != checkpoint.account)
+    {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    let summary = apply_prepared(&tx, &conversations)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO main.checkpoints (key,value) VALUES (?1,?2)",
+        params![key, checkpoint.fingerprint],
+    )
+    .map_err(storage)?;
+    tx.commit()
+        .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+    Ok(Some(summary))
+}
+
+/// Counts for the supported exact subset of browser save_packet. A value is
+/// returned only after the detached transaction commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetachedBrowserReceipt {
+    pub conversations: usize,
+    pub created: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+}
+
+/// Commit already verified and normalized browser records to the intended
+/// detached archive. Authentication and browser principal isolation belong to
+/// the caller; this is not a replacement for the native host input boundary.
+/// Existing conflicting snapshots must still be reconciled by the previous
+/// writer before this route can be activated.
+pub fn apply_detached_browser_packet(
+    connection: &mut Connection,
+    archive_instance: &str,
+    normalized: &[Value],
+) -> Result<DetachedBrowserReceipt> {
+    browser_packet(
+        connection,
+        archive_instance,
+        normalized,
+        "delete",
+        || Ok(()),
+    )
+}
+
+fn browser_packet(
+    connection: &mut Connection,
+    archive_instance: &str,
+    normalized: &[Value],
+    required_journal: &str,
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<DetachedBrowserReceipt> {
+    use rusqlite::{OptionalExtension, types::Value as SqlValue};
+
+    if archive_instance.len() != 32
+        || !archive_instance
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    let conversations = prepare_packet(normalized)?;
+    if conversations
+        .iter()
+        .any(|record| !matches!(record.platform, "chatgpt" | "claude" | "gemini"))
+    {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    if !connection.is_autocommit()
+        || connection
+            .is_readonly(DatabaseName::Main)
+            .map_err(storage)?
+    {
+        return Err(DetachedImportError::OwnerRequired);
+    }
+    write_settings(connection, required_journal)?;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    offline_state(&tx)?;
+    let setting: Option<SqlValue> = tx
+        .query_row(
+            "SELECT value FROM main.settings WHERE key='archive_instance_id' COLLATE BINARY",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    if !matches!(setting, Some(SqlValue::Text(text))
+        if serde_json::from_str::<String>(&text).ok().as_deref() == Some(archive_instance))
+    {
+        // Unlike Store.archive_instance_id() this route never initializes an
+        // identity. A packet may not bind itself to an uninitialized copy.
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    let summary = apply_prepared(&tx, &conversations)?;
+    before_commit()?;
+    tx.commit()
+        .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+    Ok(DetachedBrowserReceipt {
+        conversations: conversations.len(),
+        created: summary.inserted,
+        updated: summary.appended,
+        unchanged: summary.exact_replays,
+    })
+}
+
+/// Same-owner browser write after its origin, exact packet, account and
+/// cooperative path fence are independently admitted by the normal host.
+/// A portable result is returned only when no transaction was opened or an
+/// explicit rollback succeeded. The selected route cannot retry a commit.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn apply_ordinary_local_browser_packet(
+    connection: &mut Connection,
+    archive_instance: &str,
+    normalized: &[Value],
+    fence: impl Fn() -> Result<()>,
+) -> std::result::Result<Option<DetachedBrowserReceipt>, OrdinaryBrowserError> {
+    use DetachedImportError as E;
+    use OrdinaryBrowserError as Browser;
+    use rusqlite::{OptionalExtension, types::Value as SqlValue};
+    if archive_instance.len() != 32
+        || !archive_instance
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Browser::ArchiveChanged);
+    }
+    let conversations = match prepare_packet(normalized) {
+        Ok(rows) => rows,
+        Err(E::RequiresReconciliation | E::InvalidInput(_)) => return Ok(None),
+        Err(_) => return Err(Browser::Unavailable),
+    };
+    if conversations.iter().any(|record| {
+        !matches!(record.platform, "chatgpt" | "claude")
+            || !record
+                .account
+                .strip_prefix("browser-principal-v1:")
+                .is_some_and(|id| {
+                    id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+    }) {
+        return Ok(None);
+    }
+    if !connection.is_autocommit()
+        || connection
+            .is_readonly(DatabaseName::Main)
+            .map_err(|_| Browser::Unavailable)?
+    {
+        return Err(Browser::Unavailable);
+    }
+    write_settings(connection, "wal").map_err(|_| Browser::Unavailable)?;
+    fence().map_err(|_| Browser::ArchiveChanged)?;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| match storage(error) {
+            E::Busy => Browser::Busy,
+            _ => Browser::Unavailable,
+        })?;
+    let outcome =
+        (|| {
+            let identity: Option<SqlValue> = tx.query_row(
+            "SELECT value FROM main.settings WHERE key='archive_instance_id' COLLATE BINARY",
+            [], |row| row.get(0),
+        ).optional().map_err(|_| Browser::Unavailable)?;
+            if !matches!(identity, Some(SqlValue::Text(text))
+            if serde_json::from_str::<String>(&text).ok().as_deref() == Some(archive_instance))
+            {
+                return Err(Browser::ArchiveChanged);
+            }
+            fence().map_err(|_| Browser::ArchiveChanged)?;
+            // A very narrow configured-but-unused NotebookLM archive is
+            // also local-only for ordinary stable ChatGPT or a single
+            // verified Claude account. The shared witness certifies the exact schema,
+            // disabled publication and complete absence of provider state.
+            let allowed_configured_capture = conversations.first().is_some_and(|first| match first
+                .platform
+            {
+                "chatgpt" => conversations.iter().all(|record| {
+                    record.platform == "chatgpt" && !record.external_id.starts_with("dot:")
+                }),
+                "claude" => conversations
+                    .iter()
+                    .all(|record| record.platform == "claude" && record.account == first.account),
+                _ => false,
+            });
+            let configured = match offline_state(&tx) {
+                Ok(()) => None,
+                Err(E::UnsupportedState) if allowed_configured_capture => Some(
+                    opencode_configured_local::snapshot(&tx, true).map_err(|error| {
+                        if error == E::RequiresReconciliation {
+                            Browser::NeedsPortable
+                        } else {
+                            Browser::Unavailable
+                        }
+                    })?,
+                ),
+                Err(E::UnsupportedArchive | E::UnsupportedState) => {
+                    return Err(Browser::NeedsPortable);
+                }
+                Err(_) => return Err(Browser::Unavailable),
+            };
+            let result =
+                apply_exact_prepared_rows(&tx, &conversations).map_err(|error| match error {
+                    E::UnsupportedArchive
+                    | E::UnsupportedState
+                    | E::RequiresReconciliation
+                    | E::InvalidInput(_) => Browser::NeedsPortable,
+                    _ => Browser::Unavailable,
+                })?;
+            if let Some(scope) = configured.as_deref() {
+                opencode_configured_local::witness(&tx, scope, false)
+                    .map_err(|_| Browser::Unavailable)?;
+            }
+            fence().map_err(|_| Browser::ArchiveChanged)?;
+            Ok(result)
+        })();
+    let counts = match outcome {
+        Ok(counts) => counts,
+        Err(error) => {
+            tx.rollback().map_err(|_| Browser::Unconfirmed)?;
+            fence().map_err(|_| Browser::ArchiveChanged)?;
+            return if error == Browser::NeedsPortable {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+    };
+    tx.commit().map_err(|_| Browser::Unconfirmed)?;
+    fence().map_err(|_| Browser::Unconfirmed)?;
+    Ok(Some(DetachedBrowserReceipt {
+        conversations: conversations.len(),
+        created: counts.inserted,
+        updated: counts.appended,
+        unchanged: counts.exact_replays,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrdinaryBrowserError {
+    ArchiveChanged,
+    NeedsPortable,
+    Busy,
+    Unavailable,
+    Unconfirmed,
+}
+
+// Not admitted by the production writer. Validate this independent
+// transaction component in the synthetic two-UID rehearsal first.
+#[cfg(test)]
+#[path = "import_writer/exact_content_edit.rs"]
+mod exact_content_edit;
+
+#[cfg(test)]
+#[path = "import_writer/tied_content_merge.rs"]
+mod tied_content_merge;
+
+// Admission prerequisite only: no production bound owner enablement.
+#[cfg(test)]
+#[path = "import_writer/bound_binding_guard.rs"]
+mod bound_binding_guard;
+
+#[cfg(test)]
+#[path = "import_writer/bound_receipt_review.rs"]
+mod bound_receipt_review;
+
+#[cfg(test)]
+#[path = "import_writer/reviewed_bound_pipeline.rs"]
+mod reviewed_bound_pipeline;
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[path = "codex_first_rollout.rs"]
+pub mod codex_first_rollout;
+
+#[cfg(target_os = "linux")]
+#[path = "codex_rollout_decode.rs"]
+pub mod codex_rollout_decode;
+
+#[cfg(target_os = "linux")]
+#[path = "opencode_json_rollout.rs"]
+pub mod opencode_json_rollout;
+
+#[cfg(target_os = "linux")]
+#[path = "opencode_json_decode.rs"]
+pub mod opencode_json_decode;
+
+#[cfg(target_os = "linux")]
+#[path = "opencode_sqlite_decode.rs"]
+mod opencode_sqlite_decode;
+
+#[cfg(target_os = "linux")]
+#[path = "opencode_configured_local.rs"]
+mod opencode_configured_local;
+
+#[cfg(target_os = "linux")]
+#[path = "import_writer/local_lifecycle_hook.rs"]
+pub mod local_lifecycle_hook;
+
+#[cfg(target_os = "linux")]
+#[path = "import_writer/lifecycle_codex_index.rs"]
+mod lifecycle_codex_index;

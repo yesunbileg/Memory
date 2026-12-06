@@ -139,14 +139,14 @@ fn local_only_membership(tx: &Transaction<'_>, segment: &str) -> rusqlite::Resul
 // Preserve the ordinary worker's durable lineage fences. The detached
 // path does not interpret an active cold-archive plan: its provisional
 // parent edges are not yet present in segment_parents.
-fn holds_new_claim(
+pub fn holds_new_claim(
     tx: &Transaction<'_>,
     segment: &str,
     masking_policy: i64,
 ) -> rusqlite::Result<bool> {
     tx.query_row(
         "WITH RECURSIVE ancestors(id) AS (
-            SELECT parent_id FROM main.segment_parents WHERE segment_id=?1
+            SELECT ?1
             UNION
             SELECT p.parent_id FROM main.segment_parents p JOIN ancestors a ON p.segment_id=a.id
          )

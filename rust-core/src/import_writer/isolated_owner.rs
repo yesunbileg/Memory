@@ -1,0 +1,1059 @@
+//! Building block for a future Linux service; no ordinary CLI opens this writer.
+//!
+//! The service administrator provisions a *new* archive inode in a service-UID
+//! private directory. Importing an old inode, chmod/chown, and moving an existing
+//! path here are not equivalent: they do not revoke old file descriptors.
+//! No helper opens the user's archive or constitutes authorization to cut over.
+
+use super::{DetachedBrowserReceipt, DetachedImportError, Result, browser_packet, storage};
+use rusqlite::{Connection, OpenFlags};
+use rustix::{
+    fs::{FlockOperation, Mode, OFlags, flock, open},
+    net::sockopt::socket_peercred,
+    process::geteuid,
+};
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    os::unix::{fs::MetadataExt, net::UnixStream},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+mod provision;
+mod transport;
+pub use provision::{assess_portable, provision_portable};
+pub use transport::BrowserWriterListener;
+
+const DB: &str = "archive.sqlite";
+const MAX_PACKET: usize = 16 * 1024 * 1024;
+
+// Root remains trusted, not an allowed peer. Reject the usual overflow UID too:
+// a credential translated this way is not evidence of a distinct mapped user.
+fn distinct_unprivileged(service: u32, peer: u32) -> bool {
+    let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    overflow.is_some_and(|overflow| {
+        service != 0 && peer != 0 && service != peer && service != overflow && peer != overflow
+    })
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct Inode(u64, u64);
+
+impl Inode {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self(meta.dev(), meta.ino())
+    }
+}
+
+struct Paths {
+    root: PathBuf,
+    uid: u32,
+    dir: File,
+    dir_inode: Inode,
+    archive_inode: Inode,
+}
+
+fn valid_file(meta: &fs::Metadata, uid: u32) -> bool {
+    meta.is_file() && meta.uid() == uid && meta.nlink() == 1 && meta.mode() & 0o7777 == 0o600
+}
+
+impl Paths {
+    fn check_ancestors(root: &Path, uid: u32) -> Result<()> {
+        if !root.is_absolute() {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        for parent in root.ancestors().skip(1) {
+            let meta =
+                fs::symlink_metadata(parent).map_err(|_| DetachedImportError::OwnerRequired)?;
+            // Even 0700 at the leaf does not stop a caller from swapping that
+            // leaf if one of its ancestors is caller-owned or writable.
+            if !meta.is_dir()
+                || !matches!(meta.uid(), 0) && meta.uid() != uid
+                || meta.mode() & 0o022 != 0
+            {
+                return Err(DetachedImportError::OwnerRequired);
+            }
+        }
+        Ok(())
+    }
+
+    fn open(root: &Path, uid: u32) -> Result<Self> {
+        Self::check_ancestors(root, uid)?;
+        if root.canonicalize().ok().as_deref() != Some(root) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        let invalid = |_| DetachedImportError::OwnerRequired;
+        let dir = File::from(
+            open(
+                root,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(invalid)?,
+        );
+        // Keep this lock through connection destruction. The lock is on the
+        // existing directory inode, not an unlinkable, separate lock file.
+        flock(&dir, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+            if error == rustix::io::Errno::WOULDBLOCK {
+                DetachedImportError::Busy
+            } else {
+                DetachedImportError::OwnerRequired
+            }
+        })?;
+        let dir_inode = Inode::of(
+            &dir.metadata()
+                .map_err(|_| DetachedImportError::OwnerRequired)?,
+        );
+        let archive_inode = Inode::of(
+            &fs::symlink_metadata(root.join(DB)).map_err(|_| DetachedImportError::OwnerRequired)?,
+        );
+        let paths = Self {
+            root: root.to_owned(),
+            uid,
+            dir,
+            dir_inode,
+            archive_inode,
+        };
+        paths.check()?;
+        Ok(paths)
+    }
+
+    fn check(&self) -> Result<()> {
+        let invalid = |_| DetachedImportError::OwnerRequired;
+        Self::check_ancestors(&self.root, self.uid)?;
+        let leaf = fs::symlink_metadata(&self.root).map_err(invalid)?;
+        let file = fs::symlink_metadata(self.root.join(DB)).map_err(invalid)?;
+        let held_dir = self.dir.metadata().map_err(invalid)?;
+        if [&leaf, &held_dir].into_iter().any(|meta| {
+            !meta.is_dir()
+                || meta.uid() != self.uid
+                || meta.mode() & 0o7777 != 0o700
+                || Inode::of(meta) != self.dir_inode
+        }) || !valid_file(&file, self.uid)
+            || Inode::of(&file) != self.archive_inode
+        {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        for (name, allowed) in [
+            ("archive.sqlite-wal", true),
+            ("archive.sqlite-shm", true),
+            ("archive.sqlite-journal", false),
+        ] {
+            match fs::symlink_metadata(self.root.join(name)) {
+                Ok(meta) if allowed && valid_file(&meta, self.uid) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(DetachedImportError::OwnerRequired),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn supported_identity(db: &Connection) -> Result<String> {
+    let encoded: String = db
+        .query_row(
+            "SELECT value FROM settings WHERE key='archive_instance_id'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows | rusqlite::Error::InvalidColumnType(..) => {
+                DetachedImportError::UnsupportedArchive
+            }
+            other => storage(other),
+        })?;
+    serde_json::from_str::<String>(&encoded)
+        .ok()
+        .filter(|value| valid_identity(value))
+        .ok_or(DetachedImportError::UnsupportedArchive)
+}
+
+fn valid_identity(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_snapshot<T>(
+    paths: &Paths,
+    project: impl FnOnce(&rusqlite::Transaction<'_>, String) -> T,
+) -> Result<T> {
+    paths.check()?;
+    let mut db = Connection::open_with_flags(
+        paths.root.join(DB),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(storage)?;
+    db.busy_timeout(Duration::from_millis(250))
+        .map_err(storage)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+        .map_err(storage)?;
+    let tx = db.transaction().map_err(storage)?;
+    let journal: String = tx
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(storage)?;
+    if journal != "wal" {
+        return Err(DetachedImportError::OwnerRequired);
+    }
+    super::offline_state(&tx)?;
+    let projected = project(&tx, supported_identity(&tx)?);
+    tx.rollback().map_err(storage)?;
+    paths.check()?;
+    Ok(projected)
+}
+
+/// A prospective installed service must provision a new private storage inode
+/// out of band, before giving clients a socket. This API cannot enroll an
+/// old Store, verify source migration, or validate a deployment's provisioning.
+pub struct IsolatedOwner {
+    // Field drop order keeps the directory lock until after SQLite is closed.
+    db: Connection,
+    paths: Paths,
+    peer_uid: u32,
+}
+
+impl IsolatedOwner {
+    pub fn open_preprovisioned(root: &Path, peer_uid: u32) -> Result<Self> {
+        let uid = geteuid().as_raw();
+        if !distinct_unprivileged(uid, peer_uid) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        Self::open_owned(root, uid, peer_uid)
+    }
+
+    /// Check the explicit layout, schema and identity without binding a
+    /// listener or committing any archive changes. This cannot prove that
+    /// the selected client can connect, that provisioning used a fresh inode,
+    /// or that all legacy writers are fenced.
+    pub fn check_preprovisioned(root: &Path, socket: &Path, peer_uid: u32) -> Result<()> {
+        let uid = geteuid().as_raw();
+        if !distinct_unprivileged(uid, peer_uid) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        Self::check_layout(root, socket, uid)
+    }
+
+    fn check_layout(root: &Path, socket: &Path, uid: u32) -> Result<()> {
+        transport::validate_location(root, uid, socket)
+            .map_err(|_| DetachedImportError::OwnerRequired)?;
+        let paths = Paths::open(root, uid)?;
+        read_snapshot(&paths, |_, _| ())
+    }
+
+    fn open_owned(root: &Path, uid: u32, peer_uid: u32) -> Result<Self> {
+        let paths = Paths::open(root, uid)?;
+        let db = Connection::open_with_flags(
+            root.join(DB),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(storage)?;
+        db.busy_timeout(Duration::from_millis(250))
+            .map_err(storage)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+        )
+        .map_err(storage)?;
+        paths.check()?;
+        super::write_settings(&db, "wal")?;
+        Ok(Self {
+            paths,
+            db,
+            peer_uid,
+        })
+    }
+
+    /// The service must pass the accepted end of a connected Unix socket in
+    /// the same namespace, and bounded records it has already authenticated
+    /// and normalized. A peer UID authorizes access to this method, not the
+    /// browser-level claims in the records. A committed result is returned to
+    /// the service only; no ambiguous failure permits another writer.
+    pub fn browser_packet(
+        &mut self,
+        peer: &UnixStream,
+        archive_instance: &str,
+        normalized: &[Value],
+    ) -> Result<DetachedBrowserReceipt> {
+        self.authenticate_peer(peer)?;
+        self.commit_browser(archive_instance, normalized)
+    }
+
+    // Only reached after SO_PEERCRED. No write-capable handle is exposed
+    // to this route; the owner retains the directory fence for the read.
+    fn describe_archive(&self) -> Result<String> {
+        read_snapshot(&self.paths, |_, identity| identity)
+    }
+
+    fn read_projection(
+        &self,
+        expected: &str,
+        chat_id: Option<&str>,
+    ) -> Result<crate::CatalogResult<Vec<u8>>> {
+        read_snapshot(&self.paths, |tx, identity| {
+            if expected != identity {
+                return Err("archive_changed");
+            }
+            match chat_id {
+                Some(id) => crate::show::live_show_pretty(tx, id),
+                None => crate::archive_status::cli_pretty(tx, true),
+            }
+        })
+    }
+
+    /// The MCP local-only projection is narrower than CLI status. Keep the
+    /// archive instance check and all provider/mode admission in one read.
+    fn read_mcp_local_status(&self, expected: &str) -> Result<crate::CatalogResult<Vec<u8>>> {
+        read_snapshot(&self.paths, |tx, identity| {
+            if expected != identity {
+                return Err("archive_changed");
+            }
+            let plan = crate::archive_status::optional_setting(tx, "cold_archive_plan")
+                .ok_or("projection_unsupported")?;
+            if plan.as_ref().is_some_and(crate::archive_status::truthy) {
+                return Err("projection_unsupported");
+            }
+            let status = crate::archive_status::snapshot(tx, crate::live_counts(tx)?)
+                .ok_or("projection_unsupported")?;
+            let mut bytes = serde_json::to_vec(&status).map_err(|_| "projection_unsupported")?;
+            bytes.push(b'\n');
+            Ok(bytes)
+        })
+    }
+
+    fn authenticate_peer(&self, peer: &UnixStream) -> Result<()> {
+        let peer_uid = socket_peercred(peer)
+            .map_err(|_| DetachedImportError::OwnerRequired)?
+            .uid
+            .as_raw();
+        if peer_uid != self.peer_uid || !distinct_unprivileged(self.paths.uid, peer_uid) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        Ok(())
+    }
+
+    fn commit_browser(
+        &mut self,
+        archive_instance: &str,
+        normalized: &[Value],
+    ) -> Result<DetachedBrowserReceipt> {
+        self.commit_browser_checked(archive_instance, normalized, || {})
+    }
+
+    fn commit_browser_checked(
+        &mut self,
+        archive_instance: &str,
+        normalized: &[Value],
+        before_path_recheck: impl FnOnce(),
+    ) -> Result<DetachedBrowserReceipt> {
+        self.paths.check()?;
+        if normalized.len() > 100
+            || serde_json::to_vec(normalized)
+                .map_err(|_| DetachedImportError::RequiresReconciliation)?
+                .len()
+                > MAX_PACKET
+        {
+            return Err(DetachedImportError::RequiresReconciliation);
+        }
+        let paths = &self.paths;
+        let result = browser_packet(&mut self.db, archive_instance, normalized, "wal", || {
+            before_path_recheck();
+            paths.check()
+        })?;
+        paths
+            .check()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "abcdef0123456789abcdef0123456789";
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            // Use the Cargo workspace rather than /tmp (whose writable
+            // ancestor is deliberately ineligible for the service).
+            let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .canonicalize()
+                .unwrap();
+            let path = loop {
+                let path = parent.join(format!(
+                    ".isolated-owner-test-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => break path,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private fixture: {e}"),
+                }
+            };
+            let fixture = Self(path);
+            let db = Connection::open(fixture.0.join(DB)).unwrap();
+            fs::set_permissions(fixture.0.join(DB), fs::Permissions::from_mode(0o600)).unwrap();
+            db.execute_batch(include_str!("../../tests/fixtures/import_writer_v3.sql"))
+                .unwrap();
+            db.execute(
+                "INSERT INTO settings VALUES ('archive_instance_id', ?1)",
+                [json!(INSTANCE).to_string()],
+            )
+            .unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+            fixture
+        }
+
+        // Only bypass the distinct-UID deployment check for private
+        // test storage. Exercise the exact production file/SQLite checks.
+        fn owner(&self) -> IsolatedOwner {
+            let uid = geteuid().as_raw();
+            IsolatedOwner::open_owned(&self.0, uid, uid.wrapping_add(1)).unwrap()
+        }
+
+        fn state(&self) -> (usize, usize) {
+            let db = Connection::open_with_flags(self.0.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+            db.query_row(
+                "SELECT (SELECT count(*) FROM conversations), (SELECT count(*) FROM messages)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn packet() -> Vec<Value> {
+        serde_json::from_str::<Value>(include_str!(
+            "../../tests/fixtures/import_writer_oracle.json"
+        ))
+        .unwrap()["input"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn peer_credentials_deny_same_uid_before_ingest_even_on_private_wal() {
+        let fixture = Fixture::new();
+        let uid = geteuid().as_raw();
+        assert!(matches!(
+            IsolatedOwner::open_preprovisioned(&fixture.0, uid),
+            Err(DetachedImportError::OwnerRequired)
+        ));
+        let mut owner = fixture.owner();
+        let (peer, _client) = UnixStream::pair().unwrap();
+        assert_eq!(
+            owner.browser_packet(&peer, INSTANCE, &packet()),
+            Err(DetachedImportError::OwnerRequired)
+        );
+        assert_eq!(fixture.state(), (0, 0));
+    }
+
+    #[test]
+    fn browser_transaction_is_fenced_and_replay_idempotent() {
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        assert!(matches!(
+            Paths::open(&fixture.0, geteuid().as_raw()),
+            Err(DetachedImportError::Busy)
+        ));
+        let mut packet = packet();
+        assert_eq!(
+            owner.commit_browser(OTHER, &packet),
+            Err(DetachedImportError::RequiresReconciliation)
+        );
+        assert_eq!(fixture.state(), (0, 0));
+        let first = owner.commit_browser(INSTANCE, &packet[..1]).unwrap();
+        assert_eq!((first.created, first.updated, first.unchanged), (1, 0, 0));
+        let before = fixture.state();
+        let count = owner.db.total_changes();
+        packet.reverse();
+        packet[1]["messages"][0]["text"] = json!("synthetic competing text");
+        assert_eq!(
+            owner.commit_browser(INSTANCE, &packet),
+            Err(DetachedImportError::RequiresReconciliation)
+        );
+        assert!(owner.db.total_changes() > count);
+        assert_eq!(fixture.state(), before);
+        let replay = owner
+            .commit_browser(INSTANCE, &self::packet()[..1])
+            .unwrap();
+        assert_eq!(
+            (replay.created, replay.updated, replay.unchanged),
+            (0, 0, 1)
+        );
+        assert_eq!(fixture.state(), before);
+        drop(owner);
+        let mut restarted = fixture.owner();
+        assert_eq!(
+            restarted
+                .commit_browser(INSTANCE, &self::packet()[1..])
+                .unwrap()
+                .created,
+            1
+        );
+        super::super::synthetic_wal_tests::assert_python_parity(&restarted.db);
+    }
+
+    #[test]
+    fn path_swaps_hard_links_and_sidecar_symlinks_fail_closed() {
+        let fixture = Fixture::new();
+        let uid = geteuid().as_raw();
+        let db_path = fixture.0.join(DB);
+        fs::hard_link(&db_path, fixture.0.join("hard")).unwrap();
+        assert!(matches!(
+            Paths::open(&fixture.0, uid),
+            Err(DetachedImportError::OwnerRequired)
+        ));
+        fs::remove_file(fixture.0.join("hard")).unwrap();
+        let sidecar = fixture.0.join("archive.sqlite-wal");
+        symlink(fixture.0.join("not-created"), &sidecar).unwrap();
+        assert!(matches!(
+            Paths::open(&fixture.0, uid),
+            Err(DetachedImportError::OwnerRequired)
+        ));
+        fs::remove_file(sidecar).unwrap();
+
+        let mut owner = fixture.owner();
+        let original = fixture.0.join("original");
+        fs::rename(&db_path, &original).unwrap();
+        fs::copy(&original, &db_path).unwrap();
+        assert_eq!(
+            owner.commit_browser(INSTANCE, &packet()),
+            Err(DetachedImportError::OwnerRequired)
+        );
+        fs::rename(original, db_path).unwrap();
+        assert_eq!(fixture.state(), (0, 0));
+    }
+
+    const CRASH_TEST: &str = "import_writer::isolated_owner::tests::owner_crash_child";
+    const CRASH_PATH: &str = "MEMORY_TEST_ISOLATED_OWNER_FIXTURE";
+    const CRASH_POINT: &str = "MEMORY_TEST_ISOLATED_OWNER_CRASH_POINT";
+    const MARKER: &str = "armed";
+    const BIG_TEXT_REPEATS: usize = 110_000;
+
+    #[test]
+    fn killed_owner_rolls_back_before_commit_and_can_replay_after_lost_ack() {
+        use std::{
+            os::unix::process::ExitStatusExt,
+            process::{Child, Command},
+            time::Instant,
+        };
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        for point in ["before", "after"] {
+            let fixture = Fixture::new();
+            let mut child = KillOnDrop(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", CRASH_TEST])
+                    .env(CRASH_PATH, &fixture.0)
+                    .env(CRASH_POINT, point)
+                    .spawn()
+                    .unwrap(),
+            );
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !fixture.0.join(MARKER).is_file() {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "writer exited before {point} marker"
+                );
+                assert!(
+                    Instant::now() < limit,
+                    "writer did not reach {point} marker"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(matches!(
+                Paths::open(&fixture.0, geteuid().as_raw()),
+                Err(DetachedImportError::Busy)
+            ));
+            let count = usize::from(point == "after");
+            assert!(
+                fs::metadata(fixture.0.join("archive.sqlite-wal"))
+                    .unwrap()
+                    .len()
+                    > 32
+            );
+            assert_eq!(fixture.state().0, count);
+            child.0.kill().unwrap();
+            assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+
+            assert_eq!(fixture.state().0, count);
+            let mut owner = fixture.owner();
+            assert_eq!(
+                owner
+                    .db
+                    .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+            assert!(
+                !owner
+                    .db
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            let receipt = owner.commit_browser(INSTANCE, &big_packet()).unwrap();
+            assert_eq!((receipt.created, receipt.unchanged), (1 - count, count));
+            assert_eq!(fixture.state().0, 1);
+        }
+    }
+
+    fn big_packet() -> [Value; 1] {
+        let mut record = packet().remove(0);
+        record["messages"][0]["text"] = json!("synthetic browser text ".repeat(BIG_TEXT_REPEATS));
+        [record]
+    }
+
+    #[test]
+    #[ignore = "only launched on a controlled private fixture by owner SIGKILL test"]
+    fn owner_crash_child() {
+        let dir = PathBuf::from(std::env::var_os(CRASH_PATH).unwrap());
+        assert_eq!(dir.canonicalize().unwrap(), dir);
+        assert_eq!(
+            dir.parent().unwrap(),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".isolated-owner-test-")
+        );
+        // The parent owns fixture cleanup, including after SIGKILL.
+        let uid = geteuid().as_raw();
+        let mut owner = IsolatedOwner::open_owned(&dir, uid, uid.wrapping_add(1)).unwrap();
+        owner
+            .db
+            .execute_batch(
+                "PRAGMA cache_size=8; PRAGMA cache_spill=ON; PRAGMA wal_autocheckpoint=0;",
+            )
+            .unwrap();
+        let pause = || {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(MARKER))
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+            panic!("owner was not killed");
+        };
+        match std::env::var(CRASH_POINT).unwrap().as_str() {
+            "before" => {
+                let _ = owner.commit_browser_checked(INSTANCE, &big_packet(), pause);
+            }
+            "after" => {
+                assert_eq!(
+                    owner
+                        .commit_browser(INSTANCE, &big_packet())
+                        .unwrap()
+                        .created,
+                    1
+                );
+                pause();
+            }
+            _ => panic!("unknown controlled crash point"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires filesystem AF_UNIX bind/connect; restricted execution sandbox denies socket()"]
+    fn listener_denies_actual_same_uid_before_processing() {
+        use std::io::{Read, Write};
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        let runtime = Fixture::new();
+        fs::set_permissions(&runtime.0, fs::Permissions::from_mode(0o711)).unwrap();
+        let name = runtime.0.join("s");
+        let listener = BrowserWriterListener::bind(&owner, &name).unwrap();
+        assert!(BrowserWriterListener::bind(&owner, &name).is_err());
+        let mut peer = UnixStream::connect(&name).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.write_all(&1_u32.to_be_bytes()).unwrap();
+        listener.serve_once(&mut owner).unwrap();
+        let result = peer.read(&mut [0; 1]);
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        assert_eq!(fixture.state(), (0, 0));
+        drop(listener);
+        assert!(!name.exists());
+    }
+
+    #[test]
+    fn preflight_checks_without_binding_or_changing_archive_rows() {
+        let fixture = Fixture::new();
+        let runtime = Fixture::new();
+        fs::set_permissions(&runtime.0, fs::Permissions::from_mode(0o711)).unwrap();
+        let socket = runtime.0.join("s");
+        let uid = geteuid().as_raw();
+        assert_eq!(
+            IsolatedOwner::check_preprovisioned(&fixture.0, &socket, uid),
+            Err(DetachedImportError::OwnerRequired)
+        );
+        IsolatedOwner::check_layout(&fixture.0, &socket, uid).unwrap();
+        assert!(!socket.exists());
+        assert_eq!(fixture.state(), (0, 0));
+        fs::write(&socket, b"preexisting sentinel").unwrap();
+        assert_eq!(
+            IsolatedOwner::check_layout(&fixture.0, &socket, uid),
+            Err(DetachedImportError::OwnerRequired)
+        );
+        assert_eq!(fs::read(&socket).unwrap(), b"preexisting sentinel");
+        fs::remove_file(&socket).unwrap();
+
+        let db = Connection::open(fixture.0.join(DB)).unwrap();
+        db.execute("DELETE FROM settings WHERE key='archive_instance_id'", [])
+            .unwrap();
+        assert_eq!(
+            IsolatedOwner::check_layout(&fixture.0, &socket, uid),
+            Err(DetachedImportError::UnsupportedArchive)
+        );
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn socketpair_transport_denies_kernel_verified_same_uid_before_processing() {
+        use std::io::{Read, Write};
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.write_all(&1_u32.to_be_bytes()).unwrap();
+        transport::serve_peer(&mut owner, server);
+        let result = peer.read(&mut [0; 1]);
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        assert_eq!(fixture.state(), (0, 0));
+    }
+
+    #[test]
+    fn lookup_wire_is_bound_read_only_and_cannot_be_combined_with_capture() {
+        use std::{
+            io::{Read, Write},
+            net::Shutdown,
+        };
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        let changes = owner.db.total_changes();
+        for (data, answer) in [
+            (
+                json!({"version":1,"op":"identity"}),
+                json!({"status":"ok","version":1,"archive_instance_id":INSTANCE}),
+            ),
+            (
+                json!({"version":1,"op":"check","archive_instance_id":INSTANCE}),
+                json!({"status":"ok","version":1,"archive_instance_id":INSTANCE}),
+            ),
+            (
+                json!({"version":1,"op":"check","archive_instance_id":OTHER}),
+                json!({"version":1,"error":"archive_changed"}),
+            ),
+            (
+                json!({"version":1,"op":"check","archive_instance_id":"bad"}),
+                json!({"version":1,"error":"invalid_request"}),
+            ),
+            (
+                json!({"version":1,"op":"identity","archive_instance_id":INSTANCE,"conversations":packet()}),
+                json!({"version":1,"error":"invalid_request"}),
+            ),
+        ] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let payload = serde_json::to_vec(&data).unwrap();
+            client
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .unwrap();
+            client.write_all(&payload).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            transport::serve_authenticated(server, &mut owner).unwrap();
+            let mut length = [0_u8; 4];
+            client.read_exact(&mut length).unwrap();
+            let mut encoded = vec![0; u32::from_be_bytes(length) as usize];
+            client.read_exact(&mut encoded).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap(), answer);
+        }
+        assert_eq!(fixture.state(), (0, 0));
+        assert_eq!(owner.db.total_changes(), changes);
+    }
+
+    #[test]
+    fn reviewed_mcp_scope_is_checked_again_on_every_read() {
+        let fixture = Fixture::new();
+        let owner = fixture.owner();
+        let raw = owner.read_mcp_local_status(INSTANCE).unwrap().unwrap();
+        let payload: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(payload["notebook_configured"], false);
+        assert_eq!(payload["messages"], 0);
+        assert_eq!(
+            owner.read_mcp_local_status(OTHER).unwrap().unwrap_err(),
+            "archive_changed"
+        );
+        owner
+            .db
+            .execute(
+                "INSERT INTO settings VALUES ('notebook_id', ?1)",
+                [r#""synthetic-provider""#],
+            )
+            .unwrap();
+        assert!(matches!(
+            owner.read_mcp_local_status(INSTANCE),
+            Err(DetachedImportError::UnsupportedState)
+        ));
+        owner
+            .db
+            .execute("DELETE FROM settings WHERE key='notebook_id'", [])
+            .unwrap();
+        owner
+            .db
+            .execute(
+                "INSERT INTO settings VALUES ('cold_archive_plan', ?1)",
+                [r#"{"held":true}"#],
+            )
+            .unwrap();
+        assert_eq!(
+            owner.read_mcp_local_status(INSTANCE).unwrap().unwrap_err(),
+            "projection_unsupported"
+        );
+        assert_eq!(fixture.state(), (0, 0));
+    }
+
+    #[test]
+    fn protected_projections_are_correlated_canonical_and_read_only() {
+        use std::{
+            io::{Read, Write},
+            net::Shutdown,
+        };
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        owner.commit_browser(INSTANCE, &packet()[..1]).unwrap();
+        let id: String = owner
+            .db
+            .query_row("SELECT id FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        let changes = owner.db.total_changes();
+        for (data, operation, key, error) in [
+            (
+                json!({"version":1,"op":"status","archive_instance_id":INSTANCE}),
+                Some("status"),
+                None,
+                None,
+            ),
+            (
+                json!({"version":1,"op":"show","archive_instance_id":INSTANCE,"chat_id":id}),
+                Some("show"),
+                Some(id.as_str()),
+                None,
+            ),
+            (
+                json!({"version":1,"op":"status","archive_instance_id":OTHER}),
+                None,
+                None,
+                Some("archive_changed"),
+            ),
+            (
+                json!({"version":1,"op":"show","archive_instance_id":OTHER,"chat_id":id}),
+                None,
+                None,
+                Some("archive_changed"),
+            ),
+            (
+                json!({"version":1,"op":"show","archive_instance_id":INSTANCE,"chat_id":"missing"}),
+                None,
+                None,
+                Some("chat_missing"),
+            ),
+        ] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let payload = serde_json::to_vec(&data).unwrap();
+            client
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .unwrap();
+            client.write_all(&payload).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            transport::serve_authenticated(server, &mut owner).unwrap();
+            let mut len = [0_u8; 4];
+            client.read_exact(&mut len).unwrap();
+            let mut encoded = vec![0; u32::from_be_bytes(len) as usize];
+            client.read_exact(&mut encoded).unwrap();
+            let answer: Value = serde_json::from_slice(&encoded).unwrap();
+            if let Some(code) = error {
+                assert_eq!(answer, json!({"version":1,"error":code}));
+            } else {
+                assert_eq!(answer["archive_instance_id"], INSTANCE);
+                assert_eq!(answer["projection"], operation.unwrap());
+                assert_eq!(answer.get("chat_id").and_then(Value::as_str), key);
+                let expected = read_snapshot(&owner.paths, |tx, _| match key {
+                    Some(id) => crate::show::live_show_pretty(tx, id),
+                    None => crate::archive_status::cli_pretty(tx, true),
+                })
+                .unwrap()
+                .unwrap();
+                assert_eq!(answer["payload"].as_str().unwrap().as_bytes(), expected);
+            }
+        }
+        assert_eq!(owner.db.total_changes(), changes);
+        assert_eq!(fixture.state().0, 1);
+    }
+
+    #[test]
+    fn framed_transport_commits_exact_packet_never_applies_bad_or_trailing_data() {
+        use std::{
+            io::{Read, Write},
+            net::Shutdown,
+        };
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        let message =
+            json!({"version":1, "archive_instance_id":INSTANCE, "conversations":packet()});
+        let payload = serde_json::to_vec(&message).unwrap();
+        for case in ["oversized", "trailing", "unknown", "valid", "replay"] {
+            let malformed = [br#"{"unexpected":true,"#.as_slice(), &payload[1..]].concat();
+            let content = if case == "unknown" {
+                &malformed
+            } else {
+                &payload
+            };
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let response = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| transport::serve_authenticated(server, &mut owner));
+                let size = if case == "oversized" {
+                    MAX_PACKET + 1
+                } else {
+                    content.len()
+                };
+                client.write_all(&(size as u32).to_be_bytes()).unwrap();
+                if case != "oversized" {
+                    client.write_all(content).unwrap();
+                }
+                if case == "trailing" {
+                    client.write_all(b"x").unwrap();
+                }
+                client.shutdown(Shutdown::Write).unwrap();
+                let mut length = [0_u8; 4];
+                client.read_exact(&mut length).unwrap();
+                let mut answer = vec![0; u32::from_be_bytes(length) as usize];
+                client.read_exact(&mut answer).unwrap();
+                worker.join().unwrap().unwrap();
+                serde_json::from_slice::<Value>(&answer).unwrap()
+            });
+            match case {
+                "valid" => {
+                    assert_eq!(response["archive_instance_id"], INSTANCE);
+                    assert_eq!(response["receipt"]["created"], 2);
+                    assert_eq!(fixture.state().0, 2);
+                }
+                "replay" => {
+                    assert_eq!(response["receipt"]["unchanged"], 2);
+                    assert_eq!(fixture.state().0, 2);
+                }
+                _ => {
+                    assert_eq!(response["error"], "invalid_request");
+                    assert_eq!(fixture.state(), (0, 0));
+                }
+            }
+        }
+        super::super::synthetic_wal_tests::assert_python_parity(&owner.db);
+    }
+
+    #[test]
+    #[ignore = "requires MEMORY_WRITER_ORACLE_PYTHON with Memory runtime dependencies"]
+    fn real_python_client_crosses_process_boundary_to_rust_wal_writer() {
+        use std::{
+            os::fd::OwnedFd,
+            process::{Command, Stdio},
+        };
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        let (server, client) = UnixStream::pair().unwrap();
+        let client: OwnedFd = client.into();
+        let interpreter = std::env::var_os("MEMORY_WRITER_ORACLE_PYTHON")
+            .expect("set MEMORY_WRITER_ORACLE_PYTHON");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("src");
+        let child = Command::new(interpreter)
+            .arg("-c")
+            .arg(
+                r#"
+import json, os, socket, sys
+from pathlib import Path
+from ai_memory.isolated_browser_writer import save_browser_packet
+from ai_memory import isolated_browser_writer as client
+
+# Use the already-connected socketpair inherited on stdin; only the
+# deployment UID check is bypassed in this cross-process synthetic test.
+peer = socket.socket(fileno=os.dup(0))
+class Connected:
+    def __enter__(self): return self
+    def __exit__(self, *args): peer.close()
+    def __getattr__(self, name): return getattr(peer, name)
+    def connect(self, path): assert path == "/synthetic/already-connected"
+client.socket.socket = lambda *_: Connected()
+client._verified_peer = lambda _, uid: uid == 1234
+packet = {"archive_instance_id":sys.argv[1], "adapter":"chatgpt-web", "source":"browser",
+          "conversations":[{"externalId":"fixture","title":"Монгол 🦀",
+                            "messages":[{"id":"one","role":"user","content":"Synthetic"}]}]}
+print(json.dumps(save_browser_packet(Path("/synthetic/already-connected"), 1234, packet)))
+"#,
+            )
+            .arg(INSTANCE)
+            .env("PYTHONPATH", source)
+            .stdin(Stdio::from(client))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        transport::serve_authenticated(server, &mut owner).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({
+                "conversations": 1, "created": 1, "updated": 0, "unchanged": 0,
+            })
+        );
+        let title: String = owner
+            .db
+            .query_row("SELECT title FROM conversations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "Монгол 🦀");
+        assert_eq!(fixture.state(), (1, 1));
+    }
+}

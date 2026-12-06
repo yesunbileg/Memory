@@ -102,3 +102,176 @@ changes. Capture that distinction, then define any intentional bookkeeping
 change before switching the default. The existing native pairing, repair,
 Dot ingest and extension packaging test selection passed 19 tests; the
 browser worker-auth, native lifecycle and Dot worker selection passed 10.
+
+### Reviewed isolated Chromium route: current admission
+
+This is the generated manifest's Rust STDIO host when the reviewed isolated
+writer and packaged helper are present. Existing registrations are not silently
+changed. Discovery and paired `check` validate the local enrollment and paired
+archive via the authenticated service; neither attests to a cloud provider's
+currently signed-in account.
+
+| Capture wire shape | Writer route |
+| --- | --- |
+| ChatGPT plain visible ordered text, stable upstream IDs, exact conversation URL and verified user/account principal, base source | Direct Rust |
+| Claude plain visible text (including exact ordered multipart text), stable upstream IDs, exact chat URL and verified account/org principal, base or exact org source label | Direct Rust |
+| Dot plain visible room capture, exact room IDs/URL and verified principal | Direct Rust |
+| Ordinary ChatGPT workspace/saved selection | Pinned compatibility: the unchanged adapter verifies signed-in user/workspace when fetching but omits the user/workspace principal from its capture frame; the shortened source suffix is not proof. Selected-popup packets can carry the principal pair, but do not carry separate workspace provenance. |
+| Gemini ordinary capture | Pinned compatibility. The adapter verifies some selected accounts using a corroborated Google ID, but the wire carries only `accountId`, which can instead be session-derived or generated. A turn ID can also be an ordinal `record:N` fallback. Neither a namespace-looking account nor a normalized replay proves upstream identity. |
+| Unknown fields or noncanonical visibility, unsupported parts/clocks, synthetic or ambiguous IDs, or a supported provider outside the strict direct shape | Compatibility validation, not blanket acceptance; malformed/denied inputs remain errors |
+
+In the Rust STDIO host, compatibility now means a pinned Python **normalization
+only** subprocess. It receives the original Native Messaging frame and, when
+applicable, a proposed Rust normalization to compare exactly. It gets no
+socket or enrollment arguments. Rust verifies the returned bounded canonical
+capture envelope and owns the authenticated socket, write deadline and receipt,
+just as for direct provider shapes. Older Python-only installations are
+unchanged. Normalization or setup failure is not write ambiguity.
+There is no fallback after an uncertain write. Genuine ambiguity deliberately
+ends the one-shot host without a receipt, preserving the unchanged worker's
+durable pending state for explicit reconciliation; paired read denials and
+confirmed write/refusal results remain structured.
+
+
+### Ordinary Linux Native Messaging startup
+
+Fresh normal `ai-memory connect` registrations use bundled Rust STDIO where
+the package supports it. After authenticating the request's extension origin
+and validating the frame, Rust owns the read-only SQLite lease and verifies
+the committed archive identity for discovery and paired check. The Rust
+read makes no archive SQL writes; in WAL mode SQLite may still create
+ordinary WAL/SHM companions or update SHM read marks. A private clean
+rollback-journal database also qualifies for discovery, check, and
+explicit repair without creating companions. Existing rollback journals
+stay on the previous reader; capture and migration in rollback mode
+stay with the existing writer.
+
+The normal same-user Rust writer admits only strictly normalized stable-ID
+ChatGPT, Claude and Dot captures against a private WAL archive. It takes the
+cooperative archive sync lock, rechecks identity and the existing offline
+policy inside a single immediate transaction, and returns counts only if
+commit and its final path fence succeed. Exact replay and supported suffix
+append share the existing Rust row contract. Verified ordinary ChatGPT and single-account Claude can
+also use this path when NotebookLM is configured but automatic publication
+is explicitly disabled: the shared canonical-schema witness must find no
+provider or publication state both before and after the SQL inside the
+same transaction. This does not wake sync or broaden authority for Dot, mixed-account Claude, or active/busy bindings. Every unsupported provider, binding,
+trigger, or transcript reconciliation case keeps the original frame
+and existing same-user writer. If Rust already began a transaction, it hands
+off only after a confirmed rollback. It never hands off after commit
+ambiguity; the native process emits no receipt in that case.
+
+For an ordinary compatibility capture, the same Python Store remains the
+only writer. It explicitly distinguishes a rolled-back write from a commit
+attempt whose result is unknown. Rust accepts only one bounded public reply
+with counts tied to the original batch. A missing, malformed, mismatched,
+or timed-out reply after starting the writer is a disconnect, not a
+structured refusal or invitation to retry automatically. The worker
+retains the pending capture across restart for explicit reconciliation. Unsupported
+legacy layouts can use the prior reader; a qualified reader failure or changed
+helper pin returns an error instead of trying another binding.
+
+Existing manifests and descriptors are not silently rewritten; explicit
+`--repair-native` can repin a recognized launcher without changing the
+archive or origin. Qualified repair uses the same Rust read guard to compare
+the current file against the stored, exact connection descriptor. Older
+helpers and predeclined legacy layouts use the previous read-only Python
+check; losing the helper does not downgrade an existing Rust launcher.
+Ordinary setup uses the pinned Rust artifact renderer when present. It
+renders two shell launchers, two Chromium manifest bodies and the version
+2 connection descriptor without opening any profile or archive files.
+The authorized installer cross-checks those bytes against the previous
+contract and keeps exclusive-create and guarded-repair ownership. Older
+packages use their prior renderer; a malformed advertised Rust plan does
+not change profile files or silently choose another plan. Archive
+creation and migration policy is unchanged.
+
+For a qualified fresh private profile, Rust also owns publication.
+The two manifest names share one atomic, no-replace directory commit;
+the complete archive-side registry comes first and is inert until then.
+A reported pre-commit failure removes only this install's exact owned
+artifacts. A stopped process can leave a complete inert registry; an
+explicit repeat can resume it only if ownership and all bytes still
+match. There is no claim of simultaneous physical visibility across the
+two directories. Existing safe profile manifest directories explicitly
+predecline before mutation and retain the old install policy. Neither
+the publisher nor unconfirmed completion automatically falls back to
+another installer. This does not migrate ordinary capture authority to
+the separate reviewed writer.
+
+### Synthetic active-bound capture rehearsal (not shipped)
+
+The test-only generated-host rehearsal runs the ordinary enrolled handshake
+through an actual Rust Native Messaging launcher to a fixture-owned socket
+under a distinct Linux UID. The fixture, not the browser packet, owns the
+capture permission, pending cleanup job, publication-off switch, and fake
+provider observation. Shipping readiness stays closed; only the fixture
+supplies the bound lookup needed to exercise enrollment. The same archive
+and queue snapshot must still match
+before committing one reviewed local append. Dropping the actual receipt
+leaves the browser unacknowledged. An explicit follow-up cannot duplicate
+the append; this fixture still requires reconciliation rather than
+inventing an exact-replay receipt. It does not contact a provider, change
+queue ownership, publish, or authorize an active-bound shipping writer.
+
+A matching normalized packet is not a durable replay identity. The
+rehearsal also restarts the fixture owner after a lost receipt, restores
+the same queue rows through two separate commits, and tries both an exact
+resend and a byte-different JSON frame that normalizes identically. Both
+stay held for reconciliation. A new SQLite connection's `data_version`
+does not prove that the queue stayed unchanged between owner processes.
+
+A durable receipt would need authenticated evidence of the exact native
+input before normalization, plus owner-controlled queue evidence that
+survives restart and detects intervening changes. Recording a digest of
+the normalized projection or accepting a browser-supplied digest would
+not establish either. There is no shipping active-bound receipt for this
+case.
+
+A separate **test-only** positive rehearsal supplies those missing
+authorities from a disposable guest supervisor. The supervisor seals
+the original length-prefixed frame, gives it directly to the real
+generated launcher, and transfers a private attestation bound to its
+kernel PID, UID, and archive. The owner compares that frame's normalized
+projection to the actual socket request. A typed receipt is committed
+atomically with the captured rows, tied to the raw bytes and an owner
+generation incremented in the same transactions as fixture queue writes.
+After owner restart, only the exact attested frame with the same queue
+generation and matching local rows can receive the original receipt.
+Same-projection but different bytes, wrong PID, changed generations, and
+unattested stock requests do not gain recovery authority. Neither the
+supervisor nor the generation contract exists in the shipping service.
+
+
+### Active-bound deployment checklist (not yet satisfied)
+
+- **Authorize the actual owner.** Review separate service UID, socket and
+  archive ownership, explicit capture permission, publication-off policy,
+  revocation, and the enrolled extension origin/paired archive. Do not
+  accept ownership or permission fields asserted by the browser packet.
+- **Authenticate exact native ingress.** Provide a reviewed trusted path
+  from the pinned launcher's original frame to the owner, bound to the
+  authenticated launcher identity, archive, principal and normalized
+  projection. Digesting only normalized fields or trusting a digest
+  supplied by the packet does not qualify.
+- **Verify provider and pending-job authority.** Obtain a real, separately
+  authorized read-only provider observation of the exact notebook, source,
+  ready state and outbound snapshot linked to the pending job. A DB ID,
+  HTTP success or synthetic observation is not permission to publish,
+  delete, advance, or adopt pending work.
+- **Own the durable queue generation.** Every legitimate queue/binding
+  mutation and authority change, including restore paths, must advance it
+  atomically. It must survive service restart. A same-final-state hash or
+  SQLite's connection-local `data_version` cannot replace it.
+- **Commit one typed receipt.** Keep append and receipt in one durable
+  transaction, with fences checked at commit. Acknowledge only after
+  confirmed commit. On explicit recovery require unchanged raw bytes,
+  scope, generation, and local rows; otherwise keep reconciliation hold.
+  No automatic retry or alternative writer after uncertainty.
+- **Qualify the installed path before cutover.** Reproduce shipping
+  manifests, credential separation, approved provider observation and
+  rollback with revocation, process and machine restarts, malformed
+  replies, and change/restore cases. Existing fixtures prove only the
+  synthetic transport and transaction behavior. Until these owner and
+  provider dependencies are independently reviewed, preserve the
+  shipping bound preflight/readiness refusal.

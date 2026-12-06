@@ -5,6 +5,9 @@
 //! SQL membership/metadata snapshot selection, timezone conversion, receipts,
 //! and revision writes remain in Python. No API in this module reads files or transmits.
 
+mod owner_wire;
+pub use owner_wire::{MAX_OWNER_PACKET, render_masked_owner_packet};
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;

@@ -43,7 +43,72 @@ _CAPTURE_ACCOUNT_FIELDS = {
 }
 
 
-def _normalize_packet(packet: object) -> list[dict]:
+def _capture_account(packet, raw, metadata, projection=None):
+    """Resolve the archive account or independently check a native account plan."""
+    candidates = (
+        metadata.get("accountId"),
+        metadata.get("orgId"),
+        raw.get("account"),
+        packet.get("account"),
+        packet["source"],
+    )
+    slot = next(i for i, candidate in enumerate(candidates) if candidate)
+    account = candidates[slot]
+    if not isinstance(account, str) or len(account) > 1024:
+        raise ValueError("invalid account")
+    digest = None
+    if "capturePrincipal" in metadata:
+        field = _CAPTURE_ACCOUNT_FIELDS.get(packet["adapter"])
+        principal = metadata["capturePrincipal"]
+        if (
+            field is None
+            or not isinstance(principal, list)
+            or len(principal) != 2
+            or any(
+                not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value)
+                for value in principal
+            )
+            or principal[1] != metadata.get(field)
+            or principal[1] != account
+        ):
+            raise ValueError("invalid verified capture principal")
+        encoded = json.dumps(principal, separators=(",", ":")).encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+    elif account.startswith(_CAPTURE_ACCOUNT_PREFIX):
+        raise ValueError("reserved capture account namespace")
+    if projection is not None:
+        if (
+            type(projection) is not list
+            or len(projection) != 2
+            or type(projection[0]) is not int
+            or projection != [slot, digest]
+        ):
+            raise ValueError("native capture account mismatch")
+        # The native plan determines the resolved writer identity; its exact
+        # slot and digest were independently cross-checked above.
+        slot, digest = projection
+        account = candidates[slot]
+    return account if digest is None else _CAPTURE_ACCOUNT_PREFIX + digest
+
+
+def _verified_capture_accounts(packet, projection):
+    captures = packet.get("conversations")
+    if (
+        type(captures) is not list
+        or type(projection) is not list
+        or len(captures) != len(projection)
+        or len(captures) > MAX_CONVERSATIONS
+    ):
+        raise ValueError("native capture account count mismatch")
+    accounts = []
+    for raw, row in zip(captures, projection, strict=True):
+        if type(raw) is not dict or type(raw.get("metadata", {})) is not dict or row is None:
+            raise ValueError("native capture account shape mismatch")
+        accounts.append(_capture_account(packet, raw, raw.get("metadata", {}), row))
+    return tuple(accounts)
+
+
+def _normalize_packet(packet: object, *, verified_accounts=None) -> list[dict]:
     if not isinstance(packet, dict):
         raise ValueError("invalid packet")
     adapter = packet.get("adapter")
@@ -58,8 +123,10 @@ def _normalize_packet(packet: object) -> list[dict]:
     conversations = packet.get("conversations")
     if not isinstance(conversations, list) or len(conversations) > MAX_CONVERSATIONS:
         raise ValueError("invalid conversation list")
+    if verified_accounts is not None and len(verified_accounts) != len(conversations):
+        raise ValueError("native capture account count mismatch")
     result = []
-    for raw in conversations:
+    for index, raw in enumerate(conversations):
         if not isinstance(raw, dict):
             raise ValueError("invalid conversation")
         for field in ("title", "workspace", "externalId"):
@@ -81,33 +148,10 @@ def _normalize_packet(packet: object) -> list[dict]:
         elif _PLATFORMS[adapter] == "chatgpt" and namespaced:
             raise ValueError("reserved Dot conversation namespace")
         account = (
-            metadata.get("accountId")
-            or metadata.get("orgId")
-            or raw.get("account")
-            or packet.get("account")
-            or source
+            _capture_account(packet, raw, metadata)
+            if verified_accounts is None
+            else verified_accounts[index]
         )
-        if not isinstance(account, str) or not account or len(account) > 1024:
-            raise ValueError("invalid account")
-        if "capturePrincipal" in metadata:
-            field = _CAPTURE_ACCOUNT_FIELDS.get(adapter)
-            principal = metadata["capturePrincipal"]
-            if (
-                field is None
-                or not isinstance(principal, list)
-                or len(principal) != 2
-                or any(
-                    not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value)
-                    for value in principal
-                )
-                or principal[1] != metadata.get(field)
-                or principal[1] != account
-            ):
-                raise ValueError("invalid verified capture principal")
-            encoded = json.dumps(principal, separators=(",", ":")).encode()
-            account = _CAPTURE_ACCOUNT_PREFIX + hashlib.sha256(encoded).hexdigest()
-        elif account.startswith(_CAPTURE_ACCOUNT_PREFIX):
-            raise ValueError("reserved capture account namespace")
         raw_messages = raw.get("messages")
         if not isinstance(raw_messages, list):
             raise ValueError("invalid messages")
@@ -147,12 +191,12 @@ class ArchiveChanged(ValueError):
     pass
 
 
-def save_packet(store: Store, packet: dict) -> dict:
+def save_packet(store: Store, packet: dict, *, verified_accounts=None, transaction=None) -> dict:
     """A positive receipt is published only after the complete packet commits."""
-    conversations = _normalize_packet(packet)
+    conversations = _normalize_packet(packet, verified_accounts=verified_accounts)
     expected = packet.get("archive_instance_id")
     created = updated = unchanged = conflicts = 0
-    with store.import_transaction():
+    with (transaction or store.import_transaction)():
         if expected is not None and expected != store.archive_instance_id():
             raise ArchiveChanged("Archive changed")
         for conversation in conversations:

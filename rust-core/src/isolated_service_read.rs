@@ -1,0 +1,290 @@
+//! Read bounded, correlated projections from a reviewed isolated writer endpoint.
+
+use rustix::net::{
+    AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    sockopt::socket_peercred,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    },
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+
+const INVALID: &str = "isolated_writer_reply_invalid";
+const UNAVAILABLE: &str = "isolated_writer_unavailable";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Projection {
+    version: u8,
+    archive_instance_id: String,
+    projection: String,
+    chat_id: Option<String>,
+    payload: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Refusal {
+    version: u8,
+    error: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kind<'a> {
+    Status,
+    Show(&'a str),
+    McpLocalStatus,
+}
+
+impl<'a> Kind<'a> {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Show(_) => "show",
+            Self::McpLocalStatus => "mcp_local_status",
+        }
+    }
+
+    fn chat(self) -> Option<&'a str> {
+        if let Self::Show(chat) = self {
+            Some(chat)
+        } else {
+            None
+        }
+    }
+}
+
+fn checked_projection(
+    bytes: &[u8],
+    instance: &str,
+    kind: Kind<'_>,
+) -> Result<String, &'static str> {
+    let chat = kind.chat();
+    match serde_json::from_slice::<Projection>(bytes) {
+        Ok(value)
+            if value.version == 1
+                && value.archive_instance_id == instance
+                && value.projection == kind.name()
+                && value.chat_id.as_deref() == chat
+                && value.payload.ends_with('\n') =>
+        {
+            let shape: Value = serde_json::from_str(&value.payload).map_err(|_| INVALID)?;
+            if !shape.is_object()
+                || match kind {
+                    Kind::Show(id) => {
+                        shape["id"].as_str() != Some(id) || !shape["messages"].is_array()
+                    }
+                    Kind::Status => !shape["conversations"].is_u64(),
+                    Kind::McpLocalStatus => {
+                        !shape["conversations"].is_u64()
+                            || !shape["messages"].is_u64()
+                            || shape["notebook_configured"].as_bool() != Some(false)
+                            || !shape["pending_jobs"].is_u64()
+                            || !shape["unassigned_messages"].is_u64()
+                            || shape["sources"].as_u64() != Some(0)
+                            || shape.get("google_docs").is_some()
+                            || shape["last_verified_remote"]["eligible_sources"].as_u64() != Some(0)
+                            || !shape["last_verified_remote"]["managed_sources"]
+                                .as_array()
+                                .is_some_and(Vec::is_empty)
+                            || !matches!(
+                                shape["sync_status"].as_str(),
+                                Some("pending" | "no_sources")
+                            )
+                    }
+                }
+            {
+                return Err(INVALID);
+            }
+            Ok(value.payload)
+        }
+        _ => {
+            let refusal: Refusal = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+            if refusal.version != 1 {
+                return Err(INVALID);
+            }
+            Err(match refusal.error.as_str() {
+                "archive_changed" => "archive_changed",
+                "chat_missing" => "chat_missing",
+                "projection_too_large" => "projection_too_large",
+                "projection_unsupported" => "projection_unsupported",
+                "archive_busy" => "archive_busy",
+                _ => UNAVAILABLE,
+            })
+        }
+    }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, &'static str> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(UNAVAILABLE)
+}
+
+fn read_exact(
+    socket: &mut UnixStream,
+    mut buffer: &mut [u8],
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    while !buffer.is_empty() {
+        socket
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|_| UNAVAILABLE)?;
+        let size = socket.read(buffer).map_err(|_| UNAVAILABLE)?;
+        if size == 0 {
+            return Err(UNAVAILABLE);
+        }
+        buffer = &mut buffer[size..];
+    }
+    Ok(())
+}
+
+pub fn request(
+    endpoint: &Path,
+    uid: u32,
+    instance: &str,
+    kind: Kind<'_>,
+    budget: Duration,
+) -> Result<String, &'static str> {
+    let chat = kind.chat();
+    let deadline = Instant::now() + budget;
+    let current = rustix::process::geteuid().as_raw();
+    let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .ok_or(UNAVAILABLE)?;
+    if !endpoint.is_absolute()
+        || uid == 0
+        || uid == current
+        || uid == overflow
+        || instance.len() != 32
+        || !instance
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || chat.is_some_and(|s| s.is_empty() || s.len() > 1024 || s.contains('\0'))
+    {
+        return Err("isolated_writer_unverified");
+    }
+    if !endpoint
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == uid)
+    {
+        return Err("isolated_writer_unverified");
+    }
+    let address = SocketAddrUnix::new(endpoint).map_err(|_| UNAVAILABLE)?;
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    // A saturated local backlog must not hang the user's command.
+    connect(&fd, &address).map_err(|_| UNAVAILABLE)?;
+    let peer = socket_peercred(&fd).map_err(|_| "isolated_writer_unverified")?;
+    if peer.uid.as_raw() != uid || peer.pid.as_raw_nonzero().get() <= 0 {
+        return Err("isolated_writer_unverified");
+    }
+    let mut socket = UnixStream::from(fd);
+    socket.set_nonblocking(false).map_err(|_| UNAVAILABLE)?;
+    socket
+        .set_write_timeout(Some(remaining(deadline)?))
+        .map_err(|_| UNAVAILABLE)?;
+    let mut request = json!({"version":1,"archive_instance_id":instance,"op":kind.name()});
+    if let Some(id) = chat {
+        request["chat_id"] = id.into();
+    }
+    let payload = serde_json::to_vec(&request).map_err(|_| UNAVAILABLE)?;
+    let size: u32 = payload.len().try_into().map_err(|_| UNAVAILABLE)?;
+    let mut packet = size.to_be_bytes().to_vec();
+    packet.extend_from_slice(&payload);
+    socket.write_all(&packet).map_err(|_| UNAVAILABLE)?;
+    socket.shutdown(Shutdown::Write).map_err(|_| UNAVAILABLE)?;
+    let mut prefix = [0; 4];
+    read_exact(&mut socket, &mut prefix, deadline)?;
+    let size = u32::from_be_bytes(prefix) as usize;
+    if !(1..=MAX_RESPONSE).contains(&size) {
+        return Err(INVALID);
+    }
+    let mut bytes = vec![0; size];
+    read_exact(&mut socket, &mut bytes, deadline)?;
+    socket
+        .set_read_timeout(Some(remaining(deadline)?))
+        .map_err(|_| UNAVAILABLE)?;
+    if socket.read(&mut [0]).map_err(|_| UNAVAILABLE)? != 0 {
+        return Err(INVALID);
+    }
+    checked_projection(&bytes, instance, kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_requires_a_separately_tagged_unbound_projection() {
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut payload = json!({
+            "messages":0, "conversations":0, "notebook_configured":false,
+            "pending_jobs":0, "unassigned_messages":0, "sources":0,
+            "last_verified_remote":{"eligible_sources":0,"managed_sources":[]},
+            "sync_status":"no_sources"
+        });
+        let envelope = |operation, result: &Value| {
+            serde_json::to_vec(&json!({
+                "version":1, "archive_instance_id":id,
+                "projection":operation, "payload":format!("{result}\n")
+            }))
+            .unwrap()
+        };
+        assert!(
+            checked_projection(&envelope("status", &payload), id, Kind::McpLocalStatus).is_err()
+        );
+        assert!(
+            checked_projection(
+                &envelope("mcp_local_status", &payload),
+                id,
+                Kind::McpLocalStatus
+            )
+            .is_ok()
+        );
+        payload["notebook_configured"] = json!(true);
+        assert!(
+            checked_projection(
+                &envelope("mcp_local_status", &payload),
+                id,
+                Kind::McpLocalStatus
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verifies_correlation_before_releasing_transcript() {
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let transcript = "{\"id\":\"synthetic\",\"messages\":[]}\n";
+        let envelope = json!({
+            "version":1, "archive_instance_id":key, "chat_id":"synthetic",
+            "projection":"show", "payload":transcript
+        });
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        assert!(checked_projection(&bytes, key, Kind::Show("foreign")).is_err());
+        assert!(checked_projection(&bytes, key, Kind::Status).is_err());
+        assert_eq!(
+            checked_projection(&bytes, key, Kind::Show("synthetic")).unwrap(),
+            transcript
+        );
+    }
+}

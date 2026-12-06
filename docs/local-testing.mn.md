@@ -7,8 +7,24 @@
 ```bash
 git switch main
 git pull --ff-only
-uv sync --frozen --extra login
+uv sync --frozen --extra login --extra tui
 ```
+
+Linux x86-64 дээр өдөр тутам ашиглах Rust-first суулгац:
+
+```bash
+wheel_dir="$(mktemp -d)"
+bash scripts/build_linux_wheel.sh "$wheel_dir"
+uv pip install --python .venv/bin/python --reinstall --no-deps --link-mode copy "$wheel_dir"/*.whl
+.venv/bin/ai-memory --native-launcher-protocol
+.venv/bin/mem --mem-native-launcher-protocol
+```
+
+Энэ нь архив, нэвтрэлтийн файлыг өөрчлөхгүй. `uv sync` дахин ажиллуулахад
+checkout-ийн portable хувилбар сууна. Шинэ checkout-ийн кодоор ажиллахдаа
+дээрх wheel-ийг дахин build хийж суулгана. Бусад платформд portable суулгац
+хэвээр. Rust launcher хэвлэгдсэн нь бүх команд Python-гүй болсон гэсэн үг
+биш. [Аль хэсэг Rust ашиглаж байгааг энд харна](rust-whole-app-migration.md).
 
 `login` нэмэлт нь суулгасан хөтчийн нэвтрэлтийг уншина. Өмнөх архив, notebook болон нэвтрэлтийн файлаа үргэлжлүүлэн ашиглана.
 

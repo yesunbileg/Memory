@@ -92,13 +92,22 @@ def _run_local_rust(
     request_limit: int = select.PIPE_BUF,
     response_limit: int = _MAX_STDOUT,
     timeout: float = _TIMEOUT,
+    inherited_stdin: int | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> bytes:
-    if request is not None and len(request) > request_limit:
+    if request is not None and (inherited_stdin is not None or len(request) > request_limit):
         raise _BridgeError("rust_invalid_request")
     try:
         process = subprocess.Popen(
             argv,
-            stdin=subprocess.DEVNULL if request is None else subprocess.PIPE,
+            stdin=(
+                inherited_stdin
+                if inherited_stdin is not None
+                else subprocess.DEVNULL
+                if request is None
+                else subprocess.PIPE
+            ),
+            pass_fds=pass_fds,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env={"PATH": os.defpath, "LC_ALL": "C"},

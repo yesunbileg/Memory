@@ -42,10 +42,15 @@ pub(super) fn schema() -> Value {
 }
 
 pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Value> {
-    let mut status = archive_status::snapshot(tx, counts)?;
+    local_status(archive_status::snapshot(tx, counts)?)
+}
+
+pub(super) fn local_status(mut status: Value) -> Option<Value> {
     let status = status.as_object_mut()?;
     let mut actions = vec!["Configure the notebook with ai-memory init."];
-    if counts.pending_jobs != 0 || status.get("unassigned_messages")?.as_i64()? != 0 {
+    if status.get("pending_jobs")?.as_i64()? != 0
+        || status.get("unassigned_messages")?.as_i64()? != 0
+    {
         actions.push("Inspect local status and run sync.");
     }
     status.insert(

@@ -9,6 +9,9 @@ from . import source_names
 from .diagnostics import PublicInputError, failure_code
 from .notebook import validate_source_inventory
 from .privacy import MASKING_POLICY, reject_unmasked_yaml_default, snapshot_sha256
+from .rust_docs_claim_endpoint import claim_docs_endpoint
+from .rust_docs_finish_create import finish_docs_create
+from .rust_docs_finish_link import finish_docs_link
 from .sync_timing import provider_timing
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_document
@@ -215,7 +218,17 @@ def retain_docs_link_protection(store, source_id):
 
 
 class DocsPublisher:
-    def __init__(self, store, notebook, client, progress, *, on_write=None, before_mutation=None):
+    def __init__(
+        self,
+        store,
+        notebook,
+        client,
+        progress,
+        *,
+        on_write=None,
+        before_mutation=None,
+        pending_claim=None,
+    ):
         self.store = store
         self.db = store.connection
         self.notebook = notebook
@@ -223,6 +236,7 @@ class DocsPublisher:
         self.progress = progress
         self.on_write = on_write
         self.before_mutation = before_mutation
+        self.pending_claim = pending_claim
         self.write_payload_bytes = 0
 
     async def _list_notebook_sources(self):
@@ -404,17 +418,35 @@ class DocsPublisher:
                         raise
                     raise DocsWebError("docs_web_create_uncertain") from None
                 candidates = result.get("ids", [])
-                if len(candidates) != 1:
+                if (
+                    type(candidates) is not list
+                    or len(candidates) != 1
+                    or type(candidates[0]) is not str
+                    or not candidates[0]
+                ):
                     raise DocsWebError("docs_web_create_uncertain")
                 document_id = candidates[0]
             else:
-                with self.db:
-                    self.db.execute("BEGIN IMMEDIATE")
+                claimed = claim_docs_endpoint(
+                    self.store,
+                    self.pending_claim,
+                    number,
+                    "create",
+                    before_claim=self._check_mutation,
+                    creation_title=creation_title,
+                )
+                if claimed is False:
+                    raise DocsWebError("docs_web_create_uncertain")
+                if claimed is None:
+                    with self.db:
+                        self.db.execute("BEGIN IMMEDIATE")
+                        self._check_mutation()
+                        self.db.execute(
+                            "UPDATE google_docs_parts SET creating=1 WHERE segment_id=? AND part=?",
+                            (segment_id, number),
+                        )
+                else:
                     self._check_mutation()
-                    self.db.execute(
-                        "UPDATE google_docs_parts SET creating=1 WHERE segment_id=? AND part=?",
-                        (segment_id, number),
-                    )
                 try:
                     document_id = await self.client.create(creation_title)
                 except DocsWebError as error:
@@ -425,19 +457,41 @@ class DocsPublisher:
                                 (segment_id, number),
                             )
                     raise
-            with self.db:
-                self.db.execute(
-                    "UPDATE google_docs_parts SET document_id=? WHERE segment_id=? AND part=?",
-                    (document_id, segment_id, number),
-                )
+            recorded = finish_docs_create(
+                self.store,
+                self.pending_claim,
+                number,
+                document_id,
+                before_claim=self._check_mutation,
+                creation_title=creation_title,
+            )
+            if recorded is False:
+                raise DocsWebError("docs_web_create_uncertain")
+            if recorded is None:
+                with self.db:
+                    self.db.execute(
+                        "UPDATE google_docs_parts SET document_id=? WHERE segment_id=? AND part=?",
+                        (document_id, segment_id, number),
+                    )
         # A lost rename response must leave a durable ID, so retry never allocates a second Doc.
         self._check_mutation()
         await self.client.confirm_title(document_id, title)
-        with self.db:
-            self.db.execute(
-                "UPDATE google_docs_parts SET creating=0 WHERE segment_id=? AND part=?",
-                (segment_id, number),
-            )
+        confirmed = finish_docs_create(
+            self.store,
+            self.pending_claim,
+            number,
+            document_id,
+            before_claim=self._check_mutation,
+            verified_title=title,
+        )
+        if confirmed is False:
+            raise DocsWebError("docs_web_title_unconfirmed")
+        if confirmed is None:
+            with self.db:
+                self.db.execute(
+                    "UPDATE google_docs_parts SET creating=0 WHERE segment_id=? AND part=?",
+                    (segment_id, number),
+                )
         return document_id
 
     async def _source(self, row, document_id, title, inventory):
@@ -455,17 +509,31 @@ class DocsPublisher:
             raise DocsWebError("docs_web_link_uncertain")
         request_key = f"docs-link-result:{row['segment_id']}:{row['part']}"
         if matches:
-            source_id = matches[0]["id"]
+            observed_identity = matches[0]
+            source_id = observed_identity["id"]
         else:
             if row["linking"]:
                 raise DocsWebError("docs_web_link_uncertain")
-            with self.db:
-                self.db.execute("BEGIN IMMEDIATE")
+            claimed = claim_docs_endpoint(
+                self.store,
+                self.pending_claim,
+                row["part"],
+                "link",
+                before_claim=self._check_mutation,
+                document_id=document_id,
+            )
+            if claimed is False:
+                raise DocsWebError("docs_web_link_uncertain")
+            if claimed is None:
+                with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    self._check_mutation()
+                    self.db.execute(
+                        "UPDATE google_docs_parts SET linking=1 WHERE segment_id=? AND part=?",
+                        (row["segment_id"], row["part"]),
+                    )
+            else:
                 self._check_mutation()
-                self.db.execute(
-                    "UPDATE google_docs_parts SET linking=1 WHERE segment_id=? AND part=?",
-                    (row["segment_id"], row["part"]),
-                )
             try:
                 source_id = await self.notebook.add_document(document_id, title)
             except Exception as error:
@@ -509,8 +577,22 @@ class DocsPublisher:
                 ]
                 if len(linked) != 1 or linked[0]["id"] != source_id:
                     raise DocsWebError("docs_web_link_uncertain")
+            observed_identity = linked[0]
             if not any(item["id"] == source_id for item in inventory):
-                inventory.append(linked[0])
+                inventory.append(observed_identity)
+        finalized = finish_docs_link(
+            self.store,
+            self.pending_claim,
+            row["part"],
+            document_id,
+            source_id,
+            observed_identity,
+            before_claim=self._check_mutation,
+        )
+        if finalized is False:
+            raise DocsWebError("docs_web_link_uncertain")
+        if finalized is True:
+            return source_id, True
         with self.db:
             result = self.db.execute(
                 "SELECT value FROM checkpoints WHERE key=?", (request_key,)
@@ -616,6 +698,7 @@ class DocsPublisher:
                 document_id,
                 on_write=self.on_write,
                 before_mutation=self.before_mutation,
+                pending_claim=self.pending_claim,
             )
             wanted_hash = snapshot_sha256(part)
             row = self._part(segment_id, number)

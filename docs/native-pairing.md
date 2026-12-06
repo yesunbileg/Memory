@@ -13,9 +13,34 @@ An existing verified pairing stays pinned to its archive. If you register a seco
 If you move or reinstall the Python environment but keep the same archive and
 extension pairing, run the registration command from the new environment with
 `--repair-native`. Repair checks the existing manifest, archive, origin, and
-generated launcher before refreshing the Python path. It does not reassign the
+generated launcher before refreshing its pinned executable paths. It does not reassign the
 archive or replace another archive's discovery registration. Without this flag,
-registration will not overwrite a different launcher.
+registration will not overwrite a different launcher. For a supported private WAL or clean rollback-journal
+archive, repair checks the exact owned pairing descriptor against its
+current archive through the installed Rust helper. It does not change the
+descriptor, manifest, or allowed origin. A missing helper does not downgrade
+an existing Rust launcher to Python. Supported packages also render the
+same launchers, manifests, and pairing descriptor in Rust. The installer
+checks the complete bytes and file ownership before changing any profile
+files; a rejected artifact plan is not installed. For a new private browser
+configuration with no `NativeMessagingHosts` directory, Rust publishes both
+manifests together after installing the complete archive-side registry.
+An existing profile or alias keeps the prior install rules and is never
+replaced by this fresh-setup path.
+
+On Linux with the packaged Rust native helper, a new ordinary registration
+uses Rust to read the current binding for discovery and connection checks on
+a private user-owned WAL or clean rollback-journal archive. Supported stable-ID ChatGPT, Claude and Dot
+captures can use the local Rust writer when that archive has no publishing
+binding or pending cloud state. A verified ChatGPT or single-account Claude capture can also use the
+local writer when NotebookLM is configured but automatic publication is
+explicitly off and no provider or publication state exists. That capture
+does not wake a publisher. Other captures use the existing local writer
+under the same account. Older installed launchers are not switched by
+rerunning ordinary registration; `--repair-native` refreshes them without
+changing the manifest, allowed origin, or paired archive. Use it again after
+an executable update if the pinned helper has changed. Systems without the
+supported helper keep the previous launcher.
 
 The registration restricts each host to the specified extension origin. The discovery host reports the archive identity after checking the database in read-only mode. The archive host validates that identity, accepts atomic ingest packets, and returns counts. Per-user manifests are under `NativeMessagingHosts` in the browser's Linux configuration root. Existing different files are not overwritten. After moving or restoring a database, stop capture, inspect/remove only the previously registered AI Memory host manifest and discovery manifest pointing to that archive, then register the restored path and pair again. Do not remove any host manifest you cannot identify. Automatic registration currently supports Linux.
 

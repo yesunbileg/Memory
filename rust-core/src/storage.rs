@@ -196,23 +196,75 @@ pub fn chronological_first_page(
     limit: usize,
 ) -> Result<ChronologicalPage, &'static str> {
     validate_live_owner(tx)?;
-    chronological_page(tx, limit)
+    chronological_page(tx, limit, None, None)
 }
 
-fn chronological_page(tx: &Transaction<'_>, limit: usize) -> CatalogResult<ChronologicalPage> {
+/// Read a provider's chronology before applying the page limit. The caller
+/// must already hold the verified detached transaction; this is not a live
+/// provider query.
+#[doc(hidden)]
+pub fn detached_provider_page(
+    tx: &Transaction<'_>,
+    limit: usize,
+    platform: &str,
+) -> CatalogResult<ChronologicalPage> {
+    chronological_page(tx, limit, Some(platform), None)
+}
+
+/// Bounded chronology for an already-detached archive, with a static metadata predicate.
+#[doc(hidden)]
+pub type ArchiveMetadataFilter<'a> = dyn Fn(&str, &str, &str, &str) -> bool + 'a;
+
+#[doc(hidden)]
+pub fn detached_matching_page(
+    tx: &Transaction<'_>,
+    limit: usize,
+    matches: &ArchiveMetadataFilter<'_>,
+) -> CatalogResult<ChronologicalPage> {
+    chronological_page(tx, limit, None, Some(matches))
+}
+
+fn chronological_page(
+    tx: &Transaction<'_>,
+    limit: usize,
+    platform: Option<&str>,
+    matches: Option<&ArchiveMetadataFilter<'_>>,
+) -> CatalogResult<ChronologicalPage> {
     if !(1..=100).contains(&limit) {
         return Err("invalid_limit");
     }
-    let mut statement = tx
-        .prepare("SELECT id,created_at,updated_at,revision FROM main.conversations")
-        .map_err(|_| "not_memory_archive")?;
-    let mut rows = statement.query([]).map_err(|_| "not_memory_archive")?;
+    // Keep the unfiltered SQL unchanged for the ordinary catalog scan.
+    let sql = if matches.is_some() {
+        // Bound display-only metadata before pulling it out of SQLite.
+        "SELECT id,created_at,updated_at,revision,substr(title,1,4096),                substr(platform,1,128),substr(project,1,4096) FROM main.conversations"
+    } else if platform.is_some() {
+        "SELECT id,created_at,updated_at,revision FROM main.conversations WHERE platform=?1"
+    } else {
+        "SELECT id,created_at,updated_at,revision FROM main.conversations"
+    };
+    let mut statement = tx.prepare(sql).map_err(|_| "not_memory_archive")?;
+    let mut rows = match platform {
+        Some(provider) => statement.query([provider]),
+        None => statement.query([]),
+    }
+    .map_err(|_| "not_memory_archive")?;
     let mut ranks = BinaryHeap::with_capacity(limit);
     let mut has_more = false;
     while let Some(row) = rows.next().map_err(|_| "not_memory_archive")? {
         let id: String = row.get(0).map_err(|_| "not_memory_archive")?;
         if !known_id(&id) {
             return Err("not_memory_archive");
+        }
+        if let Some(matches) = matches {
+            let selected = matches(
+                &id,
+                optional_text(row, 4)?.unwrap_or_default(),
+                optional_text(row, 5)?.unwrap_or_default(),
+                optional_text(row, 6)?.unwrap_or_default(),
+            );
+            if !selected {
+                continue;
+            }
         }
         let mut timestamp = epoch(optional_text(row, 2)?)?;
         if timestamp == 0.0 {
@@ -364,5 +416,7 @@ pub fn inspect_detached_chronology<T>(
     limit: usize,
     inspect: impl FnOnce(&Transaction<'_>, ChronologicalPage) -> CatalogResult<T>,
 ) -> CatalogResult<T> {
-    inspect_detached_snapshot(path, |tx| inspect(tx, chronological_page(tx, limit)?))
+    inspect_detached_snapshot(path, |tx| {
+        inspect(tx, chronological_page(tx, limit, None, None)?)
+    })
 }

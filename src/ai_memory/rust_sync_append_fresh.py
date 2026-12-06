@@ -1,0 +1,250 @@
+"""WAL-owner handshake for immutable, never-dispatched snapshot batches."""
+
+import fcntl
+import json
+import os
+import select
+import signal
+import sqlite3
+import subprocess
+from contextlib import suppress
+
+from .privacy import MASKING_POLICY, snapshot_sha256
+from .rust_sync_finish_cleanup import _private, _seal_packet, borrow_archive_writer
+
+_CAP = 4 * 1024 * 1024
+_MAX_ROWS = 50
+
+
+def _fill_and_seal(fd, data):
+    with os.fdopen(fd, "wb", closefd=False) as target:
+        target.write(data)
+    # Linux F_ADD_SEALS: seal, shrink, grow, write.
+    fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", 1033), 0x0F)
+
+
+def _durable(db, expected):
+    for segment, revision, title, content_hash, raw in expected:
+        row = db.execute(
+            """SELECT j.title,j.stage,j.new_source_id,j.old_source_ids,j.prior_source_ids,
+                      j.attempts,j.next_attempt,j.error,j.failure_phase,
+                      o.masking_policy,o.sha256,o.snapshot,s.content_hash
+               FROM main.sync_jobs j
+               JOIN main.segments s ON s.id=j.segment_id AND s.revision=j.revision
+               JOIN main.outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
+               WHERE j.segment_id=? AND j.revision=?""",
+            (segment, revision),
+        ).fetchone()
+        if row is None or tuple(row) != (
+            title,
+            "pending",
+            None,
+            "[]",
+            None,
+            0,
+            0,
+            None,
+            None,
+            MASKING_POLICY,
+            snapshot_sha256(raw),
+            raw,
+            content_hash,
+        ):
+            return False
+    return bool(expected)
+
+
+class AppendWriter:
+    def __init__(self, store, path, identity, process, descriptors, batch, sender):
+        self.store = store
+        self.path = path
+        self.identity = identity
+        self.process = process
+        self.descriptors = descriptors
+        self.batch = batch
+        self.sender = sender
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        if self.process is not None:
+            _close(self.process, self.descriptors)
+            self.process = None
+
+    def claim(self, candidates, prepare, write, *, wait_for_startup=False):
+        """Use this worker once, releasing it before any portable fallback."""
+        try:
+            return self._claim(candidates, prepare, write, wait_for_startup=wait_for_startup)
+        finally:
+            self.close()
+
+    def _claim(self, candidates, prepare, write, *, wait_for_startup):
+        db = self.store.connection
+        process, path, identity = self.process, self.path, self.identity
+        if process is None or db.in_transaction:
+            return None
+        batch, sender = self.batch, self.sender
+        output = process.stdout.fileno()
+        try:
+            if not _recv(output, b"I", 0.75 if wait_for_startup else 0):
+                return None
+            os.write(sender, b"S")
+            if not _recv(output, b"R", 0.75):
+                return None
+        except (OSError, ValueError):
+            return None
+        expected = []
+        gate_sent = False
+        try:
+            # Rust has acquired BEGIN IMMEDIATE but hasn't changed anything. Read
+            # and render from one freshly opened snapshot on the owner connection.
+            db.execute("BEGIN")
+            try:
+                entries = list(candidates())
+                fresh = [(row, previous) for row, previous in entries if previous is None]
+                if not 1 <= len(fresh) <= _MAX_ROWS or any(
+                    previous is not None
+                    and previous["stage"] in ("pending", "blocked")
+                    and not previous["new_source_id"]
+                    for _, previous in entries
+                ):
+                    return None
+                items = []
+                size = 0
+                for row, _ in fresh:
+                    segment, revision = row["id"], row["revision"]
+                    if (
+                        row["state"] not in ("open", "sealed")
+                        or not segment.startswith("SEG-")
+                        or not (number := segment[4:]).isascii()
+                        or not number.isdigit()
+                        or db.execute(
+                            "SELECT 1 FROM outbound_revisions WHERE segment_id=? AND revision=?",
+                            (segment, revision),
+                        ).fetchone()
+                    ):
+                        return None
+                    _, text, title = prepare(segment, revision)
+                    if not text.startswith("---\nschema: 2\n"):
+                        return None
+                    raw = text.encode("utf-8")
+                    size += len(raw)
+                    if size > _CAP:
+                        return None
+                    items.append(
+                        dict(
+                            segment=segment,
+                            revision=revision,
+                            content_hash=row["content_hash"],
+                            title=title,
+                            text=text,
+                        )
+                    )
+                    expected.append((segment, revision, title, row["content_hash"], raw))
+                data = json.dumps(
+                    dict(items=items), ensure_ascii=False, separators=(",", ":")
+                ).encode()
+                if len(data) > _CAP:
+                    return None
+                for item in items:
+                    write(item["title"], item["text"], segment_id=item["segment"])
+                _fill_and_seal(batch, data)
+            finally:
+                db.rollback()
+            # Even if writing the byte or waiting fails, never repeat the append
+            # in Python. A dead child can't consume it and a live one might commit.
+            gate_sent = True
+            os.write(sender, b"C")
+            process.wait(timeout=0.75)
+        except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired):
+            if not gate_sent:
+                raise
+        try:
+            info = _private(path)
+            return (info.st_dev, info.st_ino) == identity and _durable(db, expected)
+        except (OSError, sqlite3.Error, ValueError):
+            return False
+
+
+def _recv(fd, exact, timeout):
+    return bool(select.select([fd], [], [], timeout)[0]) and os.read(fd, 1) == exact
+
+
+def _close(process, descriptors):
+    for fd in reversed(descriptors):
+        os.close(fd)
+    if process is not None:
+        try:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        finally:
+            process.stdout.close()
+
+
+def prepare_append_writer(store, *, require_inventory=False):
+    """Start only the local reader/handshake, not the archive transaction."""
+    if MASKING_POLICY != 3:
+        return None
+    db = store.connection
+    # Avoid launching a writer for unchanged/warm archives or every existing
+    # pending migration. This check only qualifies a candidate for the real
+    # scan while the Rust connection holds the sole WAL writer lock.
+    if not db.execute(
+        """SELECT 1 FROM segments s
+           WHERE s.state IN ('open','sealed') AND s.content_hash<>''
+             AND (NOT ? OR EXISTS(SELECT 1 FROM source_map))
+             AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id AND j.revision=s.revision)
+             AND NOT EXISTS(SELECT 1 FROM source_map m WHERE m.segment_id=s.id AND m.revision=s.revision)
+           LIMIT 1""",
+        (require_inventory,),
+    ).fetchone():
+        return None
+    if (
+        db.execute(
+            """SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='cold_archive_enabled')
+                OR EXISTS(SELECT 1 FROM temp.sqlite_schema)"""
+        ).fetchone()[0]
+        or (owner := borrow_archive_writer(store)) is None
+    ):
+        return None
+    binary, path, lock, identity = owner
+    meta = json.dumps(
+        dict(version=1, archive=str(path), device=identity[0], inode=identity[1]),
+        separators=(",", ":"),
+    ).encode("ascii")
+    descriptors = []
+    process = None
+    try:
+        header = _seal_packet(meta, "memory-append-owner")
+        descriptors.append(header)
+        batch = os.memfd_create("memory-append-batch", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        descriptors.append(batch)
+        gate, sender = os.pipe2(os.O_CLOEXEC)
+        descriptors.extend((gate, sender))
+        process = subprocess.Popen(
+            [str(binary), "--append-fresh-outbound", str(header), str(gate), str(batch)],
+            stdin=lock,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(header, gate, batch),
+            start_new_session=True,
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+        )
+        return AppendWriter(store, path, identity, process, descriptors, batch, sender)
+    except (OSError, ValueError, OverflowError):
+        _close(process, descriptors)
+        return None
+
+
+def append_fresh(store, candidates, prepare, write):
+    """Blocking startup only for direct atomic protocol qualification."""
+    worker = prepare_append_writer(store)
+    if worker is None:
+        return None
+    return worker.claim(candidates, prepare, write, wait_for_startup=True)

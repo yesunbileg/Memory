@@ -16,6 +16,10 @@ const ORACLE: &str = include_str!("fixtures/live_show_python_oracle.json");
 const PRETTY: &str = include_str!("fixtures/native_show_pretty_oracle.json");
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+type CatalogResult<T> = Result<T, &'static str>;
+#[path = "../src/catalog_views/live_show.rs"]
+mod live_show;
+
 struct Fixture {
     root: PathBuf,
     path: PathBuf,
@@ -180,6 +184,56 @@ fn exact_missing_error_shapes_and_unprotected_normal_wal_refusal() {
     let diagnostic = String::from_utf8(wrong.stderr).unwrap();
     assert!(diagnostic.contains("invalid arguments"));
     assert!(!diagnostic.contains("synthetic hidden ID"));
+}
+
+#[test]
+fn owner_lease_keeps_reads_pinned_and_blocks_backup_publication_after_commit() {
+    let (fixture, writer) = Fixture::open();
+    let read = live_show::inspect_cli_owner(&fixture.path, false, |tx| {
+        writer
+            .execute(
+                "INSERT INTO settings(key,value) VALUES('synthetic-change','true')",
+                [],
+            )
+            .unwrap();
+        let observed: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM settings WHERE key='synthetic-change'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        Ok(observed)
+    });
+    assert_eq!(read, Some(Ok(0)));
+    let backup = live_show::inspect_cli_owner(&fixture.path, true, |tx| {
+        let witnessed: String = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='synthetic-change'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(witnessed, "true");
+        writer
+            .execute(
+                "UPDATE settings SET value='false' WHERE key='synthetic-change'",
+                [],
+            )
+            .unwrap();
+        Ok(witnessed)
+    });
+    assert_eq!(backup, Some(Err("live_show_archive_changed")));
+    assert_eq!(
+        writer
+            .query_row(
+                "SELECT value FROM settings WHERE key='synthetic-change'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "false"
+    );
 }
 
 #[test]

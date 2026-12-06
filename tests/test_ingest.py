@@ -120,6 +120,29 @@ def test_authenticated_ingest_preserves_raw_text_and_enables_publication(running
     assert "DO NOT IMPORT" not in json.dumps(conversation)
 
 
+def test_direct_ingest_retains_legacy_identity_before_and_after_pairing(running_server):
+    from ai_memory.store import Store
+
+    server, database = running_server
+    packet = payload()
+    assert "archive_instance_id" not in packet
+    assert "capturePrincipal" not in packet["conversations"][0]["metadata"]
+    status, _, body = request(server, data=packet)
+    assert status == 200
+    assert json.loads(body) == {"conversations": 1, "created": 1, "updated": 0, "unchanged": 0}
+    before = archived(database)
+    assert before[0]["account"] == "synthetic-account"
+    with Store(database, existing=True) as store:
+        assert store.get_setting("archive_instance_id") is None
+    status, _, body = request(server, path="/auth/check", data={})
+    assert status == 200
+    packet["archive_instance_id"] = json.loads(body)["archive_instance_id"]
+    status, _, body = request(server, data=packet)
+    assert status == 200
+    assert json.loads(body) == {"conversations": 1, "created": 0, "updated": 0, "unchanged": 1}
+    assert archived(database) == before
+
+
 def test_reimports_edit_without_duplicates_and_partial_snapshot_keeps_history(running_server):
     server, database = running_server
     assert request(server)[0] == 200

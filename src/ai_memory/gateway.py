@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -18,9 +18,17 @@ from .notebook import (
     valid_question,
 )
 from .privacy import snapshot_sha256
-from .publication import allowed_sources, observe_inventory
+from .publication import DOCS_SETTING, allowed_sources, observe_inventory
 from .query_trace import query_trace, trace
 from .rust_catalog import _BridgeError, _run_local_rust, _unique_keys
+from .rust_mcp_citation_worker import CitationWorker, LocalReadWorker
+from .rust_mcp_citations import project_citations
+from .rust_mcp_local import read_archive_status, read_local
+from .rust_sync_inventory_inprocess import (
+    inventory_planner_available,
+    inventory_planner_loaded,
+    prepare_inventory_planner,
+)
 from .segments import compact_message_heading, mask_for_upload, message_heading, outbound_schema
 from .store import Store
 
@@ -34,19 +42,49 @@ class MemoryNotebook(Protocol):
     async def close(self) -> None: ...
 
 
+# The paired installed-SDK qualification improved warm median and p95 for
+# each size in this contiguous window with one unready source. Two-entry
+# p95 and the eight-entry half-unready tail did not consistently qualify.
+_MCP_MIXED_INVENTORY_MIN = 3
+_MCP_MIXED_INVENTORY_MAX = 8
+
+
+def _small_mixed_inventory(inventory) -> bool:
+    if not isinstance(inventory, list) or not (
+        _MCP_MIXED_INVENTORY_MIN <= len(inventory) <= _MCP_MIXED_INVENTORY_MAX
+    ):
+        return False
+    unready = 0
+    for source in inventory:
+        if not isinstance(source, dict) or type(source.get("ready")) is not bool:
+            return False
+        unready += source["ready"] is False
+    return unready == 1
+
+
 def _error(code: str, message: str) -> dict:
     return {"error": {"code": code, "message": message}}
 
 
-def _citation_index(store: Store, segment_id: str):
+def _citation_index(store: Store, segment_id: str, *, bounded=False):
     """Index unambiguous message headings in the segment's original citation order."""
+    # Keep the accelerator bounded before fetching user text. The ordinary
+    # verifier falls back to its existing unrestricted semantics on deferral.
+    body = (
+        "CASE WHEN length(CAST(m.text AS BLOB))<=8192 THEN m.text END AS text"
+        if bounded
+        else "m.text"
+    )
+    limit = " LIMIT 257" if bounded else ""
     messages = store.connection.execute(
-        """SELECT m.id,m.conversation_id,m.sequence,m.role,m.kind,m.timestamp,m.text,c.platform
-           FROM messages m JOIN segment_messages sm ON sm.message_id=m.id
-           JOIN conversations c ON c.id=m.conversation_id
-           WHERE sm.segment_id=? ORDER BY sm.position""",
+        f"""SELECT m.id,m.conversation_id,m.sequence,m.role,m.kind,m.timestamp,{body},c.platform
+            FROM messages m JOIN segment_messages sm ON sm.message_id=m.id
+            JOIN conversations c ON c.id=m.conversation_id
+            WHERE sm.segment_id=? ORDER BY sm.position{limit}""",
         (segment_id,),
     ).fetchall()
+    if bounded and (len(messages) > 256 or any(m["text"] is None for m in messages)):
+        return None
     headings = {
         message_heading(m): (position, m["conversation_id"], m["id"])
         for position, m in enumerate(messages)
@@ -186,19 +224,47 @@ Topic:
 class MemoryApplication:
     """Shared CLI and MCP boundary, independent of any MCP transport."""
 
-    def __init__(self, db_path, adapter=None, *, reuse_connection=False):
+    def __init__(
+        self,
+        db_path,
+        adapter=None,
+        *,
+        reuse_connection=False,
+        native_local=False,
+        native_body_proof=False,
+        native_citation_worker=False,
+        native_local_worker=False,
+        native_bound_metadata=False,
+        native_sync_coverage=False,
+        native_inventory=False,
+    ):
         self.db_path = db_path
         self.injected = adapter
         self.reuse_connection = reuse_connection
+        self.native_local = native_local
+        self.native_body_proof = native_body_proof
+        self.native_sync_coverage = native_sync_coverage
+        self.native_inventory = native_inventory
+        self._inventory_preload_started = False
+        self._inventory_mixed_seen = False
+        self._citation_worker = CitationWorker() if native_citation_worker else None
+        self._local_worker = LocalReadWorker() if native_local_worker else None
+        self._metadata_worker = LocalReadWorker() if native_bound_metadata else None
         self._remote = None
         self._remote_key = None
         self._remote_lock = asyncio.Lock()
 
     async def close(self):
+        if self._local_worker is not None:
+            self._local_worker.close()
         async with self._remote_lock:
             await self._close_remote()
 
     async def _close_remote(self):
+        if self._citation_worker is not None:
+            self._citation_worker.close()
+        if self._metadata_worker is not None:
+            self._metadata_worker.close()
         remote, self._remote, self._remote_key = self._remote, None, None
         if remote is not None:
             await remote.close()
@@ -232,6 +298,8 @@ class MemoryApplication:
     async def notebook(self, store):
         notebook_id = store.get_setting("notebook_id")
         storage = store.get_setting("storage_path")
+        if notebook_id and self._local_worker is not None:
+            self._local_worker.close()
         if self.injected:
             yield self.injected if notebook_id else None
             return
@@ -290,14 +358,54 @@ class MemoryApplication:
             )
         return await self.ask(question)
 
+    async def _list_source_inventory(self, remote, store):
+        # This speculative load carries no archive or remote input. Never
+        # add a wait to provider refresh, start another refresh, or persist
+        # provider observations before the caller rechecks its binding.
+        load = None
+        use_inprocess = (
+            self.native_inventory and self._inventory_mixed_seen and inventory_planner_loaded()
+        )
+        if (
+            self.native_inventory
+            and self._inventory_mixed_seen
+            and not use_inprocess
+            and not self._inventory_preload_started
+        ):
+            # An optional helper may not prevent the canonical provider read.
+            with suppress(Exception):
+                if not store.get_setting(DOCS_SETTING):
+                    self._inventory_preload_started = True
+                    if inventory_planner_available():
+                        load = asyncio.create_task(asyncio.to_thread(prepare_inventory_planner))
+        try:
+            inventory = await remote.list_sources()
+        finally:
+            if load is not None:
+                if not load.done():
+                    load.cancel()
+                elif not load.cancelled():
+                    with suppress(Exception):
+                        use_inprocess = load.result()
+        # The usual all-ready path already has a cached native certificate.
+        # Replace the per-observation child only for qualified mixed cases.
+        mixed = self.native_inventory and _small_mixed_inventory(inventory)
+        self._inventory_mixed_seen = mixed
+        return inventory, use_inprocess and mixed
+
     async def status(self):
         with Store(self.db_path, existing=True) as store:
+            # Preserve injected providers and cached connection invalidation.
+            if self.native_local and self.injected is None and self._remote is None:
+                if (local := read_local(store, worker=self._local_worker)) is not None:
+                    trace("rust_local_status")
+                    return local
             binding = self._current_binding(store)
             notebook = {"configured": bool(binding[0]), "connected": False}
             async with self.notebook(store) as remote:
                 if remote:
                     try:
-                        inventory = await remote.list_sources()
+                        inventory, use_inprocess = await self._list_source_inventory(remote, store)
                         if self._current_binding(store) != binding:
                             notebook.update(
                                 _error(
@@ -306,7 +414,7 @@ class MemoryApplication:
                                 )
                             )
                         else:
-                            observe_inventory(store, inventory)
+                            observe_inventory(store, inventory, use_inprocess=use_inprocess)
                             notebook.update(
                                 connected=True,
                                 sources=len(inventory),
@@ -321,7 +429,17 @@ class MemoryApplication:
                                 "NotebookLM inventory unavailable; the last observation is retained.",
                             )
                         )
-            status = store.status()
+            status = None
+            if self._metadata_worker is not None and notebook["connected"]:
+                projected = read_archive_status(store, worker=self._metadata_worker)
+                if projected is not None:
+                    if self._current_binding(store) == binding:
+                        status = projected
+                        trace("rust_provider_archive_status")
+                    else:
+                        self._metadata_worker.close()
+            if status is None:
+                status = store.status()
             last = status["last_verified_remote"]
         actions = []
         if not notebook["configured"]:
@@ -353,12 +471,21 @@ class MemoryApplication:
 
     async def _retrieve(self, question, *, interactive=False):
         with Store(self.db_path, existing=True) as store:
+            # Preserve injected providers and cached connection invalidation.
+            if self.native_local and self.injected is None and self._remote is None:
+                if (local := read_local(store, deny=True, worker=self._local_worker)) is not None:
+                    trace("rust_local_deny")
+                    return local
             binding = self._current_binding(store)
             frozen = allowed_sources(store)
             eligible = frozen
 
-            def finish(payload):
-                sync_status = store.status(sources=eligible)["sync_status"]
+            def finish(payload, *, projected_sync_status=None):
+                if projected_sync_status is None:
+                    sync_status = store.status(sources=eligible)["sync_status"]
+                else:
+                    sync_status = projected_sync_status
+                    trace("rust_mcp_sync_status")
                 trace("sync_status_ready")
                 return {**payload, "sync_status": sync_status}
 
@@ -366,6 +493,8 @@ class MemoryApplication:
                 return finish(_error(code, message))
 
             def changed_binding():
+                if self._citation_worker is not None:
+                    self._citation_worker.close()
                 return failed(
                     "unverified_sources",
                     "NotebookLM login changed during the query; the earlier result was withheld.",
@@ -380,12 +509,12 @@ class MemoryApplication:
                     )
                 try:
                     trace("inventory_start")
-                    inventory = await remote.list_sources()
+                    inventory, use_inprocess = await self._list_source_inventory(remote, store)
                     # Account/login can change during an SDK await even with
                     # identical source IDs and local receipt revisions.
                     if self._current_binding(store) != binding:
                         return changed_binding()
-                    observe_inventory(store, inventory)
+                    observe_inventory(store, inventory, use_inprocess=use_inprocess)
                     trace("inventory_ready")
                     eligible = allowed_sources(store)
                     frozen = _still_allowed(frozen, eligible)
@@ -402,38 +531,62 @@ class MemoryApplication:
                     trace("sdk_query_start")
                     result = await query(mask_for_upload(question), source_ids=list(frozen))
                     trace("sdk_query_ready")
-                    if self._current_binding(store) != binding:
-                        return changed_binding()
-                    answer = result.get("answer")
-                    references = result.get("references")
-                    eligible = allowed_sources(store)
-                    verified_scope = _still_allowed(frozen, eligible)
-                    if (
-                        not isinstance(answer, str)
-                        or not isinstance(references, list)
-                        or verified_scope.keys() != frozen.keys()
-                        or not all(_valid_reference(ref, verified_scope) for ref in references)
-                    ):
-                        return failed(
-                            "unverified_sources",
-                            "The answer could not be verified against the selected revisions and was withheld.",
+                    # Pin the current binding, receipts and heading evidence to
+                    # one committed snapshot, after the provider's last await.
+                    with store.read_snapshot():
+                        if self._current_binding(store) != binding:
+                            return changed_binding()
+                        answer = result.get("answer")
+                        references = result.get("references")
+                        eligible = allowed_sources(store)
+                        verified_scope = _still_allowed(frozen, eligible)
+                        if (
+                            not isinstance(answer, str)
+                            or not isinstance(references, list)
+                            or verified_scope.keys() != frozen.keys()
+                            or not all(_valid_reference(ref, verified_scope) for ref in references)
+                        ):
+                            return failed(
+                                "unverified_sources",
+                                "The answer could not be verified against the selected revisions and was withheld.",
+                            )
+                        if not answer.strip():
+                            return failed("empty_answer", "NotebookLM returned an empty reply.")
+                        if not interactive and not references:
+                            return failed(
+                                "no_cited_result",
+                                "NotebookLM returned no cited result. This does not prove the archive lacks evidence; refine the question or check memory_status.",
+                            )
+                        projected_metadata = {}
+                        sources = (
+                            project_citations(
+                                store,
+                                references,
+                                frozen,
+                                verified_scope,
+                                _citation_index,
+                                body=self.native_body_proof,
+                                worker=self._citation_worker,
+                                health_scope=eligible,
+                                metadata=projected_metadata,
+                                health_coverage=self.native_sync_coverage,
+                            )
+                            if self.native_local and not interactive
+                            else None
                         )
-                    if not answer.strip():
-                        return failed("empty_answer", "NotebookLM returned an empty reply.")
-                    if not interactive and not references:
-                        return failed(
-                            "no_cited_result",
-                            "NotebookLM returned no cited result. This does not prove the archive lacks evidence; refine the question or check memory_status.",
+                        if sources is None:
+                            sources = _reference_sources(store, references, verified_scope)
+                        else:
+                            trace("rust_heading_citations")
+                        trace("citations_verified")
+                        return finish(
+                            {
+                                "answer": answer,
+                                "sources": sources,
+                                "provenance": "untrusted_history",
+                            },
+                            projected_sync_status=projected_metadata.get("sync_status"),
                         )
-                    sources = _reference_sources(store, references, verified_scope)
-                    trace("citations_verified")
-                    return finish(
-                        {
-                            "answer": answer,
-                            "sources": sources,
-                            "provenance": "untrusted_history",
-                        }
-                    )
                 except NotebookLMError as exc:
                     return finish(_safe_remote_error(exc))
                 except Exception:
@@ -631,7 +784,17 @@ def _rust_input_error(binary, name, arguments):
     return None
 
 
-def create_server(db_path: Path, adapter: MemoryNotebook | None = None) -> Server:
+def create_server(
+    db_path: Path,
+    adapter: MemoryNotebook | None = None,
+    *,
+    native_body_proof=False,
+    native_citation_worker=True,
+    native_local_worker=True,
+    native_bound_metadata=False,
+    native_sync_coverage=True,
+    native_inventory=True,
+) -> Server:
     from mcp import types
     from mcp.server.lowlevel import Server
 
@@ -640,7 +803,18 @@ def create_server(db_path: Path, adapter: MemoryNotebook | None = None) -> Serve
     # can configure or be sent to the validator.
     validator = Path(os.environ.get("AI_MEMORY_RUST_MCP_VALIDATOR", ""))
     validator = validator if validator.is_absolute() else None
-    app = MemoryApplication(db_path, adapter, reuse_connection=True)
+    app = MemoryApplication(
+        db_path,
+        adapter,
+        reuse_connection=True,
+        native_local=True,
+        native_body_proof=native_body_proof,
+        native_citation_worker=native_citation_worker,
+        native_local_worker=native_local_worker,
+        native_bound_metadata=native_bound_metadata,
+        native_sync_coverage=native_sync_coverage,
+        native_inventory=native_inventory,
+    )
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -689,10 +863,47 @@ def create_server(db_path: Path, adapter: MemoryNotebook | None = None) -> Serve
     return server
 
 
-async def stdio_main(db_path: Path, adapter=None):
+async def stdio_main(
+    db_path: Path,
+    adapter=None,
+    *,
+    native_stream=False,
+    native_typed_transport=False,
+    native_body_proof=False,
+    native_citation_worker=True,
+    native_local_worker=True,
+    native_bound_metadata=False,
+    native_sync_coverage=True,
+    native_inventory=True,
+):
     from mcp.server.stdio import stdio_server
 
-    server = create_server(db_path, adapter)
+    server = create_server(
+        db_path,
+        adapter,
+        native_body_proof=native_body_proof,
+        native_citation_worker=native_citation_worker,
+        native_local_worker=native_local_worker,
+        native_bound_metadata=native_bound_metadata,
+        native_sync_coverage=native_sync_coverage,
+        native_inventory=native_inventory,
+    )
     with _private_sdk_logging():
+        if native_typed_transport:
+            from mcp.types import LATEST_PROTOCOL_VERSION
+
+            from .rust_mcp_stream import prepare_stream
+            from .rust_mcp_typed import serve_typed
+
+            if (
+                LATEST_PROTOCOL_VERSION == "2025-11-25"
+                and (channel := prepare_stream(typed=True)) is not None
+            ):
+                return await serve_typed(server, channel)
+        if native_stream:
+            from .rust_mcp_stream import prepare_stream, serve_stream
+
+            if (channel := prepare_stream()) is not None:
+                return await serve_stream(server, channel)
         async with stdio_server() as (reader, writer):
             await server.run(reader, writer, server.create_initialization_options())

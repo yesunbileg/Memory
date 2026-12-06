@@ -38,7 +38,7 @@ SELECT j.stage,j.segment_id,j.revision,j.title,j.new_source_id,j.prior_source_id
        EXISTS(
            SELECT 1 FROM main.segment_parents lineage
            WHERE lineage.segment_id=j.segment_id OR lineage.parent_id=j.segment_id
-       )
+       ),j.id
 FROM main.sync_jobs j LEFT JOIN main.segments s ON s.id=j.segment_id
 LEFT JOIN main.outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
 WHERE j.stage IS NULL OR j.stage NOT IN ('done','superseded')
@@ -73,6 +73,10 @@ fn inspect(tx: &Transaction<'_>) -> rusqlite::Result<MaskMigrationPreview> {
     if tx.pragma_query_value(None, "trusted_schema", |r| r.get::<_, bool>(0))? {
         return Ok(held("unsafe_owner_settings"));
     }
+    inspect_evidence(tx)
+}
+
+fn inspect_evidence(tx: &Transaction<'_>) -> rusqlite::Result<MaskMigrationPreview> {
     if tx.pragma_query_value(Some(DatabaseName::Main), "user_version", |r| {
         r.get::<_, i64>(0)
     })? != 3
@@ -224,7 +228,7 @@ fn job_hold(row: &Row<'_>, key: &[u8; 32]) -> rusqlite::Result<Option<&'static s
     {
         return Ok(missing);
     }
-    let receipt = receipt_marker(key, &segment, revision);
+    let receipt = receipt_marker(key, &segment, revision, 3);
     if ![1, 2].iter().any(|schema| {
         let prefix = format!(
             "---\nschema: {schema}\nsegment_id: {segment}\nmasking_policy: 3\narchive_receipt: {receipt}\n"
@@ -253,7 +257,7 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     Some(decoded)
 }
 
-fn receipt_marker(key: &[u8; 32], segment: &str, revision: i64) -> String {
+fn receipt_marker(key: &[u8; 32], segment: &str, revision: i64, policy: u8) -> String {
     // HMAC-SHA256, with a fixed 32-byte key (zero-padded to SHA-256's block size).
     let mut inner = [0x36; 64];
     let mut outer = [0x5c; 64];
@@ -263,9 +267,15 @@ fn receipt_marker(key: &[u8; 32], segment: &str, revision: i64) -> String {
     }
     let mut hash = Sha256::new();
     hash.update(inner);
-    hash.update(format!("ai-memory-outbound\n3\n{segment}\n{revision}"));
+    hash.update(format!(
+        "ai-memory-outbound\n{policy}\n{segment}\n{revision}"
+    ));
     let mut mac = Sha256::new();
     mac.update(outer);
     mac.update(hash.finalize());
     format!("{:x}", mac.finalize())
 }
+
+#[cfg(test)]
+#[path = "mask_migration_rehearsal.rs"]
+mod rehearsal;

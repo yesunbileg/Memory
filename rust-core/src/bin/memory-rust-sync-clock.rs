@@ -4,11 +4,39 @@
 
 use std::{env, io, process::ExitCode, time::Duration};
 
-use memory_rust_catalog::valid_archive;
-use rusqlite::{Connection, OpenFlags, Transaction};
-use serde_json::Value;
+use memory_rust_catalog::{archive_clock::deadline, valid_archive};
+use rusqlite::{Connection, OpenFlags};
 
-const QUERY: &str = include_str!("../../../src/ai_memory/sync_schedule.sql");
+#[path = "memory-rust-sync-clock/entropy_proof_wire.rs"]
+mod entropy_proof_wire;
+#[path = "memory-rust-sync-clock/env_profile_wire.rs"]
+mod env_profile_wire;
+#[path = "memory-rust-sync-clock/google_cookie_wire.rs"]
+mod google_cookie_wire;
+#[path = "memory-rust-sync-clock/json_profile_wire.rs"]
+mod json_profile_wire;
+#[path = "memory-rust-sync-clock/mask_shape.rs"]
+mod mask_shape;
+#[path = "memory-rust-sync-clock/mixed_profiles_wire.rs"]
+mod mixed_profiles_wire;
+#[path = "memory-rust-sync-clock/pem_guard_wire.rs"]
+mod pem_guard_wire;
+#[path = "memory-rust-sync-clock/provider_assignment_wire.rs"]
+mod provider_assignment_wire;
+#[path = "memory-rust-sync-clock/provider_cookie_wire.rs"]
+mod provider_cookie_wire;
+#[path = "memory-rust-sync-clock/provider_guard_wire.rs"]
+mod provider_guard_wire;
+#[path = "memory-rust-sync-clock/provider_url_wire.rs"]
+mod provider_url_wire;
+#[path = "memory-rust-sync-clock/residual_proof_wire.rs"]
+mod residual_proof_wire;
+#[path = "memory-rust-sync-clock/simple_password_wire.rs"]
+mod simple_password_wire;
+#[path = "memory-rust-sync-clock/yaml_guard_wire.rs"]
+mod yaml_guard_wire;
+#[path = "memory-rust-sync-clock/yaml_profile_wire.rs"]
+mod yaml_profile_wire;
 
 // Same dirty/unassigned conditions and bounded sample as the automatic clock.
 // The full fallback remains authoritative when the sample may omit messages.
@@ -39,80 +67,6 @@ enum Answer {
     Idle,
     Due(f64),
     Prepare(bool),
-}
-
-fn setting(db: &Transaction<'_>, key: &str) -> Option<Value> {
-    use rusqlite::OptionalExtension as _;
-    db.query_row(
-        "SELECT value FROM main.settings WHERE key=?",
-        [key],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .and_then(|row| match row {
-        Some(raw) => serde_json::from_str(&raw).ok(),
-        None => Some(Value::Null),
-    })
-}
-
-fn truth(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().is_some_and(|n| n != 0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-    }
-}
-
-fn deadline(db: &Transaction<'_>, policy: i64) -> Option<Option<f64>> {
-    if setting(db, "tui_auto_sync")? != Value::Bool(true) || !truth(&setting(db, "notebook_id")?) {
-        return Some(None);
-    }
-    let hybrid =
-        truth(&setting(db, "cold_archive_enabled")?) && truth(&setting(db, "docs_web_session")?);
-    let saved = setting(db, "cold_archive_plan")?;
-    // Before cleanup the authoritative clock also checks replacement readiness.
-    // Once cleanup ownership has been journaled it only needs the shared queue
-    // clock, with the exact ordered parent exclusions from the active plan.
-    let cleanup_plan = hybrid && truth(&saved);
-    let exclusions = if cleanup_plan {
-        let parents = saved.get("parents")?.as_array()?;
-        let children = saved.get("children")?.as_array()?;
-        if parents.is_empty()
-            || children.is_empty()
-            || !parents.iter().chain(children).all(Value::is_string)
-            || saved.get("cleanup")?.as_i64()? <= 0
-        {
-            return None;
-        }
-        saved.get("parents")?.to_string()
-    } else {
-        "[]".into()
-    };
-    let saved = if truth(&saved) {
-        saved.to_string()
-    } else {
-        "{}".into()
-    };
-    let (immediate, retry): (bool, Option<f64>) = db
-        .query_row(QUERY, rusqlite::params![policy, saved, exclusions], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .ok()?;
-    if immediate {
-        return Some(Some(0.0));
-    }
-    if !hybrid || cleanup_plan {
-        return Some(retry);
-    }
-    let next = match setting(db, "cold_archive_next_check")? {
-        Value::Null => 0.0,
-        other => other.as_f64()?,
-    };
-    Some(Some(retry.map_or(next, |retry| retry.min(next))))
 }
 
 fn run() -> Option<Answer> {
@@ -168,7 +122,9 @@ mod cleanup_wire {
 
     // Derived structs can otherwise also decode positional JSON arrays. Keep
     // this protocol objects-only while retaining unknown/duplicate field checks.
-    fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    pub(super) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<T, D::Error> {
         struct Object<T>(PhantomData<T>);
         impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
             type Value = T;
@@ -288,15 +244,595 @@ mod cleanup_wire {
     }
 }
 
+fn reconcile_receipt(input: impl io::Read, mut output: impl io::Write) -> Option<()> {
+    use std::io::Read as _;
+
+    use memory_rust_catalog::sync_recovery::{
+        MAX_RECONCILIATION_CANDIDATES, MatchEvidence, reconciliation_candidate,
+    };
+    use serde::Deserialize;
+
+    // The production request never includes account identifiers, title, path,
+    // text, or source IDs. Limit bytes before parsing and reject extra fields.
+    #[derive(Deserialize)]
+    struct Request(#[serde(deserialize_with = "cleanup_wire::object")] Ordinals);
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Ordinals {
+        version: u8,
+        evidence: Vec<u8>,
+    }
+
+    const MAX_WIRE: usize = 256;
+    let mut packet = Vec::new();
+    input
+        .take(MAX_WIRE as u64 + 1)
+        .read_to_end(&mut packet)
+        .ok()?;
+    if packet.len() > MAX_WIRE {
+        return None;
+    }
+    let Request(request) = serde_json::from_slice(&packet).ok()?;
+    if request.version != 1 || request.evidence.len() > MAX_RECONCILIATION_CANDIDATES {
+        return None;
+    }
+    let evidence = request
+        .evidence
+        .into_iter()
+        .map(|value| match value {
+            0 => Some(MatchEvidence::NoMatch),
+            1 => Some(MatchEvidence::ExactUnclaimed),
+            2 => Some(MatchEvidence::ExactClaimed),
+            3 => Some(MatchEvidence::Unreadable),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let candidate = reconciliation_candidate(&evidence).ok()?;
+    let reply = serde_json::json!({"version": 1, "candidate": candidate});
+    writeln!(output, "{reply}").ok()?;
+    output.flush().ok()
+}
+
+fn inventory_receipt(input: impl io::Read, mut output: impl io::Write) -> Option<()> {
+    use serde::Deserialize;
+    use std::io::Read as _;
+
+    // Only ordinal evidence from the existing inventory and local journal.
+    // No provider IDs, payloads, auth, or actual provider operation.
+    #[derive(Deserialize)]
+    struct Request(#[serde(deserialize_with = "cleanup_wire::object")] Inventory);
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Inventory {
+        version: u8,
+        facts: Vec<(Option<bool>, u8)>,
+        groups: Vec<Vec<usize>>,
+    }
+
+    const MAX_ROWS: usize = 16_384;
+    const MAX_WIRE: usize = 512 * 1024;
+    let mut packet = Vec::new();
+    input
+        .take(MAX_WIRE as u64 + 1)
+        .read_to_end(&mut packet)
+        .ok()?;
+    if packet.len() > MAX_WIRE {
+        return None;
+    }
+    let Request(request) = serde_json::from_slice(&packet).ok()?;
+    if request.version != 1 || request.facts.len() > MAX_ROWS || request.groups.len() > MAX_ROWS {
+        return None;
+    }
+
+    let mut states = Vec::with_capacity(request.facts.len());
+    for &(readiness, drive) in &request.facts {
+        states.push(match (readiness, drive) {
+            (None, 0) | (Some(_), 2) => 0, // Missing or unrelated Drive object.
+            (Some(false), 0 | 1) => 1,
+            (Some(true), 0 | 1) => 2, // Undisclosed Drive ID may keep observation ready.
+            _ => return None,
+        });
+    }
+
+    let mut seen = vec![false; request.facts.len()];
+    let mut recover = Vec::with_capacity(request.groups.len());
+    for group in request.groups {
+        if group.is_empty() {
+            return None;
+        }
+        let mut complete = true;
+        for row in group {
+            if std::mem::replace(seen.get_mut(row)?, true) {
+                return None;
+            }
+            complete &= request.facts[row] == (Some(true), 0);
+        }
+        recover.push(complete);
+    }
+    if !seen.into_iter().all(|covered| covered) {
+        return None;
+    }
+    let reply = serde_json::json!({"version": 1, "states": states, "recover": recover});
+    writeln!(output, "{reply}").ok()?;
+    output.flush().ok()
+}
+
+#[path = "memory-rust-sync-clock/queue_order_wire.rs"]
+mod queue_order_wire;
+
+#[path = "memory-rust-sync-clock/dispatch_journal_wire.rs"]
+mod dispatch_journal_wire;
+
+#[path = "memory-rust-sync-clock/inventory_journal_wire.rs"]
+mod inventory_journal_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/adopt_retained_wire.rs"]
+mod adopt_retained_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/claim_markdown_wire.rs"]
+mod claim_markdown_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/append_fresh_wire.rs"]
+mod append_fresh_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/supersede_unsent_wire.rs"]
+mod supersede_unsent_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/finish_cleanup_wire.rs"]
+mod finish_cleanup_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/register_upload_wire.rs"]
+mod register_upload_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/link_ready_wire.rs"]
+mod link_ready_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/confirm_docs_write_wire.rs"]
+mod confirm_docs_write_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/claim_docs_pending_wire.rs"]
+mod claim_docs_pending_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/claim_docs_endpoint_wire.rs"]
+mod claim_docs_endpoint_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/finish_docs_link_wire.rs"]
+mod finish_docs_link_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/finish_docs_create_wire.rs"]
+mod finish_docs_create_wire;
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "--plan-cleanup") {
-        if args.next().is_some()
-            || cleanup_wire::run(io::stdin().lock(), io::stdout().lock()).is_none()
-        {
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--mask-bounded-assignments") => {
+            if args.next().is_none()
+                && simple_password_wire::render(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
             return ExitCode::FAILURE;
         }
-        return ExitCode::SUCCESS;
+        Some("--validate-bounded-assignments") => {
+            if args.next().is_none()
+                && simple_password_wire::run_bounded(io::stdin().lock(), io::stdout().lock())
+                    .is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--validate-simple-password") => {
+            if args.next().is_none()
+                && simple_password_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-provider-assignment-tail") => {
+            if args.next().is_none()
+                && provider_assignment_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-provider-url-tail") => {
+            if args.next().is_none()
+                && provider_url_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-provider-cookie-tail") => {
+            if args.next().is_none()
+                && provider_cookie_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-google-cookie-tail") => {
+            if args.next().is_none()
+                && google_cookie_wire::render(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--validate-google-cookie") => {
+            if args.next().is_none()
+                && google_cookie_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-provider-tail") => {
+            if args.next().is_none()
+                && provider_guard_wire::render(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--validate-provider-token") => {
+            if args.next().is_none()
+                && provider_guard_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-mixed-profiles") => {
+            if args.next().is_none()
+                && mixed_profiles_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-yaml-profile") => {
+            if args.next().is_none()
+                && yaml_profile_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-json-credentials") => {
+            if args.next().is_none()
+                && json_profile_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-env-profile") => {
+            if args.next().is_none()
+                && env_profile_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--prove-ascii-prose-negative") => {
+            if args.next().is_some() {
+                return ExitCode::from(2);
+            }
+            return if residual_proof_wire::run(io::stdin().lock(), io::stdout().lock()).is_some() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            };
+        }
+        Some("--prove-no-entropy-runs") => {
+            if args.next().is_none()
+                && entropy_proof_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--mask-pem-tail") => {
+            if args.next().is_none()
+                && pem_guard_wire::render(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--validate-pem-key") => {
+            if args.next().is_none()
+                && pem_guard_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--validate-yaml-secret-default") => {
+            if args.next().is_none()
+                && yaml_guard_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--render-mask-shapes") => {
+            if args.next().is_none()
+                && mask_shape::run_batch(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        Some("--render-mask-shape") => {
+            if args.next().is_none()
+                && mask_shape::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::FAILURE;
+        }
+        #[cfg(target_os = "linux")]
+        Some("--adopt-sync-retained") => {
+            let rest = args.collect::<Vec<_>>();
+            let argv = rest
+                .iter()
+                .map(|arg| arg.to_str())
+                .collect::<Option<Vec<_>>>();
+            return match argv.as_deref() {
+                Some([claim, gate, receipt])
+                    if adopt_retained_wire::run(claim, gate, receipt, io::stdout().lock())
+                        .is_some() =>
+                {
+                    ExitCode::SUCCESS
+                }
+                _ => ExitCode::FAILURE,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--claim-markdown-upload") => {
+            let rest = args.collect::<Vec<_>>();
+            let arguments = rest
+                .iter()
+                .map(|arg| arg.to_str())
+                .collect::<Option<Vec<_>>>();
+            return match arguments.as_deref() {
+                Some([claim, gate, callback])
+                    if claim_markdown_wire::run(
+                        claim,
+                        gate,
+                        callback,
+                        None,
+                        io::stdout().lock(),
+                    )
+                    .is_some() =>
+                {
+                    ExitCode::SUCCESS
+                }
+                Some([claim, gate, callback, next_claim, next_callback])
+                    if claim_markdown_wire::run(
+                        claim,
+                        gate,
+                        callback,
+                        Some((next_claim, next_callback)),
+                        io::stdout().lock(),
+                    )
+                    .is_some() =>
+                {
+                    ExitCode::SUCCESS
+                }
+                _ => ExitCode::FAILURE,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--append-fresh-outbound") => {
+            let rest = args.collect::<Vec<_>>();
+            return match rest.as_slice() {
+                [owner, gate, batch] => match (owner.to_str(), gate.to_str(), batch.to_str()) {
+                    (Some(owner), Some(gate), Some(batch))
+                        if append_fresh_wire::run(owner, gate, batch, io::stdout().lock())
+                            .is_some() =>
+                    {
+                        ExitCode::SUCCESS
+                    }
+                    _ => ExitCode::FAILURE,
+                },
+                _ => ExitCode::FAILURE,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--supersede-unsent") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| supersede_unsent_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--finish-sync-cleanup") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| finish_cleanup_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--register-sync-upload") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| register_upload_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--link-sync-ready") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| link_ready_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--finish-docs-create") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| finish_docs_create_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--finish-docs-link") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| finish_docs_link_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--claim-docs-endpoint") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| claim_docs_endpoint_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--claim-docs-pending") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| claim_docs_pending_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--confirm-docs-write") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| confirm_docs_write_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Some("--inventory-journal") => {
+            return if args.next().is_none()
+                && inventory_journal_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Some("--dispatch-journal") => {
+            return if args.next().is_none()
+                && dispatch_journal_wire::run(io::stdin().lock(), io::stdout().lock()).is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Some(
+            mode @ ("--plan-cleanup"
+            | "--reconcile-receipt"
+            | "--inventory-readiness"
+            | "--queue-order"),
+        ) => {
+            if args.next().is_some() {
+                return ExitCode::FAILURE;
+            }
+            let input = io::stdin().lock();
+            let output = io::stdout().lock();
+            let result = match mode {
+                "--plan-cleanup" => cleanup_wire::run(input, output),
+                "--reconcile-receipt" => reconcile_receipt(input, output),
+                "--queue-order" => queue_order_wire::run(input, output),
+                _ => inventory_receipt(input, output),
+            };
+            return if result.is_some() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        _ => {}
     }
     match run() {
         Some(Answer::Idle) => println!("idle"),
@@ -310,12 +846,74 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{PREPARE, QUERY};
+    use super::PREPARE;
+    use memory_rust_catalog::archive_clock::QUERY;
     use rusqlite::Connection;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn reconciliation_wire_is_bounded_and_fail_closed() {
+        for (evidence, expected) in [
+            ("[0,1]", "1"),
+            ("[1,1]", "null"),
+            ("[1,2]", "null"),
+            ("[1,3]", "null"),
+            ("[]", "null"),
+        ] {
+            let request = format!(r#"{{"version":1,"evidence":{evidence}}}"#);
+            let mut output = Vec::new();
+            assert_eq!(
+                super::reconcile_receipt(request.as_bytes(), &mut output),
+                Some(())
+            );
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                format!("{{\"candidate\":{expected},\"version\":1}}\n")
+            );
+        }
+        for request in [
+            r#"{"version":1,"evidence":[true]}"#.to_string(),
+            r#"{"version":1,"evidence":[4]}"#.to_string(),
+            r#"{"version":1,"version":1,"evidence":[1]}"#.to_string(),
+            r#"{"version":2,"evidence":[1]}"#.to_string(),
+            r#"{"version":1,"evidence":[1],"text":"unknown"}"#.to_string(),
+            "[1,[1]]".to_string(),
+            format!(r#"{{"version":1,"evidence":[{}0]}}"#, "0,".repeat(50)),
+            " ".repeat(257),
+        ] {
+            let mut output = Vec::new();
+            assert_eq!(
+                super::reconcile_receipt(request.as_bytes(), &mut output),
+                None
+            );
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn inventory_wire_rejects_incomplete_or_ambiguous_partitions() {
+        for request in [
+            r#"{"version":1,"facts":[[true,0]],"groups":[[0],[0]]}"#,
+            r#"{"version":1,"facts":[[true,0]],"groups":[[1]]}"#,
+            r#"{"version":1,"facts":[[true,0]],"groups":[[]]}"#,
+            r#"{"version":1,"facts":[[true,0],[true,0]],"groups":[[0]]}"#,
+            r#"{"version":1,"facts":[[true,0]],"groups":[],"groups":[[0]]}"#,
+            r#"{"version":1,"facts":[[true,3]],"groups":[[0]]}"#,
+            r#"{"version":1,"facts":[[null,2]],"groups":[[0]]}"#,
+            r#"{"version":1,"facts":[[1,0]],"groups":[[0]]}"#,
+            r#"[1,[[true,0]],[[0]]]"#,
+        ] {
+            let mut output = Vec::new();
+            assert_eq!(
+                super::inventory_receipt(request.as_bytes(), &mut output),
+                None
+            );
+            assert!(output.is_empty());
+        }
+    }
 
     #[test]
     fn cleanup_plan_clock_preserves_parent_fence_and_retry() {

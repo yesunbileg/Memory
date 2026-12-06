@@ -102,3 +102,46 @@ def test_background_sync_preserves_checkout_archive_and_argv(launcher_checkout):
         "--automatic",
     ]
     assert not result.stderr
+
+
+def test_checkout_mem_prefers_installed_rust_executable(launcher_checkout):
+    import os
+
+    binary = os.environ.get("AI_MEMORY_NATIVE_ONLY_MEM_BIN")
+    if not binary:
+        pytest.skip("Set AI_MEMORY_NATIVE_ONLY_MEM_BIN to the installed Linux Rust mem")
+    repo, launcher, other, env = launcher_checkout
+    bin_dir = repo / ".venv/bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "mem").symlink_to(Path(binary).absolute())
+    (bin_dir / "python").symlink_to(sys.executable)
+    (repo / "mem.py").write_text("raise SystemExit('unexpected Python checkout launcher')\n")
+    result = subprocess.run(
+        [launcher, "--mem-native-launcher-protocol"],
+        cwd=other,
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0,
+        b"memory-rust-mem-launcher-v1\n",
+        b"",
+    )
+    assert not (other / "data").exists() and not (repo / "data").exists()
+
+
+def test_portable_editable_mem_does_not_probe_other_script(launcher_checkout):
+    repo, launcher, other, env = launcher_checkout
+    bin_dir = repo / ".venv/bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "python").symlink_to(sys.executable)
+    installed = bin_dir / "mem"
+    installed.write_text("#!/bin/sh\necho 'incorrect portable exec' >&2\nexit 72\n")
+    installed.chmod(0o755)
+    (repo / "mem.py").write_text("print('portable checkout')\n")
+    answer = subprocess.run(
+        [launcher], cwd=other, env=env, capture_output=True, check=True, timeout=5
+    )
+    assert answer.stdout == b"portable checkout\n" and not answer.stderr

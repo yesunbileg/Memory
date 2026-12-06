@@ -12,6 +12,11 @@ import sys
 
 _FORMAT = 2
 _NAME = "memory-rust-cli"
+_ISOLATED_MCP_ENV = (
+    "AI_MEMORY_MCP_ISOLATED_ENDPOINT",
+    "AI_MEMORY_MCP_ISOLATED_SERVICE_UID",
+    "AI_MEMORY_MCP_ISOLATED_ARCHIVE_ID",
+)
 _STATUS_CAPABILITY = b"memory-rust-status-v1\n"
 _STATUS_SCOPE_UNPORTED = (
     b'{"error": {"code": "native_status_scope_unported", "message": '
@@ -244,15 +249,25 @@ def _native(args):
     selected = False
     try:
         with ExitStack() as stack:
-            descriptor = _sealed_native(managed_runtime(), uid, stack)
+            from ._native_helpers import bundled_helper
+
+            bundled = bundled_helper(_NAME)
+            if bundled is None:
+                descriptor = _sealed_native(managed_runtime(), uid, stack)
+                executable, descriptors = f"/proc/self/fd/{descriptor}", (descriptor,)
+            else:
+                # A wheel's native executable lives in the same trust
+                # boundary as its importable Python code, independent of the
+                # separately pinned managed-runtime installation.
+                executable, descriptors = os.fspath(bundled), ()
             if not _unchanged(db, uid, before):
                 return _archive_changed(verb)
 
             def invoke(arguments):
                 return subprocess.run(
                     [_NAME, *arguments],
-                    executable=f"/proc/self/fd/{descriptor}",
-                    pass_fds=(descriptor,),
+                    executable=executable,
+                    pass_fds=descriptors,
                     env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
                     capture_output=True,
                     check=False,
@@ -309,8 +324,75 @@ def _native(args):
     return None
 
 
+def _stock_mcp_database(args):
+    from pathlib import Path
+
+    if args == ["mcp"]:
+        return Path(os.environ.get("AI_MEMORY_DB", "data/conversations.sqlite"))
+    if len(args) == 3 and args[0] == "--db" and args[2] == "mcp":
+        if args[1] and not args[1].startswith("-"):
+            return Path(args[1])
+    if len(args) == 2 and args[0].startswith("--db=") and args[1] == "mcp":
+        return Path(args[0][5:])
+    return None
+
+
+def _stock_mcp(db):
+    # Do not load all unrelated publication/CLI commands before stdio
+    # negotiation. Preserve the SDK's normal transport and provider scope.
+    import asyncio
+
+    try:
+        from .gateway import stdio_main
+
+        asyncio.run(stdio_main(db))
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        import json
+
+        from .diagnostics import PublicInputError, failure_code, provider_failure
+        from .notebook import NotebookLMError
+
+        if isinstance(exc, NotebookLMError):
+            error = provider_failure(exc)
+        elif isinstance(exc, ValueError):
+            error = {
+                "code": "invalid_configuration",
+                "message": str(exc)
+                if isinstance(exc, PublicInputError)
+                else (
+                    "Invalid input or configuration; check the selected archive and command arguments."
+                ),
+            }
+        else:
+            error = {
+                "code": failure_code(exc),
+                "message": "Operation failed; archive retained. Check configuration and retry.",
+            }
+        print(json.dumps({"error": error}, ensure_ascii=False))
+        return 1
+    return 0
+
+
+def isolated_mcp_requested():
+    return any(name in os.environ for name in _ISOLATED_MCP_ENV)
+
+
+def refuse_compatibility_mcp():
+    print(
+        "ai-memory: reviewed isolated MCP requires the installed native command.",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
+    if (mcp_db := _stock_mcp_database(args)) is not None:
+        if isolated_mcp_requested():
+            return refuse_compatibility_mcp()
+        return _stock_mcp(mcp_db)
     try:
         status = _native(args)
     except KeyboardInterrupt:

@@ -1,0 +1,358 @@
+//! Explicit private writable-prompt pilot. Python only owns the finite store effect.
+
+use crate::{
+    archive_picker::{BracketPaste, Key, paste_first_line, read_key},
+    chat_session::{LocalOwner, SnapshotSummary},
+    inline_reader::{Terminal, size},
+    installed_mem::trusted_shim,
+    local_flow::wrap,
+};
+use serde::Deserialize;
+use std::{
+    io::{self, Read, Write},
+    process::{Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use unicode_width::UnicodeWidthChar;
+
+const MAX_DRAFT: usize = 512;
+const IO: &str = "native_prompt_pilot_io";
+const HANDOFF_UNCERTAIN: &str = "Auto sync change unconfirmed. Check /auto; not retried.";
+
+fn readable(c: char) -> char {
+    if c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    {
+        '�'
+    } else {
+        c
+    }
+}
+
+#[derive(Default)]
+struct Editor {
+    draft: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    saved_draft: Vec<char>,
+    invalid: bool,
+}
+
+impl Editor {
+    fn insert(&mut self, value: impl IntoIterator<Item = char>) {
+        for c in value {
+            if self.draft.len() >= MAX_DRAFT {
+                self.invalid = true;
+                break;
+            }
+            if !c.is_control() || c == '\t' {
+                self.draft.insert(self.cursor, c);
+                self.cursor += 1;
+            }
+        }
+    }
+
+    fn submit(&mut self) -> String {
+        let draft: String = self.draft.drain(..).collect();
+        self.cursor = 0;
+        self.history_index = None;
+        self.saved_draft.clear();
+        if std::mem::take(&mut self.invalid) {
+            return String::new();
+        }
+        let value = draft.trim().to_owned();
+        if !value.is_empty() {
+            if self.history.len() == 64 {
+                self.history.remove(0);
+            }
+            self.history.push(value.clone());
+        }
+        value
+    }
+
+    fn history(&mut self, older: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        if older {
+            if self.history_index.is_none() {
+                self.saved_draft = self.draft.clone();
+            }
+            let n = self
+                .history_index
+                .unwrap_or(self.history.len())
+                .saturating_sub(1);
+            self.history_index = Some(n);
+            self.draft = self.history[n].chars().collect();
+        } else if let Some(n) = self.history_index {
+            if let Some(entry) = self.history.get(n + 1) {
+                self.history_index = Some(n + 1);
+                self.draft = entry.chars().collect();
+            } else {
+                self.history_index = None;
+                self.draft = std::mem::take(&mut self.saved_draft);
+            }
+        }
+        self.cursor = self.draft.len();
+    }
+
+    fn paint(&self, out: &mut impl Write, width: usize, row: usize) -> io::Result<()> {
+        let room = width.saturating_sub(3).max(1);
+        let mut start = self.cursor;
+        let mut cols = 0;
+        for c in self.draft[..self.cursor].iter().rev() {
+            let cells = readable(*c).width().unwrap_or(0);
+            if cols + cells >= room {
+                break;
+            }
+            cols += cells;
+            start -= 1;
+        }
+        let mut shown = String::new();
+        let mut visible_width = 0;
+        for &c in &self.draft[start..] {
+            let c = readable(c);
+            let cells = c.width().unwrap_or(0);
+            if visible_width + cells >= room {
+                break;
+            }
+            visible_width += cells;
+            shown.push(c);
+        }
+        write!(
+            out,
+            "\x1b[{row};1H> {shown}\x1b[{row};{}H\x1b[?25h",
+            cols + 3
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ack {
+    version: u8,
+    request: u64,
+    applied: bool,
+}
+
+fn turn_auto_off(owner: &LocalOwner, request: u64) -> Result<(), &'static str> {
+    owner.check()?;
+    let shim = owner
+        .shim
+        .as_deref()
+        .filter(|path| trusted_shim(path))
+        .ok_or(HANDOFF_UNCERTAIN)?;
+    let path = owner.path.to_str().ok_or(HANDOFF_UNCERTAIN)?;
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "version": 1, "action": "auto_off", "request": request, "path": path,
+        "dev": owner.identity.0, "ino": owner.identity.1, "instance": owner.instance,
+    }))
+    .map_err(|_| HANDOFF_UNCERTAIN)?;
+    if payload.len() > 4096 {
+        return Err(HANDOFF_UNCERTAIN);
+    }
+    let mut child = Command::new(shim)
+        .arg("--native-prompt-effect")
+        .env_clear()
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| HANDOFF_UNCERTAIN)?;
+    let applied = (|| {
+        child
+            .stdin
+            .take()
+            .ok_or(HANDOFF_UNCERTAIN)?
+            .write_all(&payload)
+            .map_err(|_| HANDOFF_UNCERTAIN)?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|_| HANDOFF_UNCERTAIN)? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                return Err(HANDOFF_UNCERTAIN);
+            }
+            sleep(Duration::from_millis(15));
+        };
+        if !status.success() {
+            return Err(HANDOFF_UNCERTAIN);
+        }
+        let mut response = Vec::new();
+        child
+            .stdout
+            .take()
+            .ok_or(HANDOFF_UNCERTAIN)?
+            .take(256)
+            .read_to_end(&mut response)
+            .map_err(|_| HANDOFF_UNCERTAIN)?;
+        let ack: Ack = serde_json::from_slice(&response).map_err(|_| HANDOFF_UNCERTAIN)?;
+        if ack.version != 1 || ack.request != request || !ack.applied {
+            return Err(HANDOFF_UNCERTAIN);
+        }
+        owner.check()
+    })();
+    if applied.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    applied
+}
+
+pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
+    let _terminal = Terminal::enter()?;
+    let _paste = BracketPaste::enable().map_err(|_| IO)?;
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    let mut editor = Editor::default();
+    let mut banner =
+        String::from("Rust owns this limited prompt. No configured provider or automatic sync.");
+    let mut dashboard: Vec<String> = Vec::new();
+    let mut counter = 0;
+    let mut previous_size = None;
+    loop {
+        let dimensions @ (width, height) = size()?;
+        if dimensions.0 < 24 {
+            return Err(IO);
+        }
+        if previous_size != Some(dimensions) {
+            write!(
+                out,
+                "\x1b[H\x1b[2J\x1b[1mMemory | native prompt pilot\x1b[0m\r\n"
+            )
+            .map_err(|_| IO)?;
+            for line in dashboard
+                .iter()
+                .chain(std::iter::once(&banner))
+                .flat_map(|text| wrap(text, width))
+                .take(height.saturating_sub(4))
+            {
+                write!(out, "{line}\r\n").map_err(|_| IO)?;
+            }
+            write!(out, "\x1b[{};1H/dashboard · /auto off · /exit", height - 1).map_err(|_| IO)?;
+            editor.paint(&mut out, width, height).map_err(|_| IO)?;
+            out.flush().map_err(|_| IO)?;
+            previous_size = Some(dimensions);
+        }
+        let event = read_key(&mut input).map_err(|_| IO)?;
+        if event == Key::Skip {
+            continue;
+        }
+        previous_size = None;
+        match event {
+            Key::Text(ch) => editor.insert([ch]),
+            Key::Left => editor.cursor = editor.cursor.saturating_sub(1),
+            Key::Right => editor.cursor = (editor.cursor + 1).min(editor.draft.len()),
+            Key::Start => editor.cursor = 0,
+            Key::End => editor.cursor = editor.draft.len(),
+            Key::Delete | Key::Eof if editor.cursor < editor.draft.len() => {
+                editor.draft.remove(editor.cursor);
+            }
+            Key::Backspace if editor.cursor > 0 => {
+                editor.cursor -= 1;
+                editor.draft.remove(editor.cursor);
+            }
+            Key::ClearLeft => {
+                editor.draft.drain(..editor.cursor);
+                editor.cursor = 0;
+            }
+            Key::Up => editor.history(true),
+            Key::Down => editor.history(false),
+            Key::Cancel if editor.draft.is_empty() => return Ok(()),
+            Key::Cancel => {
+                editor.draft.clear();
+                editor.cursor = 0;
+                editor.invalid = false;
+            }
+            Key::Paste => match paste_first_line(&mut input).map_err(|_| IO)? {
+                Some(line) => editor.insert(line.chars()),
+                None => editor.invalid = true,
+            },
+            Key::Apply => {
+                if editor.invalid {
+                    editor.submit();
+                    banner = "Draft too large or invalid; command was not run.".into();
+                    continue;
+                }
+                let cmd = editor.submit();
+                if cmd.is_empty() {
+                    continue;
+                }
+                owner.check()?;
+                let (name, args) = split_prompt(&cmd);
+                match (name, args) {
+                    ("/exit" | "/quit", "") => return Ok(()),
+                    ("/dashboard", _) => {
+                        dashboard = owner.read(SnapshotSummary::new)?.dashboard(true);
+                        dashboard[0] = "Архивын төлөв".into();
+                        dashboard[1] =
+                            "Mode: private writable pilot; limited explicit effects".into();
+                        dashboard.truncate(5);
+                        banner.clear();
+                    }
+                    ("/auto", "") => {
+                        let enabled = owner.read(|tx| {
+                            Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')", [], |row| row.get::<_, bool>(0)).map_err(|_| IO)?)
+                        })?;
+                        banner = format!(
+                            "Auto sync {} · /auto off",
+                            if enabled {
+                                "асаалттай"
+                            } else {
+                                "унтраалттай"
+                            }
+                        );
+                    }
+                    ("/auto", arg) if arg.eq_ignore_ascii_case("off") => {
+                        counter += 1;
+                        banner = turn_auto_off(owner, counter)
+                            .map(|_| "Auto sync тохиргоо унтраалттай · NotebookLM-ээ /setup-аар холбоно уу".to_owned())
+                            .unwrap_or_else(|error| error.to_owned());
+                    }
+                    _ if name.starts_with('/') => {
+                        banner = format!(
+                            "Тодорхойгүй команд: {}",
+                            name.chars().map(readable).collect::<String>()
+                        );
+                    }
+                    _ => banner = "Provider questions are unavailable in this prototype.".into(),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn split_prompt(text: &str) -> (&str, &str) {
+    text.split_once(' ')
+        .map_or((text, ""), |(name, args)| (name, args.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_history_and_exact_command_arguments_remain_owned() {
+        let mut editor = Editor::default();
+        editor.insert("/dashboarЖ".chars());
+        editor.cursor -= 1;
+        editor.draft.remove(editor.cursor);
+        editor.insert(['d']);
+        assert_eq!(editor.submit(), "/dashboard");
+        editor.insert("Монгол".chars());
+        editor.history(true);
+        assert_eq!(editor.draft.iter().collect::<String>(), "/dashboard");
+        editor.history(false);
+        assert_eq!(editor.draft.iter().collect::<String>(), "Монгол");
+        assert_eq!(
+            split_prompt("/unknown  exact arg  "),
+            ("/unknown", "exact arg")
+        );
+        assert_eq!(split_prompt("/auto\t reflow"), ("/auto\t", "reflow"));
+    }
+}

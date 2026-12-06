@@ -147,11 +147,9 @@ class SegmentBuilder:
             schema = outbound_schema(saved[0]) if saved else OUTBOUND_SCHEMA
         if schema not in (1, 2):
             raise ValueError("Unsupported outbound schema")
+        receipt = receipt_marker(self.store, segment_id, segment["revision"]) if outbound else ""
         metadata_lines = (
-            [
-                f"masking_policy: {MASKING_POLICY}",
-                f"archive_receipt: {receipt_marker(self.store, segment_id, segment['revision'])}",
-            ]
+            [f"masking_policy: {MASKING_POLICY}", f"archive_receipt: {receipt}"]
             if outbound
             else [f"created_at: {yaml_value(segment['created_at'])}"]
         )
@@ -173,6 +171,36 @@ class SegmentBuilder:
             WHERE sm.segment_id=? {remote_only} ORDER BY sm.position""",
             (segment_id,),
         ).fetchall()
+
+        def metadata_for(conversation_id):
+            metadata = (
+                None
+                if refresh_metadata
+                else db.execute(
+                    "SELECT metadata FROM segment_metadata WHERE segment_id=? AND conversation_id=?",
+                    (segment_id, conversation_id),
+                ).fetchone()
+            )
+            return (
+                json.loads(metadata[0])
+                if metadata
+                else self.store.conversation_metadata(conversation_id)
+            )
+
+        if outbound and MASKING_POLICY == 3 and len(rows) >= 16:
+            from .rust_outbound_render import native_render
+
+            def heading_for(row, platform):
+                return (
+                    compact_message_heading(row, platform) if schema == 2 else message_heading(row)
+                )
+
+            rendered = native_render(
+                schema, segment_id, receipt, rows, metadata_for, heading_for, mask_for_upload
+            )
+            if rendered is not None:
+                return rendered
+
         # A backfilled earlier message can occupy a later arrival slot. Use
         # canonical sequence within each conversation's existing slots without
         # moving other conversations or repacking sealed segment membership.
@@ -187,19 +215,7 @@ class SegmentBuilder:
         for row in rows:
             m = next(ordered[row["conversation_id"]])
             if previous != m["conversation_id"]:
-                metadata = (
-                    None
-                    if refresh_metadata
-                    else db.execute(
-                        "SELECT metadata FROM segment_metadata WHERE segment_id=? AND conversation_id=?",
-                        (segment_id, m["conversation_id"]),
-                    ).fetchone()
-                )
-                c = (
-                    json.loads(metadata[0])
-                    if metadata
-                    else self.store.conversation_metadata(m["conversation_id"])
-                )
+                c = metadata_for(m["conversation_id"])
                 # Title remains fully represented in quoted YAML; heading is structural only.
                 lines.extend([f"## {c['id']}", "", "```yaml"])
                 for field in (
@@ -359,15 +375,24 @@ class SegmentBuilder:
         changed = []
         budget_exhausted = False
         with db:
-            pending = db.execute(
-                f"""SELECT m.* FROM messages m JOIN conversations c ON c.id=m.conversation_id
+            pending_sql = f"""SELECT m.* FROM messages m
+                JOIN conversations c ON c.id=m.conversation_id
                 WHERE NOT {LOCAL_ONLY_DOT_SQL} AND (? IS NULL OR m.id=?)
                 AND NOT EXISTS(SELECT 1 FROM segment_messages sm JOIN segments s ON s.id=sm.segment_id
-                    WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid""",
-                (only_message_id, only_message_id),
-            ).fetchall()
+                    WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid"""
+            pending_args = (only_message_id, only_message_id)
+            pending = db.execute(pending_sql, pending_args).fetchall()
+            if len(pending) >= 16 and not db.in_transaction:
+                from .rust_segment_assign import planner_available
+
+                if planner_available():
+                    # Do not dispatch a Rust plan for counts and membership
+                    # read across two independent SQLite snapshots.
+                    db.execute("BEGIN IMMEDIATE")
+                    pending = db.execute(pending_sql, pending_args).fetchall()
             # Validate before assigning anything: an oversized message is always retained locally.
-            if any(len(m["text"].split()) > self.max_words for m in pending):
+            sizes = [len(m["text"].split()) for m in pending]
+            if any(words > self.max_words for words in sizes):
                 raise CapacityError(
                     "A message exceeds the maximum segment size; archive retained without truncation"
                 )
@@ -388,32 +413,55 @@ class SegmentBuilder:
                 ).fetchone()[0]
             else:
                 used = position = 0
-            for m in pending:
-                words = len(m["text"].split())
-                if row and used and used + words > self.target_words:
-                    db.execute("UPDATE segments SET state='sealed' WHERE id=?", (row["id"],))
-                    row = None
-                if row is None:
-                    count = db.execute(
-                        "SELECT COUNT(*) FROM segments WHERE state!='retired'"
-                    ).fetchone()[0]
-                    if count >= self.max_active:
-                        # Sync must upload/verify a merge using the spare slot before assignment resumes.
-                        # Still refresh edited active segments below. Raising here
-                        # would roll their revision/hash updates back and strand
-                        # immutable pending snapshots behind a stale revision.
-                        budget_exhausted = True
-                        break
-                    sid = self._new()
-                    row = db.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone()
-                    used = position = 0
-                else:
-                    sid = row["id"]
-                db.execute("INSERT INTO segment_messages VALUES(?,?,?)", (sid, m["id"], position))
-                touched.add(sid)
-                position += 1
-                used += words
-                assigned += 1
+            from .rust_segment_assign import apply_native_membership, native_plan
+
+            plan = native_plan(
+                db,
+                sizes,
+                self.target_words,
+                self.max_words,
+                self.max_active,
+                used if row is not None else None,
+            )
+            if plan is not None:
+                touched = apply_native_membership(
+                    db,
+                    pending,
+                    plan,
+                    row["id"] if row is not None else None,
+                    position,
+                    self._new,
+                )
+                assigned = plan.assigned
+                budget_exhausted = plan.budget_exhausted
+            else:
+                for m, words in zip(pending, sizes, strict=True):
+                    if row and used and used + words > self.target_words:
+                        db.execute("UPDATE segments SET state='sealed' WHERE id=?", (row["id"],))
+                        row = None
+                    if row is None:
+                        count = db.execute(
+                            "SELECT COUNT(*) FROM segments WHERE state!='retired'"
+                        ).fetchone()[0]
+                        if count >= self.max_active:
+                            # Sync must upload/verify a merge using the spare slot before assignment resumes.
+                            # Still refresh edited active segments below. Raising here
+                            # would roll their revision/hash updates back and strand
+                            # immutable pending snapshots behind a stale revision.
+                            budget_exhausted = True
+                            break
+                        sid = self._new()
+                        row = db.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone()
+                        used = position = 0
+                    else:
+                        sid = row["id"]
+                    db.execute(
+                        "INSERT INTO segment_messages VALUES(?,?,?)", (sid, m["id"], position)
+                    )
+                    touched.add(sid)
+                    position += 1
+                    used += words
+                    assigned += 1
             for row in db.execute(
                 "SELECT id,content_hash FROM segments WHERE state!='retired' ORDER BY id"
             ).fetchall():

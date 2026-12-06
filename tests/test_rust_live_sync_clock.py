@@ -57,7 +57,7 @@ def test_missing_native_binary_uses_existing_clock(tmp_path, monkeypatch):
         assert store.auto_sync_due() is None
 
 
-def test_live_clock_is_installed_on_default_path(tmp_path):
+def test_live_clock_is_installed_on_default_path(tmp_path, monkeypatch):
     from ai_memory.rust_live_sync_clock import _binary, live_auto_due
 
     if not os.environ.get("AI_MEMORY_REQUIRE_BUNDLED_SYNC"):
@@ -91,6 +91,57 @@ def test_live_clock_is_installed_on_default_path(tmp_path):
         )
         assert result.stdout == result.stderr == b""
         assert store.get_setting("automatic_sync_started_at") is None
+
+    # Exercise manual reconciliation using the installed binary without
+    # replacing its selector or transport. Only the provider is simulated.
+    import asyncio
+
+    from test_store import conversation
+    from test_sync import Remote
+
+    from ai_memory import rust_sync_inventory, rust_sync_reconcile
+    from ai_memory.segments import SegmentBuilder
+    from ai_memory.sync import SyncEngine
+
+    calls = []
+
+    def record(module):
+        actual = module._run_local_rust
+
+        def observed(argv, **kwargs):
+            assert Path(argv[0]) == _binary()
+            calls.append(argv[1])
+            return actual(argv, **kwargs)
+
+        monkeypatch.setattr(module, "_run_local_rust", observed)
+
+    record(rust_sync_inventory)
+    record(rust_sync_reconcile)
+
+    async def manual_with_lost_response():
+        provider = Remote()
+        provider.lose_response = True
+        db = tmp_path / "manual.sqlite"
+        md = tmp_path / "md"
+        with Store(db) as store:
+            store.ingest(conversation())
+            engine = SyncEngine(store, SegmentBuilder(store), provider, md)
+            assert (await engine.run_once())["completed"] == 0
+            assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == (
+                "uncertain"
+            )
+            with store.connection:
+                store.connection.execute("UPDATE sync_jobs SET next_attempt=0")
+        with Store(db, existing=True) as store:
+            engine = SyncEngine(store, SegmentBuilder(store), provider, md)
+            assert (await engine.run_once())["completed"] == 1
+            await engine.run_once()
+            assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "done"
+        assert len(provider.sources) == 1
+        assert sum(op[0] == "upload" for op in provider.operations) == 1
+        assert {"--reconcile-receipt", "--inventory-readiness"} <= set(calls)
+
+    asyncio.run(manual_with_lost_response())
 
 
 def test_native_cache_observes_other_writer_and_cold_due(tmp_path, monkeypatch):

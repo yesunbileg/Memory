@@ -12,6 +12,22 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label, Static
 
 
+def flow_status_labels(counts: dict, notebook_label: str, archive_label: str) -> dict[str, str]:
+    if archive_label:
+        return {"archive": archive_label, "sync": notebook_label}
+    total = counts.get("total", 0)
+    done = counts.get("done", 0)
+    syncable = counts.get("syncable", 0)
+    published = f"{done:,}/{syncable:,} чат нийтлэгдсэн"
+    if "docs_total" in counts:
+        indexed = counts.get("docs_indexed", 0)
+        published += f"\n{indexed:,}/{counts['docs_total']:,} Docs индексжсэн"
+    return {
+        "archive": f"{total:,} чат",
+        "sync": f"{notebook_label}\n{published}",
+    }
+
+
 class FlowCard(Vertical):
     def __init__(
         self,
@@ -104,19 +120,7 @@ class FlowCanvas(ModalScreen[str]):
         self.archive_label = archive_label
 
     def status_labels(self) -> dict[str, str]:
-        if self.archive_label:
-            return {"archive": self.archive_label, "sync": self.notebook_label}
-        total = self.counts.get("total", 0)
-        done = self.counts.get("done", 0)
-        syncable = self.counts.get("syncable", 0)
-        published = f"{done:,}/{syncable:,} чат нийтлэгдсэн"
-        if "docs_total" in self.counts:
-            indexed = self.counts.get("docs_indexed", 0)
-            published += f"\n{indexed:,}/{self.counts['docs_total']:,} Docs индексжсэн"
-        return {
-            "archive": f"{total:,} чат",
-            "sync": f"{self.notebook_label}\n{published}",
-        }
+        return flow_status_labels(self.counts, self.notebook_label, self.archive_label)
 
     def sync_copy(self) -> tuple[str, str, str]:
         if "docs_total" in self.counts:

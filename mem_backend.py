@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 DEFAULT_REPO = Path(__file__).resolve().parent
+_PACKAGED = __package__ == "ai_memory"
 PROVIDER_LABELS = {
     "chatgpt": "ChatGPT",
     "claude": "Claude",
@@ -148,13 +149,17 @@ class Backend:
         rust_progress_bin: Path | None = None,
     ) -> None:
         self.rust_progress_bin = rust_progress_bin
-        self.repo = (
-            Path(repo or os.environ.get("AI_MEMORY_REPO") or DEFAULT_REPO).expanduser().resolve()
+        selected = repo or os.environ.get("AI_MEMORY_REPO")
+        if selected is None and not _PACKAGED:
+            selected = DEFAULT_REPO
+        self.repo = Path(selected).expanduser().resolve() if selected is not None else None
+        self.default_db = (self.repo or Path.cwd()) / "data" / "conversations.sqlite"
+        self.db = (
+            Path(db or os.environ.get("AI_MEMORY_DB") or self.default_db).expanduser().resolve()
         )
-        default = self.repo / "data" / "conversations.sqlite"
-        self.db = Path(db or os.environ.get("AI_MEMORY_DB") or default).expanduser().resolve()
         self._coverage_cache = {}
-        _use_repo(self.repo)
+        if self.repo is not None:
+            _use_repo(self.repo)
 
     def render_rust_progress(self, activity: dict, *, show_batch: bool) -> list[str] | None:
         try:
@@ -349,7 +354,7 @@ class Backend:
     def background_sync_timer_active(self) -> bool:
         """Check the optional default-archive systemd timer."""
         launcher = Path.home() / ".local/bin/mem"
-        if self.db != (self.repo / "data/conversations.sqlite").resolve():
+        if self.repo is None or self.db != (self.repo / "data/conversations.sqlite").resolve():
             return False
         if launcher.resolve() != (self.repo / "scripts/mem").resolve():
             return False
@@ -458,9 +463,23 @@ class Backend:
         return chats
 
     def messages(self, cid: str) -> list[tuple[str, str]]:
-        with self._archive() as (conn, _):
+        from ai_memory.rust_terminal_session import archive_identity, read_leased_transcript
+
+        identity = archive_identity(self.db) if sys.platform == "linux" else None
+        with self._archive() as (conn, version):
             if not conn.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
                 raise BackendError("Чат олдсонгүй. Архиваа шинэчилнэ үү.", code="chat_missing")
+            if version == 3 and identity is not None:
+                # The Python read transaction holds the normal SQLite WAL owner
+                # and supplies the pinned revision. Unsupported native slices
+                # fall through to an entire transcript from this same transaction.
+                with suppress(sqlite3.Error):
+                    revision = conn.execute(
+                        "SELECT revision FROM conversations WHERE id=?", (cid,)
+                    ).fetchone()[0]
+                    native = read_leased_transcript(self.db, identity, cid, revision)
+                    if native is not None:
+                        return native
             return self._messages(conn, cid)
 
     @staticmethod
@@ -585,7 +604,7 @@ class Backend:
 
         paths = [workspace / "extension-connection.json"]
         # Older installs stored the connection next to the repository archive.
-        if self.db == self.repo / "data" / "conversations.sqlite":
+        if self.repo is not None and self.db == self.repo / "data" / "conversations.sqlite":
             paths.append(self.db.parent / "extension-connection.json")
         for path in paths:
             try:
@@ -677,7 +696,14 @@ class Backend:
                     "NotebookLM тохиргооны утгуудаа шалгана уу.", code="invalid_setup"
                 )
             payload = json.dumps(fields, ensure_ascii=False).encode("utf-8")
-        python = Path(os.environ.get("AI_MEMORY_PYTHON") or self.repo / ".venv" / "bin" / "python")
+        if _PACKAGED:
+            default_python = sys.executable
+            # Do not search the user's current directory before the installed module.
+            worker = ("-P", "-m", "ai_memory._mem_backend", "")
+        else:
+            default_python = self.repo / ".venv" / "bin" / "python"
+            worker = (str(Path(__file__).resolve()), str(self.repo))
+        python = Path(os.environ.get("AI_MEMORY_PYTHON") or default_python)
         if not python.expanduser().is_file():
             raise BackendError(
                 "AI Memory-ийн Python орчин олдсонгүй. AI_MEMORY_PYTHON-г шалгана уу.",
@@ -686,8 +712,7 @@ class Backend:
         try:
             proc = await asyncio.create_subprocess_exec(
                 str(python.expanduser().absolute()),
-                str(Path(__file__).resolve()),
-                str(self.repo),
+                *worker,
                 str(self.db),
                 operation,
                 cwd=self.repo,
@@ -808,7 +833,8 @@ class Backend:
 
 
 def _worker(repo: str, db: str, operation: str) -> int:
-    _use_repo(Path(repo))
+    if repo:
+        _use_repo(Path(repo))
     from ai_memory.cli import main
     from ai_memory.gateway import MemoryApplication
 

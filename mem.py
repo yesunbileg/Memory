@@ -12,9 +12,12 @@ import math
 import re
 import time
 import tomllib
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -23,18 +26,39 @@ from rich.markdown import Markdown
 from rich.text import Text
 from rich.theme import Theme
 from textual import events, on
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, ContentSwitcher, Input, Static
 
-from mem_backend import Backend, BackendError, Citation, rust_progress_keys, rust_progress_payload
-from mem_flow import FlowCanvas
+if __package__ == "ai_memory":
+    from ._mem_backend import (
+        Backend,
+        BackendError,
+        Citation,
+        rust_progress_keys,
+        rust_progress_payload,
+    )
+    from ._mem_flow import FlowCanvas, flow_status_labels
+else:
+    from mem_backend import (
+        Backend,
+        BackendError,
+        Citation,
+        rust_progress_keys,
+        rust_progress_payload,
+    )
+    from mem_flow import FlowCanvas, flow_status_labels
 
 
-def project_version(repo: Path) -> str:
+def project_version(repo: Path | None) -> str:
+    if repo is None:
+        try:
+            return distribution_version("ai-memory-archive")
+        except PackageNotFoundError:
+            return ""
     try:
         with (repo / "pyproject.toml").open("rb") as source:
             project = tomllib.load(source).get("project")
@@ -310,6 +334,12 @@ class Cmd:
 COMMANDS = [
     Cmd("dashboard", "Хяналтын самбар", "Receiver, NotebookLM, pipeline, үйл явдал", "Санах ой"),
     Cmd("chats", "Чатуудын архив", "Архивын чат хайж унших", "Санах ой", ("archive",)),
+    Cmd(
+        "reader",
+        "Бүтэн дэлгэцийн уншигч",
+        "Сонгосон архивын чатыг бүтэн дэлгэцээр унших",
+        "Санах ой",
+    ),
     Cmd("sources", "Ишлэлүүд", "Хариултын эх мессежийг нээх", "Санах ой", (), "ctrl+o"),
     Cmd("chatgpt", "ChatGPT чатууд", "ChatGPT-ийн чатуудын tab", "Provider"),
     Cmd("claude", "Claude чатууд", "Claude-ийн чатуудын tab", "Provider"),
@@ -334,6 +364,20 @@ COMMANDS = [
     Cmd("help", "Тусламж", "Товчлуур, командууд", "Систем"),
     Cmd("exit", "Гарах", "mem-ээс гарна", "Систем", ("quit",)),
 ]
+
+
+HELP_SHORTCUTS = (
+    ("ctrl+p", "командын цонх"),
+    ("ctrl+o", "хариултын ишлэл нээх"),
+    ("PgUp / PgDn", "унших хэсгийг гүйлгэх"),
+    ("ctrl+x", "идэвхтэй ажил зогсоох"),
+    ("↑ ↓", "provider tab дээр чат сонгох"),
+    ("ctrl+w", "Төлөвөөс буцах"),
+    ("ctrl+c ×2", "гарах"),
+    ("esc", "цонх хаах / буцах"),
+)
+HELP_SHORTCUT_TITLE = "Товчлуур"
+HELP_NOTE = "Mouse: tab, мөр, товч, hint, статус мөр бүрийг товшиж болно."
 
 
 def find_cmd(name: str) -> Cmd | None:
@@ -661,6 +705,10 @@ class JobDialog(ModalScreen):
     def __init__(self, get_job: Callable[[], Any]) -> None:
         super().__init__()
         self.get_job = get_job
+        self._native_frame_request = None
+        self._native_frame = None
+        self._native_frame_busy = False
+        self._native_frame_disabled = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dlg"):
@@ -689,64 +737,153 @@ class JobDialog(ModalScreen):
         height = fit_dialog(self, 78, 6)
         self.query_one(".dialog-scroll").styles.max_height = max(2, height - 8)
 
+    def _current_sync_frame(self, job, width: int) -> dict | None:
+        if (
+            self._native_frame_disabled
+            or getattr(self.app.backend, "rust_progress_bin", None) is not None
+            or getattr(job, "kind", "") not in ("sync", "auto")
+            or not 30 <= width <= 160
+            or len(job.steps) > 16
+        ):
+            return None
+        steps = []
+        for step in job.steps:
+            progress = rust_progress_payload(step.progress)
+            # Unknown numeric input retains the original complete Python view.
+            if len(progress) != len(rust_progress_keys(step.progress)):
+                return None
+            steps.append(
+                {
+                    "state": step.state,
+                    "label_cells": tx(step.label).cell_len,
+                    "detail_cells": tx(step.detail).cell_len,
+                    "phase_detail": bool(progress.get("phase"))
+                    and step.detail == _sync_phase_label(step.progress),
+                    "metrics": progress,
+                }
+            )
+        request = {
+            "version": 1,
+            "width": width,
+            "status": job.status,
+            "auth_required": job.error_code == "auth_required",
+            "steps": steps,
+        }
+        if request == self._native_frame_request:
+            return self._native_frame
+        if not self._native_frame_busy:
+            self._native_frame_busy = True
+            self.run_worker(
+                self._load_sync_frame(request), group="sync-render", exit_on_error=False
+            )
+        return None
+
+    async def _load_sync_frame(self, request: dict) -> None:
+        from ai_memory.rust_terminal_session import render_sync_frame
+
+        try:
+            frame = await asyncio.to_thread(render_sync_frame, request)
+            if frame is not None:
+                self._native_frame_request = request
+                self._native_frame = frame
+            else:
+                self._native_frame_disabled = True
+        finally:
+            self._native_frame_busy = False
+
     def refresh_job(self) -> None:
         job = self.get_job()
         if job is None:
             return
-        w = max(30, (self.query_one("#dlg").size.width or 70) - 4)
+        fitted = min(78, max(1, self.app.size.width - 4))
+        w = max(30, (self.query_one("#dlg").size.width or fitted - 4) - 4)
+        native = self._current_sync_frame(job, w)
         frame = SPIN[int(time.monotonic() * 12) % len(SPIN)]
         self.query_one("#dtitle", Static).update(Text(job.title, style="bold " + rgb(TEXT)))
         rows: list[Text] = [Text("")]
         stopping = job.status == "stopping"
-        for s in job.steps:
-            stopping_step = stopping and s.state == "running"
+        for index, s in enumerate(job.steps):
+            layout = native["steps"][index] if native is not None else None
+            state = s.state if layout is None else layout["state"]
+            stopping_step = (
+                stopping and state == "running" if layout is None else layout["hide_detail"]
+            )
             g = {
                 "pending": ("·", MUTED),
                 "running": ("–", MUTED) if stopping_step else (frame, BLUE),
                 "done": ("✔", GREEN),
                 "fail": ("✕", RED),
                 "skip": ("–", MUTED),
-            }[s.state]
+            }[state]
             left = Text.assemble(
                 (g[0] + " ", rgb(g[1])),
-                (s.label, rgb(TEXT if s.state in ("running", "done", "fail") else MUTED)),
+                (s.label, rgb(TEXT if state in ("running", "done", "fail") else MUTED)),
             )
-            right = tx("" if stopping_step else s.detail, RED if s.state == "fail" else MUTED)
-            if right and left.cell_len + right.cell_len + 2 > w:
+            detail = "" if stopping_step else s.detail
+            if layout is not None and (phase := layout["phase"]):
+                # The segment label is kept in the UI owner, never in the worker.
+                segment = s.progress.get("segment_id")
+                detail = f"{segment} · {phase}" if segment else phase
+            right = tx(detail, RED if state == "fail" else MUTED)
+            split = (
+                bool(right) and left.cell_len + right.cell_len + 2 > w
+                if layout is None
+                else layout["gap"] is None
+            )
+            if split:
                 rows.extend((left, Text.assemble("  ", right)))
+            elif layout is not None:
+                rows.append(Text.assemble(left, " " * layout["gap"], right))
             else:
                 rows.append(lr(left, right, w))
             if not stopping:
-                for metric in self.app.project_sync_progress(
-                    s.progress, show_batch=s.state == "running"
-                ):
-                    rows.append(tx(f"  {metric}", BLUE))
+                metrics = (
+                    self.app.project_sync_progress(s.progress, show_batch=state == "running")
+                    if layout is None
+                    else layout["metrics"]
+                )
+                rows.extend(tx(f"  {metric}", BLUE) for metric in metrics)
         if job.notes:
             rows.append(Text(""))
             rows.extend(job.notes)
         self.query_one("#jbody", Static).update(Text("\n").join(rows))
-        completed = sum(s.state == "done" for s in job.steps)
-        label = {
-            "running": "Ажиллаж байна",
-            "done": "Дууссан",
-            "partial": job.partial_label or "Дахин илгээх ажил үлдсэн",
-            "failed": "Алдаа гарлаа",
-            "cancelled": "Зогсоосон",
-            "stopping": "Зогсоож байна…",
-        }[job.status]
-        if job.status in ("running", "stopping"):
+        if native is None:
+            completed = sum(s.state == "done" for s in job.steps)
+            label = {
+                "running": "Ажиллаж байна",
+                "done": "Дууссан",
+                "partial": "Дахин илгээх ажил үлдсэн",
+                "failed": "Алдаа гарлаа",
+                "cancelled": "Зогсоосон",
+                "stopping": "Зогсоож байна…",
+            }[job.status]
+            active = job.status in ("running", "stopping")
+            stop_disabled = stopping
+            done_style = job.status == "done"
+            login = job.status == "failed" and job.error_code == "auth_required"
+            count = (completed, len(job.steps)) if job.status == "running" else None
+            close_label = "Нуух" if active else "Хаах"
+        else:
+            label = native["banner"]
+            active = native["show_elapsed"]
+            stop_disabled = native["stop_disabled"]
+            done_style = native["done_style"]
+            login = native["login"]
+            count = native["step_count"]
+            close_label = native["close"]
+        if job.status == "partial" and job.partial_label:
+            label = job.partial_label
+        if active:
             label += f" · {int(time.monotonic() - job.started)}с"
-        if job.status == "running":
-            label += f" · {completed}/{len(job.steps)} алхам"
-        bar = tx(label, GREEN if job.status == "done" else TEXT)
+        if count is not None:
+            label += f" · {count[0]}/{count[1]} алхам"
+        bar = tx(label, GREEN if done_style else TEXT)
         self.query_one("#jbar", Static).update(bar)
-        self.query_one("#job-stop", Button).display = job.status in {"running", "stopping"}
-        self.query_one("#job-stop", Button).disabled = job.status == "stopping"
-        self.query_one("#job-login", Button).display = (
-            job.status == "failed" and job.error_code == "auth_required"
-        )
+        self.query_one("#job-stop", Button).display = active if native is None else native["stop"]
+        self.query_one("#job-stop", Button).disabled = stop_disabled
+        self.query_one("#job-login", Button).display = login
         close = self.query_one("#job-close", Button)
-        label = "Нуух" if job.status in {"running", "stopping"} else "Хаах"
+        label = close_label
         if str(close.label) != label:
             close.label = label
 
@@ -816,6 +953,16 @@ class DialogInfo(ModalScreen):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+class HelpDialog(DialogInfo):
+    def refresh_body(self) -> None:
+        # The initial general dialog fallback width is calculated before CSS
+        # layout. Estimate its width after both pairs of horizontal padding
+        # so opening Help does not start an unnecessary intermediate frame.
+        fitted = min(self.size_cols, max(1, self.app.size.width - 4))
+        actual = self.query_one("#dlg").size.width or fitted - 4
+        self.query_one("#ibody", Static).update(self.body_fn(max(30, actual - 4)))
 
 
 class NotebookDialog(ModalScreen[str]):
@@ -1498,6 +1645,7 @@ class Job:
     started: float = field(default_factory=time.monotonic)
     automatic: bool = False
     progress_generation: int | None = None
+    kind: str = ""
 
 
 class SearchInput(Input):
@@ -1658,6 +1806,7 @@ class Mem(App):
 
     def __init__(self, backend: Backend | None = None) -> None:
         super().__init__()
+        self._help_frames: dict[int, Text] = {}
         self.console.push_theme(
             Theme(
                 {
@@ -1671,6 +1820,7 @@ class Mem(App):
         self.backend = backend if backend is not None else Backend()
         self.display_version = project_version(self.backend.repo)
         self.chats: list[Chat] = []
+        self._flow_archive_counts: tuple[list[Chat], dict[str, int]] | None = None
         self.chat_index: dict[str, Chat] = {}
         self.available_providers = list(WEB_PROVIDERS)
         self.providers = set(WEB_PROVIDERS)
@@ -1764,6 +1914,7 @@ class Mem(App):
         self.cite_id = self.citation = None
         self.sel.clear()
         self.chats.clear()
+        self._flow_archive_counts = None
         self.chat_index.clear()
         self.account_counts.clear()
         self.available_providers = list(WEB_PROVIDERS)
@@ -1826,6 +1977,7 @@ class Mem(App):
                 visible_id = self.sel.get(self.cur_prov)
                 previous = self.chat_index.get(visible_id) if visible_id else None
                 self.chats = [Chat(**row) for row in snapshot["chats"]]
+                self._flow_archive_counts = None
                 self.chat_index = {chat.id: chat for chat in self.chats}
                 if visible_id and self.chat_index.get(visible_id) != previous:
                     self.reader_key = None
@@ -2608,11 +2760,40 @@ class Mem(App):
         self.pfilter = f
         self.render_prov()
 
+    def _legacy_provider_view(
+        self, name: str, allc: list[Chat]
+    ) -> tuple[list[Chat], int, str | None]:
+        chats = self.prov_chats(name)
+        wait = sum(not c.fully_synced for c in allc)
+        ids = [c.id for c in chats]
+        selected = self.cite_id if self.cite_id in ids else self.sel.get(name)
+        return chats, wait, selected if selected in ids else (ids[0] if ids else None)
+
+    def _provider_view(self, name: str, allc: list[Chat]) -> tuple[list[Chat], int, str | None]:
+        if len(allc) <= 512:
+            from ai_memory.rust_terminal_session import provider_view
+
+            indices = {c.id: i for i, c in enumerate(allc)}
+            if len(indices) == len(allc):
+                planned = provider_view(
+                    [(c.ts, c.fully_synced) for c in allc],
+                    self.pfilter,
+                    indices.get(self.cite_id),
+                    indices.get(self.sel.get(name)),
+                )
+                if planned is not None:
+                    order, waiting, selected = planned
+                    return (
+                        [allc[i] for i in order],
+                        waiting,
+                        allc[selected].id if selected is not None else None,
+                    )
+        return self._legacy_provider_view(name, allc)
+
     def render_prov(self) -> None:
         name = self.cur_prov
         allc = [c for c in self.chats if c.ai == name]
-        chats = self.prov_chats(name)
-        wait = sum(not c.fully_synced for c in allc)
+        chats, wait, sel = self._provider_view(name, allc)
         head = Text.assemble(
             (name, "bold " + rgb(PROV.get(name, TEXT))),
             (f"  {len(allc)} чат", rgb(MUTED)),
@@ -2634,10 +2815,6 @@ class Mem(App):
             opts.append(
                 Opt(c.id, c.title, self.account_label(c), MUTED, cat, hm, MUTED, self.chat_glyph(c))
             )
-        ids = [c.id for c in chats]
-        sel = self.cite_id if self.cite_id in ids else self.sel.get(name)
-        if sel not in ids:
-            sel = ids[0] if ids else None
         if sel:
             self.sel[name] = sel
         else:
@@ -2764,6 +2941,7 @@ class Mem(App):
         if c.local and c.message_count > 0 and not c.fully_synced:
             hints.append(Hint("/sync", "архив sync хийх", self.cmd_sync))
         hints.append(Hint("/chats", "архив", self.cmd_chats))
+        hints.append(Hint("/reader", "бүтэн дэлгэцээр унших", self.cmd_reader))
         return [head, Horizontal(*hints, classes="chactions")]
 
     # ───── асуулт ─────
@@ -2863,6 +3041,41 @@ class Mem(App):
             if res and res[0] == "pick":
                 self.call_after_refresh(lambda: self.run_cmd(res[1], ""))
 
+        if (
+            not isinstance(self.screen, ModalScreen)
+            and self.ask_worker is None
+            and (not self.job or self.job.status not in ("running", "stopping"))
+        ):
+            from ai_memory.rust_terminal_session import prepare_archive_picker, run_archive_picker
+
+            prepared = prepare_archive_picker(
+                "",
+                [
+                    {
+                        "title": o.title,
+                        "description": o.desc,
+                        "category": o.category,
+                        "footer": o.footer,
+                        "glyph": "",
+                    }
+                    for o in opts
+                ],
+                commands=True,
+            )
+            if prepared is not None:
+                result = None
+                try:
+                    result = run_archive_picker(prepared, len(opts), self.suspend, commands=True)
+                except SuspendNotSupported:
+                    pass
+                if result is not None:
+                    kind, index = result
+                    if kind == "pick" and index is not None:
+                        done(("pick", opts[index].value))
+                    elif kind == "interrupted":
+                        self.toast("Командын хайлт тасалдлаа.", "warning")
+                    return
+
         self.dialog(DialogSelect("Командууд", opts, size=64, placeholder="Команд хайх"), done)
 
     def cmd_chatgpt(self, args: str = "") -> None:
@@ -2903,24 +3116,106 @@ class Mem(App):
             for citation in self.ask_citations()
         ]
 
-    def open_citation(self, citation: Citation) -> None:
+    def _native_citation_context(self) -> bool:
+        return (
+            not isinstance(self.screen, ModalScreen)
+            and not self.archive_loading
+            and not self.archive_error
+            and not self.sync_activity
+            and self.ask_worker is None
+            and (not self.job or self.job.status not in ("running", "stopping"))
+        )
+
+    def open_citation(self, citation: Citation, *, native: bool = True) -> None:
         if citation.message_id:
             self.open_chat(citation.chat_id, citation)
         elif citation.passage:
+            if native and self._native_citation_context():
+                from ai_memory.rust_terminal_session import (
+                    prepare_citation_passage,
+                    run_citation_passage,
+                )
+
+                prepared = prepare_citation_passage(citation.passage, citation.stale)
+                if prepared is not None:
+                    completed = None
+                    try:
+                        completed = run_citation_passage(prepared, self.suspend)
+                    except SuspendNotSupported:
+                        pass
+                    if completed is not None:
+                        if not completed:
+                            self.toast("Ишлэлийн уншигч тасалдлаа.", "warning")
+                        return
             title = "Хуучин эхээс ишилсэн хэсэг" if citation.stale else "Эхээс ишилсэн хэсэг"
             self.dialog(DialogInfo(title, lambda _: tx(citation.passage)))
         else:
             self.toast("Энэ ишлэл тодорхой нэг мессежтэй холбогдоогүй.", "warning")
 
     def cmd_sources(self, args: str = "") -> None:
-        if not self.source_options():
+        options = self.source_options()
+        if not options:
             self.toast("Нээх боломжтой мессежийн ишлэл алга")
             return
+
+        native = args.strip().casefold() != "textual"
 
         def done(result: Any) -> None:
             if result and result[0] == "pick":
                 citation = result[1]
-                self.call_after_refresh(lambda: self.open_citation(citation))
+                self.call_after_refresh(lambda: self.open_citation(citation, native=native))
+
+        if native and self._native_citation_context() and len(options) <= 512:
+            from ai_memory.rust_terminal_session import prepare_archive_picker, run_archive_picker
+
+            stamp = self.archive_signature()
+            ownership = self.archive_generation
+            citations = tuple(option.value for option in options)
+            if self._archive_identity(stamp) is not None:
+                prepared = prepare_archive_picker(
+                    "",
+                    [
+                        {
+                            "title": option.title,
+                            "description": option.desc,
+                            "category": option.category,
+                            "footer": option.footer,
+                            "glyph": "",
+                        }
+                        for option in options
+                    ],
+                    citations=True,
+                )
+                if prepared is not None:
+                    selected = None
+                    try:
+                        selected = run_archive_picker(
+                            prepared, len(citations), self.suspend, citations=True
+                        )
+                    except SuspendNotSupported:
+                        pass
+                    if selected is not None:
+                        kind, index = selected
+                        if kind == "pick" and index is not None:
+
+                            def handoff() -> None:
+                                if (
+                                    self._native_citation_context()
+                                    and self.archive_generation == ownership
+                                    and self.archive_signature() == stamp
+                                    and tuple(self.ask_citations()) == citations
+                                ):
+                                    self.open_citation(citations[index])
+                                else:
+                                    self.toast(
+                                        "Архив эсвэл ишлэл өөрчлөгдсөн тул сонголтыг нээгээгүй.",
+                                        "warning",
+                                    )
+
+                            self.call_after_refresh(handoff)
+                        elif kind == "interrupted":
+                            self.toast("Ишлэлийн хайлт тасалдлаа.", "warning")
+                        return
 
         self.dialog(DialogSelect("Мессежийн ишлэлүүд", self.source_options), done)
 
@@ -2974,10 +3269,101 @@ class Mem(App):
 
         return opts
 
+    def cmd_reader(self, args: str = "") -> None:
+        chat = self.chat(self.sel.get(self.cur_prov)) if self.route == "prov" else None
+        if chat is None or not chat.local:
+            self.toast("Архивын чат сонгоод /reader командыг ашиглана уу.", "warning")
+            return
+        if self.ask_worker is not None or (self.job and self.job.status in ("running", "stopping")):
+            self.toast("Идэвхтэй ажил дууссаны дараа /reader командыг ашиглана уу.", "warning")
+            return
+        self.run_worker(self._open_full_reader(chat), group="full-reader", exclusive=True)
+
+    async def _open_full_reader(self, chat: Chat) -> None:
+        from ai_memory.rust_terminal_session import prepare_inline_reader, run_inline_reader
+
+        def current() -> bool:
+            return (
+                generation == self.archive_generation
+                and self.route == "prov"
+                and self.sel.get(self.cur_prov) == chat.id
+                and self.chat(chat.id) == chat
+                and not isinstance(self.screen, ModalScreen)
+            )
+
+        generation = self.archive_generation
+        try:
+            messages = await asyncio.to_thread(self.backend.messages, chat.id)
+        except BackendError as error:
+            if current():
+                self.toast(str(error), "error")
+            return
+        if not current():
+            return
+        prepared = prepare_inline_reader(chat.title, chat.ai, messages)
+        completed = None
+        if (
+            prepared is not None
+            and self.ask_worker is None
+            and (not self.job or self.job.status not in ("running", "stopping"))
+        ):
+            try:
+                completed = run_inline_reader(prepared, self.suspend)
+            except SuspendNotSupported:
+                pass
+        if completed is None:
+            self.dialog(ChatDialog(replace(chat, messages=messages)))
+        elif not completed:
+            self.toast("Уншигч тасалдлаа. /reader командаар дахин нээж болно.", "warning")
+        else:
+            self.poll_archive()
+
     def cmd_chats(self, args: str = "") -> None:
         def done(res: Any) -> None:
             if res and res[0] == "pick":
                 self.call_after_refresh(lambda: self.open_chat(res[1]))
+
+        if (
+            not isinstance(self.screen, ModalScreen)
+            and not self.archive_loading
+            and not self.archive_error
+            and self.ask_worker is None
+            and (not self.job or self.job.status not in ("running", "stopping"))
+            and len(self.scoped()) <= 4096
+        ):
+            from ai_memory.rust_terminal_session import prepare_archive_picker, run_archive_picker
+
+            options = self.chat_options()
+            payload = prepare_archive_picker(
+                args,
+                [
+                    {
+                        "title": option.title,
+                        "description": option.desc,
+                        "category": option.category,
+                        "footer": option.footer,
+                        "glyph": option.glyph[0] if option.glyph else "",
+                    }
+                    for option in options
+                ],
+            )
+            if payload is not None:
+                identity = self._archive_identity(self.archive_signature())
+                native = None
+                try:
+                    native = run_archive_picker(payload, len(options), self.suspend)
+                except SuspendNotSupported:
+                    pass
+                if native is not None:
+                    kind, row = native
+                    if kind == "pick" and row is not None:
+                        if identity == self._archive_identity(self.archive_signature()):
+                            done(("pick", options[row].value))
+                        else:
+                            self.toast("Архив солигдсон тул сонголтыг хэрэгжүүлээгүй.", "warning")
+                    elif kind == "interrupted":
+                        self.toast("Архивын хайлт тасалдлаа.", "warning")
+                    return
 
         self.dialog(
             DialogSelect(
@@ -3038,6 +3424,39 @@ class Mem(App):
             else:
                 self.refresh_all()
             self.toast(f"{len(picked)} provider сонголоо")
+
+        if (
+            args.strip().casefold() != "textual"
+            and not isinstance(self.screen, ModalScreen)
+            and not self.archive_loading
+            and not self.archive_error
+            and self.ask_worker is None
+            and (not self.job or self.job.status not in ("running", "stopping"))
+        ):
+            from ai_memory.rust_terminal_session import prepare_provider_picker, run_provider_picker
+
+            names = tuple(self.available_providers)
+            counts = Counter(chat.ai for chat in self.chats)
+            packet = prepare_provider_picker(
+                [(name, counts[name], name in self.providers) for name in names]
+            )
+            if packet is not None:
+                native = None
+                identity = self._archive_identity(self.archive_signature())
+                try:
+                    native = run_provider_picker(packet, len(names), self.suspend)
+                except SuspendNotSupported:
+                    pass
+                if native is not None:
+                    kind, rows = native
+                    if kind == "apply":
+                        if identity == self._archive_identity(self.archive_signature()):
+                            done(("ok", [names[i] for i in rows]))
+                        else:
+                            self.toast("Архив солигдсон тул сонголтыг хэрэгжүүлээгүй.", "warning")
+                    elif kind == "interrupted":
+                        self.toast("Provider сонголт тасалдлаа.", "warning")
+                    return
 
         self.dialog(
             DialogSelect(
@@ -3118,14 +3537,182 @@ class Mem(App):
 
         return Text("\n").join(rows), connected
 
-    def cmd_connect(self, args: str = "") -> None:
-        def chosen(action: str | None) -> None:
-            if action in {"login", "create", "attach"}:
-                self.call_after_refresh(lambda: self.open_notebook_form(action))
-            elif action:
-                self.call_after_refresh(lambda: self.run_cmd(action))
+    def _native_local_dialog_stamp(self) -> tuple | None:
+        if (
+            isinstance(self.screen, ModalScreen)
+            or self.archive_loading
+            or self.archive_error
+            or self.archive_status.get("notebook_configured") is not False
+            or "google_docs" in self.archive_status
+            or self.sync_activity
+            or self.notebook_status
+            or self.notebook_check_busy
+            or self.ask_worker is not None
+            or (self.job and self.job.status in ("running", "stopping"))
+        ):
+            return None
+        stamp = self.archive_signature()
+        # A read-only WAL connection can create an empty sidecar after
+        # refresh captured its stamp. An empty WAL cannot change the snapshot.
+        snapshot_stamp = stamp
+        if stamp[1] is not None and stamp[1][2] == 0:
+            snapshot_stamp = (stamp[0], None, stamp[2])
+        if (
+            self.archive_stamp in (stamp, snapshot_stamp)
+            and self._archive_identity(stamp) is not None
+        ):
+            return stamp
+        return None
 
-        self.dialog(NotebookDialog(self.connection_details), chosen)
+    def _local_dialog_handoff(self, stamp: tuple, action: Callable[[], None]) -> None:
+        def complete() -> None:
+            if stamp == self.archive_signature():
+                action()
+            else:
+                self.toast("Архив өөрчлөгдсөн тул сонголтыг хэрэгжүүлээгүй.", "warning")
+
+        self.call_after_refresh(complete)
+
+    def _connection_action(self, action: str | None) -> None:
+        if action in {"login", "create", "attach"}:
+            self.open_notebook_form(action)
+        elif action:
+            self.run_cmd(action)
+
+    def _show_textual_connection(self) -> None:
+        self.dialog(
+            NotebookDialog(self.connection_details),
+            lambda action: self.call_after_refresh(lambda: self._connection_action(action)),
+        )
+
+    def _configured_connection_frame(self, generation, identity, *, flow=False):
+        if (
+            self._exit
+            or isinstance(self.screen, ModalScreen)
+            or self.archive_generation != generation
+            or self.archive_loading
+            or self.archive_error
+            or self.archive_status.get("notebook_configured") is not True
+            or self.sync_activity
+            or self.ask_worker is not None
+            or (self.job and self.job.status in ("running", "stopping"))
+        ):
+            return None
+        stamp = self.archive_signature()
+        if self._archive_identity(stamp) != identity:
+            return None
+        from ai_memory.rust_terminal_session import configured_connection_lines
+
+        if flow:
+            counts = self.flow_counts()
+            labels = flow_status_labels(
+                counts, self.flow_notebook_label(), self.flow_archive_label()
+            )
+            mode = "docs" if "docs_total" in counts else "notebook"
+            lines = configured_connection_lines(f"{mode}\n{labels['archive']}\n{labels['sync']}")
+        else:
+            details, configured = self.connection_details()
+            lines = configured_connection_lines(details.plain) if configured else None
+        return (stamp, tuple(lines)) if lines else None
+
+    async def _run_configured_connection(self, binary, generation, identity, *, flow=False) -> None:
+        from ai_memory.rust_terminal_session import run_configured_connection_terminal
+
+        fallback = self._show_textual_flow if flow else self._show_textual_connection
+        if self._configured_connection_frame(generation, identity, flow=flow) is None:
+            if not self._exit and not isinstance(self.screen, ModalScreen):
+                fallback()
+            return
+        queued = ()
+        revision = 0
+
+        def snapshot() -> dict:
+            nonlocal queued, revision
+            current = self._configured_connection_frame(generation, identity, flow=flow)
+            if current != queued:
+                revision += 1
+                queued = current
+            return {
+                "version": 1,
+                "active": current is not None,
+                "revision": revision,
+                "lines": current[1] if current else [],
+            }
+
+        try:
+            result = await run_configured_connection_terminal(
+                binary, self.suspend, snapshot, flow=flow
+            )
+        except SuspendNotSupported:
+            result = None
+        if self._exit or isinstance(self.screen, ModalScreen) or result in ("hide", "finished"):
+            return
+        if isinstance(result, tuple):
+            action, observed = result
+
+            def handoff() -> None:
+                current = self._configured_connection_frame(generation, identity, flow=flow)
+                if observed == revision and current is not None and current == queued:
+                    if flow:
+                        self.run_cmd(action)
+                    else:
+                        self._connection_action(action)
+                else:
+                    self.toast(
+                        ("Урсгалын" if flow else "Холболтын")
+                        + " төлөв өөрчлөгдсөн тул сонголтыг хэрэгжүүлээгүй.",
+                        "warning",
+                    )
+
+            self.call_after_refresh(handoff)
+        elif result is None:
+            fallback()
+        else:
+            self.toast("Урсгал тасалдлаа." if flow else "Холболтын цонх тасалдлаа.", "warning")
+
+    def cmd_connect(self, args: str = "") -> None:
+        if args.strip().casefold() != "textual":
+            from ai_memory.rust_terminal_session import prepare_configured_connection_terminal
+
+            generation = self.archive_generation
+            identity = self._archive_identity(self.archive_signature())
+            if (
+                identity is not None
+                and self._configured_connection_frame(generation, identity) is not None
+            ):
+                binary = prepare_configured_connection_terminal()
+                if binary is not None:
+                    self.run_worker(
+                        self._run_configured_connection(binary, generation, identity),
+                        group="configured-connect-ui",
+                        exit_on_error=False,
+                    )
+                    return
+
+        if args.strip().casefold() != "textual" and (stamp := self._native_local_dialog_stamp()):
+            from ai_memory.rust_terminal_session import (
+                prepare_local_connection,
+                run_local_connection,
+            )
+
+            details, configured = self.connection_details()
+            prepared = None if configured else prepare_local_connection(details.plain)
+            if prepared is not None:
+                result = None
+                try:
+                    result = run_local_connection(prepared, self.suspend)
+                except SuspendNotSupported:
+                    pass
+                if result is not None:
+                    kind, index = result
+                    if kind == "pick" and index is not None:
+                        mode = ("create", "attach")[index]
+                        self._local_dialog_handoff(stamp, lambda: self.open_notebook_form(mode))
+                    elif kind == "interrupted":
+                        self.toast("Холболтын цонх тасалдлаа.", "warning")
+                    return
+
+        self._show_textual_connection()
 
     def cmd_setup(self, args: str = "") -> None:
         self.cmd_connect()
@@ -3143,7 +3730,12 @@ class Mem(App):
         self.dialog(NotebookForm(mode, account), submitted)
 
     def flow_counts(self) -> dict[str, int]:
-        counts = self.stats(all_chats=True)
+        # Archive refresh publishes a new list; do not scan it at the terminal poll rate.
+        cached = self._flow_archive_counts
+        if cached is None or cached[0] is not self.chats:
+            cached = (self.chats, self.stats(all_chats=True))
+            self._flow_archive_counts = cached
+        counts = cached[1].copy()
         if (docs := self.archive_status.get("google_docs")) is not None:
             counts.update(docs_total=docs["documents"], docs_indexed=docs["indexed_parts"])
         return counts
@@ -3158,7 +3750,7 @@ class Mem(App):
             sync_phase_text(self.sync_activity) if self.sync_activity else self.notebook_label()[0]
         )
 
-    def cmd_flow(self, args: str = "") -> None:
+    def _show_textual_flow(self) -> None:
         def chosen(command: str | None) -> None:
             if command:
                 self.call_after_refresh(lambda: self.run_cmd(command))
@@ -3167,6 +3759,45 @@ class Mem(App):
             FlowCanvas(self.flow_counts(), self.flow_notebook_label(), self.flow_archive_label()),
             chosen,
         )
+
+    def cmd_flow(self, args: str = "") -> None:
+        if args.strip().casefold() != "textual":
+            from ai_memory.rust_terminal_session import prepare_configured_connection_terminal
+
+            generation = self.archive_generation
+            identity = self._archive_identity(self.archive_signature())
+            if (
+                identity is not None
+                and self._configured_connection_frame(generation, identity, flow=True) is not None
+                and (binary := prepare_configured_connection_terminal(flow=True)) is not None
+            ):
+                self.run_worker(
+                    self._run_configured_connection(binary, generation, identity, flow=True),
+                    group="configured-flow-ui",
+                    exit_on_error=False,
+                )
+                return
+
+        if args.strip().casefold() != "textual" and (stamp := self._native_local_dialog_stamp()):
+            from ai_memory.rust_terminal_session import prepare_local_flow, run_local_flow
+
+            prepared = prepare_local_flow(self.stats(all_chats=True))
+            if prepared is not None:
+                selected = None
+                try:
+                    selected = run_local_flow(prepared, self.suspend)
+                except SuspendNotSupported:
+                    pass
+                if selected is not None:
+                    kind, index = selected
+                    if kind == "pick" and index is not None:
+                        command = ("connect", "chats", "sync")[index]
+                        self._local_dialog_handoff(stamp, lambda: self.run_cmd(command))
+                    elif kind == "interrupted":
+                        self.toast("Урсгалын цонх тасалдлаа.", "warning")
+                    return
+
+        self._show_textual_flow()
 
     # — sync —
     def cmd_check(self, args: str = "") -> None:
@@ -3208,7 +3839,10 @@ class Mem(App):
             self.open_notebook_form("login")
             return
 
-        self.start_job("sync")
+        if args.strip().casefold() == "textual":
+            self.start_job("sync", "textual")
+        else:
+            self.start_job("sync")
 
     def cmd_auto(self, args: str = "") -> None:
         mode = args.strip().lower()
@@ -3269,13 +3903,73 @@ class Mem(App):
             "docs-connect": "Google Docs холбох",
             "setup": "NotebookLM анх тохируулах",
         }
-        self.job = Job(titles[kind], automatic=kind == "auto")
-        if not self.job.automatic:
+        self.job = job = Job(titles[kind], automatic=kind == "auto", kind=kind)
+        monitor = None
+        identity = self._archive_identity(self.archive_signature())
+        if (
+            kind == "sync"
+            and args != "textual"
+            and self.ask_worker is None
+            and identity is not None
+            and not isinstance(self.screen, ModalScreen)
+            and getattr(self.backend, "rust_progress_bin", None) is None
+        ):
+            from ai_memory.rust_terminal_session import prepare_owned_sync_terminal
+
+            monitor = prepare_owned_sync_terminal()
+        if not job.automatic and monitor is None:
             self.dialog(JobDialog(lambda: self.job))
-        else:
+        elif job.automatic:
             self.refresh_home()
             self.refresh_statusbar()
-        self.job_worker = self.run_worker(self._run_job(kind, self.job, args), group="jobs")
+        self.job_worker = worker = self.run_worker(self._run_job(kind, job, args), group="jobs")
+        if monitor is not None:
+            self.run_worker(
+                self._show_owned_sync(monitor, job, worker, identity, self.archive_generation),
+                group="owned-sync-ui",
+                exit_on_error=False,
+            )
+
+    async def _show_owned_sync(self, binary, job, worker, identity, generation) -> None:
+        from ai_memory.rust_terminal_session import run_owned_sync_terminal
+
+        def same_owner() -> bool:
+            return (
+                self.job is job
+                and self.job_worker is worker
+                and self.archive_generation == generation
+                and self._archive_identity(self.archive_signature()) == identity
+                and self.ask_worker is None
+            )
+
+        def snapshot() -> dict:
+            ready = bool(job.steps and job.steps[0].state == "done")
+            progress = job.steps[1].progress if len(job.steps) == 2 else {}
+            metrics = rust_progress_payload(progress)
+            return {
+                "version": 1,
+                "active": (
+                    same_owner()
+                    and job.status == "running"
+                    and len(metrics) == len(rust_progress_keys(progress))
+                ),
+                "ready": ready,
+                "docs": "google_docs" in self.archive_status,
+                "elapsed": min(int(time.monotonic() - job.started), 2**32 - 1),
+                "metrics": metrics,
+            }
+
+        try:
+            action = await run_owned_sync_terminal(binary, self.suspend, snapshot)
+        except SuspendNotSupported:
+            action = None
+        if self._exit or self.job is not job or self.job_worker is not worker:
+            return
+        if action == "stop":
+            if same_owner() and job.status == "running":
+                self.stop_job()
+        if action != "hide":
+            self.dialog(JobDialog(lambda: job))
 
     def cmd_stop(self, args: str = "") -> None:
         self.action_stop()
@@ -3555,38 +4249,106 @@ class Mem(App):
         self.refresh_all()
 
     # — тусламж —
-    def cmd_help(self, args: str = "") -> None:
-        def body(w: int) -> Text:
-            rows: list[Text] = [Text("")]
-            last = ""
-            for c in COMMANDS:
-                if c.category != last:
-                    rows.append(tx(c.category, PURPLE, True))
-                    last = c.category
-                rows.append(lr(tx("/" + c.name, PEACH), tx(c.desc, MUTED), w))
-            rows += [Text(""), tx("Товчлуур", PURPLE, True)]
-            for k, d in [
-                ("ctrl+p", "командын цонх"),
-                ("ctrl+o", "хариултын ишлэл нээх"),
-                ("PgUp / PgDn", "унших хэсгийг гүйлгэх"),
-                ("ctrl+x", "идэвхтэй ажил зогсоох"),
-                ("↑ ↓", "provider tab дээр чат сонгох"),
-                ("ctrl+w", "Төлөвөөс буцах"),
-                ("ctrl+c ×2", "гарах"),
-                ("esc", "цонх хаах / буцах"),
-            ]:
-                rows.append(lr(tx(k, TEXT), tx(d, MUTED), w))
-            rows += [
-                Text(""),
-                tx("Mouse: tab, мөр, товч, hint, статус мөр бүрийг товшиж болно.", MUTED),
-            ]
-            return Text("\n").join(rows)
+    @staticmethod
+    def _legacy_help_body(width: int) -> Text:
+        rows: list[Text] = [Text("")]
+        last = ""
+        for c in COMMANDS:
+            if c.category != last:
+                rows.append(tx(c.category, PURPLE, True))
+                last = c.category
+            rows.append(lr(tx("/" + c.name, PEACH), tx(c.desc, MUTED), width))
+        rows += [Text(""), tx(HELP_SHORTCUT_TITLE, PURPLE, True)]
+        rows.extend(lr(tx(k, TEXT), tx(d, MUTED), width) for k, d in HELP_SHORTCUTS)
+        rows.extend([Text(""), tx(HELP_NOTE, MUTED)])
+        return Text("\n").join(rows)
 
-        self.dialog(DialogInfo("Тусламж", body, size=76))
+    def cmd_help(self, args: str = "") -> None:
+        commands = [(c.category, "/" + c.name, c.desc) for c in COMMANDS]
+        use_native = args.strip().casefold() != "textual"
+        if (
+            use_native
+            and not isinstance(self.screen, ModalScreen)
+            and self.ask_worker is None
+            and (not self.job or self.job.status not in ("running", "stopping"))
+        ):
+            from ai_memory.rust_terminal_session import prepare_help_terminal, run_help_terminal
+
+            prepared = prepare_help_terminal(
+                commands, HELP_SHORTCUT_TITLE, HELP_SHORTCUTS, HELP_NOTE
+            )
+            if prepared is not None:
+                completed = None
+                try:
+                    completed = run_help_terminal(prepared, self.suspend)
+                except SuspendNotSupported:
+                    pass
+                if completed is not None:
+                    if not completed:
+                        self.toast("Тусламжийн цонх тасалдлаа.", "warning")
+                    return
+
+        def body(width: int) -> Text:
+            nonlocal use_native
+            if use_native and width in self._help_frames:
+                return self._help_frames[width]
+            if use_native:
+                from ai_memory.rust_terminal_session import render_help_frame
+
+                frame = render_help_frame(
+                    width, commands, HELP_SHORTCUT_TITLE, HELP_SHORTCUTS, HELP_NOTE
+                )
+                if frame is None:
+                    use_native = False
+                else:
+                    rows = []
+                    for style, left, right in frame:
+                        if style == "heading":
+                            rows.append(tx(left, PURPLE, True))
+                        elif style in ("command", "shortcut"):
+                            rows.append(
+                                Text.assemble(
+                                    tx(left, PEACH if style == "command" else TEXT),
+                                    tx(right, MUTED),
+                                )
+                            )
+                        else:
+                            rows.append(tx(left, MUTED))
+                    if len(self._help_frames) >= 4:
+                        self._help_frames.clear()
+                    self._help_frames[width] = Text("\n").join(rows)
+                    return self._help_frames[width]
+            return self._legacy_help_body(width)
+
+        self.dialog(HelpDialog("Тусламж", body, size=76))
+
+
+def run_offline_help_view() -> None:
+    """Display existing portable Help without constructing Mem or any backend."""
+
+    class OfflineHelp(App):
+        CSS = Mem.CSS
+
+        def on_mount(self) -> None:
+            self.push_screen(
+                HelpDialog("Тусламж", Mem._legacy_help_body, size=76),
+                lambda _: self.exit(),
+            )
+
+    OfflineHelp().run()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="mem", description="AI Memory terminal client")
+    parser = argparse.ArgumentParser(
+        prog="mem",
+        description="AI Memory terminal client",
+        epilog=(
+            "Reviewed service read shell (installed launcher): mem --isolated-socket PATH "
+            "--isolated-service-uid UID --isolated-archive-id ID --chat-id CHAT [--chat-id CHAT ...]. "
+            "Add --enroll-isolated-reader to make this scope the bare mem default; "
+            "remove it with mem --forget-isolated-reader."
+        ),
+    )
     parser.add_argument("--db", help="Path to the AI Memory SQLite archive")
     parser.add_argument("--repo", help="Path to the local AI Memory repository")
     parser.add_argument(
@@ -3594,7 +4356,46 @@ def main() -> None:
         type=Path,
         help="Optional absolute path to a trusted installed memory-rust-progress",
     )
+    parser.add_argument(
+        "--rust-archive",
+        action="store_true",
+        help="Browse an explicitly protected SQLite WAL archive with the bundled Rust terminal",
+    )
+    parser.add_argument(
+        "--local-browse",
+        action="store_true",
+        help="Read-only browser for a private writable WAL (installed native Linux command)",
+    )
+    parser.add_argument("--textual", action="store_true", help="Bypass native reader enrollment")
+    parser.add_argument(
+        "--enroll-native-archive",
+        action="store_true",
+        help="Enroll an isolated read-only backup via the installed mem command",
+    )
+    parser.add_argument(
+        "--forget-native-archive",
+        action="store_true",
+        help="Remove an enrollment via the installed mem command",
+    )
     args = parser.parse_args()
+    if args.local_browse:
+        parser.error(
+            "--local-browse requires an absolute --db and the installed native mem command."
+        )
+    if args.enroll_native_archive or args.forget_native_archive:
+        parser.error("Use the installed mem command for native archive enrollment.")
+    if args.rust_archive:
+        if not args.db or args.repo is not None or args.rust_progress_bin is not None:
+            parser.error(
+                "--rust-archive requires --db and cannot use --repo or --rust-progress-bin"
+            )
+        from ai_memory.rust_terminal_session import launch_protected_archive
+
+        try:
+            launch_protected_archive(args.db)
+        except ValueError as error:
+            parser.exit(1, f"mem: {error}\n")
+        return
     try:
         backend = Backend(db=args.db, repo=args.repo, rust_progress_bin=args.rust_progress_bin)
     except BackendError as error:

@@ -122,6 +122,21 @@ fn hash_array(fields: &[Field<'_>]) -> String {
 /// packets. Alias and Codex history need Python's stateful resolution, and are
 /// deliberately outside this first tranche.
 pub fn prepare_normalized(value: &Value) -> Result<PreparedConversation<'_>, ImportError> {
+    prepare_normalized_inner(value, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_first_codex(value: &Value) -> Result<PreparedConversation<'_>, ImportError> {
+    if value.get("platform").and_then(Value::as_str) != Some("codex") {
+        return Err(ImportError::RequiresPythonReconciliation);
+    }
+    prepare_normalized_inner(value, true)
+}
+
+fn prepare_normalized_inner(
+    value: &Value,
+    reviewed_codex_first_only: bool,
+) -> Result<PreparedConversation<'_>, ImportError> {
     use Field::{Integer, Text};
     use ImportError::{InvalidConversation, InvalidMessage, RequiresPythonReconciliation};
 
@@ -132,6 +147,7 @@ pub fn prepare_normalized(value: &Value) -> Result<PreparedConversation<'_>, Imp
         "claude" => "CL",
         "gemini" => "GM",
         "opencode" => "OC",
+        "codex" if reviewed_codex_first_only => "CX",
         _ => return Err(RequiresPythonReconciliation),
     };
     let account = nonempty(conversation.get("account")).ok_or(InvalidConversation)?;
