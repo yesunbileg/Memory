@@ -111,6 +111,7 @@ def capture_writer_witness(path: Path) -> WriterWitness:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
+            version_before = db.execute("PRAGMA main.data_version").fetchone()
             db.execute("BEGIN")
             row = db.execute(
                 "SELECT value FROM main.settings WHERE key='archive_instance_id'"
@@ -119,6 +120,12 @@ def capture_writer_witness(path: Path) -> WriterWitness:
             if not isinstance(archive_id, str) or re.fullmatch("[0-9a-f]{32}", archive_id) is None:
                 raise WriterAdmissionRefused("archive_identity_unverified")
             digest = _state(db)
+            # The read transaction pins its old view. Check the change counter
+            # only after leaving it, on the same connection, so commits across
+            # the audit cannot turn a stale snapshot into a current witness.
+            db.rollback()
+            if db.execute("PRAGMA main.data_version").fetchone() != version_before:
+                raise WriterAdmissionRefused("archive_state_unverified")
         if _identity(path.lstat()) != before:
             raise WriterAdmissionRefused("archive_identity_unverified")
         return WriterWitness((*before, archive_id), digest)

@@ -72,3 +72,45 @@ def test_witness_covers_exact_text_after_nul_and_identity_replacement(rehearsal)
         os.replace(replacement, legacy)
         with pytest.raises(WriterAdmissionRefused, match="^archive_identity_unverified$"):
             require_writer_rollback(legacy, witness)
+
+
+def test_witness_refuses_a_commit_observed_during_its_snapshot(tmp_path, monkeypatch):
+    from ai_memory import archive_writer_admission as admission
+
+    path = tmp_path / "synthetic.sqlite"
+    with Store(path) as writer:
+        writer.archive_instance_id()
+        stable = capture_writer_witness(path)
+        original = admission._state
+
+        def state_with_competing_commit(reader):
+            pinned = original(reader)
+            assert pinned == stable._digest
+            with writer.connection:
+                writer.connection.execute(
+                    "INSERT INTO settings(key,value) VALUES('synthetic_cutover_probe','true')"
+                )
+            return pinned
+
+        with monkeypatch.context() as patch:
+            patch.setattr(admission, "_state", state_with_competing_commit)
+            with pytest.raises(WriterAdmissionRefused, match="^archive_state_unverified$"):
+                capture_writer_witness(path)
+
+        assert capture_writer_witness(path) != stable
+
+
+def test_uncommitted_wal_change_does_not_invalidate_committed_witness(tmp_path):
+    path = tmp_path / "synthetic.sqlite"
+    with Store(path) as writer:
+        writer.archive_instance_id()
+        stable = capture_writer_witness(path)
+        writer.connection.execute("BEGIN IMMEDIATE")
+        writer.connection.execute(
+            "INSERT INTO settings(key,value) VALUES('synthetic_cutover_probe','true')"
+        )
+        try:
+            assert capture_writer_witness(path) == stable
+        finally:
+            writer.connection.rollback()
+        assert capture_writer_witness(path) == stable
