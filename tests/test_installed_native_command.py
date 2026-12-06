@@ -83,6 +83,49 @@ def test_installed_native_entrypoint_can_run_without_compatibility_for_protected
                 assert owner.get_setting("notebook_id") == "synthetic-notebook"
                 assert owner.get_setting("storage_path") == str(storage)
                 assert json.loads(ready.stdout) == owner.status()
+            # argparse accepts attached long-option values. The installed
+            # native setup route must not require its Python sibling for them.
+            attached = tmp_path / "attached.sqlite"
+            attached_storage = tmp_path / "synthetic=auth-source.json"
+            attached_ready = subprocess.run(
+                [
+                    command,
+                    f"--db={attached}",
+                    "init",
+                    "--notebook-id=synthetic-notebook",
+                    f"--storage={attached_storage}",
+                ],
+                cwd=tmp_path,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            assert attached_ready.stdout == ready.stdout
+            assert attached_ready.stderr == ready.stderr == b""
+            assert attached.stat().st_mode & 0o777 == 0o600
+            assert not attached_storage.exists()
+            with Store(attached, existing=True) as owner:
+                assert owner.get_setting("notebook_id") == "synthetic-notebook"
+                assert owner.get_setting("storage_path") == str(attached_storage)
+                assert json.loads(attached_ready.stdout) == owner.status()
+            # Reuse the existing fail-closed initializer: attached options
+            # must not permit creation when an old sidecar is present.
+            refused = tmp_path / "attached-refused.sqlite"
+            refused_wal = refused.with_suffix(".sqlite-wal")
+            refused_wal.write_bytes(b"preserve this sidecar")
+            failed = subprocess.run(
+                [command, "--db", refused, "init", "--notebook-id=synthetic-notebook"],
+                cwd=tmp_path,
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            assert failed.returncode == 1 and failed.stderr == b""
+            assert json.loads(failed.stdout)["error"]["code"] == (
+                "archive_initialization_sidecars_present"
+            )
+            assert not refused.exists()
+            assert refused_wal.read_bytes() == b"preserve this sidecar"
             dangling = tmp_path / "unsafe-init.sqlite"
             sidecar = dangling.with_suffix(".sqlite-wal")
             sidecar.write_bytes(b"old sidecar must remain")

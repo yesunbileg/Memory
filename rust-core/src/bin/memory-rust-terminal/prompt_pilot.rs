@@ -54,6 +54,41 @@ impl Editor {
         }
     }
 
+    // Return true only when a clean, empty prompt can safely exit.
+    fn cancel(&mut self) -> bool {
+        if self.draft.is_empty() && !self.invalid {
+            return true;
+        }
+        self.draft.clear();
+        self.cursor = 0;
+        self.invalid = false;
+        self.history_index = None;
+        self.saved_draft.clear();
+        false
+    }
+
+    fn eof(&mut self) -> bool {
+        if self.draft.is_empty() && !self.invalid {
+            return true;
+        }
+        if self.cursor < self.draft.len() {
+            self.draft.remove(self.cursor);
+        }
+        false
+    }
+
+    fn delete_word(&mut self) {
+        let mut start = self.cursor;
+        while start > 0 && self.draft[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !self.draft[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        self.draft.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
     fn submit(&mut self) -> String {
         let draft: String = self.draft.drain(..).collect();
         self.cursor = 0;
@@ -249,9 +284,15 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             Key::Right => editor.cursor = (editor.cursor + 1).min(editor.draft.len()),
             Key::Start => editor.cursor = 0,
             Key::End => editor.cursor = editor.draft.len(),
-            Key::Delete | Key::Eof if editor.cursor < editor.draft.len() => {
+            Key::Delete if editor.cursor < editor.draft.len() => {
                 editor.draft.remove(editor.cursor);
             }
+            Key::Eof => {
+                if editor.eof() {
+                    return Ok(());
+                }
+            }
+            Key::DeleteWord => editor.delete_word(),
             Key::Backspace if editor.cursor > 0 => {
                 editor.cursor -= 1;
                 editor.draft.remove(editor.cursor);
@@ -262,11 +303,10 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             }
             Key::Up => editor.history(true),
             Key::Down => editor.history(false),
-            Key::Cancel if editor.draft.is_empty() => return Ok(()),
             Key::Cancel => {
-                editor.draft.clear();
-                editor.cursor = 0;
-                editor.invalid = false;
+                if editor.cancel() {
+                    return Ok(());
+                }
             }
             Key::Paste => match paste_first_line(&mut input).map_err(|_| IO)? {
                 Some(line) => editor.insert(line.chars()),
@@ -335,6 +375,43 @@ fn split_prompt(text: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_history_draft_cannot_be_resurrected() {
+        let mut editor = Editor::default();
+        editor.insert("/auto off".chars());
+        assert_eq!(editor.submit(), "/auto off");
+        editor.insert("/auto off".chars());
+        editor.history(true);
+        assert!(!editor.cancel());
+        editor.history(false);
+        assert_eq!(editor.submit(), "");
+        assert!(editor.cancel());
+    }
+
+    #[test]
+    fn invalid_empty_draft_requires_explicit_cancel_before_exit() {
+        let mut editor = Editor {
+            invalid: true,
+            ..Editor::default()
+        };
+        assert!(!editor.eof());
+        assert!(!editor.cancel());
+        assert!(!editor.invalid);
+        assert!(editor.eof());
+    }
+
+    #[test]
+    fn word_delete_and_eof_preserve_remaining_unicode_text() {
+        let mut editor = Editor::default();
+        editor.insert("Монгол  үг  tail".chars());
+        editor.cursor = "Монгол  үг  ".chars().count();
+        editor.delete_word();
+        assert_eq!(editor.draft.iter().collect::<String>(), "Монгол  tail");
+        assert!(!editor.eof());
+        assert_eq!(editor.submit(), "Монгол  ail");
+        assert!(editor.eof());
+    }
 
     #[test]
     fn cursor_history_and_exact_command_arguments_remain_owned() {

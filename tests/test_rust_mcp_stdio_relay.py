@@ -1424,3 +1424,98 @@ async def test_interleaved_private_chunks_do_not_delay_a_ready_sibling():
         if process.returncode is None:
             process.kill()
             await process.wait()
+
+
+async def test_cancelled_private_manifest_does_not_exhaust_sibling_budget():
+    import json
+    import socket
+
+    link, peer = socket.socketpair()
+    process = await asyncio.create_subprocess_exec(
+        rust_bin(),
+        "--stdio-typed-v2",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=peer,
+        limit=16 * 1024 * 1024,
+    )
+    peer.close()
+    link.setblocking(False)
+    reader, writer = await asyncio.open_unix_connection(sock=link)
+
+    def wire(value):
+        return json.dumps(value).encode() + b"\n"
+
+    async def submit(method, **fields):
+        process.stdin.write(wire({"jsonrpc": "2.0", "method": method, **fields}))
+        await process.stdin.drain()
+
+    async def call(id_):
+        await submit("tools/call", id=id_, params={"name": "memory_status"})
+        packet = json.loads(await reader.readline())
+        assert packet["op"] == "call"
+        return packet["token"]
+
+    try:
+        async with asyncio.timeout(20):
+            assert (await reader.readline()).strip() == b"memory-mcp-typed-v2"
+            writer.write(
+                wire(
+                    {
+                        "version": 2,
+                        "initialize": {
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "AI Memory"},
+                        },
+                        "tool_list": {"tools": [{}, {}, {}]},
+                    }
+                )
+            )
+            await writer.drain()
+            await submit("notifications/initialized")
+            abandoned = await call("abandoned")
+            barrier = await call("barrier")
+            sibling = await call("sibling")
+            writer.write(wire({"token": abandoned, "result_begin": 16 * 1024 * 1024}))
+            writer.write(wire({"token": abandoned, "result_chunk": 1}) + b"{")
+            writer.write(wire({"token": barrier, "result": {}}))
+            await writer.drain()
+            assert json.loads(await process.stdout.readline())["id"] == "barrier"
+
+            await submit("notifications/cancelled", params={"requestId": "abandoned"})
+            assert json.loads(await reader.readline()) == {
+                "op": "cancel",
+                "token": abandoned,
+            }
+
+            # The fake peer deliberately delays the cancellation acknowledgement.
+            # A valid sibling slightly above 8 MiB must still fit the receiver's
+            # 24 MiB budget once the abandoned 16 MiB allocation is discarded.
+            payload = b'{"text":"' + b"x" * (8 * 1024 * 1024) + b'"}'
+            writer.write(wire({"token": sibling, "result_begin": len(payload)}))
+            for offset in range(0, len(payload), 65536):
+                chunk = payload[offset : offset + 65536]
+                writer.write(wire({"token": sibling, "result_chunk": len(chunk)}) + chunk)
+                await writer.drain()
+            reply = json.loads(await process.stdout.readline())
+            assert reply["id"] == "sibling"
+            assert "text" in reply["result"]
+            assert len(reply["result"]["text"]) == 8 * 1024 * 1024
+            assert set(reply["result"]["text"]) == {"x"}
+
+            # In-flight cancelled bytes may still arrive before the acknowledgement.
+            # They must be drained without releasing any partial public result.
+            writer.write(wire({"token": abandoned, "result_chunk": 2}) + b"xx")
+            writer.write(wire({"token": abandoned, "cancelled": True}))
+            await writer.drain()
+            cancelled = json.loads(await process.stdout.readline())
+            assert cancelled["id"] == "abandoned"
+            assert cancelled["error"]["code"] == 0
+            await submit("ping", id="after")
+            assert json.loads(await process.stdout.readline())["id"] == "after"
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        if process.returncode is None:
+            process.kill()
+            await process.wait()

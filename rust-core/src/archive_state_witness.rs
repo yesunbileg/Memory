@@ -104,3 +104,221 @@ pub fn digest_pinned_archive(tx: &Transaction<'_>) -> Result<[u8; 32], &'static 
     }
     Ok(digest.finalize().into())
 }
+
+// This deliberately narrow Linux capture is evidence for cutover rehearsal,
+// not a writer lease or a replacement for an OS-enforced owner boundary.
+#[cfg(target_os = "linux")]
+mod private_capture {
+    use super::{STATE_ERROR, digest_pinned_archive};
+    use rusqlite::{Connection, OpenFlags};
+    use std::{
+        ffi::OsString,
+        fs,
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    const ID_ERROR: &str = "archive_identity_unverified";
+
+    #[derive(PartialEq, Eq)]
+    pub struct PrivateWalWitness {
+        files: [(u64, u64); 4],
+        archive_id: String,
+        digest: [u8; 32],
+    }
+
+    fn suffix(path: &Path, tail: &str) -> PathBuf {
+        let mut value = OsString::from(path.as_os_str());
+        value.push(tail);
+        value.into()
+    }
+
+    fn identity(path: &Path, directory: bool) -> Result<(u64, u64), &'static str> {
+        let m = fs::symlink_metadata(path).map_err(|_| ID_ERROR)?;
+        if m.uid() != rustix::process::geteuid().as_raw()
+            || if directory {
+                !m.is_dir() || m.mode() & 0o777 != 0o700
+            } else {
+                !m.is_file() || m.nlink() != 1 || m.mode() & 0o777 != 0o600
+            }
+        {
+            return Err(ID_ERROR);
+        }
+        Ok((m.dev(), m.ino()))
+    }
+
+    fn identities(path: &Path) -> Result<[(u64, u64); 4], &'static str> {
+        let canonical = path.canonicalize().map_err(|_| ID_ERROR)?;
+        if !path.is_absolute() || canonical.as_os_str() != path.as_os_str() {
+            return Err(ID_ERROR);
+        }
+        Ok([
+            identity(path.parent().ok_or(ID_ERROR)?, true)?,
+            identity(path, false)?,
+            identity(&suffix(path, "-wal"), false)?,
+            identity(&suffix(path, "-shm"), false)?,
+        ])
+    }
+
+    /// Capture only a private existing v3 WAL archive with existing sidecars.
+    /// The witness is opaque and comparable; no archive rows are returned.
+    /// SQLite may coordinate its WAL shared-memory state during a read.
+    /// The caller must separately prove an exclusive writer boundary.
+    pub fn capture_private_wal_witness(path: &Path) -> Result<PrivateWalWitness, &'static str> {
+        let files = identities(path)?;
+        let mut db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| STATE_ERROR)?;
+        db.busy_timeout(Duration::from_millis(150))
+            .map_err(|_| STATE_ERROR)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+            .map_err(|_| STATE_ERROR)?;
+        if identities(path)? != files {
+            return Err(ID_ERROR);
+        }
+        let version: i64 = db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(|_| STATE_ERROR)?;
+        let tx = db.transaction().map_err(|_| STATE_ERROR)?;
+        let raw: String = tx
+            .query_row(
+                "SELECT value FROM main.settings WHERE key='archive_instance_id'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| ID_ERROR)?;
+        let archive_id: String = serde_json::from_str(&raw).map_err(|_| ID_ERROR)?;
+        if archive_id.len() != 32
+            || !archive_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(ID_ERROR);
+        }
+        let digest = digest_pinned_archive(&tx)?;
+        tx.rollback().map_err(|_| STATE_ERROR)?;
+        let after: i64 = db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(|_| STATE_ERROR)?;
+        if version != after {
+            return Err(STATE_ERROR);
+        }
+        if identities(path)? != files {
+            return Err(ID_ERROR);
+        }
+        Ok(PrivateWalWitness {
+            files,
+            archive_id,
+            digest,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        struct Fixture(PathBuf);
+
+        impl Fixture {
+            fn new() -> (Self, Connection) {
+                let directory = loop {
+                    let path = std::env::temp_dir().join(format!(
+                        "memory-private-witness-{}-{}",
+                        std::process::id(),
+                        NEXT.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    match fs::DirBuilder::new().mode(0o700).create(&path) {
+                        Ok(()) => break path.canonicalize().unwrap(),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("synthetic fixture: {e}"),
+                    }
+                };
+                let fixture = Self(directory);
+                let writer = Connection::open(fixture.path()).unwrap();
+                writer
+                    .execute_batch(include_str!("../tests/fixtures/import_writer_v3.sql"))
+                    .unwrap();
+                writer
+                    .execute_batch(
+                        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                         INSERT INTO settings(key,value) VALUES
+                         ('archive_instance_id','\"0123456789abcdef0123456789abcdef\"');",
+                    )
+                    .unwrap();
+                for path in [
+                    fixture.path(),
+                    suffix(&fixture.path(), "-wal"),
+                    suffix(&fixture.path(), "-shm"),
+                ] {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                (fixture, writer)
+            }
+
+            fn path(&self) -> PathBuf {
+                self.0.join("fixture.sqlite")
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn stable_private_witness_changes_after_commit() {
+            let (fixture, writer) = Fixture::new();
+            let path = fixture.path();
+            let original = capture_private_wal_witness(&path).unwrap();
+            assert!(capture_private_wal_witness(&path).unwrap() == original);
+            writer
+                .execute_batch("INSERT INTO settings VALUES('fixture','\"changed\"')")
+                .unwrap();
+            assert!(capture_private_wal_witness(&path).unwrap() != original);
+        }
+
+        #[test]
+        fn refuses_aliases_and_nonprivate_sidecar_without_repairing_them() {
+            let (fixture, _writer) = Fixture::new();
+            let path = fixture.path();
+            let alias = fixture.0.join("alias.sqlite");
+            symlink(&path, &alias).unwrap();
+            assert!(matches!(capture_private_wal_witness(&alias), Err(ID_ERROR)));
+            let hard = fixture.0.join("hard.sqlite");
+            fs::hard_link(&path, &hard).unwrap();
+            assert!(matches!(capture_private_wal_witness(&path), Err(ID_ERROR)));
+            fs::remove_file(hard).unwrap();
+            let wal = suffix(&path, "-wal");
+            fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(capture_private_wal_witness(&path), Err(ID_ERROR)));
+            assert_eq!(fs::metadata(wal).unwrap().mode() & 0o777, 0o644);
+        }
+
+        #[test]
+        fn refuses_invalid_archive_identity() {
+            let (fixture, writer) = Fixture::new();
+            writer
+                .execute_batch(
+                    "UPDATE settings SET value='\"bad\"' WHERE key='archive_instance_id'",
+                )
+                .unwrap();
+            assert!(matches!(
+                capture_private_wal_witness(&fixture.path()),
+                Err(ID_ERROR)
+            ));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use private_capture::{PrivateWalWitness, capture_private_wal_witness};
