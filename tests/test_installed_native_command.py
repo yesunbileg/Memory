@@ -667,3 +667,80 @@ def test_installed_automatic_sync_rust_idle_owns_exact_scheduler_admission(tmp_p
         )
         assert marker.exists() == (case == "due")
         assert list(store.connection.iterdump()) == before
+
+
+@pytest.mark.skipif(
+    os.environ.get("AI_MEMORY_REQUIRE_NATIVE_COMMAND") != "1",
+    reason="run in the installed Rust-first Linux wheel",
+)
+def test_installed_opencode_json_source_preparation_matches_python(tmp_path, monkeypatch):
+    from ai_memory import rust_opencode_json as oracle
+    from ai_memory.collectors import selected_source
+
+    helper = Path(oracle.__file__).with_name("memory-rust-codex-first")
+    assert helper.read_bytes().startswith(b"\x7fELF")
+    # Isolate only the lexical layout slice. The actual collector still
+    # requires its private directory, source identity and sealed-packet guards.
+    monkeypatch.setattr(oracle, "_private_dir", lambda path: None)
+    modern = tmp_path / "Монгол" / "storage" / "session" / "project"
+    cases = [
+        modern / "ses_a.json",
+        modern / "ses_A-9_0.json",
+        modern / ("ses_" + "x" * 124 + ".json"),
+        modern / ("ses_" + "x" * 125 + ".json"),
+        modern / "ses_.json",
+        modern / "ses_é.json",
+        modern / "ses_a.JSON",
+        modern / "ses_a.json.zst",
+        modern / "msg_a.json",
+        modern / "opencode.db",
+        tmp_path / "storage" / "sessions" / "project" / "ses_a.json",
+        tmp_path / "project" / "p" / "storage" / "session" / "info" / "ses_a.json",
+        tmp_path / "wrong" / "session" / "project" / "ses_a.json",
+    ]
+    for source in cases:
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"synthetic; layout does not decode content")
+        selected = selected_source(source)
+        try:
+            storage, sid = oracle._layout(selected)
+            expected = {"storage": str(storage), "session_id": sid}
+        except ValueError:
+            expected = None
+        observed = subprocess.run(
+            [helper, "--private-opencode-json-source", selected],
+            capture_output=True,
+            timeout=5,
+        )
+        if expected is None:
+            assert observed.returncode == 1
+            assert observed.stdout == b""
+            assert observed.stderr == b"archive_scope_refused\n"
+        else:
+            assert observed.returncode == 0 and observed.stderr == b""
+            assert json.loads(observed.stdout) == expected
+        assert source.read_bytes() == b"synthetic; layout does not decode content"
+
+    # No filesystem lookup is part of this pure preparation step.
+    absent = modern / "ses_missing.json"
+    assert not absent.exists()
+    ready = subprocess.run(
+        [helper, "--private-opencode-json-source", absent],
+        capture_output=True,
+        check=True,
+        timeout=5,
+    )
+    assert json.loads(ready.stdout) == {
+        "storage": str(modern.parent.parent),
+        "session_id": "ses_missing",
+    }
+    assert not absent.exists() and ready.stderr == b""
+    for args in [
+        ["--private-opencode-json-source"],
+        ["--private-opencode-json-source", "storage/session/project/ses_a.json"],
+        ["--private-opencode-json-source", str(modern / ".." / "project" / "ses_a.json")],
+        ["--private-opencode-json-source", str(absent), "extra"],
+    ]:
+        refused = subprocess.run([helper, *args], capture_output=True, timeout=5)
+        assert refused.returncode == 1
+        assert refused.stdout == b"" and refused.stderr == b"archive_scope_refused\n"
