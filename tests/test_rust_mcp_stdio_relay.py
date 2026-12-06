@@ -89,7 +89,11 @@ async def test_relay_lists_natively_and_keeps_live_binding_on_canonical_sdk(tmp_
 
 
 @pytest.mark.skipif(LATEST_PROTOCOL_VERSION != "2025-11-25", reason="unqualified SDK")
-async def test_official_sdk_unbound_session_can_bind_unbind_and_reuse_stdin(tmp_path):
+@pytest.mark.parametrize("wide_metadata", [False, True], ids=["ordinary", "wide-metadata"])
+async def test_official_sdk_unbound_session_can_bind_unbind_and_reuse_stdin(
+    tmp_path, wide_metadata
+):
+    from mcp import types
     from test_gateway import decode, seed_archive
 
     wheel_python = os.environ.get("AI_MEMORY_RUST_MCP_WHEEL_PYTHON")
@@ -165,7 +169,22 @@ gateway.NotebookLMAdapter=FakeProvider
 
                 with Store(archive) as writer:
                     writer.set_setting("notebook_id", "test-notebook")
-                bound = decode(await session.call_tool("memory_ask", args))
+                if wide_metadata:
+                    params = types.CallToolRequestParams.model_validate(
+                        {
+                            "name": "memory_ask",
+                            "arguments": args,
+                            "_meta": {"progressToken": 2**128},
+                            "task": {"ttl": 2**100},
+                        }
+                    )
+                    response = await session.send_request(
+                        types.ClientRequest(types.CallToolRequest(params=params)),
+                        types.CallToolResult,
+                    )
+                else:
+                    response = await session.call_tool("memory_ask", args)
+                bound = decode(response)
                 assert bound["answer"] == "Synthetic bound result"
                 assert len(bound["sources"]) == 1
                 assert bound["sources"][0]["message_ids"]
