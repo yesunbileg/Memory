@@ -1495,13 +1495,13 @@ async def test_cancelled_private_manifest_does_not_exhaust_sibling_budget():
             writer.write(wire({"token": sibling, "result_begin": len(payload)}))
             for offset in range(0, len(payload), 65536):
                 chunk = payload[offset : offset + 65536]
-                writer.write(
-                    wire({"token": sibling, "result_chunk": len(chunk)}) + chunk
-                )
+                writer.write(wire({"token": sibling, "result_chunk": len(chunk)}) + chunk)
                 await writer.drain()
             reply = json.loads(await process.stdout.readline())
             assert reply["id"] == "sibling"
-            assert reply["result"].get("text") == "x" * (8 * 1024 * 1024)
+            assert "text" in reply["result"]
+            assert len(reply["result"]["text"]) == 8 * 1024 * 1024
+            assert set(reply["result"]["text"]) == {"x"}
 
             # In-flight cancelled bytes may still arrive before the acknowledgement.
             # They must be drained without releasing any partial public result.
