@@ -173,8 +173,14 @@ fn sealed_request_owner_fence_exact_receipt_and_replay() {
         receipt(3, 130.25, "retry_continue")
     );
     let committed = json!([
-        "processing", 3, 130.25, "UploadUncertain", "finalize_uncertain",
-        "fake-source", "[]", "[\"fake-old\"]"
+        "processing",
+        3,
+        130.25,
+        "UploadUncertain",
+        "finalize_uncertain",
+        "fake-source",
+        "[]",
+        "[\"fake-old\"]"
     ]);
     assert_eq!(row(&db), committed);
     assert_eq!(
@@ -195,8 +201,14 @@ fn sealed_request_owner_fence_exact_receipt_and_replay() {
     assert!(lost.status.success());
     assert!(lost.stdout.is_empty());
     let after_loss = json!([
-        "processing", 4, 440.5, "auth_required", "finalize_uncertain",
-        "fake-source", "[]", "[\"fake-old\"]"
+        "processing",
+        4,
+        440.5,
+        "auth_required",
+        "finalize_uncertain",
+        "fake-source",
+        "[]",
+        "[\"fake-old\"]"
     ]);
     assert_eq!(row(&db), after_loss);
     assert_eq!(
@@ -257,7 +269,14 @@ fn sealed_request_owner_fence_exact_receipt_and_replay() {
         receipt(5, 980.0, "retry_stop")
     );
     let final_row = json!([
-        "pending", 5, 980.0, "SourceQuota", null, null, "[]", "[\"fake-old\"]"
+        "pending",
+        5,
+        980.0,
+        "SourceQuota",
+        null,
+        null,
+        "[]",
+        "[\"fake-old\"]"
     ]);
     assert_eq!(row(&db), final_row);
     assert_eq!(
