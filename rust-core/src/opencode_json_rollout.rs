@@ -77,6 +77,45 @@ pub fn prepare_explicit_json_source(source: &Path) -> Option<(&Path, String)> {
     Some((storage, source_id))
 }
 
+/// Resolve an explicit OpenCode source like the bounded Python selector.
+/// No home expansion, file contents, archive state, or writer admission.
+/// A caller of a protected witness must additionally supply the same
+/// canonical path and recheck the existing private file and directory guards.
+pub fn select_explicit_opencode_source(source: &Path) -> Option<(PathBuf, bool)> {
+    if source.as_os_str().as_encoded_bytes().starts_with(b"~")
+        || (source.extension().is_none_or(|ext| ext != "json")
+            && source.file_name().is_none_or(|name| name != "opencode.db"))
+    {
+        return None;
+    }
+    let absolute = if source.is_absolute() {
+        source.to_owned()
+    } else {
+        std::env::current_dir().ok()?.join(source)
+    };
+    // Match the lexical abspath witness separately from realpath. Resolving
+    // a symlink to a different spelling must not silently select that donor.
+    let mut lexical = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                lexical.pop();
+            }
+            std::path::Component::CurDir => {}
+            _ => lexical.push(component.as_os_str()),
+        }
+    }
+    let selected = absolute.canonicalize().ok()?;
+    if selected != lexical {
+        return None;
+    }
+    let sqlite_donor = selected.file_name()? == "opencode.db";
+    if !sqlite_donor {
+        prepare_explicit_json_source(&selected)?;
+    }
+    Some((selected, sqlite_donor))
+}
+
 fn children(directory: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
     match fs::symlink_metadata(directory) {
         Ok(_) => strict_dir(directory)?,
@@ -185,12 +224,13 @@ pub(super) fn graph_image(
     source: &Path,
     mut consume: impl FnMut(&Path, Vec<u8>) -> Result<()>,
 ) -> Result<(String, String)> {
+    let (selected, sqlite_donor) = select_explicit_opencode_source(source).ok_or(NO)?;
+    if sqlite_donor || selected != source {
+        return Err(NO);
+    }
     let (storage, source_id) = prepare_explicit_json_source(source).ok_or(NO)?;
     let project = source.parent().ok_or(NO)?;
     let session = project.parent().ok_or(NO)?;
-    if source.canonicalize().ok().as_deref() != Some(source) {
-        return Err(NO);
-    }
     strict_dir(project)?;
     strict_dir(storage)?;
     let messages_root = storage.join("message");
@@ -248,10 +288,8 @@ fn sqlite_witness(source: &Path) -> Result<(String, String)> {
 }
 
 pub(super) fn sqlite_image(source: &Path) -> Result<((String, String), Vec<u8>)> {
-    if source.file_name().is_none_or(|s| s != "opencode.db")
-        || !source.is_absolute()
-        || source.canonicalize().ok().as_deref() != Some(source)
-    {
+    let (selected, sqlite_donor) = select_explicit_opencode_source(source).ok_or(NO)?;
+    if !sqlite_donor || selected != source {
         return Err(NO);
     }
     let parent = source.parent().ok_or(NO)?;
