@@ -291,4 +291,133 @@ fn sealed_request_owner_fence_exact_receipt_and_replay() {
             .unwrap(),
         "fake-source"
     );
+
+    observed_disposition_parity_and_refusals();
+}
+
+// Run serially in the original executable test: the inheritable memfd must
+// not leak to a concurrently spawned sibling child in the same process.
+fn observed(witness: &Value, class: &str, action: &str) -> Value {
+    json!({
+        "version": 2, "witness": witness, "exception_class": class,
+        "original_attempts": witness["attempts"], "expected_action": action
+    })
+}
+
+fn observed_disposition_parity_and_refusals() {
+    // These are synthetic observations of the Python catch/disposition logic,
+    // not claims that the Rust child can identify a Python exception itself.
+    for (kind, class, action) in [
+        ("SourceQuota", "ordinary", "retry_continue"),
+        ("SourceQuota", "source_quota", "retry_stop"),
+        ("network_error", "source_quota", "retry_stop"),
+        ("operation_failed", "source_quota", "retry_stop"),
+        ("UploadUncertain", "source_quota", "retry_stop"),
+        ("auth_required", "ordinary", "retry_stop"),
+        ("processing_failed", "ordinary", "retry_continue"),
+    ] {
+        let (_scratch, path, db, lock) = fixture();
+        let mut witness = request(&path);
+        witness["kind"] = json!(kind);
+        let packet = observed(&witness, class, action);
+        let before = row(&db);
+        let mut mismatch = packet.clone();
+        mismatch["expected_action"] = json!(if action == "retry_stop" {
+            "retry_continue"
+        } else {
+            "retry_stop"
+        });
+        refused(invoke(&mismatch, Some(&lock), MEMFD, true, false));
+        assert_eq!(row(&db), before);
+
+        let mut expected = receipt(3, 130.25, action);
+        expected["version"] = json!(2);
+        assert_eq!(
+            reply(invoke(&packet, Some(&lock), MEMFD, true, false)),
+            expected
+        );
+        let mut after = before;
+        after[1] = json!(3);
+        after[2] = json!(130.25);
+        after[3] = json!(kind);
+        assert_eq!(row(&db), after);
+        assert_eq!(
+            reply(invoke(&packet, Some(&lock), MEMFD, true, false)),
+            json!({"version": 2, "status": "conflict"})
+        );
+        assert_eq!(row(&db), after);
+    }
+
+    let (_scratch, path, db, lock) = fixture();
+    let witness = request(&path);
+    let before = row(&db);
+    // Even ordinary-looking safe codes cannot admit these control-flow exits.
+    for class in [
+        "docs_manual_review",
+        "docs_other",
+        "cancelled",
+        "snapshot_changed",
+        "outbound_conflict",
+        "spare_slot",
+        "dispatch_deferred",
+        "unknown",
+        "invented_class",
+    ] {
+        let packet = observed(&witness, class, "retry_continue");
+        refused(invoke(&packet, Some(&lock), MEMFD, true, false));
+        assert_eq!(row(&db), before);
+    }
+    for kind in [
+        "docs_web_auth_required",
+        "docs_web_reconciliation_required",
+        "outbound_snapshot_conflict",
+        "raw private exception text",
+    ] {
+        let mut denied = witness.clone();
+        denied["kind"] = json!(kind);
+        let packet = observed(&denied, "source_quota", "retry_stop");
+        refused(invoke(&packet, Some(&lock), MEMFD, true, false));
+        assert_eq!(row(&db), before);
+    }
+
+    let packet = observed(&witness, "ordinary", "retry_continue");
+    for field in ["exception_class", "original_attempts", "expected_action"] {
+        let mut missing = packet.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        refused(invoke(&missing, Some(&lock), MEMFD, true, false));
+    }
+    let mut wrong = packet.clone();
+    wrong["original_attempts"] = json!(1);
+    refused(invoke(&wrong, Some(&lock), MEMFD, true, false));
+    let mut wrong = packet.clone();
+    wrong["version"] = json!(1);
+    refused(invoke(&wrong, Some(&lock), MEMFD, true, false));
+    let mut wrong = packet.clone();
+    wrong["witness"]["version"] = json!(2);
+    refused(invoke(&wrong, Some(&lock), MEMFD, true, false));
+    let mut wrong = packet.clone();
+    wrong["extra"] = json!(true);
+    refused(invoke(&wrong, Some(&lock), MEMFD, true, false));
+    let mut wrong = witness.clone();
+    wrong["exception_class"] = json!("ordinary");
+    refused(invoke(&wrong, Some(&lock), MEMFD, true, false));
+    assert_eq!(row(&db), before);
+
+    // Versioned packets retain the same owner and sealing fences.
+    refused(invoke(&packet, None, MEMFD, true, false));
+    refused(invoke(&packet, Some(&lock), MEMFD, false, false));
+    assert_eq!(row(&db), before);
+    let lost = invoke(&packet, Some(&lock), MEMFD, true, true);
+    assert!(lost.status.success());
+    assert!(lost.stdout.is_empty());
+    let mut after = before;
+    after[1] = json!(3);
+    after[2] = json!(130.25);
+    after[3] = json!("UploadUncertain");
+    assert_eq!(row(&db), after);
+    assert_eq!(
+        reply(invoke(&packet, Some(&lock), MEMFD, true, false)),
+        json!({"version": 2, "status": "conflict"})
+    );
+    assert_eq!(row(&db), after);
 }

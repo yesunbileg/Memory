@@ -33,7 +33,43 @@ struct Request {
     kind: String,
 }
 
-fn plan(r: &Request) -> Option<(Retry, &'static str)> {
+// Version 1 remains a bounded legacy rehearsal; its code-only disposition
+// cannot be promoted as Python exception-type parity. Version 2 explicitly
+// attests caller control flow after cleanup, never a raw exception message.
+// The nested witness uses the exact version 1 CAS fields.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedRequest {
+    version: u8,
+    witness: Request,
+    exception_class: ExceptionClass,
+    original_attempts: i64,
+    expected_action: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExceptionClass {
+    Ordinary,
+    SourceQuota,
+    DocsManualReview,
+    DocsOther,
+    Cancelled,
+    SnapshotChanged,
+    OutboundConflict,
+    SpareSlot,
+    DispatchDeferred,
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Packet {
+    Legacy(Request),
+    Observed(ObservedRequest),
+}
+
+fn retry_plan(r: &Request, action: &'static str) -> Option<(Retry, &'static str)> {
     let deadline = f64::from_bits(r.deadline_bits);
     if r.version != 1
         || r.id < 1
@@ -56,33 +92,68 @@ fn plan(r: &Request) -> Option<(Retry, &'static str)> {
     {
         return None;
     }
-    // Allowlisted diagnostics, not raw exception messages. Docs manual review
-    // and cancellation are deliberately outside this retry-only wire.
-    let action = match r.kind.as_str() {
-        "auth_required" | "SourceQuota" => "retry_stop",
-        "rate_limited"
-        | "processing_failed"
-        | "not_ready"
-        | "timeout"
-        | "network_error"
-        | "upload_registration_unavailable"
-        | "upload_registration_failed"
-        | "notebooklm_error"
-        | "failed_source_cleanup"
-        | "SensitiveData"
-        | "SnapshotError"
-        | "UploadUncertain"
-        | "remote_missing"
-        | "ConnectionError"
-        | "TimeoutError"
-        | "CapacityError"
-        | "operation_failed" => "retry_continue",
-        _ => return None,
-    };
     Some((
         retry(f64::from_bits(r.failed_at_bits), r.attempts).ok()?,
         action,
     ))
+}
+
+// Allowlisted diagnostics, not raw exception messages. All Docs diagnostics
+// and outbound conflicts stay outside this ordinary Markdown retry wire.
+fn admitted(kind: &str) -> bool {
+    matches!(
+        kind,
+        "auth_required"
+            | "SourceQuota"
+            | "rate_limited"
+            | "processing_failed"
+            | "not_ready"
+            | "timeout"
+            | "network_error"
+            | "upload_registration_unavailable"
+            | "upload_registration_failed"
+            | "notebooklm_error"
+            | "failed_source_cleanup"
+            | "SensitiveData"
+            | "SnapshotError"
+            | "UploadUncertain"
+            | "remote_missing"
+            | "ConnectionError"
+            | "TimeoutError"
+            | "CapacityError"
+            | "operation_failed"
+    )
+}
+
+fn plan(r: &Request) -> Option<(Retry, &'static str)> {
+    if !admitted(&r.kind) {
+        return None;
+    }
+    let action = match r.kind.as_str() {
+        "auth_required" | "SourceQuota" => "retry_stop",
+        _ => "retry_continue",
+    };
+    retry_plan(r, action)
+}
+
+fn plan_observed(r: &ObservedRequest) -> Option<(Retry, &'static str)> {
+    if r.version != 2 || r.original_attempts != r.witness.attempts || !admitted(&r.witness.kind) {
+        return None;
+    }
+    // Python checks the actual exception class for SourceQuota, not the
+    // normalized diagnostic. Auth is code-based after cleanup. The caller
+    // must attest both its observed class/control flow and expected action;
+    // this process cannot independently inspect a Python exception.
+    let action = match r.exception_class {
+        ExceptionClass::SourceQuota => "retry_stop",
+        ExceptionClass::Ordinary if r.witness.kind == "auth_required" => "retry_stop",
+        ExceptionClass::Ordinary => "retry_continue",
+        _ => return None,
+    };
+    if r.expected_action != action {
+        return None;
+    }
+    retry_plan(&r.witness, action)
 }
 
 fn apply(tx: &Transaction<'_>, r: &Request, next: Retry) -> Option<bool> {
@@ -140,16 +211,19 @@ fn apply(tx: &Transaction<'_>, r: &Request, next: Retry) -> Option<bool> {
 }
 
 pub(super) fn run(fd: &str, mut out: impl Write) -> Option<()> {
-    let r: Request = read_request(fd, "/memfd:memory-failure-journal (deleted)")?;
-    let (next, action) = plan(&r)?;
-    let status = owner_transaction(&r.archive, r.device, r.inode, |tx| apply(tx, &r, next))?;
+    let packet: Packet = read_request(fd, "/memfd:memory-failure-journal (deleted)")?;
+    let (r, (next, action), version) = match &packet {
+        Packet::Legacy(r) => (r, plan(r)?, 1),
+        Packet::Observed(r) => (&r.witness, plan_observed(r)?, 2),
+    };
+    let status = owner_transaction(&r.archive, r.device, r.inode, |tx| apply(tx, r, next))?;
     let reply = if status == "committed" {
         json!({
-            "version": 1, "status": status, "action": action,
+            "version": version, "status": status, "action": action,
             "attempts": next.attempts, "next_bits": next.next_attempt.to_bits()
         })
     } else {
-        json!({"version": 1, "status": status})
+        json!({"version": version, "status": status})
     };
     writeln!(out, "{reply}").ok()?;
     out.flush().ok()
