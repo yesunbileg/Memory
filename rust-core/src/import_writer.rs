@@ -275,10 +275,9 @@ fn matched_prefix<'a>(
                 .updated_at
                 .filter(|clock| !clock.is_empty())
                 .or(m.timestamp);
-            if !clock_advanced
-                && same_text(row, 8, None).map_err(storage)?
-                && let Some(incoming) = incoming_version
-                && fallback == Some(incoming)
+            let checkpoint_missing = !clock_advanced && same_text(row, 8, None).map_err(storage)?;
+            if let Some(incoming) =
+                incoming_version.filter(|clock| checkpoint_missing && fallback == Some(*clock))
             {
                 restore_versions.push((m.id.as_str(), incoming));
                 continue;
