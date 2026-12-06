@@ -389,11 +389,7 @@ def test_enrolled_rust_launcher_checks_service_before_compatibility(
     fallback = tmp_path / "pinned-python"
     witness = tmp_path / "capture-stdin"
     python = sys.executable
-    fallback.write_text(
-        f"#!{python}\n"
-        "import pathlib\n"
-        f"pathlib.Path({str(witness)!r}).touch()\n"
-    )
+    fallback.write_text(f"#!{python}\nimport pathlib\npathlib.Path({str(witness)!r}).touch()\n")
     fallback.chmod(0o700)
     monkeypatch.setattr(native.sys, "executable", str(fallback))
     from ai_memory import _native_helpers

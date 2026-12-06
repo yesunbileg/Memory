@@ -26,8 +26,7 @@ from check_isolated_bound_append import (
 )
 
 HELPER = (
-    "import_writer::isolated_owner::transport::bound_tie_guest"
-    "::smoke_distinct_uid_bound_tie_helper"
+    "import_writer::isolated_owner::transport::bound_tie_guest::smoke_distinct_uid_bound_tie_helper"
 )
 CLOCK = 1767315600000
 NEWER = 1767402000000
@@ -57,7 +56,10 @@ def seed_tie(path):
         )
         store.connection.commit()
         assert save_packet(store, raw_packet(changed=False)) == {
-            "conversations": 1, "created": 0, "updated": 0, "unchanged": 1,
+            "conversations": 1,
+            "created": 0,
+            "updated": 0,
+            "unchanged": 1,
         }
     assert not Path(str(path) + "-wal").exists()
 
@@ -77,10 +79,14 @@ def client(socket_path, db_path):
             raise AssertionError("fixture's SQLite path not protected by service UID")
 
     def send(browser):
-        body = json.dumps({
-            "version": 1, "archive_instance_id": ARCHIVE,
-            "conversations": _normalize_packet(browser),
-        }, ensure_ascii=False).encode()
+        body = json.dumps(
+            {
+                "version": 1,
+                "archive_instance_id": ARCHIVE,
+                "conversations": _normalize_packet(browser),
+            },
+            ensure_ascii=False,
+        ).encode()
         response = _exchange(socket_path, SERVICE_UID, body, write=True)
         assert response.keys() == {"version", "archive_instance_id", "receipt"}
         assert response["archive_instance_id"] == ARCHIVE
@@ -122,14 +128,19 @@ def prove(test_binary, shipping_writer):
 
         refusal = subprocess.run(
             [shipping_writer, "--check-preprovisioned", archive, address, str(CLIENT_UID)],
-            **credential(SERVICE_UID), capture_output=True, timeout=15,
+            **credential(SERVICE_UID),
+            capture_output=True,
+            timeout=15,
         )
-        assert refusal.returncode == 1 and refusal.stderr.strip() == b"writer_preflight_state_refused"
+        assert (
+            refusal.returncode == 1 and refusal.stderr.strip() == b"writer_preflight_state_refused"
+        )
         assert not address.exists()
 
         helper = subprocess.Popen(
             [test_binary, "--ignored", "--exact", HELPER],
-            **credential(SERVICE_UID), stdin=subprocess.DEVNULL,
+            **credential(SERVICE_UID),
+            stdin=subprocess.DEVNULL,
             env=os.environ | {"MEMORY_BOUND_TIE_SYNTHETIC_ROOT": str(root)},
         )
         try:
@@ -147,7 +158,9 @@ def prove(test_binary, shipping_writer):
                     pass
             subprocess.run(
                 [sys.executable, __file__, "--client", address, db],
-                **credential(CLIENT_UID), timeout=30, check=True,
+                **credential(CLIENT_UID),
+                timeout=30,
+                check=True,
             )
             assert helper.wait(timeout=10) == 0
         finally:
@@ -170,15 +183,22 @@ def prove(test_binary, shipping_writer):
         ]
         assert all(
             actual[2][table] == before[2][table]
-            for table in actual[2] if table not in {"conversations", "checkpoints"}
+            for table in actual[2]
+            if table not in {"conversations", "checkpoints"}
         )
         assert actual[2]["conversations"][0][-1] == before[2]["conversations"][0][-1] + 1
-        alternate, = [row for row in actual[2]["checkpoints"] if row[1].startswith("capture-conflict:")]
+        (alternate,) = [
+            row for row in actual[2]["checkpoints"] if row[1].startswith("capture-conflict:")
+        ]
         assert json.loads(alternate[2])["messages"][0]["text"] == ALT
-        assert [row for row in actual[2]["checkpoints"] if row != alternate] == before[2]["checkpoints"]
+        assert [row for row in actual[2]["checkpoints"] if row != alternate] == before[2][
+            "checkpoints"
+        ]
         assert snapshot(original) == before
-        print("DUAL_UID_BOUND_TIE_PARITY_PASS: exact alternate retained once, canonical rows/caches and aliases untouched; replay receipt matches Python",
-              flush=True)
+        print(
+            "DUAL_UID_BOUND_TIE_PARITY_PASS: exact alternate retained once, canonical rows/caches and aliases untouched; replay receipt matches Python",
+            flush=True,
+        )
 
 
 def main():

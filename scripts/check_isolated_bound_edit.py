@@ -114,14 +114,19 @@ def prove(root_binary, ship_binary):
 
         refusal = subprocess.run(
             [ship_binary, "--check-preprovisioned", archive_dir, address, str(CLIENT_UID)],
-            **credential(SERVICE_UID), capture_output=True, timeout=15,
+            **credential(SERVICE_UID),
+            capture_output=True,
+            timeout=15,
         )
-        assert refusal.returncode == 1 and refusal.stderr.strip() == b"writer_preflight_state_refused"
+        assert (
+            refusal.returncode == 1 and refusal.stderr.strip() == b"writer_preflight_state_refused"
+        )
         assert not address.exists()
 
         helper = subprocess.Popen(
             [root_binary, "--ignored", "--exact", HELPER],
-            **credential(SERVICE_UID), stdin=subprocess.DEVNULL,
+            **credential(SERVICE_UID),
+            stdin=subprocess.DEVNULL,
             env=os.environ | {"MEMORY_BOUND_EDIT_SYNTHETIC_ROOT": str(root)},
         )
         try:
@@ -139,7 +144,9 @@ def prove(root_binary, ship_binary):
                     pass
             subprocess.run(
                 [sys.executable, __file__, "--client", address, destination],
-                **credential(CLIENT_UID), timeout=30, check=True,
+                **credential(CLIENT_UID),
+                timeout=30,
+                check=True,
             )
             assert helper.wait(timeout=10) == 0
         finally:
@@ -162,18 +169,23 @@ def prove(root_binary, ship_binary):
         assert all(initial[2][table] == actual[2][table] for table in unchanged)
         assert [row[5] for row in actual[2]["segments"]] == ["", "", "unrelated-retained-cache"]
         assert next(row for row in actual[2]["messages"] if row[3] == "sealed")[7] == NEW_TEXT
-        clock_before = next(row for row in initial[2]["checkpoints"] if row[1].startswith("message-version:"))
+        clock_before = next(
+            row for row in initial[2]["checkpoints"] if row[1].startswith("message-version:")
+        )
         clock_after = next(row for row in actual[2]["checkpoints"] if row[1] == clock_before[1])
         assert clock_before[0] != clock_after[0] and clock_before[2] != clock_after[2]
         sibling_before = next(
-            row for row in initial[2]["checkpoints"]
+            row
+            for row in initial[2]["checkpoints"]
             if row[1].startswith("message-version:") and row[1] != clock_before[1]
         )
         sibling_after = next(row for row in actual[2]["checkpoints"] if row[1] == sibling_before[1])
         assert sibling_before[0] != sibling_after[0] and sibling_before[2] == sibling_after[2]
         assert snapshot(seed_file) == initial
-        print("DUAL_UID_BOUND_EDIT_PARITY_PASS: sealed/open caches, version rowid and all typed rows match Python; aliases, receipts and immutable snapshots unchanged",
-              flush=True)
+        print(
+            "DUAL_UID_BOUND_EDIT_PARITY_PASS: sealed/open caches, version rowid and all typed rows match Python; aliases, receipts and immutable snapshots unchanged",
+            flush=True,
+        )
 
 
 def main():

@@ -29,9 +29,7 @@ def test_outbound_mask_runs_native_without_transmitting_literal(monkeypatch, tmp
         assert packet[:4] == b"MSK1"
         assert struct.unpack("<I", packet[4:8]) == (len(_SECRET),)
         assert list(struct.iter_unpack("<Ic", packet[8:])) == [
-            (offset, char.encode("ascii"))
-            for offset, char in enumerate(_SECRET)
-            if char in "\r\n"
+            (offset, char.encode("ascii")) for offset, char in enumerate(_SECRET) if char in "\r\n"
         ]
         assert kwargs["capture_output"] and kwargs["timeout"] == 2
         invoked.append(packet)
@@ -45,7 +43,10 @@ def test_outbound_mask_runs_native_without_transmitting_literal(monkeypatch, tmp
     assert privacy.snapshot_sha256(result) == hashlib.sha256(_EXPECTED.encode("utf-8")).hexdigest()
 
 
-@pytest.mark.parametrize("failure", ["timeout", "error", "stderr", "literal", "bad_length", "lost_break", "swapped_breaks"])
+@pytest.mark.parametrize(
+    "failure",
+    ["timeout", "error", "stderr", "literal", "bad_length", "lost_break", "swapped_breaks"],
+)
 def test_invalid_native_output_keeps_exact_verified_redaction(monkeypatch, tmp_path, failure):
     binary = tmp_path / "local-helper"
     binary.touch()

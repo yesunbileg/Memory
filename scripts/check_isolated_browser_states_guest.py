@@ -35,7 +35,7 @@ def client(endpoint, home, node, scenario, state):
         original = sys.executable
         compat = home / "compat-python"
         compat.write_text(
-            '#!/bin/sh\n'
+            "#!/bin/sh\n"
             '[ "$#" -eq 4 ] && [ "$1" = "-m" ] && [ "$2" = "ai_memory.native" ] && \n'
             '  [ "$3" = "--isolated-normalize-only" ] || exit 91\n'
             'printf "%s\\n" "$4" >> "$HOME/compat.log"\n'
@@ -115,7 +115,6 @@ def drop_workspace_receipt(endpoint, marker):
                 # No reply after actual capture bytes; this fault peer owns no archive.
 
 
-
 def fingerprint(db):
     """The logical rows and durable DB/WAL bytes must remain identical."""
     names = [db, Path(str(db) + "-wal")]
@@ -134,7 +133,9 @@ def run(binary, node, scenario, schema, parent):
     with tempfile.TemporaryDirectory(prefix="mw-states-", dir=parent) as directory:
         root = Path(directory)
         root.chmod(0o755)
-        browser, foreign, runtime, archive, workspace = [root / name for name in ("b", "f", "r", "a", "w")]
+        browser, foreign, runtime, archive, workspace = [
+            root / name for name in ("b", "f", "r", "a", "w")
+        ]
         other = SERVICE_UID + 2
         for path, uid, mode in (
             (browser, CLIENT_UID, 0o700),

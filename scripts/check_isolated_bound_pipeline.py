@@ -69,7 +69,10 @@ def seed_pipeline(path):
         )
         store.connection.commit()
         assert save_packet(store, packet("seed")) == {
-            "conversations": 1, "created": 0, "updated": 0, "unchanged": 1,
+            "conversations": 1,
+            "created": 0,
+            "updated": 0,
+            "unchanged": 1,
         }
     assert not Path(str(path) + "-wal").exists()
 
@@ -98,27 +101,37 @@ def client(socket_path, db_file):
             raise AssertionError("client obtained a direct SQLite handle")
 
     for case in CASES:
-        frame = json.dumps({
-            "version": 1, "archive_instance_id": ARCHIVE,
-            "conversations": _normalize_packet(packet(case)),
-        }, ensure_ascii=False).encode()
+        frame = json.dumps(
+            {
+                "version": 1,
+                "archive_instance_id": ARCHIVE,
+                "conversations": _normalize_packet(packet(case)),
+            },
+            ensure_ascii=False,
+        ).encode()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(10)
             sock.connect(str(socket_path))
             assert _verified_peer(sock, SERVICE_UID)
             sock.sendall(struct.pack("!I", len(frame)) + frame)
             sock.shutdown(socket.SHUT_WR)
-            length, = struct.unpack("!I", receive(sock, 4))
+            (length,) = struct.unpack("!I", receive(sock, 4))
             assert 0 < length <= 4096
             response = json.loads(receive(sock, length))
             assert sock.recv(1) == b""
         if case in {"append-aba", "edit-swap"}:
-            assert response == {"version": 1, "error": "provider_binding_changed", "retryable": True}
+            assert response == {
+                "version": 1,
+                "error": "provider_binding_changed",
+                "retryable": True,
+            }
         elif case == "edit-rollback":
             assert response == {"version": 1, "error": "fixture_rollback"}
         else:
             assert response == {
-                "version": 1, "archive_instance_id": ARCHIVE, "receipt": receipt_for(case),
+                "version": 1,
+                "archive_instance_id": ARCHIVE,
+                "receipt": receipt_for(case),
             }
         print(case, flush=True)
         assert sys.stdin.readline() == "verified\n"
@@ -149,14 +162,17 @@ def run(test_binary, writer_binary):
 
         gate = subprocess.run(
             [writer_binary, "--check-preprovisioned", archive, address, str(CLIENT_UID)],
-            **credential(SERVICE_UID), capture_output=True, timeout=15,
+            **credential(SERVICE_UID),
+            capture_output=True,
+            timeout=15,
         )
         assert gate.returncode == 1 and gate.stderr.strip() == b"writer_preflight_state_refused"
         assert not address.exists()
 
         helper = subprocess.Popen(
             [test_binary, "--ignored", "--exact", HELPER],
-            **credential(SERVICE_UID), stdin=subprocess.DEVNULL,
+            **credential(SERVICE_UID),
+            stdin=subprocess.DEVNULL,
             env=os.environ | {"MEMORY_BOUND_PIPELINE_SYNTHETIC_ROOT": str(root)},
         )
         proc = None
@@ -179,7 +195,9 @@ def run(test_binary, writer_binary):
 
             proc = subprocess.Popen(
                 [sys.executable, __file__, "--client", address, db_path],
-                **credential(CLIENT_UID), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                **credential(CLIENT_UID),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
                 text=True,
             )
             with Store(oracle, existing=True) as legacy:
@@ -196,8 +214,7 @@ def run(test_binary, writer_binary):
                     if case in {"append-aba", "edit-swap", "edit-rollback", "replay"}:
                         assert previous == observed
                     previous = observed
-                    print(f"DUAL_UID_BOUND_PIPELINE_STEP_PASS: {case}; 14 typed tables",
-                          flush=True)
+                    print(f"DUAL_UID_BOUND_PIPELINE_STEP_PASS: {case}; 14 typed tables", flush=True)
                     proc.stdin.write("verified\n")
                     proc.stdin.flush()
             proc.stdin.close()
@@ -214,17 +231,17 @@ def run(test_binary, writer_binary):
         final = snapshot(db_path)
         assert len(final[2]["messages"]) == len(baseline[2]["messages"]) + 1
         assert final[2]["conversations"][0][-1] == baseline[2]["conversations"][0][-1] + 3
-        assert [
-            row for row in final[2]["checkpoints"] if row[1].startswith("capture-conflict:")
-        ]
+        assert [row for row in final[2]["checkpoints"] if row[1].startswith("capture-conflict:")]
         assert all(
             final[2][key] == baseline[2][key]
             for key in baseline[2]
             if key not in {"conversations", "messages", "checkpoints", "segments"}
         )
         assert snapshot(seed_file) == baseline
-        print("DUAL_UID_BOUND_PIPELINE_PASS: same WAL owner; append/edit/tie/replay, stale binding and rollback matched Python; shipping gate refused",
-              flush=True)
+        print(
+            "DUAL_UID_BOUND_PIPELINE_PASS: same WAL owner; append/edit/tie/replay, stale binding and rollback matched Python; shipping gate refused",
+            flush=True,
+        )
 
 
 def main():

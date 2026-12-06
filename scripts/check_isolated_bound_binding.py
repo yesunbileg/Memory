@@ -83,7 +83,7 @@ def client(socket_path, db_path):
             assert _verified_peer(peer, SERVICE_UID)
             peer.sendall(struct.pack("!I", len(payload)) + payload)
             peer.shutdown(socket.SHUT_WR)
-            size, = struct.unpack("!I", exact(peer, 4))
+            (size,) = struct.unpack("!I", exact(peer, 4))
             assert 1 <= size <= 4096
             value = json.loads(exact(peer, size))
             assert peer.recv(1) == b""
@@ -92,7 +92,8 @@ def client(socket_path, db_path):
     assert send() == SCOPE_CHANGED
     assert send() == SCOPE_CHANGED
     assert send() == {
-        "version": 1, "archive_instance_id": ARCHIVE,
+        "version": 1,
+        "archive_instance_id": ARCHIVE,
         "receipt": {"conversations": 0, "created": 0, "updated": 0, "unchanged": 0},
     }
 
@@ -121,14 +122,20 @@ def run(test_binary, writer_binary):
         address = runtime / "w"
         preflight = subprocess.run(
             [writer_binary, "--check-preprovisioned", archive, address, str(CLIENT_UID)],
-            **credential(SERVICE_UID), capture_output=True, timeout=15,
+            **credential(SERVICE_UID),
+            capture_output=True,
+            timeout=15,
         )
-        assert preflight.returncode == 1 and preflight.stderr.strip() == b"writer_preflight_state_refused"
+        assert (
+            preflight.returncode == 1
+            and preflight.stderr.strip() == b"writer_preflight_state_refused"
+        )
         assert not address.exists()
 
         helper = subprocess.Popen(
             [test_binary, "--ignored", "--exact", HELPER],
-            **credential(SERVICE_UID), stdin=subprocess.DEVNULL,
+            **credential(SERVICE_UID),
+            stdin=subprocess.DEVNULL,
             env=os.environ | {"MEMORY_BOUND_BINDING_SYNTHETIC_ROOT": str(root)},
         )
         try:
@@ -146,7 +153,9 @@ def run(test_binary, writer_binary):
                     pass
             subprocess.run(
                 [sys.executable, __file__, "--client", address, db],
-                **credential(CLIENT_UID), timeout=30, check=True,
+                **credential(CLIENT_UID),
+                timeout=30,
+                check=True,
             )
             assert helper.wait(timeout=15) == 0
         finally:
@@ -157,11 +166,13 @@ def run(test_binary, writer_binary):
         actual = snapshot(db)
         assert actual[:2] == before[:2]
         assert all(actual[2][key] == before[2][key] for key in before[2] if key != "checkpoints")
-        probe, = [r for r in actual[2]["checkpoints"] if r[1] == "bound-witness-probe"]
+        (probe,) = [r for r in actual[2]["checkpoints"] if r[1] == "bound-witness-probe"]
         assert [r for r in actual[2]["checkpoints"] if r != probe] == before[2]["checkpoints"]
         assert snapshot(seed_file) == before
-        print("DUAL_UID_BOUND_BINDING_FENCE_PASS: swap and ABA refused before mutation; stable witness committed one synthetic probe; scope remains disabled",
-              flush=True)
+        print(
+            "DUAL_UID_BOUND_BINDING_FENCE_PASS: swap and ABA refused before mutation; stable witness committed one synthetic probe; scope remains disabled",
+            flush=True,
+        )
 
 
 def main():

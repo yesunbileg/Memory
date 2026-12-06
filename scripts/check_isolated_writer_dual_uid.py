@@ -25,8 +25,11 @@ PACKET = {
     "source": "synthetic",
     "adapter": "chatgpt-web",
     "conversations": [
-        {"externalId": "smoke", "title": "Монгол 🦀",
-         "messages": [{"id": "one", "role": "user", "content": "Synthetic question"}]},
+        {
+            "externalId": "smoke",
+            "title": "Монгол 🦀",
+            "messages": [{"id": "one", "role": "user", "content": "Synthetic question"}],
+        },
     ],
 }
 QUERIES = (
@@ -49,8 +52,7 @@ def credential(uid):
 def provision(filename, schema):
     with closing(sqlite3.connect(filename)) as db:
         db.executescript(schema.read_text(encoding="utf-8"))
-        db.execute("INSERT INTO settings VALUES ('archive_instance_id',?)",
-                   (json.dumps(INSTANCE),))
+        db.execute("INSERT INTO settings VALUES ('archive_instance_id',?)", (json.dumps(INSTANCE),))
         db.commit()
         assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
     filename.chmod(0o600)
@@ -150,11 +152,27 @@ def test_enrolled_launcher(socket_path, service_uid):
     extension = "a" * 32
     enrolled = subprocess.run(
         [
-            sys.executable, "-m", "ai_memory.native", "--enroll-isolated", "--reviewed",
-            "--archive-instance-id", INSTANCE, "--extension-id", extension, "--browser",
-            "chromium", "--socket", socket_path, "--service-uid", str(service_uid),
+            sys.executable,
+            "-m",
+            "ai_memory.native",
+            "--enroll-isolated",
+            "--reviewed",
+            "--archive-instance-id",
+            INSTANCE,
+            "--extension-id",
+            extension,
+            "--browser",
+            "chromium",
+            "--socket",
+            socket_path,
+            "--service-uid",
+            str(service_uid),
         ],
-        env=env, check=True, capture_output=True, text=True, timeout=25,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=25,
     )
     installation = json.loads(enrolled.stdout)
     if os.environ.get("MEMORY_GUEST_EXPECT_RUST_NATIVE") == "1":
@@ -170,8 +188,12 @@ def test_enrolled_launcher(socket_path, service_uid):
         origin = manifest["allowed_origins"][0] if browser_origin is None else browser_origin
         framed = json.dumps(payload).encode("utf-8")
         result = subprocess.run(
-            [manifest["path"], origin], input=struct.pack("=I", len(framed)) + framed,
-            env=env, check=True, capture_output=True, timeout=25,
+            [manifest["path"], origin],
+            input=struct.pack("=I", len(framed)) + framed,
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=25,
         ).stdout
         assert len(result) >= 4
         assert struct.unpack("=I", result[:4]) == (len(result) - 4,)
@@ -185,17 +207,24 @@ def test_enrolled_launcher(socket_path, service_uid):
     assert exchange(paired, {"op": "check", "archive_instance_id": OTHER_INSTANCE}) == {
         "error": "archive_changed",
     }
-    assert exchange(prefixed, {"op": "discover"}, browser_origin="chrome-extension://" + "b" * 32 + "/") == {
+    assert exchange(
+        prefixed, {"op": "discover"}, browser_origin="chrome-extension://" + "b" * 32 + "/"
+    ) == {
         "error": "unauthorized",
     }
     PACKET["conversations"][0]["messages"].append(
         {"id": "two", "role": "assistant", "content": "Synthetic answer"},
     )
     assert exchange(paired, PACKET) == {
-        "conversations": 1, "created": 0, "updated": 0, "unchanged": 1,
+        "conversations": 1,
+        "created": 0,
+        "updated": 0,
+        "unchanged": 1,
     }
-    print("DUAL_UID_ENROLLED_LAUNCHER_PASS: discover, check, origin denial, idempotent capture",
-          flush=True)
+    print(
+        "DUAL_UID_ENROLLED_LAUNCHER_PASS: discover, check, origin denial, idempotent capture",
+        flush=True,
+    )
 
 
 def unauthorized_probe(socket_path):
@@ -205,8 +234,14 @@ def unauthorized_probe(socket_path):
         peer.settimeout(3)
         peer.connect(str(socket_path))
         try:
-            raw = json.dumps({"version": 1, "op": "show", "archive_instance_id": INSTANCE,
-                              "chat_id": synthetic_chat_id()}).encode()
+            raw = json.dumps(
+                {
+                    "version": 1,
+                    "op": "show",
+                    "archive_instance_id": INSTANCE,
+                    "chat_id": synthetic_chat_id(),
+                }
+            ).encode()
             peer.sendall(struct.pack("!I", len(raw)) + raw)
             peer.shutdown(socket.SHUT_WR)
             assert peer.recv(1) == b""
@@ -219,9 +254,19 @@ def smoke_cli_reads(cli_binary, socket_path, client_home):
 
     def invoke(*args, uid=CLIENT_UID, archive=INSTANCE, service=SERVICE_UID):
         return subprocess.run(
-            [cli_binary, "--isolated-socket", socket_path, "--isolated-service-uid",
-             str(service), "--isolated-archive-id", archive, *args],
-            **credential(uid), capture_output=True, timeout=20,
+            [
+                cli_binary,
+                "--isolated-socket",
+                socket_path,
+                "--isolated-service-uid",
+                str(service),
+                "--isolated-archive-id",
+                archive,
+                *args,
+            ],
+            **credential(uid),
+            capture_output=True,
+            timeout=20,
         )
 
     for command, args in (("status", ()), ("show", (identity,))):
@@ -240,8 +285,9 @@ def smoke_cli_reads(cli_binary, socket_path, client_home):
         reply = json.loads(result.stdout)
         assert set(reply) == {"error"} and reply["error"]["code"] == expected
 
-    print("DUAL_UID_RUST_CLI_PASS: canonical status/show, foreign archive and UID denied",
-          flush=True)
+    print(
+        "DUAL_UID_RUST_CLI_PASS: canonical status/show, foreign archive and UID denied", flush=True
+    )
 
 
 def run(binary, schema, work_parent, cli_binary=None):
@@ -271,16 +317,21 @@ def run(binary, schema, work_parent, cli_binary=None):
         socket_path = runtime / "w"
         args = [archive, socket_path, str(CLIENT_UID)]
         preflight = subprocess.run(
-            [binary, "--check-preprovisioned", *args], **credential(SERVICE_UID),
-            capture_output=True, text=True, timeout=15,
+            [binary, "--check-preprovisioned", *args],
+            **credential(SERVICE_UID),
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
         assert preflight.returncode == 0, preflight.stderr
         assert preflight.stdout == "writer_preflight_ok_not_activated\n"
         assert not socket_path.exists() and rows(filename) == [[], [], []]
 
         daemon = subprocess.Popen(
-            [binary, "--preprovisioned", *args], **credential(SERVICE_UID),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            [binary, "--preprovisioned", *args],
+            **credential(SERVICE_UID),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
         )
         try:
             expires = time.monotonic() + 10
@@ -293,7 +344,9 @@ def run(binary, schema, work_parent, cli_binary=None):
             unauthorized_probe(socket_path)
             subprocess.run(
                 [sys.executable, __file__, "--unauthorized-probe", socket_path],
-                **credential(SERVICE_UID + 2), timeout=10, check=True,
+                **credential(SERVICE_UID + 2),
+                timeout=10,
+                check=True,
             )
             for uid, action in (
                 (SERVICE_UID + 2, "wrong_service"),
@@ -304,7 +357,8 @@ def run(binary, schema, work_parent, cli_binary=None):
             ):
                 subprocess.run(
                     [sys.executable, __file__, "--child", socket_path, filename, str(uid), action],
-                    **credential(CLIENT_UID), timeout=90 if action == "launcher" else 30,
+                    **credential(CLIENT_UID),
+                    timeout=90 if action == "launcher" else 30,
                     check=True,
                 )
                 if action in ("wrong_service", "status"):
@@ -337,20 +391,31 @@ def run(binary, schema, work_parent, cli_binary=None):
             )
             save_packet(store, PACKET)
             save_packet(store, PACKET)
-            expected_status = (json.dumps(store.status(), ensure_ascii=False, indent=2) + "\n").encode()
-            expected_show = (json.dumps(
-                store.get_conversation(synthetic_chat_id()), ensure_ascii=False, indent=2,
-            ) + "\n").encode()
+            expected_status = (
+                json.dumps(store.status(), ensure_ascii=False, indent=2) + "\n"
+            ).encode()
+            expected_show = (
+                json.dumps(
+                    store.get_conversation(synthetic_chat_id()),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n"
+            ).encode()
             assert (client_home / "projected-status.json").read_bytes() == expected_status
             assert (client_home / "projected-show.json").read_bytes() == expected_show
         assert rows(filename) == rows(reference)
         with closing(sqlite3.connect(filename)) as db:
             assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        print("DUAL_UID_PROJECTIONS_PASS: exact status/show bytes, mismatches denied, no writes",
-              flush=True)
-        print("DUAL_UID_WRITER_SMOKE_PASS: authenticated service/client, denied legacy access, exact rows",
-              flush=True)
+        print(
+            "DUAL_UID_PROJECTIONS_PASS: exact status/show bytes, mismatches denied, no writes",
+            flush=True,
+        )
+        print(
+            "DUAL_UID_WRITER_SMOKE_PASS: authenticated service/client, denied legacy access, exact rows",
+            flush=True,
+        )
 
 
 def normalized_pages(data):
@@ -401,9 +466,13 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
             )
             save_packet(store, followup)
             expected = rows(portable)
-            expected_status = (json.dumps(store.status(), ensure_ascii=False, indent=2) + "\n").encode()
+            expected_status = (
+                json.dumps(store.status(), ensure_ascii=False, indent=2) + "\n"
+            ).encode()
             expected_show = (
-                json.dumps(store.get_conversation(synthetic_chat_id()), ensure_ascii=False, indent=2)
+                json.dumps(
+                    store.get_conversation(synthetic_chat_id()), ensure_ascii=False, indent=2
+                )
                 + "\n"
             ).encode()
         with closing(sqlite3.connect(portable)) as db:
@@ -425,16 +494,24 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
         socket_path = runtime / "w"
         destination = archive / "archive.sqlite"
 
-        def send(*, expected_identity=INSTANCE, expected_sha=sha, peer=CLIENT_UID,
-                 input_path=portable, operation="--provision-portable"):
+        def send(
+            *,
+            expected_identity=INSTANCE,
+            expected_sha=sha,
+            peer=CLIENT_UID,
+            input_path=portable,
+            operation="--provision-portable",
+        ):
             # Only root opens the original portable fixture and only for
             # reading. The restricted service receives that descriptor on
             # stdin, never a path it can reopen or replace.
             with input_path.open("rb") as source:
                 return subprocess.run(
-                    [binary, operation, archive, str(peer), expected_identity,
-                     expected_sha],
-                    **credential(SERVICE_UID), stdin=source, capture_output=True, timeout=40,
+                    [binary, operation, archive, str(peer), expected_identity, expected_sha],
+                    **credential(SERVICE_UID),
+                    stdin=source,
+                    capture_output=True,
+                    timeout=40,
                 )
 
         bound = root / "bound.sqlite"
@@ -472,7 +549,9 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
         assert report["schema_sha256"] == portable_schema_witness(bound)
         assert report["published"] is False and report["activated"] is False
         assert report["assessment"]["offline_scope_admitted"] is False
-        observed = {row["contract"]: row["witness_rows"] for row in report["assessment"]["blockers"]}
+        observed = {
+            row["contract"]: row["witness_rows"] for row in report["assessment"]["blockers"]
+        }
         assert observed == {
             "notebook_binding_and_legacy_ownership": 1,
             "docs_revision_and_browser_session_handoff": 1,
@@ -485,10 +564,18 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
             "pending_sync_recovery_and_request_ack": 1,
             "immutable_outbound_payload_and_legacy_replay": 1,
         }
-        assert all(needle not in dry.stdout for needle in (b"do-not-echo", b"private-", b"secret-hash"))
-        assert bound.read_bytes() == old_bound and not any(archive.iterdir()) and not socket_path.exists()
-        print("DUAL_UID_BOUND_ASSESSMENT_PASS: exact blockers only, no values, no publication or activation",
-              flush=True)
+        assert all(
+            needle not in dry.stdout for needle in (b"do-not-echo", b"private-", b"secret-hash")
+        )
+        assert (
+            bound.read_bytes() == old_bound
+            and not any(archive.iterdir())
+            and not socket_path.exists()
+        )
+        print(
+            "DUAL_UID_BOUND_ASSESSMENT_PASS: exact blockers only, no values, no publication or activation",
+            flush=True,
+        )
         for params, error in (
             ({"peer": SERVICE_UID}, "provision_directory_unverified"),
             ({"expected_sha": "f" * 64}, "provision_input_unverified"),
@@ -504,7 +591,9 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
         dst = destination.stat()
         assert not socket_path.exists()
         assert {p.name for p in archive.iterdir()} == {"archive.sqlite"}
-        assert dst.st_uid == SERVICE_UID and stat.S_IMODE(dst.st_mode) == 0o600 and dst.st_nlink == 1
+        assert (
+            dst.st_uid == SERVICE_UID and stat.S_IMODE(dst.st_mode) == 0o600 and dst.st_nlink == 1
+        )
         # Inspect a private administrative copy so the fixture's root user
         # cannot accidentally create root-owned SQLite WAL/SHM files in the
         # service directory before the genuine nonroot preflight.
@@ -515,29 +604,42 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
         assert published[18:20] == bytes([2, 2])
         assert normalized_pages(observed_bytes) == normalized_pages(published)
         assert receipt == {
-            "version": 1, "archive_instance_id": INSTANCE, "source_sha256": sha,
+            "version": 1,
+            "archive_instance_id": INSTANCE,
+            "source_sha256": sha,
             "provisioned_sha256": hashlib.sha256(published).hexdigest(),
             "normalized_page_sha256": hashlib.sha256(normalized_pages(published)).hexdigest(),
-            "schema_sha256": portable_schema_witness(portable), "bytes": len(observed_bytes),
+            "schema_sha256": portable_schema_witness(portable),
+            "bytes": len(observed_bytes),
             "activated": False,
         }
         assert receipt["schema_sha256"] == portable_schema_witness(witness_copy)
         have = send()
         assert have.returncode == 1 and have.stderr.strip() == b"provision_destination_exists"
         assert destination.stat().st_ino == dst.st_ino and destination.read_bytes() == published
-        assert portable.read_bytes() == observed_bytes and portable.stat().st_mtime_ns == st.st_mtime_ns
+        assert (
+            portable.read_bytes() == observed_bytes
+            and portable.stat().st_mtime_ns == st.st_mtime_ns
+        )
 
         args = [archive, socket_path, str(CLIENT_UID)]
         checked = subprocess.run(
-            [binary, "--check-preprovisioned", *args], **credential(SERVICE_UID),
-            capture_output=True, timeout=20, check=True,
+            [binary, "--check-preprovisioned", *args],
+            **credential(SERVICE_UID),
+            capture_output=True,
+            timeout=20,
+            check=True,
         )
         assert checked.stdout == b"writer_preflight_ok_not_activated\n" and not socket_path.exists()
-        print("DUAL_UID_PROVISION_PASS: exact pages/schema/identity, private fresh inode, not activated",
-              flush=True)
+        print(
+            "DUAL_UID_PROVISION_PASS: exact pages/schema/identity, private fresh inode, not activated",
+            flush=True,
+        )
         daemon = subprocess.Popen(
-            [binary, "--preprovisioned", *args], **credential(SERVICE_UID),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            [binary, "--preprovisioned", *args],
+            **credential(SERVICE_UID),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
         )
         try:
             expires = time.monotonic() + 10
@@ -547,12 +649,23 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
             unauthorized_probe(socket_path)
             subprocess.run(
                 [sys.executable, __file__, "--unauthorized-probe", socket_path],
-                **credential(SERVICE_UID + 2), timeout=10, check=True,
+                **credential(SERVICE_UID + 2),
+                timeout=10,
+                check=True,
             )
             subprocess.run(
-                [sys.executable, __file__, "--child", socket_path, destination,
-                 str(SERVICE_UID), "projection"],
-                **credential(CLIENT_UID), timeout=45, check=True,
+                [
+                    sys.executable,
+                    __file__,
+                    "--child",
+                    socket_path,
+                    destination,
+                    str(SERVICE_UID),
+                    "projection",
+                ],
+                **credential(CLIENT_UID),
+                timeout=45,
+                check=True,
             )
             assert (client_home / "projected-status.json").read_bytes() == expected_status
             assert (client_home / "projected-show.json").read_bytes() == expected_show
@@ -560,9 +673,18 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
                 smoke_cli_reads(cli_binary, socket_path, client_home)
             if os.environ.get("MEMORY_GUEST_EXPECT_RUST_NATIVE") == "1":
                 subprocess.run(
-                    [sys.executable, __file__, "--child", socket_path, destination,
-                     str(SERVICE_UID), "launcher"],
-                    **credential(CLIENT_UID), timeout=90, check=True,
+                    [
+                        sys.executable,
+                        __file__,
+                        "--child",
+                        socket_path,
+                        destination,
+                        str(SERVICE_UID),
+                        "launcher",
+                    ],
+                    **credential(CLIENT_UID),
+                    timeout=90,
+                    check=True,
                 )
             assert rows(destination) == expected
         finally:
@@ -573,8 +695,10 @@ def provision_existing(binary, schema, work_parent, cli_binary=None):
                 daemon.kill()
                 daemon.wait()
         assert portable.read_bytes() == observed_bytes
-        print("DUAL_UID_MIGRATED_PROJECTIONS_PASS: original rows and canonical read bytes; foreign access denied",
-              flush=True)
+        print(
+            "DUAL_UID_MIGRATED_PROJECTIONS_PASS: original rows and canonical read bytes; foreign access denied",
+            flush=True,
+        )
 
 
 def main():

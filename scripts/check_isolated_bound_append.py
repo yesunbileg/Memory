@@ -66,7 +66,9 @@ def snapshot(path):
         for kind, name, *_ in schema:
             if kind == "table":
                 escaped = name.replace('"', '""')
-                tables[name] = db.execute(f'SELECT rowid,* FROM "{escaped}" ORDER BY rowid').fetchall()
+                tables[name] = db.execute(
+                    f'SELECT rowid,* FROM "{escaped}" ORDER BY rowid'
+                ).fetchall()
         version = db.execute("PRAGMA user_version").fetchone()[0]
         assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -95,7 +97,9 @@ def seed(path):
     with Store(path) as store:
         db = store.connection
         db.execute("INSERT INTO settings VALUES ('archive_instance_id',?)", [json.dumps(ARCHIVE)])
-        db.execute("INSERT INTO settings VALUES ('bound_append_test_marker',?)", [json.dumps(MARKER)])
+        db.execute(
+            "INSERT INTO settings VALUES ('bound_append_test_marker',?)", [json.dumps(MARKER)]
+        )
         db.execute("INSERT INTO settings VALUES ('notebook_id',?)", ['"synthetic-bound-provider"'])
         db.commit()
         assert save_packet(store, PACKET)["created"] == 1
@@ -169,7 +173,9 @@ def prove(root_binary, ship_binary):
 
         refusal = subprocess.run(
             [ship_binary, "--check-preprovisioned", archive_dir, address, str(CLIENT_UID)],
-            **credential(SERVICE_UID), capture_output=True, timeout=15,
+            **credential(SERVICE_UID),
+            capture_output=True,
+            timeout=15,
         )
         assert refusal.returncode == 1
         assert refusal.stderr.strip() == b"writer_preflight_state_refused"
@@ -177,7 +183,8 @@ def prove(root_binary, ship_binary):
 
         helper = subprocess.Popen(
             [root_binary, "--ignored", "--exact", HELPER],
-            **credential(SERVICE_UID), stdin=subprocess.DEVNULL,
+            **credential(SERVICE_UID),
+            stdin=subprocess.DEVNULL,
             env=os.environ | {"MEMORY_BOUND_APPEND_SYNTHETIC_ROOT": str(root)},
         )
         try:
@@ -195,7 +202,9 @@ def prove(root_binary, ship_binary):
                     pass
             subprocess.run(
                 [sys.executable, __file__, "--client", address, destination],
-                **credential(CLIENT_UID), timeout=25, check=True,
+                **credential(CLIENT_UID),
+                timeout=25,
+                check=True,
             )
             assert helper.wait(timeout=10) == 0
         finally:
@@ -220,8 +229,10 @@ def prove(root_binary, ship_binary):
         assert open_segment[2:] == ("open", 1, "2026-01-02", "", 8)
         assert len(actual[2]["messages"]) == 3
         assert actual[2]["conversations"][0][-1] == baseline[2]["conversations"][0][-1] + 1
-        print("DUAL_UID_BOUND_APPEND_PARITY_PASS: open cache invalidated; all typed tables, schema and receipts match Python; production gate refused",
-              flush=True)
+        print(
+            "DUAL_UID_BOUND_APPEND_PARITY_PASS: open cache invalidated; all typed tables, schema and receipts match Python; production gate refused",
+            flush=True,
+        )
 
 
 def main():

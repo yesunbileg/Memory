@@ -83,7 +83,7 @@ def test_strict_client_wire_receipt_and_commit_uncertainty(monkeypatch, reply, e
     def serve():
         with server:
             server.settimeout(2)
-            length, = struct.unpack("!I", exact(server, 4))
+            (length,) = struct.unpack("!I", exact(server, 4))
             received.append(json.loads(exact(server, length)))
             assert server.recv(1) == b""
             response = {
@@ -95,7 +95,10 @@ def test_strict_client_wire_receipt_and_commit_uncertainty(monkeypatch, reply, e
                 response["archive_instance_id"] = "different"
             if reply == "wrong_cardinality":
                 response["receipt"] = {
-                    "conversations": 2, "created": 1, "updated": 1, "unchanged": 0,
+                    "conversations": 2,
+                    "created": 1,
+                    "updated": 1,
+                    "unchanged": 0,
                 }
             if reply == "explicit_refusal":
                 response = {"version": 1, "error": "requires_reconciliation"}
@@ -105,7 +108,9 @@ def test_strict_client_wire_receipt_and_commit_uncertainty(monkeypatch, reply, e
             if reply == "short":
                 server.sendall(struct.pack("!I", len(body)) + body[:3])
             else:
-                server.sendall(struct.pack("!I", len(body)) + body + (b"x" if reply == "trailing" else b""))
+                server.sendall(
+                    struct.pack("!I", len(body)) + body + (b"x" if reply == "trailing" else b"")
+                )
 
     worker = threading.Thread(target=serve)
     worker.start()
@@ -128,15 +133,27 @@ def test_strict_client_wire_receipt_and_commit_uncertainty(monkeypatch, reply, e
         (None, {"version": 1, "status": "ok", "archive_instance_id": ARCHIVE}, None, "identity"),
         (ARCHIVE, {"version": 1, "status": "ok", "archive_instance_id": ARCHIVE}, None, "check"),
         (ARCHIVE, {"version": 1, "error": "archive_changed"}, "archive_changed", "check"),
-        (ARCHIVE, {"version": 1, "status": "ok", "archive_instance_id": "f" * 32},
-         "writer_unavailable", "check"),
-        (None, {"version": 1, "status": "ok", "archive_instance_id": ARCHIVE, "extra": []},
-         "writer_unavailable", "identity"),
+        (
+            ARCHIVE,
+            {"version": 1, "status": "ok", "archive_instance_id": "f" * 32},
+            "writer_unavailable",
+            "check",
+        ),
+        (
+            None,
+            {"version": 1, "status": "ok", "archive_instance_id": ARCHIVE, "extra": []},
+            "writer_unavailable",
+            "identity",
+        ),
         (None, None, "writer_unavailable", "identity"),
     ],
 )
 def test_identity_wire_correlation_without_sqlite_or_commit_error(
-    monkeypatch, expected, response, error, operation,
+    monkeypatch,
+    expected,
+    response,
+    error,
+    operation,
 ):
     client, server = socket.socketpair()
     monkeypatch.setattr(writer.socket, "socket", lambda *_: ConnectedTestSocket(client))
@@ -146,7 +163,7 @@ def test_identity_wire_correlation_without_sqlite_or_commit_error(
     def serve():
         with server:
             server.settimeout(2)
-            length, = struct.unpack("!I", exact(server, 4))
+            (length,) = struct.unpack("!I", exact(server, 4))
             received.append(json.loads(exact(server, length)))
             assert server.recv(1) == b""
             if response is not None:
@@ -160,9 +177,14 @@ def test_identity_wire_correlation_without_sqlite_or_commit_error(
             with pytest.raises(writer.BrowserWriterError, match=error):
                 writer.query_browser_writer_identity(Path("/synthetic/socket"), 1234, expected)
         else:
-            assert writer.query_browser_writer_identity(
-                Path("/synthetic/socket"), 1234, expected,
-            ) == ARCHIVE
+            assert (
+                writer.query_browser_writer_identity(
+                    Path("/synthetic/socket"),
+                    1234,
+                    expected,
+                )
+                == ARCHIVE
+            )
     finally:
         worker.join(timeout=3)
     assert received == [
@@ -187,7 +209,10 @@ def test_projection_round_trips_canonical_bytes_without_client_archive(monkeypat
     operation = "status" if chat_id is None else "show"
     pretty = '{\n  "id": "CG-synthetic",\n  "title": "Монгол 🦀"\n}\n'
     response = {
-        "version": 1, "archive_instance_id": ARCHIVE, "projection": operation, "payload": pretty,
+        "version": 1,
+        "archive_instance_id": ARCHIVE,
+        "projection": operation,
+        "payload": pretty,
     }
     packet = {"version": 1, "op": operation, "archive_instance_id": ARCHIVE}
     if chat_id is not None:
@@ -212,10 +237,14 @@ def test_projection_round_trips_canonical_bytes_without_client_archive(monkeypat
 
 def test_show_refuses_transcript_for_wrong_id(monkeypatch):
     monkeypatch.setattr(
-        writer, "_exchange",
+        writer,
+        "_exchange",
         lambda *_, **__: {
-            "version": 1, "archive_instance_id": ARCHIVE, "projection": "show",
-            "chat_id": "CG-expected", "payload": '{"id": "CG-other"}\n',
+            "version": 1,
+            "archive_instance_id": ARCHIVE,
+            "projection": "show",
+            "chat_id": "CG-expected",
+            "payload": '{"id": "CG-other"}\n',
         },
     )
     with pytest.raises(writer.BrowserWriterError, match="writer_unavailable"):
