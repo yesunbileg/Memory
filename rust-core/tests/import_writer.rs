@@ -540,3 +540,92 @@ fn first_aware_clock_does_not_infer_a_competing_prefix_clock() {
         assert!(!archive.has_sidecars());
     }
 }
+
+#[test]
+fn legacy_missing_version_replay_restores_only_proven_checkpoints() {
+    let (input, oracle) = entries();
+    let (archive, mut db) = Archive::create();
+    apply_detached_import(&mut db, &input).unwrap();
+
+    let turn = prepare_normalized(&input[0]).unwrap().messages[0]
+        .id
+        .clone();
+    let key = format!("message-version:{turn}");
+    let original: String = db
+        .query_row("SELECT value FROM checkpoints WHERE key=?1", [&key], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let inherited = input[0]["updated_at"].as_str().unwrap();
+    assert_eq!(original, inherited);
+    db.execute("DELETE FROM checkpoints WHERE key=?1", [&key])
+        .unwrap();
+
+    let before = fs::read(archive.path()).unwrap();
+    let writes_before = db.total_changes();
+    let mut conflicting = input[1].clone();
+    conflicting["messages"][0]["text"] = json!("Conflicting later record");
+    assert_eq!(
+        apply_detached_import(&mut db, &[input[0].clone(), conflicting]),
+        Err(Error::RequiresReconciliation)
+    );
+    assert!(
+        db.total_changes() > writes_before,
+        "repair must exercise rollback"
+    );
+    assert_eq!(fs::read(archive.path()).unwrap(), before);
+
+    drop(db);
+    let mut db = Connection::open(archive.path()).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
+        .unwrap();
+    assert_eq!(
+        apply_detached_import(&mut db, &input)
+            .unwrap()
+            .exact_replays,
+        2
+    );
+    assert_eq!(dump(&db), oracle);
+    let repaired = fs::read(archive.path()).unwrap();
+    assert_eq!(
+        apply_detached_import(&mut db, &input)
+            .unwrap()
+            .exact_replays,
+        2
+    );
+    assert_eq!(fs::read(archive.path()).unwrap(), repaired);
+    assert!(!archive.has_sidecars());
+}
+
+#[test]
+fn legacy_checkpoint_repair_uses_retained_timestamp_and_refuses_new_clock() {
+    let (input, _) = entries();
+    let (archive, mut db) = Archive::create();
+    let mut original = input[0].clone();
+    original["updated_at"] = Value::Null;
+    apply_detached_import(&mut db, &[original.clone()]).unwrap();
+    let oracle = dump(&db);
+    let turn = prepare_normalized(&original).unwrap().messages[0]
+        .id
+        .clone();
+    db.execute(
+        "DELETE FROM checkpoints WHERE key=?1",
+        [format!("message-version:{turn}")],
+    )
+    .unwrap();
+    let before = fs::read(archive.path()).unwrap();
+    let mut uncertain = original.clone();
+    uncertain["messages"][0]["updated_at"] = json!("2025-02-01T00:00:00Z");
+    assert_eq!(
+        apply_detached_import(&mut db, &[uncertain]),
+        Err(Error::RequiresReconciliation)
+    );
+    assert_eq!(fs::read(archive.path()).unwrap(), before);
+    assert_eq!(
+        apply_detached_import(&mut db, &[original])
+            .unwrap()
+            .exact_replays,
+        1
+    );
+    assert_eq!(dump(&db), oracle);
+}

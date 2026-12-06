@@ -120,16 +120,13 @@ fn payload_line(
             .as_f64()
             .filter(|secs| 0.0 <= *secs && *secs < TWO_TO_63)?
     };
-    if seconds == 0.0 {
-        return Some(format!("{label} · {}", payload_size(amount as f64)));
-    }
+    let bytes = format!("{label} · {}", payload_size(amount as f64));
     let average = amount as f64 / seconds;
-    average.is_finite().then(|| {
-        format!(
-            "{label} · {} · дундаж {}/с",
-            payload_size(amount as f64),
-            payload_size(average)
-        )
+    // A clock sample that cannot support a finite rate doesn't undo an ACK.
+    Some(if average.is_finite() {
+        format!("{bytes} · дундаж {}/с", payload_size(average))
+    } else {
+        bytes
     })
 }
 
@@ -140,7 +137,14 @@ fn payload_size(amount: f64) -> String {
         (1024.0, "KiB"),
     ] {
         if amount >= divisor {
-            return format!("{:.1} {unit}", amount / divisor);
+            let scaled = amount / divisor;
+            // A finite rate can have hundreds of digits. Keep the numeric
+            // token within even the minimum supported terminal width.
+            return if scaled >= 1e20 {
+                format!("{scaled:.1e} {unit}")
+            } else {
+                format!("{scaled:.1} {unit}")
+            };
         }
     }
     if 0.0 < amount && amount < 1.0 {

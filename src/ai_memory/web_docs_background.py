@@ -28,7 +28,9 @@ class BackgroundDocsTransport(WebDocsTransport):
         playwright = find_spec("playwright")
         brave = shutil.which("brave") or shutil.which("brave-browser")
         if not playwright or not playwright.origin or not brave:
-            raise DocsWebError("docs_web_unavailable", definitely_not_sent=True)
+            raise DocsWebError(
+                "docs_web_unavailable", definitely_not_sent=True, diagnostic="worker_unavailable"
+            )
         driver = Path(playwright.origin).parent / "driver"
         try:
             self._process = await asyncio.create_subprocess_exec(
@@ -50,7 +52,7 @@ class BackgroundDocsTransport(WebDocsTransport):
             code = (
                 "docs_web_auth_required" if ready == b"auth_required\n" else "docs_web_unavailable"
             )
-            raise DocsWebError(code, definitely_not_sent=True)
+            raise DocsWebError(code, definitely_not_sent=True, diagnostic="worker_unavailable")
 
     async def _run_script(self, file):
         async with self._lock:
@@ -63,11 +65,11 @@ class BackgroundDocsTransport(WebDocsTransport):
                     output = await self._process.stdout.readline()
                 if not output:
                     await self._close_worker()
-                    raise DocsWebError("docs_web_uncertain")
+                    raise DocsWebError("docs_web_uncertain", diagnostic="save_bridge_failed")
                 return output.decode("utf-8", errors="replace"), 0
             except OSError:
                 await self._close_worker()
-                raise DocsWebError("docs_web_uncertain") from None
+                raise DocsWebError("docs_web_uncertain", diagnostic="save_bridge_failed") from None
             except (TimeoutError, asyncio.CancelledError):
                 await self._close_worker()
                 raise
@@ -110,7 +112,9 @@ async def require_docs_ready(storage):
             if (await client.call("ping")).get("status") != "ready":
                 raise DocsWebError("docs_web_unavailable")
     except TimeoutError:
-        raise DocsWebError("docs_web_unavailable", definitely_not_sent=True) from None
+        raise DocsWebError(
+            "docs_web_unavailable", definitely_not_sent=True, diagnostic="worker_unavailable"
+        ) from None
     finally:
         await client.release()
 

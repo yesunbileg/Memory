@@ -356,3 +356,51 @@ fn sql_password_shares_the_global_advisory_candidate_budget() {
         ScanError::TooManyCandidates
     );
 }
+
+#[test]
+fn standalone_simple_password_assignments_have_python_byte_spans() {
+    // Outputs sampled from the production Python mask_for_upload, not inferred
+    // from the native scanner. All values are invented for this test.
+    for (input, expected) in [
+        (
+            "\tPaSsWoRd = dummy-value_123 \t\r\n",
+            "\tPaSsWoRd = *************** \t\r\n",
+        ),
+        ("passwd = short-demo", "passwd = **********"),
+        ("passphrase = DEMO_ONLY", "passphrase = *********"),
+        (
+            r#"password = "fixture-only""#,
+            r#"password = "************""#,
+        ),
+        ("password = false", "password = false"),
+        (
+            "password = your_password_here",
+            "password = your_password_here",
+        ),
+        ("password = ******", "password = ******"),
+        ("password = get_password()", "password = get_password()"),
+    ] {
+        let report = scan_explicit(input).unwrap();
+        let mut masked = input.as_bytes().to_vec();
+        for span in report.candidates() {
+            masked[span.byte_range()].fill(b'*');
+        }
+        assert_eq!(std::str::from_utf8(&masked).unwrap(), expected);
+        assert!(report.requires_python_verification());
+    }
+}
+
+#[test]
+fn native_literal_password_scope_does_not_certify_expressions_or_unknown_values() {
+    for text in [
+        r#"password = "fixture-only" + source"#,
+        "password = ('synthetic')",
+        "password = f'synthetic'",
+        "prefix
+password = synthetic",
+        "password = synthetic # note",
+        "password = туршилт",
+    ] {
+        check(text, Category::LiteralPasswordAssignment, vec![]);
+    }
+}

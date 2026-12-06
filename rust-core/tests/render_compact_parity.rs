@@ -6,6 +6,36 @@ fn clean(input: &str) -> MaskedText {
     mask_for_upload(input, |_| Ok(vec![]), |_| Ok(false))
 }
 
+fn replay_python_mask(trace: &Value) -> MaskedText {
+    let input = trace["input"].as_str().unwrap();
+    let spans = trace["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| {
+            let endpoint = |n: usize| usize::try_from(pair[n].as_u64().unwrap()).unwrap();
+            endpoint(0)..endpoint(1)
+        })
+        .collect();
+    let mut checks = trace["checks"].as_array().unwrap().iter();
+    let output = mask_for_upload(
+        input,
+        |_| Ok(spans),
+        |candidate| {
+            let expected = checks.next().expect("unexpected residual oracle call");
+            assert_eq!(
+                format!("{:x}", Sha256::digest(candidate.as_bytes())),
+                expected[0].as_str().unwrap(),
+                "residual oracle saw different UTF-8 bytes",
+            );
+            Ok(expected[1].as_bool().unwrap())
+        },
+    );
+    assert!(checks.next().is_none(), "missing residual oracle call");
+    assert_eq!(output.as_str(), trace["masked"].as_str().unwrap());
+    output
+}
+
 fn assert_python_snapshot(schema: OutboundSchema, fixture_key: &str) {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/render_compact_python_oracle.json")).unwrap();
@@ -16,12 +46,12 @@ fn assert_python_snapshot(schema: OutboundSchema, fixture_key: &str) {
         .map(|item| ConversationMeta {
             id: item["id"].as_str().unwrap().into(),
             platform: item["platform"].as_str().map(clean),
-            title: item["title"].as_str().map(clean),
+            title: Some(replay_python_mask(&item["title"])),
             models: item["models"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|m| clean(m.as_str().unwrap()))
+                .map(replay_python_mask)
                 .collect(),
             created_at: item["created_at"].as_str().map(clean),
             updated_at: item["updated_at"].as_str().map(clean),
@@ -64,7 +94,7 @@ fn assert_python_snapshot(schema: OutboundSchema, fixture_key: &str) {
                 conversation_id: id.into(),
                 sequence: row["sequence"].as_u64().unwrap(),
                 heading,
-                body: clean(row["body"].as_str().unwrap()),
+                body: replay_python_mask(&row["body"]),
             }
         })
         .collect();

@@ -11,6 +11,7 @@ mod entropy;
 
 pub use entropy::{EntropyPreview, scan_entropy};
 mod legacy_password;
+mod literal_password;
 mod python312_word_ranges;
 mod sql_password;
 mod yaml_guard;
@@ -36,6 +37,7 @@ pub enum Category {
     Pgpass,
     SqlPassword,
     UrlPassword,
+    LiteralPasswordAssignment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,7 +560,7 @@ fn pem_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
 
 /// Advisory raw match locations for explicit classes. Python must still apply
 /// policy exceptions (for example placeholders), all unsupported classes
-/// (including assignments and entropy), and final verification.
+/// (including most assignments and entropy), and final verification.
 /// Resource-limit errors offer no advisory candidates.
 pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     if text.len() > MAX_INPUT_BYTES {
@@ -574,6 +576,7 @@ pub fn scan_explicit(text: &str) -> Result<PartialScan, ScanError> {
     database_flag_spans(text, &mut candidates)?;
     legacy_password::spans(text, &mut candidates)?;
     sql_password::spans(text, &mut candidates)?;
+    literal_password::spans(text, &mut candidates)?;
     pem_spans(text, &mut candidates)?;
     candidates.sort_unstable_by_key(|item| (item.bytes.start, item.bytes.end, item.category));
     Ok(PartialScan { candidates })

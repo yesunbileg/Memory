@@ -113,7 +113,7 @@ fn placeholder(value: &str) -> bool {
         })
 }
 
-fn value_requires_mask(value: &str) -> bool {
+pub(super) fn value_requires_mask(value: &str) -> bool {
     // Python passes an isolated value to _requires_mask; a short exact
     // password/changeme/test therefore cannot also contain a context marker.
     !value.is_empty()

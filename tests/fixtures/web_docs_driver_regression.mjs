@@ -13,7 +13,7 @@ const command = [{ ty: 'mlti', mts: [{ ty: 'is', ibi: 1, s: 'new' }] }];
 const input = { action: 'write', id, transaction: 'tx-1', before: 'old-hash', after: 'new-hash', commands: command, recover: false };
 
 function makeBrowser({ hash = input.before, revision = 7, recovery = false, pending = null, failRead = false, ack = 'normal', cache = true, cachedHash = input.before, bootstrapTimeout = false, signedOut = false } = {}) {
-  const stats = { reads: 0, posts: [], closed: 0, navigations: [] };
+  const stats = { reads: 0, posts: [], fetches: 0, closed: 0, navigations: [] };
   const remote = { hash, revision };
   const state = { memoryWebDocs: {} };
   const item = {
@@ -23,6 +23,17 @@ function makeBrowser({ hash = input.before, revision = 7, recovery = false, pend
       close: async () => { stats.closed++; },
       evaluate: async (_fn, args) => {
         stats.posts.push(args.body);
+        if (['timeout', 'offline', 'parse', 'shape', 'http'].includes(ack)) {
+          return runInNewContext(`(${_fn})(args)`, {args, AbortSignal: ack === 'timeout' ? {
+            timeout: () => ({aborted: true, reason: {name: 'TimeoutError'}}),
+          } : AbortSignal, fetch: async () => {
+            stats.fetches++;
+            if (ack === 'timeout') throw new DOMException('private response endpoint', 'TimeoutError');
+            if (ack === 'offline') throw new TypeError('private response endpoint');
+            return {ok: ack !== 'http', status: ack === 'http' ? 503 : 200,
+              text: async () => ack === 'shape' ? 'null' : 'private response body'};
+          }});
+        }
         if (ack === 'lost') throw new Error('response lost');
         if (ack === 'transformed') return { http: 200, metadata: { needsTransformOnClient: true, serverRevision: 8 }, revisionRanges: [[9,9]] };
         return { http: 200, metadata: { needsTransformOnClient: false, serverRevision: 7 }, revisionRanges: [[8,8]] };
@@ -161,7 +172,7 @@ test('lost session and uncommitted journal: do not invent a replacement packet',
 
 test('failed fresh model read: classified as not sent, never POST', async () => {
   const b = makeBrowser({ failRead: true });
-  assert.deepEqual(await b.run(), { status: 'not_sent' });
+  assert.deepEqual(await b.run(), { status: 'not_sent', diagnostic: 'preflight_failed' });
   assert.equal(b.stats.posts.length, 0);
 });
 
@@ -237,5 +248,21 @@ for (const authuser of [0, 2]) {
     assert.equal(requests.length, 1);
     assert.equal(requests[0].pathname, `/document/d/${id}/export`);
     assert.equal(requests[0].searchParams.get('authuser'), String(authuser));
+  });
+}
+
+
+for (const [ack, diagnostic] of [
+  ['timeout', 'save_timeout'], ['offline', 'save_connection_failed'],
+  ['parse', 'save_response_invalid_json'], ['shape', 'save_ack_invalid'],
+  ['http', 'save_http_failure'], ['lost', 'save_bridge_failed'],
+]) {
+  test(`ambiguous ${ack} logs only a fixed diagnosis and never attests or resends`, async () => {
+    const b = makeBrowser({ack});
+    assert.deepEqual(await b.run(), {status: 'uncertain', diagnostic});
+    assert.equal(b.stats.posts.length, 1);
+    assert.equal(b.item.pending.transaction, input.transaction);
+    assert.equal(b.item.revision, 7);
+    assert.equal(b.stats.fetches, ack === 'lost' ? 0 : 1);
   });
 }

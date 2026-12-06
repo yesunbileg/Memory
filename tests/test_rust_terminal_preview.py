@@ -477,3 +477,175 @@ def test_interactive_snapshot_rejects_live_wal_before_rendering(tmp_path, rust_t
         finally:
             os.close(master)
             os.close(tty)
+
+
+@pytest.mark.parametrize("width", [54, 100])
+@pytest.mark.parametrize(
+    "seconds, expected",
+    [(1e-120, "e114 GiB/с"), (1e-310, "Markdown · 8.0 KiB")],
+)
+def test_live_monitor_keeps_confirmed_bytes_for_extreme_positive_durations(
+    tmp_path, rust_terminal, width, seconds, expected
+):
+    from ai_memory.archive_lock import archive_lock
+    from ai_memory.sync_activity import read_sync_activity, sync_activity
+
+    archive = tmp_path / "archive.sqlite"
+    archive.touch()
+    with archive_lock(archive), sync_activity(archive) as publish:
+        publish(
+            {
+                "phase": "upload",
+                "batch_id": 1,
+                "tasks_processed": 2,
+                "tasks_total": 3,
+                "tasks_completed": 1,
+                "upload_bytes_acknowledged": 8192,
+                "upload_seconds": seconds,
+            }
+        )
+        assert read_sync_activity(archive)["upload_bytes_acknowledged"] == 8192
+        master, tty = pty.openpty()
+        fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+        try:
+            with subprocess.Popen(
+                [str(rust_terminal), "--watch-sync", str(archive)],
+                stdin=tty,
+                stdout=tty,
+                stderr=tty,
+                env={},
+            ) as proc:
+                try:
+                    data = bytearray()
+                    deadline = time.monotonic() + 4
+                    while (
+                        b"Markdown" not in data
+                        and "эхний баталгаажуулалт".encode() not in data
+                        and time.monotonic() < deadline
+                    ):
+                        if select.select([master], [], [], 0.1)[0]:
+                            data.extend(os.read(master, 4096))
+                    os.write(master, b"q\n")
+                    assert proc.wait(timeout=3) == 0
+                    while select.select([master], [], [], 0)[0]:
+                        data.extend(os.read(master, 4096))
+                    rendered = data.decode()
+                    assert all(len(line) <= width for line in rendered.splitlines()), rendered
+                    assert "Дууссан · 1/3" in rendered
+                    assert "Markdown · 8.0 KiB" in rendered, rendered
+                    assert expected in rendered, rendered
+                    assert "эхний баталгаажуулалт" not in rendered
+                    if seconds == 1e-310:
+                        assert "/с" not in rendered
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            os.close(master)
+            os.close(tty)
+
+
+@pytest.mark.parametrize("width", [54, 100])
+async def test_live_monitor_reports_real_sync_engine_progress(tmp_path, rust_terminal, width):
+    import asyncio
+
+    from test_sync import Remote
+
+    from ai_memory.segments import SegmentBuilder
+    from ai_memory.sync import SyncEngine
+    from ai_memory.sync_activity import read_sync_activity
+    from mem import sync_progress_lines
+
+    archive = tmp_path / "archive.sqlite"
+    master, tty = pty.openpty()
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+
+    def wait_for(pattern, *, after=None):
+        data = bytearray()
+        marker = (pattern + "\r\n").encode()
+        prefix = (after + "\r\n").encode() if after else b""
+
+        def settled():
+            if not prefix:
+                return marker in data
+            pos = data.find(prefix)
+            return pos != -1 and data.find(marker, pos + len(prefix)) != -1
+
+        deadline = time.monotonic() + 4
+        while not settled() and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                data.extend(os.read(master, 4096))
+                assert len(data) <= 16 * 1024
+        rendered = data.decode()
+        assert settled(), rendered
+        assert all(len(line) <= width for line in rendered.splitlines())
+        assert "SYNTHETIC_PRIVATE" not in rendered
+        return rendered
+
+    readiness_label = "Индекс хүлээж байна" if width == 54 else "Эх индексжихийг хүлээж байна"
+    acknowledged = []
+
+    class ObservedRemote(Remote):
+        async def upload(self, path, title):
+            if not acknowledged:
+                unacknowledged = wait_for("Хурд · эхний баталгаажуулалт хүлээж байна")
+                assert "Багц · 0/2 боловсруулсан · 0%" in unacknowledged
+                assert "Дууссан · 0/2" in unacknowledged
+                assert "Markdown" not in unacknowledged
+            await asyncio.sleep(0.01)
+            source = await super().upload(path, title)
+            acknowledged.append(path.stat().st_size)
+            return source
+
+        async def wait_ready(self, source):
+            activity = read_sync_activity(archive)
+            assert activity["phase"] == "readiness"
+            assert activity["upload_bytes_acknowledged"] == sum(acknowledged)
+            assert activity["upload_seconds"] > 0
+            completed = len(acknowledged) - 1
+            assert activity["tasks_completed"] == activity["tasks_processed"] == completed
+            python_metrics = sync_progress_lines(activity)
+            assert f"Дууссан · {completed}/2" in python_metrics
+            # Read until the full acknowledgement/rate line. The readiness
+            # frame may be split across PTY reads but fits either requested width.
+            rendered = wait_for(python_metrics[-1], after=readiness_label)
+            assert readiness_label in rendered
+            assert python_metrics[-1].startswith("Markdown · ")
+            assert all(line in rendered for line in python_metrics)
+            assert "/с" in python_metrics[-1]
+            await super().wait_ready(source)
+
+    try:
+        with Store(archive) as store:
+            for n in range(2):
+                chat = conversation(external_id=f"conversation-{n}")
+                chat["messages"][0]["text"] = f"SYNTHETIC_PRIVATE {n}"
+                store.ingest(chat)
+            with subprocess.Popen(
+                [str(rust_terminal), "--watch-sync", str(archive)],
+                stdin=tty,
+                stdout=tty,
+                stderr=tty,
+                env={},
+            ) as proc:
+                try:
+                    wait_for("No verified active sync.")
+                    engine = SyncEngine(
+                        store,
+                        SegmentBuilder(store, target_words=2, max_words=10),
+                        ObservedRemote(),
+                        tmp_path / "out",
+                    )
+                    result = await engine.run_once()
+                    assert result["completed"] == 2 and result["blocked"] == []
+                    assert len(acknowledged) == 2
+                    wait_for("No verified active sync.")
+                    os.write(master, b"q\n")
+                    wait_for("Monitor closed. Sync was not stopped.")
+                    assert proc.wait(timeout=3) == 0
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+    finally:
+        os.close(master)
+        os.close(tty)

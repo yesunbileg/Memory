@@ -317,3 +317,44 @@ async def test_snapshot_counts_do_not_substitute_for_configured_local_status(tmp
         assert counts.structuredContent["messages"] == local["messages"]
         assert "pending_conversations" not in counts.structuredContent
         assert "notebook_configured" not in counts.structuredContent
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("storage_path", {"SYNTHETIC_PRIVATE_STORAGE": True}),
+        ("storage_path", "SYNTHETIC_PRIVATE\x00PATH"),
+        ("notebook_identity", ["SYNTHETIC_PRIVATE_IDENTITY"]),
+    ],
+)
+async def test_unbound_snapshot_does_not_hide_gateway_binding_errors(
+    tmp_path, binary, setting, value
+):
+    snapshot = tmp_path / "closed.sqlite"
+    oracle = tmp_path / "oracle.sqlite"
+    with Store(tmp_path / "owner.sqlite") as store:
+        store.set_setting(setting, value)
+        backup_archive(store, snapshot)
+    shutil.copyfile(snapshot, oracle)
+    before = snapshot.read_bytes(), snapshot.stat().st_mode
+
+    python = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "ai_memory", "--db", str(oracle), "mcp"],
+    )
+    rust = StdioServerParameters(
+        command=binary, args=["--snapshot", str(snapshot), "--source-eligibility"]
+    )
+    async with asyncio.timeout(15), AsyncExitStack() as stack:
+        py = await client(stack, python)
+        rs = await client(stack, rust)
+        error = await py.call_tool("memory_status", {})
+        assert error.isError is True
+        assert error.structuredContent["error"]["code"] == "archive_error"
+        listed = (await rs.list_tools()).tools
+        assert {tool.name for tool in listed} == {
+            "memory_snapshot_counts",
+            "memory_snapshot_source_eligibility",
+        }
+        assert "SYNTHETIC_PRIVATE" not in str((error, listed))
+    assert (snapshot.read_bytes(), snapshot.stat().st_mode) == before

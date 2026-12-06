@@ -148,24 +148,26 @@ async function currentModel(id) {
   }
 }
 
-async function inspectDocument(id, known) {
-  // The plain text export avoids loading the entire Docs editor for a clean
-  // mirror check. Confirm any mismatch using the actual editor model.
-  try {
-    let page = state.memoryDocsExportPage;
-    if (!page || page.isClosed()) {
-      page = await newDocumentPage();
-      try {
-        const response = await page.goto(origin + "/robots.txt", {timeout: 12000});
-        if (!response?.ok() || new URL(page.url()).origin !== origin) {
-          throw Error("Docs origin unavailable");
-        }
-        state.memoryDocsExportPage = page;
-      } catch (error) {
-        await page.close();
-        throw error;
+async function exportPage() {
+  let page = state.memoryDocsExportPage;
+  if (!page || page.isClosed()) {
+    page = await newDocumentPage();
+    try {
+      const response = await page.goto(origin + "/robots.txt", {timeout: 12000});
+      if (!response?.ok() || new URL(page.url()).origin !== origin) {
+        throw Error("Docs origin unavailable");
       }
+      state.memoryDocsExportPage = page;
+    } catch (error) {
+      await page.close();
+      throw error;
     }
+  }
+  return page;
+}
+
+async function exportMatches(page, {id, known}) {
+  try {
     const hash = await page.evaluate(async ({id, authuser}) => {
       const route = new URL("/document/d/" + id + "/export", location.origin);
       route.searchParams.set("format", "txt");
@@ -181,9 +183,32 @@ async function inspectDocument(id, known) {
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
       return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     }, {id, authuser});
-    if (hash && hash === known) return {status: "ready", hash};
+    return hash === known;
   } catch {
-    // An unavailable or lossy export is never evidence of a changed document.
+    return false;
+  }
+}
+
+async function inspectMany(entries) {
+  if (!Array.isArray(entries) || entries.length < 1 || entries.length > 4
+      || entries.some(entry => typeof entry?.id !== "string" || !/^[\w-]{20,150}$/.test(entry.id)
+          || typeof entry.known !== "string" || !/^[a-f0-9]{64}$/.test(entry.known))) {
+    throw Error("Invalid document proof batch");
+  }
+  const page = await exportPage();
+  const matches = await Promise.all(entries.map(entry => exportMatches(page, entry)));
+  return {status: "inspected", matches};
+}
+
+async function inspectDocument(id, known) {
+  // A matching plain-text export skips editor startup. A mismatching or
+  // unavailable export is never evidence of drift; use the actual editor.
+  try {
+    if (await exportMatches(await exportPage(), {id, known})) {
+      return {status: "ready", hash: known};
+    }
+  } catch {
+    // Fall back to the editor when the export page could not be opened.
   }
   const {hash} = await currentModel(id);
   return {status: hash === known ? "ready" : "changed", hash};
@@ -315,13 +340,28 @@ async function send(item, input) {
   });
   saveStarted = true;
   const ack = await item.page.evaluate(async ({address, body}) => {
-    const response = await fetch(address, {
-      method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(20000),
-      headers: {"content-type": "application/x-www-form-urlencoded;charset=UTF-8"}, body,
-    });
-    const raw = (await response.text()).replace(/^\)\]\}'\n?/, "");
-    if (!response.ok) return {http: response.status};
-    const json = JSON.parse(raw);
+    let signal, response, raw;
+    try {
+      signal = AbortSignal.timeout(20000);
+      response = await fetch(address, {
+        method: "POST", credentials: "same-origin", signal,
+        headers: {"content-type": "application/x-www-form-urlencoded;charset=UTF-8"}, body,
+      });
+      if (!response.ok) return {diagnostic: "save_http_failure"};
+      raw = (await response.text()).replace(/^\)\]\}'\n?/, "");
+    } catch (error) {
+      const timedOut = signal?.aborted && signal.reason?.name === "TimeoutError";
+      return {diagnostic: timedOut ? "save_timeout" : "save_connection_failed"};
+    }
+    let json;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      return {diagnostic: "save_response_invalid_json"};
+    }
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return {diagnostic: "save_ack_invalid"};
+    }
     const ranges = json.revisionRanges;
     return {http: response.status, metadata: {
       needsTransformOnClient: json.metadata?.needsTransformOnClient,
@@ -330,6 +370,7 @@ async function send(item, input) {
       Array.isArray(range) && range.length === 2 && range.every(Number.isSafeInteger)
     ) ? ranges : null};
   }, {address: item.url, body: pending.body});
+  if (ack.diagnostic) return {status: "uncertain", diagnostic: ack.diagnostic};
   const previous = item.revision;
   const next = previous + 1;
   const range = ack.revisionRanges?.[0];
@@ -367,6 +408,7 @@ async function execute() {
   if (input.action === "release") return releaseIdlePages();
   if (input.action === "create") return createDocument(input.title);
   if (input.action === "find") return findDocument(input.title);
+  if (input.action === "inspect_many") return inspectMany(input.entries);
   if (!/^[\w-]{20,150}$/.test(input.id)) throw Error("Invalid document identifier");
   if (input.action === "title") return confirmDocumentTitle(input.id, input.title);
   if (input.action === "close") return closeDocument(input.id);
@@ -388,5 +430,8 @@ try {
   const status = error?.name === "DocsAuthRequired" && !saveStarted ? "auth_required"
     : input.action === "write" ? (saveStarted ? "uncertain" : "not_sent")
     : input.action === "title" ? "title_unconfirmed" : "unavailable";
-  console.log("AI_MEMORY_DOCS_RESULT=" + JSON.stringify({status}));
+  const diagnostic = input.action === "write"
+    ? saveStarted ? "save_bridge_failed" : "preflight_failed"
+    : undefined;
+  console.log("AI_MEMORY_DOCS_RESULT=" + JSON.stringify({status, diagnostic}));
 }

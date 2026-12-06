@@ -5,20 +5,46 @@ import json
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from ai_memory import privacy, segments
 from ai_memory.revisions import receipt_marker
 from ai_memory.segments import SegmentBuilder, message_heading
 from ai_memory.store import Store
 
 FIXTURES = (
     ("chatgpt", "user", "text", "2026-01-31T17:59:00Z", "Сайн байна уу? 🙂\r\nHello"),
-    ("claude", "assistant", "progress", "2026-02-01T00:33:30+05:30", "Progress\r\nnotes"),
+    ("claude", "assistant", "progress", "2026-02-01T00:33:30+05:30", "Progress 🙂\r\npassword = 'fixture-only-далд'\r\nnotes"),
     ("gemini", "assistant", "thinking_summary", "2015-07-01T15:00:00Z", "Historical timezone"),
     ("codex", "assistant", "text", None, "No timestamp available"),
     ("opencode", "assistant", "text", "2026-02-01T03:04:00", "Local time without an offset"),
     ("fixture", "assistant", "text", None, "Tabs\t CRLF\r\n NEL\x85 LS\u2028 ZWSP\u200b 🙂"),
 )
+
+
+def mask_trace(text):
+    """Record the real Python oracle's inputs and decisions, not a second classifier."""
+    spans = []
+    checks = []
+    apply_spans = privacy._mask_spans
+    find_sensitive = segments.find_sensitive
+
+    def capture_spans(raw, pairs):
+        assert raw == text
+        spans.extend(pairs)
+        return apply_spans(raw, pairs)
+
+    def capture_check(candidate):
+        result = find_sensitive(candidate)
+        checks.append([hashlib.sha256(candidate.encode()).hexdigest(), bool(result)])
+        return result
+
+    with patch.object(privacy, "_mask_spans", capture_spans), patch.object(
+        segments, "find_sensitive", capture_check
+    ):
+        masked = segments.mask_for_upload(text)
+    return {"input": text, "spans": spans, "checks": checks, "masked": masked}
 
 
 def local_minute(stamp):
@@ -38,8 +64,8 @@ with tempfile.TemporaryDirectory() as directory, Store(Path(directory) / "archiv
                 "platform": platform,
                 "account": "synthetic",
                 "external_id": f"fixture-{i}",
-                "title": f'Нэр {i} "🙂"\t\b\f\x00',
-                "models": ["fixture"],
+                "title": f'Нэр {i} "🙂"\t\b\f\x00 password="fixture-title-{i}"',
+                "models": ["fixture", "password = 'fixture-model-утга'"],
                 "messages": [
                     {
                         "native_id": "m",
@@ -72,7 +98,7 @@ with tempfile.TemporaryDirectory() as directory, Store(Path(directory) / "archiv
                 "sequence": row["sequence"],
                 "clock": local_minute(row["timestamp"]),
                 "legacy_heading": message_heading(row),
-                "body": row["text"],
+                "body": mask_trace(row["text"]),
             }
         )
     snapshots = {}
@@ -92,7 +118,11 @@ with tempfile.TemporaryDirectory() as directory, Store(Path(directory) / "archiv
                 "receipt": receipt_marker(owner, segment_id, revision),
                 "metadata": [
                     {
-                        k: row[k]
+                        k: (
+                            mask_trace(row[k]) if k == "title"
+                            else [mask_trace(model) for model in row[k]] if k == "models"
+                            else row[k]
+                        )
                         for k in ("id", "platform", "title", "models", "created_at", "updated_at")
                     }
                     for row in metadata.values()

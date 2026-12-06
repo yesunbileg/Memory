@@ -2,6 +2,7 @@
 
 import json
 from functools import partial
+from itertools import batched
 from uuid import uuid4
 
 from . import source_names
@@ -9,7 +10,7 @@ from .diagnostics import PublicInputError, failure_code
 from .privacy import MASKING_POLICY, reject_unmasked_yaml_default, snapshot_sha256
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_document
-from .web_docs_transport import DocsReconciliationRequired, DocsWebError
+from .web_docs_transport import MAX_INSPECT_BATCH, DocsReconciliationRequired, DocsWebError
 
 DOCS_SETTING = "docs_web_session"
 _LINK_OWNERSHIP = "docs-link-ownership:"
@@ -280,6 +281,42 @@ class DocsPublisher:
                     AND j.error='docs_web_reconciliation_required'
                 ) ORDER BY p.segment_id,p.part""").fetchall()
         blocked = []
+        candidates = self._reconciliation_candidates(rows, allowed, inventory, blocked)
+        inspect_many = getattr(self.client, "inspect_many", None)
+        for batch in batched(candidates, MAX_INSPECT_BATCH if inspect_many else 1):
+            matches = [False] * len(batch)
+            if inspect_many and len(batch) > 1:
+                try:
+                    matches = await inspect_many(
+                        [
+                            (journal.document_id, snapshot_sha256(text))
+                            for _, _, journal, text in batch
+                        ]
+                    )
+                except DocsWebError:
+                    # The fast path only proves matches. Keep the prior,
+                    # authoritative route even when the entire batch failed.
+                    pass
+            for (row, mapping, journal, text), matched in zip(batch, matches, strict=True):
+                if matched is True:
+                    continue
+                try:
+                    if await journal.matches_remote(text):
+                        continue
+                except DocsWebError as error:
+                    blocked.append(
+                        {"reason": failure_code(error), "document_segment": row["segment_id"]}
+                    )
+                    continue
+                with self.db:
+                    self._mark_repair(row)
+                    self.db.execute(
+                        "UPDATE segments SET revision=revision+1 WHERE id=? AND revision=?",
+                        (row["segment_id"], mapping["revision"]),
+                    )
+        return blocked
+
+    def _reconciliation_candidates(self, rows, allowed, inventory, blocked):
         for row in rows:
             source_id, document_id = row["source_id"], row["document_id"]
             mapping = allowed.get(source_id)
@@ -294,27 +331,16 @@ class DocsPublisher:
             prefix = f"{INDEX_RECEIPT_PREFIX}{self._receipt(document_id, row['written_hash'])}\n"
             recorded = journal._load()
             text = recorded["text"]
-            try:
-                if (
-                    recorded.keys() != {"text"}
-                    or not text.startswith(prefix)
-                    or snapshot_sha256(text[len(prefix) :]) != row["written_hash"]
-                ):
-                    raise DocsWebError("docs_web_uncertain")
-                if await journal.matches_remote(text):
-                    continue
-            except DocsWebError as error:
+            if (
+                recorded.keys() != {"text"}
+                or not text.startswith(prefix)
+                or snapshot_sha256(text[len(prefix) :]) != row["written_hash"]
+            ):
                 blocked.append(
-                    {"reason": failure_code(error), "document_segment": row["segment_id"]}
+                    {"reason": "docs_web_uncertain", "document_segment": row["segment_id"]}
                 )
                 continue
-            with self.db:
-                self._mark_repair(row)
-                self.db.execute(
-                    "UPDATE segments SET revision=revision+1 WHERE id=? AND revision=?",
-                    (row["segment_id"], mapping["revision"]),
-                )
-        return blocked
+            yield row, mapping, journal, text
 
     async def _document(self, segment_id, number, title):
         row = self._part(segment_id, number)

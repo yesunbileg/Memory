@@ -215,6 +215,7 @@ fn matched_conversation(
 struct Prefix<'a> {
     length: usize,
     advance_versions: Vec<&'a str>,
+    restore_versions: Vec<(&'a str, &'a str)>,
 }
 
 fn matched_prefix<'a>(
@@ -236,11 +237,13 @@ fn matched_prefix<'a>(
         .map_err(storage)?;
     let mut rows = query.query([&c.id]).map_err(storage)?;
     let mut advance_versions = Vec::new();
+    let mut restore_versions = Vec::new();
     for (idx, m) in c.messages.iter().enumerate() {
         let Some(row) = rows.next().map_err(storage)? else {
             return Ok(Prefix {
                 length: idx,
                 advance_versions,
+                restore_versions,
             });
         };
         if !all_text(
@@ -263,6 +266,23 @@ fn matched_prefix<'a>(
         }
         let incoming_version = version(c, m);
         if !same_text(row, 8, incoming_version).map_err(storage)? {
+            // A legacy row can lack the checkpoint entirely. Store.ingest
+            // then compares against the old conversation clock, or the
+            // retained message timestamp if there was no conversation clock.
+            // With a fully identical row and unchanged conversation clock
+            // those witnesses are exact, so restore only that same clock.
+            let fallback = c
+                .updated_at
+                .filter(|clock| !clock.is_empty())
+                .or(m.timestamp);
+            if !clock_advanced
+                && same_text(row, 8, None).map_err(storage)?
+                && let Some(incoming) = incoming_version
+                && fallback == Some(incoming)
+            {
+                restore_versions.push((m.id.as_str(), incoming));
+                continue;
+            }
             // Store.ingest advances existing fallback versions when the
             // conversation clock advances, even though content hashes stay
             // unchanged. Only the exact old-to-new pair is admissible here.
@@ -285,6 +305,7 @@ fn matched_prefix<'a>(
     Ok(Prefix {
         length: c.messages.len(),
         advance_versions,
+        restore_versions,
     })
 }
 
@@ -404,6 +425,16 @@ fn apply_prepared(
                     existing.clock_advanced,
                     existing.advanced_from.as_deref(),
                 )?;
+                if !prefix.restore_versions.is_empty() {
+                    let mut insert = tx
+                        .prepare_cached("INSERT INTO main.checkpoints (key,value) VALUES (?1,?2)")
+                        .map_err(storage)?;
+                    for (id, clock) in prefix.restore_versions {
+                        insert
+                            .execute(params![format!("message-version:{id}"), clock])
+                            .map_err(storage)?;
+                    }
+                }
                 if prefix.length == c.messages.len() {
                     if existing.clock_advanced {
                         // This operation counts only strict suffix appends,
@@ -470,6 +501,9 @@ fn apply_prepared(
 /// transcript must contain every stored message as an unchanged, dense prefix.
 /// A nonempty suffix advances the local revision once, and may advance a supported
 /// timezone-aware conversation clock and exactly matching fallback versions.
+/// If an identical legacy row has no version checkpoint, its exact retained
+/// fallback clock can be restored without a revision change. An exact replay
+/// may therefore repair checkpoints without changing rows or identities.
 /// A previously undated prefix may acquire inherited versions only when no
 /// prior message timestamp or checkpoint competes with the first aware clock.
 /// Edits, truncated snapshots, other metadata/version changes, conflicting

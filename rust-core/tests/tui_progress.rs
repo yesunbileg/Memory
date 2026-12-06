@@ -16,7 +16,12 @@ fn python_view_goldens() {
             "{}",
             case["name"]
         );
-        assert_eq!(json!(result.metrics), case["metrics"], "{}", case["name"]);
+        // The Python fixture is unchanged; the native monitor deliberately
+        // retains a verified ACK when elapsed time can't produce a ratio.
+        let expected = case
+            .get("rust_metrics_override")
+            .unwrap_or(&case["metrics"]);
+        assert_eq!(&json!(result.metrics), expected, "{}", case["name"]);
     }
 }
 

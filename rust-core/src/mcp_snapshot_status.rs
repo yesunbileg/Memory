@@ -167,9 +167,19 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
     {
         return None;
     }
-    // Python reads this setting even when unbound. Validate the representation
-    // without using the path, reading credentials, or returning the value.
-    optional_setting(tx, "storage_path")?;
+    // Python computes the connection key even with no notebook. An explicit
+    // storage path can fail during expansion/resolution; do not inspect the
+    // filesystem or advertise successful ordinary status based on its syntax.
+    if optional_setting(tx, "storage_path")?
+        .as_ref()
+        .is_some_and(truthy)
+        || optional_setting(tx, "notebook_identity")?
+            .is_some_and(|value| truthy(&value) && !value.is_object())
+    {
+        return None;
+    }
+    // The Python binding loads this setting even on an unbound archive.
+    optional_setting(tx, "notebook_login_profile")?;
     // Import diagnostics may carry raw fields; do not echo or silently
     // discard them. Sync preflight diagnostics expose only safe codes.
     if optional_setting(tx, "import_failures")?
