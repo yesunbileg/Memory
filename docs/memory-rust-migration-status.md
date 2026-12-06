@@ -116,14 +116,14 @@ archives, sidecar refusal and safe errors with both real processes.
 
 ## Partial credential span detector
 
-The Rust detector recognizes the current provider-token, Slack/Discord
-webhook, and complete or malformed PEM span patterns on bounded text.
-Its spans are immutable byte offsets. A partial scan is **not** a clean
-result, even when it finds zero spans. Python's full detector and outbound
-verification are still authoritative; no production code changes its
-masking or publication behavior. Google cookies/JWT boundaries,
-generic/quoted credentials, URLs/commands, localized assignments and entropy
-are not covered by this slice.
+The bounded Rust advisory reports candidate spans for provider tokens,
+Slack/Discord webhooks, PEM payloads, credential query parameters, database
+password flags, Google cookies, JWTs, and selected command, pgpass, SQL, and
+URL password forms. It also has separate entropy and YAML-default checks.
+Candidate spans use UTF-8 byte offsets. An empty scan is **not** a clean result:
+the advisory does not cover the full credential-assignment grammar or make
+publication decisions. Python still owns production masking and outbound
+verification.
 
 ## Opt-in Rust terminal and MCP previews
 
