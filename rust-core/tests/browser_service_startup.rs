@@ -31,5 +31,8 @@ fn shipping_browser_writer_admission_with_real_distinct_uids() {
         ])
         .status()
         .expect("launch disposable dual-UID browser-writer fixture");
-    assert!(status.success(), "dual-UID startup fixture failed: {status}");
+    assert!(
+        status.success(),
+        "dual-UID startup fixture failed: {status}"
+    );
 }
