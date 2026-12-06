@@ -3,6 +3,7 @@
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), &'static str> {
     use memory_rust_catalog::import_writer::codex_first_rollout::run_private_worker;
+    use memory_rust_catalog::import_writer::opencode_json_rollout::prepare_explicit_json_source;
     use std::io::Write as _;
     let mut args = std::env::args().skip(1);
     let command = args.next();
@@ -26,15 +27,12 @@ fn run() -> Result<(), &'static str> {
         if args.next().is_some() {
             return Err("archive_scope_refused");
         }
-        let (storage, session_id) =
-            memory_rust_catalog::import_writer::opencode_json_rollout::prepare_explicit_json_source(
-                std::path::Path::new(&source),
-            )
+        let (storage, session_id) = prepare_explicit_json_source(std::path::Path::new(&source))
             .ok_or("archive_scope_refused")?;
         let storage = storage.to_str().ok_or("archive_scope_refused")?;
         let result = serde_json::json!({"storage": storage, "session_id": session_id});
-        return writeln!(std::io::stdout().lock(), "{result}")
-            .map_err(|_| "archive_scope_refused");
+        let mut stdout = std::io::stdout().lock();
+        return writeln!(stdout, "{result}").map_err(|_| "archive_scope_refused");
     }
     let fd = args.next().ok_or("archive_scope_refused")?;
     if args.next().is_some() {
