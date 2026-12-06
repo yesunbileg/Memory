@@ -106,22 +106,22 @@ fn admitted(kind: &str) -> bool {
         "auth_required"
             | "SourceQuota"
             | "rate_limited"
-        | "processing_failed"
-        | "not_ready"
-        | "timeout"
-        | "network_error"
-        | "upload_registration_unavailable"
-        | "upload_registration_failed"
-        | "notebooklm_error"
-        | "failed_source_cleanup"
-        | "SensitiveData"
-        | "SnapshotError"
-        | "UploadUncertain"
-        | "remote_missing"
-        | "ConnectionError"
-        | "TimeoutError"
-        | "CapacityError"
-        | "operation_failed"
+            | "processing_failed"
+            | "not_ready"
+            | "timeout"
+            | "network_error"
+            | "upload_registration_unavailable"
+            | "upload_registration_failed"
+            | "notebooklm_error"
+            | "failed_source_cleanup"
+            | "SensitiveData"
+            | "SnapshotError"
+            | "UploadUncertain"
+            | "remote_missing"
+            | "ConnectionError"
+            | "TimeoutError"
+            | "CapacityError"
+            | "operation_failed"
     )
 }
 
@@ -137,10 +137,7 @@ fn plan(r: &Request) -> Option<(Retry, &'static str)> {
 }
 
 fn plan_observed(r: &ObservedRequest) -> Option<(Retry, &'static str)> {
-    if r.version != 2
-        || r.original_attempts != r.witness.attempts
-        || !admitted(&r.witness.kind)
-    {
+    if r.version != 2 || r.original_attempts != r.witness.attempts || !admitted(&r.witness.kind) {
         return None;
     }
     // Python checks the actual exception class for SourceQuota, not the
