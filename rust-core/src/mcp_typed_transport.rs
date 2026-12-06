@@ -366,6 +366,17 @@ impl LargeInbox {
         Ok(())
     }
 
+    // Cancellation ends the public result, not the private stream framing.
+    // Release its allocation once, keeping the manifest and byte counters so
+    // any in-flight chunks can still be validated and drained until the ack.
+    fn discard_payload(&mut self, token: u64) {
+        if let Some(reply) = self.replies.get_mut(&token) {
+            if reply.payload.take().is_some() {
+                self.retained -= reply.expected;
+            }
+        }
+    }
+
     fn drop_reply(&mut self, token: u64) -> Option<Vec<u8>> {
         let reply = self.replies.remove(&token)?;
         if reply.payload.is_some() {
@@ -842,20 +853,39 @@ fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
                     .get(&token)
                     .filter(|entry| entry.active && !entry.classify && !entry.emitting)
                     .ok_or_else(|| io::Error::other("private manifest without a tool"))?;
+                // Cancellation is recorded under this same lock. Reclaim all
+                // abandoned allocations before admitting another manifest.
+                for (&pending_token, pending) in &state.calls {
+                    if pending.cancelled {
+                        large.discard_payload(pending_token);
+                    }
+                }
                 large.begin(token, size, entry.cancelled)?;
                 continue;
             }
-            ReplyKind::Chunk(size) => match large.chunk(token, size, &mut input, &mut scratch)? {
-                ChunkProgress::More => continue,
-                ChunkProgress::Finished(None) => ReplyKind::Oversized,
-                ChunkProgress::Finished(Some(chunked)) => {
-                    completed = chunked;
-                    match validate_large(&completed) {
-                        Some(raw) => ReplyKind::Result(raw),
-                        None => ReplyKind::InvalidLarge,
+            ReplyKind::Chunk(size) => {
+                // Also stop collecting a cancelled stream even if no sibling
+                // manifest arrives. Never hold the state lock across socket I/O.
+                let cancelled = front
+                    .lock()?
+                    .calls
+                    .get(&token)
+                    .is_some_and(|entry| entry.cancelled);
+                if cancelled {
+                    large.discard_payload(token);
+                }
+                match large.chunk(token, size, &mut input, &mut scratch)? {
+                    ChunkProgress::More => continue,
+                    ChunkProgress::Finished(None) => ReplyKind::Oversized,
+                    ChunkProgress::Finished(Some(chunked)) => {
+                        completed = chunked;
+                        match validate_large(&completed) {
+                            Some(raw) => ReplyKind::Result(raw),
+                            None => ReplyKind::InvalidLarge,
+                        }
                     }
                 }
-            },
+            }
             ReplyKind::Cancelled => {
                 large.drop_reply(token);
                 ReplyKind::Cancelled
@@ -1010,6 +1040,38 @@ mod tests {
         inbox.begin(4, MAX_LARGE_RESULT, false).unwrap();
         assert_eq!(inbox.retained, MAX_LARGE_RESULT);
         assert!(inbox.begin(5, MAX_LARGE_RESULT + 1, false).is_err());
+    }
+
+    #[test]
+    fn discarded_payload_keeps_framing_and_reclaims_budget_once() {
+        let mut inbox = LargeInbox::default();
+        let mut scratch = [0u8; 8];
+        inbox.begin(1, MAX_LARGE_RESULT, false).unwrap();
+        assert!(matches!(
+            inbox.chunk(1, 1, &mut &b"{"[..], &mut scratch).unwrap(),
+            ChunkProgress::More
+        ));
+        inbox.begin(2, 2, false).unwrap();
+        inbox.discard_payload(1);
+        inbox.discard_payload(1);
+        assert_eq!(inbox.retained, 2);
+        assert_eq!(inbox.replies[&1].received, 1);
+        assert_eq!(inbox.replies[&1].expected, MAX_LARGE_RESULT);
+        assert!(inbox.replies[&1].payload.is_none());
+        assert!(inbox.begin(1, 1, false).is_err());
+        assert!(inbox.chunk(1, 9, &mut io::empty(), &mut scratch).is_err());
+        assert!(matches!(
+            inbox.chunk(1, 2, &mut &b"xx"[..], &mut scratch).unwrap(),
+            ChunkProgress::More
+        ));
+        assert_eq!(inbox.replies[&1].received, 3);
+        assert!(inbox.drop_reply(1).is_none());
+        assert_eq!(inbox.retained, 2);
+        assert!(matches!(
+            inbox.chunk(2, 2, &mut &b"{}"[..], &mut scratch).unwrap(),
+            ChunkProgress::Finished(Some(payload)) if payload == b"{}"
+        ));
+        assert_eq!(inbox.retained, 0);
     }
 
     #[test]
