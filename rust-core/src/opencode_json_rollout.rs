@@ -56,6 +56,27 @@ pub(super) fn name(path: &Path, prefix: &str) -> Result<String> {
     Ok(stem.to_owned())
 }
 
+/// Prepare only the lexical layout of an explicitly selected JSON session.
+/// The caller must still resolve and verify the source and all dependencies.
+/// This is not a file, archive, or publication admission decision.
+pub fn prepare_explicit_json_source(source: &Path) -> Option<(&Path, String)> {
+    if !source.is_absolute()
+        || source
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let source_id = name(source, "ses_").ok()?;
+    let project = source.parent()?;
+    let session = project.parent()?;
+    let storage = session.parent()?;
+    if session.file_name()? != "session" || storage.file_name()? != "storage" {
+        return None;
+    }
+    Some((storage, source_id))
+}
+
 fn children(directory: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
     match fs::symlink_metadata(directory) {
         Ok(_) => strict_dir(directory)?,
@@ -164,15 +185,10 @@ pub(super) fn graph_image(
     source: &Path,
     mut consume: impl FnMut(&Path, Vec<u8>) -> Result<()>,
 ) -> Result<(String, String)> {
-    let source_id = name(source, "ses_")?;
+    let (storage, source_id) = prepare_explicit_json_source(source).ok_or(NO)?;
     let project = source.parent().ok_or(NO)?;
     let session = project.parent().ok_or(NO)?;
-    let storage = session.parent().ok_or(NO)?;
-    if !source.is_absolute()
-        || source.canonicalize().ok().as_deref() != Some(source)
-        || session.file_name().is_none_or(|s| s != "session")
-        || storage.file_name().is_none_or(|s| s != "storage")
-    {
+    if source.canonicalize().ok().as_deref() != Some(source) {
         return Err(NO);
     }
     strict_dir(project)?;
@@ -644,5 +660,28 @@ fn crash_opencode_append_helper() {
         Ok(result) => println!("OPENCODE_RESULT {result}"),
         Err(DetachedImportError::RequiresReconciliation) => println!("OPENCODE_REFUSED"),
         Err(error) => panic!("Unexpected fixture failure: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+mod source_preparation_tests {
+    use super::*;
+
+    #[test]
+    fn prepares_only_explicit_json_layout_without_opening_files() {
+        let source = Path::new("/synthetic/storage/session/project/ses_A-9_0.json");
+        let (storage, session) = prepare_explicit_json_source(source).unwrap();
+        assert_eq!(storage, Path::new("/synthetic/storage"));
+        assert_eq!(session, "ses_A-9_0");
+        for path in [
+            "storage/session/project/ses_a.json",
+            "/synthetic/storage/session/project/../project/ses_a.json",
+            "/synthetic/storage/sessions/project/ses_a.json",
+            "/synthetic/storage/session/project/ses_.json",
+            "/synthetic/storage/session/project/ses_é.json",
+            "/synthetic/storage/session/project/opencode.db",
+        ] {
+            assert!(prepare_explicit_json_source(Path::new(path)).is_none());
+        }
     }
 }
