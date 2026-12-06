@@ -19,6 +19,23 @@ fn run() -> Result<(), &'static str> {
             .write_all(probe)
             .map_err(|_| "archive_scope_refused");
     }
+    // Pure source layout preparation is a private probe, not an import
+    // or permission to skip the sealed packet and archive writer guards.
+    if command.as_deref() == Some("--private-opencode-json-source") {
+        let source = args.next().ok_or("archive_scope_refused")?;
+        if args.next().is_some() {
+            return Err("archive_scope_refused");
+        }
+        let (storage, session_id) =
+            memory_rust_catalog::import_writer::opencode_json_rollout::prepare_explicit_json_source(
+                std::path::Path::new(&source),
+            )
+            .ok_or("archive_scope_refused")?;
+        let storage = storage.to_str().ok_or("archive_scope_refused")?;
+        let result = serde_json::json!({"storage": storage, "session_id": session_id});
+        return writeln!(std::io::stdout().lock(), "{result}")
+            .map_err(|_| "archive_scope_refused");
+    }
     let fd = args.next().ok_or("archive_scope_refused")?;
     if args.next().is_some() {
         return Err("archive_scope_refused");
