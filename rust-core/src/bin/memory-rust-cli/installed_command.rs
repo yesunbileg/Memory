@@ -46,9 +46,15 @@ enum Request {
 fn init_request(args: &[OsString]) -> Option<Request> {
     let mut notebook = None;
     let mut storage = None;
-    let mut flags = args.chunks_exact(2);
-    for pair in flags.by_ref() {
-        let (flag, value) = (pair[0].to_str()?, pair[1].to_str()?);
+    // argparse accepts both split and attached long-option values. Split
+    // only at the first '=' so an explicitly selected path can contain '='.
+    let mut flags = args.iter();
+    while let Some(option) = flags.next() {
+        let option = option.to_str()?;
+        let (flag, value) = match option.split_once('=') {
+            Some(pair) => pair,
+            None => (option, flags.next()?.to_str()?),
+        };
         match flag {
             "--notebook-id"
                 if notebook.is_none()
@@ -80,9 +86,6 @@ fn init_request(args: &[OsString]) -> Option<Request> {
             }
             _ => return None,
         }
-    }
-    if !flags.remainder().is_empty() {
-        return None;
     }
     Some(Request::Init { notebook, storage })
 }
@@ -371,4 +374,51 @@ pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     }
     eprintln!("ai-memory: installed compatibility command unavailable; reinstall the wheel.");
     Some(ExitCode::FAILURE)
+}
+
+#[cfg(test)]
+mod init_tests {
+    use super::*;
+
+    fn parse(options: &[&str]) -> Option<Request> {
+        let args: Vec<OsString> = options.iter().copied().map(OsString::from).collect();
+        init_request(&args)
+    }
+
+    #[test]
+    fn init_accepts_attached_and_mixed_notebook_options() {
+        for options in [
+            ["--notebook-id", "synthetic-notebook"].as_slice(),
+            ["--notebook-id=synthetic-notebook"].as_slice(),
+        ] {
+            assert!(matches!(
+                parse(options),
+                Some(Request::Init { notebook: Some(id), storage: None })
+                    if id == "synthetic-notebook"
+            ));
+        }
+        let root = env::current_dir().unwrap();
+        let storage = root.join("synthetic=storage");
+        let attached = format!("--storage={}", storage.display());
+        assert!(matches!(
+            parse(&[&attached, "--notebook-id", "synthetic-notebook"]),
+            Some(Request::Init { notebook: Some(id), storage: Some(path) })
+                if id == "synthetic-notebook" && Path::new(&path) == storage
+        ));
+    }
+
+    #[test]
+    fn init_declines_invalid_or_duplicate_attached_options() {
+        for options in [
+            ["--notebook-id="].as_slice(),
+            ["--storage="].as_slice(),
+            ["--notebook-id=-bad"].as_slice(),
+            ["--storage=~/private"].as_slice(),
+            ["--notebook-id"].as_slice(),
+            ["--unknown=value"].as_slice(),
+            ["--notebook-id=one", "--notebook-id", "two"].as_slice(),
+        ] {
+            assert!(parse(options).is_none());
+        }
+    }
 }
