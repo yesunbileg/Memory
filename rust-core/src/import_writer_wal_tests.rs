@@ -347,6 +347,7 @@ fn crash_after_real_inserts_spill_rolls_back_packet_and_source_receipt() {
                 "import_writer::synthetic_wal_tests::crash_child",
             ])
             .env(CHILD_ENV, &fixture.0)
+            .env_remove(COMMIT_BEFORE_ACK_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -409,6 +410,77 @@ fn crash_after_real_inserts_spill_rolls_back_packet_and_source_receipt() {
     assert_python_parity(&restored);
 }
 
+const COMMIT_BEFORE_ACK_ENV: &str = "MEMORY_TEST_WAL_COMMIT_BEFORE_ACK";
+const COMMIT_BEFORE_ACK_MARKER: &str = "committed-normalized-packet-awaiting-ack";
+
+#[test]
+fn crash_after_commit_before_ack_keeps_rows_and_replay_is_idempotent() {
+    let (fixture, keeper) = Fixture::new();
+    let baseline = state(&keeper);
+    let mut child = KillChild(
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "import_writer::synthetic_wal_tests::crash_child",
+            ])
+            .env(CHILD_ENV, &fixture.0)
+            .env(COMMIT_BEFORE_ACK_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let timeout = Instant::now() + Duration::from_secs(10);
+    while !fixture.0.join(COMMIT_BEFORE_ACK_MARKER).is_file() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "child exited before committing"
+        );
+        assert!(
+            Instant::now() < timeout,
+            "child did not reach post-commit gap"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.0.kill().unwrap();
+    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    drop(keeper);
+
+    let mut restored = open_existing(&fixture.path());
+    let committed = state(&restored);
+    let committed_rows = normalized_rows(&restored);
+    let receipt = |db: &Connection| {
+        db.query_row(
+            "SELECT value FROM main.checkpoints WHERE key=?1",
+            [SOURCE_RECEIPT],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(committed.0, baseline.0 + 1);
+    assert!(committed.1 > baseline.1);
+    assert_eq!(receipt(&restored), "committed source packet");
+    assert_python_parity(&restored);
+
+    // This proves duplicate-free replay in a controlled owner, not recovery
+    // of the lost original caller response or production writer admission.
+    let records = input();
+    let tx = write_tx(&mut restored);
+    assert_eq!(
+        wal_packet(&tx, &records[1..]).unwrap(),
+        Summary {
+            inserted: 0,
+            exact_replays: 1,
+            appended: 0
+        },
+    );
+    tx.commit().unwrap();
+    assert_eq!(state(&restored), committed);
+    assert_eq!(normalized_rows(&restored), committed_rows);
+    assert_eq!(receipt(&restored), "committed source packet");
+}
+
 #[test]
 #[ignore = "only launched by the synthetic WAL SIGKILL test"]
 fn crash_child() {
@@ -432,6 +504,24 @@ fn crash_child() {
     assert!(file.is_file() && file.mode() & 0o777 == 0o600 && file.nlink() == 1);
     assert_eq!(file.uid(), parent.uid());
     let mut db = open_existing(&path);
+    if env::var_os(COMMIT_BEFORE_ACK_ENV).is_some() {
+        let records = input();
+        let tx = write_tx(&mut db);
+        assert_eq!(wal_packet(&tx, &records[1..]).unwrap().inserted, 1);
+        tx.execute(
+            "INSERT INTO main.checkpoints VALUES (?1,'committed source packet')",
+            [SOURCE_RECEIPT],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(dir.join(COMMIT_BEFORE_ACK_MARKER))
+            .unwrap();
+        thread::sleep(Duration::from_secs(20));
+        panic!("synthetic post-commit child was not stopped before acknowledgment");
+    }
     db.execute_batch("PRAGMA cache_size=8; PRAGMA cache_spill=ON;")
         .unwrap();
     let mut record = input().remove(1);
