@@ -40,6 +40,7 @@ fetch_pin https://github.com/erkamyaman/rust-anything.git "$upstream" "$work/ver
 fetch_pin https://github.com/yesunbileg/Memory.git "$baseline" "$work/reference"
 printf 'verifier=%s\nmemory=%s\n' "$upstream" "$baseline" > "$e/pins.txt"
 rustup toolchain install 1.97.0 --profile minimal
+export RUSTUP_TOOLCHAIN=1.97.0
 rustup run 1.97.0 rustc --version > "$e/rustc.txt"
 rustup run 1.97.0 cargo --version > "$e/cargo.txt"
 export CARGO_TARGET_DIR="$work/verifier-target"
