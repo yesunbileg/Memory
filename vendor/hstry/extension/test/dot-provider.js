@@ -262,3 +262,41 @@ test('fails closed when a visible user-role history has no matching roster sende
   });
   await assert.rejects(fetchDotConversation({ ...principal, read }), /Dot room roster/);
 });
+
+test('refuses malformed or timezone-ambiguous timestamps before capturing history', async () => {
+  for (const created_at of [
+    '2026-02-30T06:00:00Z',
+    '2025-02-29T06:00:00-04:00',
+    '2026-01-02T06:00:00',
+    '2026-01-02',
+    '2026-01-02T24:00:00Z',
+    '1',
+  ]) {
+    const { read } = fake({
+      [historyPath]: { items: [message('m-1', 1, 'Visible', { created_at })] },
+      [historyPath + '&before=m-1']: { items: [] },
+    });
+    await assert.rejects(fetchDotConversation({ ...principal, read }), /timestamp/, created_at);
+  }
+});
+
+test('keeps explicit offsets, valid leap days and provider precision on the same timeline', async () => {
+  const instant = Date.parse('2024-02-29T11:29:59.123Z');
+  const { read } = fake({
+    [historyPath]: {
+      items: [
+        message('offset', 0, 'offset', { created_at: '2024-02-29T16:59:59.123456789+05:30' }),
+        message('tuple', 0, 'tuple', {
+          created_at: [Math.floor(instant / 1000), 123_456_789],
+        }),
+        message('numeric', 0, 'numeric', { created_at: instant }),
+      ],
+    },
+    [historyPath + '&before=offset']: { items: [] },
+  });
+  const { conversation } = await fetchDotConversation({ ...principal, read });
+  assert.deepEqual(
+    conversation.messages.map(({ createdAt }) => createdAt),
+    [instant, instant, instant],
+  );
+});

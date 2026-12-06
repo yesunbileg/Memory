@@ -774,7 +774,9 @@ class Store:
                     )
             with self.connection:
                 self.connection.execute(
-                    "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                    """INSERT INTO settings(key,value) VALUES(?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    WHERE settings.value IS NOT excluded.value""",
                     (key, json.dumps(value)),
                 )
 

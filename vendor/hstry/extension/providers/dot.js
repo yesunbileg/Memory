@@ -22,6 +22,24 @@ function oversized() {
   });
 }
 
+function parseIsoInstant(value) {
+  // Date.parse accepts local times and normalizes impossible dates. The same
+  // room must project the same chronology on every machine, or fail closed.
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})$/.exec(
+      value,
+    );
+  if (!match) return null;
+  const [, yearText, monthText, dayText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (month < 1 || month > 12 || day < 1 || day > monthDays[month - 1]) return null;
+  return toMs(value);
+}
+
 function timestamp(value, { required = false } = {}) {
   if (value == null && !required) return null;
   let milliseconds;
@@ -34,8 +52,10 @@ function timestamp(value, { required = false } = {}) {
     value[1] < 1_000_000_000
   ) {
     milliseconds = value[0] * 1000 + Math.floor(value[1] / 1_000_000);
-  } else if (typeof value === 'number' || (typeof value === 'string' && value.length <= 64)) {
+  } else if (typeof value === 'number') {
     milliseconds = toMs(value);
+  } else if (typeof value === 'string' && value.length <= 64) {
+    milliseconds = parseIsoInstant(value);
   }
   if (!Number.isSafeInteger(milliseconds) || milliseconds < 0 || milliseconds > MAX_TIMESTAMP)
     throw new Error('Dot history timestamp could not be verified.');

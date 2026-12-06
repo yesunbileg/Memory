@@ -48,6 +48,8 @@ let unknownVisibleSender;
 let emptyMembers;
 let replaceAtEnd;
 let principalAtEnd;
+let accountAtEnd;
+let activeAccount;
 let badArchive;
 let replaceArchiveAtEnd;
 let repeatPage;
@@ -70,7 +72,12 @@ const session = () => {
           ? 'user-switched'
           : userId,
     },
-    account: { id: accountId },
+    account: {
+      id:
+        accountAtEnd && reads.some((u) => u.searchParams.get('before') === id(1))
+          ? 'workspace-switched'
+          : activeAccount,
+    },
     accessToken: token,
   };
 };
@@ -134,7 +141,7 @@ globalThis.fetch = async (input, init) => {
     const headers = new Headers(init?.headers);
     assert.equal(headers.get('authorization'), 'Bearer ' + token);
     assert.equal(headers.get('x-authorization'), 'Bearer ' + token);
-    assert.equal(headers.get('chatgpt-account-id'), accountId);
+    assert.equal(headers.get('chatgpt-account-id'), activeAccount);
     assert.equal(init.credentials, 'omit');
     assert.equal(init.redirect, 'error');
   }
@@ -160,8 +167,12 @@ globalThis.chrome = {
           archive_instance_id: badArchive ? otherArchive : archiveId,
         };
       const conversation = packet.conversations[0];
-      const already = receipts.has(conversation.externalId);
-      receipts.add(conversation.externalId);
+      const captureKey = JSON.stringify([
+        conversation.metadata.capturePrincipal,
+        conversation.externalId,
+      ]);
+      const already = receipts.has(captureKey);
+      receipts.add(captureKey);
       return { conversations: 1, created: already ? 0 : 1, updated: 0, unchanged: already ? 1 : 0 };
     },
   },
@@ -208,6 +219,7 @@ beforeEach(() => {
   reads = [];
   readsSession = 0;
   receipts = new Set();
+  activeAccount = accountId;
   fetchFailure =
     wrongRoomMember =
     foreignDot =
@@ -215,6 +227,7 @@ beforeEach(() => {
     emptyMembers =
     replaceAtEnd =
     principalAtEnd =
+    accountAtEnd =
     badArchive =
     repeatPage =
     replaceArchiveAtEnd =
@@ -372,4 +385,34 @@ test('archive mismatch, navigation during capture and session switch refuse befo
   assert.equal((await send()).ok, false);
   assert.ok(messages().some((item) => item.searchParams.get('before') === id(1)));
   assert.equal(writes().length, 0);
+});
+
+test('the same Dot ID is distinct across workspaces and a mid-capture workspace switch is refused', async () => {
+  const first = await send();
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(receipt(first).created, 1);
+
+  activeAccount = 'another-workspace';
+  const second = await send();
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(receipt(second).created, 1);
+  assert.equal(writes()[1].packet.conversations[0].externalId, 'dot:' + dotId);
+  assert.deepEqual(writes()[1].packet.conversations[0].metadata.capturePrincipal, [
+    userId,
+    activeAccount,
+  ]);
+
+  accountAtEnd = true;
+  reads.length = 0;
+  const switched = await send();
+  assert.equal(switched.ok, false);
+  assert.equal(switched.code, 'selection_changed');
+  assert.equal(writes().length, 2);
+
+  accountAtEnd = false;
+  activeAccount = accountId;
+  const replay = await send();
+  assert.equal(replay.ok, true, JSON.stringify(replay));
+  assert.equal(receipt(replay).unchanged, 1);
+  assert.deepEqual(writes()[2].packet, writes()[0].packet);
 });

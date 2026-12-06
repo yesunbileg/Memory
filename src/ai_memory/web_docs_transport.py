@@ -1,5 +1,6 @@
 """Use a signed-in Brave editor session to send Google Docs web edits."""
 
+import asyncio
 import json
 import logging
 import os
@@ -10,6 +11,9 @@ from pathlib import Path
 from .web_docs_protocol import confirmed_revision
 
 MAX_INSPECT_BATCH = 4
+# One batch allows the cold worker (20s), export page navigation (12s),
+# and overlapping export fetches (10s) before treating the bridge as hung.
+_INSPECT_BATCH_TIMEOUT = 50
 
 _DRIVER = Path(__file__).with_name("web_docs_driver.js")
 _RESULT = re.compile(r"(?:^|\n)(?:\[log\] )?AI_MEMORY_DOCS_RESULT=(\{[^\r\n]*\})")
@@ -64,9 +68,15 @@ class WebDocsTransport:
 
     async def inspect_many(self, entries):
         """Return matching export proofs only; False requires authoritative inspection."""
-        result = await self.call(
-            "inspect_many", entries=[{"id": doc, "known": known} for doc, known in entries]
-        )
+        try:
+            async with asyncio.timeout(_INSPECT_BATCH_TIMEOUT):
+                result = await self.call(
+                    "inspect_many", entries=[{"id": doc, "known": known} for doc, known in entries]
+                )
+        except TimeoutError:
+            # Unknown batch outcome, not negative per-document evidence.
+            # BackgroundDocsTransport resets its serial worker on cancellation.
+            raise DocsWebError("docs_web_uncertain", diagnostic="worker_reply_timeout") from None
         matches = result.get("matches")
         if (
             result.get("status") != "inspected"
