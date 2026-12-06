@@ -37,6 +37,24 @@ routes that are still Python.
 
 Python ruff (`ruff check` + `ruff format --check`) is clean.
 
+### Phase 0 verification (catalog benchmark)
+
+`python scripts/benchmark_rust_catalog.py --rust-binary
+rust-core/target/release/memory-rust-catalog --chats 10000 --repetitions 25`
+on a synthetic local archive (10,000 conversations / 100,000 messages,
+85.3 MB snapshot; fresh subprocess per repetition, warm filesystem):
+
+| Side | p50 | p95 |
+| --- | --- | --- |
+| Python (lean interpreter) | 24.30 ms | 25.61 ms |
+| Rust (`memory-rust-catalog`) | **4.53 ms** | **5.14 ms** |
+
+All six counters matched exactly (`schema_version=3`,
+`conversations=10000`, `messages=100000`, `active_segments=0`,
+`mapped_sources=0`, `pending_jobs=0`). Fixture generation 11.78 s; detached
+snapshot (backup) cost 242.7 ms. Environment: CPython 3.12.16, sqlite
+3.49.1, x86_64.
+
 ### Python failures are environment artifacts (evidence)
 
 Across repeated full runs the only failures observed are the two below; both

@@ -89,14 +89,21 @@ on the admitted local archive only, not sync, TUI, or writable import.
 
 ### Phase 0 verification
 
-- [ ] Run `cargo test --locked --manifest-path rust-core/Cargo.toml` and
+- [x] Run `cargo test --locked --manifest-path rust-core/Cargo.toml` and
   `cargo fmt --manifest-path rust-core/Cargo.toml --check`; confirm catalog
-  fixture parity, error handling, privacy, and no filesystem changes.
-- [ ] Build the release crate and run `python scripts/benchmark_rust_catalog.py
+  fixture parity, error handling, privacy, and no filesystem changes. —
+  Done 2026-12-06: 332 passed / 0 failed (+~28 env-gated ignored), fmt clean.
+- [x] Build the release crate and run `python scripts/benchmark_rust_catalog.py
   --rust-binary rust-core/target/release/memory-rust-catalog --chats 10000
   --repetitions 25`. Verify all six fields and record p50/p95 plus backup cost.
-- [ ] Run the existing Python and JS suites unchanged; verify the opt-in
-  probe adds no dependency to the default launch paths.
+  — Done 2026-12-06: six fields exact; Rust 4.53/5.14 ms p50/p95 versus Python
+  24.30/25.61 ms on the same 100k-message snapshot; detached snapshot (backup)
+  242.7 ms. Details in `docs/rust-integration-wave-2026-12-06.md`.
+- [x] Run the existing Python and JS suites unchanged; verify the opt-in
+  probe adds no dependency to the default launch paths. — Done 2026-12-06:
+  Python 1931 passed / 1 failed (sandbox kernel-locking artifact) / 102
+  skipped on CPython 3.12.16; JS 209 passed; the opt-in probe remains
+  test-covered (`tests/test_mem_cli.py`) with no new default-path dependency.
 
 ### Phase 1: live local projections
 
