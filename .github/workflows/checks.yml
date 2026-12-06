@@ -66,6 +66,9 @@ jobs:
           AI_MEMORY_MCP_CITATION_TEST_PYTHON="$PWD/.venv/bin/python" \
             cargo test --locked --manifest-path rust-core/Cargo.toml --test mcp_citation_candidate \
             rust_projection_matches_citations_and_refusals_from_real_stdio_sdk -- --ignored --exact
+          AI_MEMORY_DOCS_PLAN_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test docs_reconcile_plan \
+            docs_candidate_plan_matches_pinned_python_oracle -- --ignored --exact
 
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'

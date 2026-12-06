@@ -209,6 +209,8 @@ class DocumentJournal:
             actual = await inspect_editor(self.document_id, known)
         else:
             actual = await self.provider.call("inspect", id=self.document_id, known=known)
+        if not isinstance(actual, dict):
+            raise DocsWebError("docs_web_uncertain")
         received = actual.get("hash")
         if actual.get("status") == "ready" and received == known:
             return True

@@ -24,7 +24,18 @@ def test_bounded_browser_read_batch():
 
 
 @pytest.mark.parametrize(
-    "mode", ["ordinary", "batch_error", "malformed", "no_editor", "editor_agrees", "editor_error"]
+    "mode",
+    [
+        "ordinary",
+        "batch_error",
+        "malformed",
+        "no_editor",
+        "editor_agrees",
+        "editor_error",
+        "editor_bad_reply",
+        "editor_bad_digest",
+        "ordinary_bad_reply",
+    ],
 )
 async def test_managed_mirror_batch_retains_authoritative_repair(tmp_path, monkeypatch, mode):
     class BatchDocs(Docs):
@@ -36,7 +47,7 @@ async def test_managed_mirror_batch_retains_authoritative_repair(tmp_path, monke
 
         async def inspect_many(self, entries):
             self.batches.append(entries)
-            if mode == "batch_error":
+            if mode in {"batch_error", "ordinary_bad_reply"}:
                 raise DocsWebError("docs_web_unavailable")
             if mode == "malformed":
                 return [True, 0]
@@ -48,11 +59,17 @@ async def test_managed_mirror_batch_retains_authoritative_repair(tmp_path, monke
                 raise DocsWebError("docs_web_unavailable")
             if mode == "editor_agrees":
                 return {"status": "ready", "hash": known}
+            if mode == "editor_bad_reply":
+                return None
+            if mode == "editor_bad_digest":
+                return {"status": "changed", "hash": "not a digest"}
             return await super().call("inspect", id=doc, known=known)
 
         async def call(self, action, *, id, known=None):
             if action == "inspect":
                 self.inspections.append(id)
+                if mode == "ordinary_bad_reply" and self.documents[id].endswith("unexpected edit"):
+                    return []
             return await super().call(action, id=id, known=known)
 
     monkeypatch.setattr("ai_memory.web_docs_publication.split_document", lambda t: [t, "part two"])
@@ -73,12 +90,18 @@ async def test_managed_mirror_batch_retains_authoritative_repair(tmp_path, monke
         clean, changed = original
         docs.documents[changed] += "\nunexpected edit"
         blocks = await engine._reconcile_mapped_sources()
+        blocked_reasons = {
+            "editor_error": "docs_web_unavailable",
+            "editor_bad_reply": "docs_web_uncertain",
+            "editor_bad_digest": "docs_web_uncertain",
+            "ordinary_bad_reply": "docs_web_uncertain",
+        }
         assert [block["reason"] for block in blocks] == (
-            ["docs_web_unavailable"] if mode == "editor_error" else []
+            [blocked_reasons[mode]] if mode in blocked_reasons else []
         )
         assert len(docs.batches) == 1
         assert [doc for doc, _ in docs.batches[0]] == [clean, changed]
-        if mode in {"batch_error", "malformed"}:
+        if mode in {"batch_error", "malformed", "ordinary_bad_reply"}:
             assert docs.inspections == [clean, changed]
             assert not docs.editor_inspections
         elif mode == "no_editor":
@@ -89,7 +112,7 @@ async def test_managed_mirror_batch_retains_authoritative_repair(tmp_path, monke
             assert docs.editor_inspections == [changed]
         # An editor-confirmed drift queues repair; reconciliation itself sends zero writes.
         assert len(docs.writes) == 2
-        repair = mode not in {"editor_agrees", "editor_error"}
+        repair = mode != "editor_agrees" and mode not in blocked_reasons
         assert tuple(
             store.connection.execute("SELECT updating FROM google_docs_publications").fetchone()
         ) == (int(repair),)
