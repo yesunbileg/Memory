@@ -2033,9 +2033,12 @@ def test_installed_native_prompt_pilot_heads_writable_owner_and_typed_effect(tmp
                 key(b"/auto  ON  \r", b"Auto sync on unavailable in this pilot.")
                 key(b"/auto\r", "Auto sync унтраалттай".encode())
                 assert writer.get_setting("tui_auto_sync") is None
-                assert writer.connection.execute(
-                    "SELECT key,value FROM settings ORDER BY key"
-                ).fetchall() == before
+                assert (
+                    writer.connection.execute(
+                        "SELECT key,value FROM settings ORDER BY key"
+                    ).fetchall()
+                    == before
+                )
                 key(b"\x1b[200~/auto OFF\n/exit\n/sync\x1b[201~", b"> /auto OFF")
                 time.sleep(0.2)
                 assert proc.poll() is None and writer.get_setting("tui_auto_sync") is None
