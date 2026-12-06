@@ -2029,6 +2029,13 @@ def test_installed_native_prompt_pilot_heads_writable_owner_and_typed_effect(tmp
                 key(b"\x1b[A", b"> /dashboard")
                 key(b"\r", b"Messages: 1")
                 key(b"/NOT_A_COMMAND  ignored\r", "Тодорхойгүй команд: /NOT_A_COMMAND".encode())
+                key(b"/auto off now\r", b"/auto, /auto on, /auto off")
+                key(b"/auto  ON  \r", b"Auto sync on unavailable in this pilot.")
+                key(b"/auto\r", "Auto sync унтраалттай".encode())
+                assert writer.get_setting("tui_auto_sync") is None
+                assert writer.connection.execute(
+                    "SELECT key,value FROM settings ORDER BY key"
+                ).fetchall() == before
                 key(b"\x1b[200~/auto OFF\n/exit\n/sync\x1b[201~", b"> /auto OFF")
                 time.sleep(0.2)
                 assert proc.poll() is None and writer.get_setting("tui_auto_sync") is None
@@ -2063,6 +2070,12 @@ from ai_memory._mem_ui import Mem
 Mem.poll_notebook = lambda self: None
 Mem.poll_connection = lambda self: None
 Mem.poll_auto_sync = lambda self: None
+original_toast = Mem.toast
+def record_toast(self, msg, kind="information"):
+    if msg == "/auto, /auto on, /auto off":
+        Path(__file__).with_suffix(".validation").write_text(kind)
+    return original_toast(self, msg, kind)
+Mem.toast = record_toast
 load = Mem.load_initial_status
 async def ready(self):
     await load(self)
@@ -2096,6 +2109,10 @@ Mem.load_initial_status = ready
 
         try:
             wait_for(lambda: (guard / "sitecustomize.ready").exists())
+            os.write(master, b"/auto off now\r")
+            validation = guard / "sitecustomize.validation"
+            wait_for(lambda: validation.exists() and validation.read_text() == "warning")
+            assert portable.get_setting("tui_auto_sync") is None
             os.write(master, b"/auto OFF\r")
             wait_for(lambda: portable.get_setting("tui_auto_sync") is False)
             os.write(master, b"/exit\r")
