@@ -145,11 +145,11 @@ test('lost ACK after commit: matching fresh hash reconciles without POST', async
   assert.equal(b.state.memoryWebDocs[id], undefined);
 });
 
-test('lost ACK before commit: retry reuses the exact pending packet', async () => {
+test('old hash does not authorize even the cached packet to be sent again', async () => {
   const b = makeBrowser({ recovery: true, pending: { transaction: input.transaction, body: 'original-packet' } });
-  assert.equal((await b.run()).status, 'submitted');
-  assert.deepEqual(b.stats.posts, ['original-packet']);
-  assert.equal(b.item.pending, null);
+  assert.deepEqual(await b.run(), { status: 'uncertain' });
+  assert.equal(b.stats.posts.length, 0);
+  assert.equal(b.item.pending.body, 'original-packet');
 });
 
 test('lost session and uncommitted journal: do not invent a replacement packet', async () => {

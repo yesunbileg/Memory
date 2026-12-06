@@ -281,12 +281,26 @@ class Store:
 
     @contextmanager
     def import_transaction(self):
-        """One writer owns both the archive rows and the caller's receipt/checkpoint."""
-        if self.connection.in_transaction:
-            yield
+        """Write one atomic archive packet, including its receipt or checkpoint."""
+        db = self.connection
+        if db.in_transaction:
+            # Importers can catch a packet failure and continue inside a caller's
+            # transaction. Roll back only that packet, not the caller's writes.
+            db.execute("SAVEPOINT archive_import_packet")
+            try:
+                yield
+            except BaseException:
+                # SQLite can already have rolled back the entire transaction
+                # (for example, on a ROLLBACK conflict). Preserve that error.
+                if db.in_transaction:
+                    db.execute("ROLLBACK TO SAVEPOINT archive_import_packet")
+                    db.execute("RELEASE SAVEPOINT archive_import_packet")
+                raise
+            else:
+                db.execute("RELEASE SAVEPOINT archive_import_packet")
             return
-        with self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
             yield
 
     @contextmanager

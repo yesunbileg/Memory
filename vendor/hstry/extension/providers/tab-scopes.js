@@ -12,8 +12,19 @@ function summarize(records, phase) {
     accountsChecked: 0,
     accountsUnavailable: 0,
     tabBridgeFailures: 0,
+    // Scope IDs already belong to the saved selection. Never publish tab IDs,
+    // credentials, provider metadata or an aggregate result as an account result.
+    scopeResults: [],
   };
-  for (const entry of records.values()) {
+  for (const [principalId, entry] of records) {
+    const state = entry.unavailable
+      ? 'unavailable'
+      : entry.done
+        ? entry.warning
+          ? 'attention'
+          : 'checked'
+        : 'pending';
+    progress.scopeResults.push({ principalId, state });
     const p = entry.progress ?? {};
     progress.detected += p.detected ?? 0;
     progress.processed += p.processed ?? 0;

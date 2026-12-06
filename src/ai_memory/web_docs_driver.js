@@ -301,7 +301,7 @@ async function send(item, input) {
   }
   if (actual.hash !== input.before || actual.revision !== item.revision) return {status: "conflict"};
   item.knownHash = actual.hash;
-  if (input.recover && !item.pending) return {status: "uncertain"};
+  if (input.recover) return {status: "uncertain"};
   const pending = (item.pending ??= {
     transaction: input.transaction,
     body: new URLSearchParams({

@@ -43,6 +43,8 @@ let receipts;
 let listeners;
 let fetchFailure;
 let wrongRoomMember;
+let foreignDot;
+let unknownVisibleSender;
 let emptyMembers;
 let replaceAtEnd;
 let principalAtEnd;
@@ -92,7 +94,10 @@ function response(input) {
         ? []
         : wrongRoomMember
           ? [{ account_user_id: 'user-other' }]
-          : [{ account_user_id: userId }, { account_user_id: dotMemberId, aeon_id: dotId }],
+          : [
+              { account_user_id: userId },
+              { account_user_id: dotMemberId, aeon_id: foreignDot ? 'ForeignDot~fixture' : dotId },
+            ],
     });
   assert.equal(target.pathname, roomPath + '/messages');
   assert.equal(target.searchParams.get('limit'), '32');
@@ -100,7 +105,13 @@ function response(input) {
   if (!cursor) return Response.json({ items: rows.slice(1) });
   if (cursor === id(2)) {
     if (fetchFailure) return new Response('SYNTHETIC_PRIVATE_UPSTREAM_FAILURE', { status: 404 });
-    return Response.json({ items: repeatPage ? rows.slice(1) : rows.slice(0, 1) });
+    return Response.json({
+      items: repeatPage
+        ? rows.slice(1)
+        : unknownVisibleSender
+          ? [{ ...rows[0], account_user_id: 'unverified-sender' }]
+          : rows.slice(0, 1),
+    });
   }
   assert.equal(cursor, id(1));
   if (replaceAtEnd)
@@ -199,6 +210,8 @@ beforeEach(() => {
   receipts = new Set();
   fetchFailure =
     wrongRoomMember =
+    foreignDot =
+    unknownVisibleSender =
     emptyMembers =
     replaceAtEnd =
     principalAtEnd =
@@ -305,11 +318,35 @@ test('partial provider failure, repeated cursor and missing membership never wri
       reads.some((item) => item.pathname === roomPath),
       mode,
     );
-    if (!emptyMembers) assert.ok(messages().length > 1, mode);
+    if (!emptyMembers && !wrongRoomMember) assert.ok(messages().length > 1, mode);
     else assert.equal(messages().length, 0);
     assert.equal(writes().length, 0, mode);
     assert.doesNotMatch(JSON.stringify(result), /SYNTHETIC/);
   }
+});
+
+test('foreign Dot and partially matched visible history never send a replacement packet', async () => {
+  assert.equal((await send()).ok, true);
+  assert.equal(writes().length, 1);
+
+  foreignDot = true;
+  reads.length = 0;
+  assert.equal((await send()).ok, false);
+  assert.equal(messages().length, 0);
+  assert.equal(writes().length, 1);
+
+  foreignDot = false;
+  unknownVisibleSender = true;
+  reads.length = 0;
+  assert.equal((await send()).ok, false);
+  assert.ok(messages().some((item) => item.searchParams.get('before') === id(2)));
+  assert.equal(writes().length, 1);
+
+  unknownVisibleSender = false;
+  const replay = await send();
+  assert.equal(replay.ok, true, JSON.stringify(replay));
+  assert.equal(receipt(replay).unchanged, 1);
+  assert.deepEqual(writes()[1].packet, writes()[0].packet);
 });
 
 test('archive mismatch, navigation during capture and session switch refuse before writing', async () => {

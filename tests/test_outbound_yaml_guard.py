@@ -95,7 +95,9 @@ async def test_doc_mirror_can_remove_unsafe_remote_value_without_rewriting_it(tm
         journal = DocumentJournal(store, docs, doc)
         safe = yaml_example("\n", "********")
         docs.documents[doc] = yaml_example("\n", _SAMPLE)
-        journal._save({"text": "last trusted content", "repair": True})
+        # A fresh edit has no retained repair request. Let sync_mirror enter
+        # the repair path after observing the conflict.
+        journal._save({"text": "last trusted content"})
         assert await journal.sync_mirror(safe) > 0
         assert docs.documents[doc] == safe
         assert _SAMPLE not in repr(docs.writes)

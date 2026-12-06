@@ -86,8 +86,10 @@ The demo imports **synthetic** Codex and OpenCode histories through the actual d
 
 ## Terminal interface
 
-From the checkout, run `uv run mem.py`. To make `mem` available from any
-directory on Linux, link the launcher into your user bin directory.
+After `uv sync --frozen`, run `./scripts/mem` from the checkout. The launcher
+uses the installed `.venv` without resolving dependencies or downloading anything
+at startup. To make `mem` available from any directory on Linux, link the launcher
+into your user bin directory.
 
 ```bash
 mkdir -p ~/.local/bin

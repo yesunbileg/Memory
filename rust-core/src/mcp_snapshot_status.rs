@@ -68,6 +68,7 @@ const SAFE_FAILURES: &[&str] = &[
     "docs_web_brave_required",
     "docs_web_auth_required",
     "docs_web_uncertain",
+    "docs_web_reconciliation_required",
     "docs_web_not_sent",
     "docs_web_conflict",
     "docs_web_create_uncertain",

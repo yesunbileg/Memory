@@ -19,6 +19,19 @@ class DocsWebError(RuntimeError):
         self.definitely_not_sent = definitely_not_sent
 
 
+class DocsReconciliationRequired(DocsWebError):
+    """A retained write that cannot be proved committed and must not be replayed."""
+
+    code_value = "docs_web_reconciliation_required"
+    observations = frozenset(
+        {"prior_revision", "other_revision", "read_unavailable", "journal_changed"}
+    )
+
+    def __init__(self, observation):
+        super().__init__(self.code_value)
+        self.observation = observation if observation in self.observations else "read_unavailable"
+
+
 class WebDocsTransport:
     async def call(self, action, **payload):
         result, _ = await self._operation(action, payload)

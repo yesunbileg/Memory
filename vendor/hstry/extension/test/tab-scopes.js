@@ -42,6 +42,12 @@ test('one provider follows each verified tab account across continuation and tab
   const first = await run({}, false);
   assert.equal(first.hasMore, true);
   assert.equal(updates.at(-1).accountsChecked, 1);
+  assert.deepEqual(updates.at(-1).scopeResults, [
+    { principalId: 'first', state: 'checked' },
+    { principalId: 'second', state: 'pending' },
+    { principalId: 'third', state: 'pending' },
+    { principalId: 'closed', state: 'unavailable' },
+  ]);
   contexts[2] = { tabId: 7, owners: ['second'] };
   const second = await run(first.state, true);
   assert.equal(second.hasMore, true);
@@ -55,6 +61,12 @@ test('one provider follows each verified tab account across continuation and tab
   ]);
   assert.equal(updates.at(-1).accountsUnavailable, 1);
   assert.equal(updates.at(-1).processed, 3);
+  assert.deepEqual(updates.at(-1).scopeResults, [
+    { principalId: 'first', state: 'checked' },
+    { principalId: 'second', state: 'checked' },
+    { principalId: 'third', state: 'checked' },
+    { principalId: 'closed', state: 'unavailable' },
+  ]);
   assert.match(third.selectionWarning, /1 account/);
   assert.doesNotMatch(JSON.stringify(third.state), /tabId|owners/);
 });

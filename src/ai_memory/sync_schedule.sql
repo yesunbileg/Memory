@@ -22,6 +22,10 @@ WITH RECURSIVE
 )
         UNION
         SELECT e.child FROM edges e JOIN held h ON e.parent=h.id
+    ), docs_reconciliation(id) AS (
+        SELECT DISTINCT j.segment_id FROM main.sync_jobs j
+        WHERE j.stage NOT IN ('done','superseded','missing')
+          AND j.error='docs_web_reconciliation_required'
     ), missing(id) AS (
         SELECT DISTINCT j.segment_id FROM main.sync_jobs j WHERE j.stage='missing'
     ), local_only(id) AS (
@@ -48,6 +52,7 @@ SELECT
         SELECT 1 FROM main.segments s LEFT JOIN main.source_map m ON m.segment_id=s.id
         WHERE s.state!='retired'
           AND NOT EXISTS(SELECT 1 FROM missing x WHERE x.id=s.id)
+          AND NOT EXISTS(SELECT 1 FROM docs_reconciliation x WHERE x.id=s.id)
           AND NOT EXISTS(SELECT 1 FROM held x WHERE x.id=s.id)
           AND NOT EXISTS(SELECT 1 FROM local_only x WHERE x.id=s.id)
           AND (
@@ -62,6 +67,7 @@ SELECT
     (SELECT min(j.next_attempt) FROM main.sync_jobs j
         WHERE j.stage NOT IN ('done','superseded','missing')
           AND NOT EXISTS(SELECT 1 FROM missing x WHERE x.id=j.segment_id)
+          AND NOT EXISTS(SELECT 1 FROM docs_reconciliation x WHERE x.id=j.segment_id)
           AND NOT EXISTS(SELECT 1 FROM local_only x WHERE x.id=j.segment_id)
           AND (j.stage NOT IN ('pending','blocked')
                OR NOT EXISTS(SELECT 1 FROM held x WHERE x.id=j.segment_id))),

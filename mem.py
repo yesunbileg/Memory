@@ -151,6 +151,15 @@ _SENSITIVE_SYNC_TEXT = (
 )
 
 
+_DOCS_RECONCILIATION_TEXT = {
+    "docs_web_uncertain": "Docs хадгалалтыг батлаагүй. /sync-ээр өмнөх бичилтийг шалгана уу.",
+    "docs_web_reconciliation_required": (
+        "Docs-ийн өмнөх бичилтийн бүртгэл хадгалагдсан. "
+        "Google Docs дээрх хувилбарыг тулгана уу. Шалгалтаар батлагдаагүй бол дахин илгээхгүй."
+    ),
+}
+
+
 def sync_failure_text(failure: dict) -> str:
     reason = failure.get("reason")
     if reason == "SensitiveData":
@@ -160,7 +169,7 @@ def sync_failure_text(failure: dict) -> str:
         return _SENSITIVE_SYNC_TEXT
     label = {
         "docs_web_not_sent": "Google Docs-д бичих хүсэлт эхлээгүй",
-        "docs_web_uncertain": "Google Docs-ийн бичилт баталгаажихыг хүлээж байна",
+        **_DOCS_RECONCILIATION_TEXT,
         "docs_web_auth_required": "Google нэвтрэлтээ /login командаар шинэчилнэ үү",
         "remote_missing": "NotebookLM-д эх сурвалж олдсонгүй",
         "not_ready": "NotebookLM эхээ индексэлж дуусаагүй",
@@ -1547,7 +1556,7 @@ class Mem(App):
     .pfoot { height: 1; }
     .pfoot.stacked { layout: vertical; height: 2; }
     .pstatus { width: 1fr; height: 1; }
-    .ptransfer { width: 1fr; height: auto; max-height: 4; display: none; }
+    .ptransfer { width: 1fr; height: auto; display: none; }
     .phints { width: auto; height: 1; }
     .phints > Hint { width: auto; margin-left: 2; }
 
@@ -3387,6 +3396,9 @@ class Mem(App):
                     raise BackendError(_SENSITIVE_SYNC_TEXT, code="SensitiveData")
                 if error.get("code") == "docs_web_auth_required":
                     error = {**error, "message": "Google нэвтрэлтээ /login командаар шинэчлээрэй."}
+                code = error.get("code")
+                if isinstance(code, str) and code in _DOCS_RECONCILIATION_TEXT:
+                    error = {**error, "message": _DOCS_RECONCILIATION_TEXT[code]}
                 raise BackendError(
                     error.get("message", "Ажил амжилтгүй."),
                     code=error.get("code", "operation_failed"),
@@ -3478,7 +3490,7 @@ class Mem(App):
                         "docs_web_conflict": "Docs-ийн хувилбар солигдсон. Sync-ийг дахин ажиллуулж архиваас сэргээнэ үү.",
                         "docs_web_title_unconfirmed": "Docs-ийн нэр батлагдсангүй. Дахин sync хийхэд ижил файлаар үргэлжилнэ.",
                         "docs_web_link_uncertain": "NotebookLM-ийн холбоос батлагдсангүй. Эх сурвалжийн жагсаалтыг шалгаад sync хийнэ үү.",
-                        "docs_web_uncertain": "Docs хадгалалтыг баталж чадсангүй. Brave нээлттэй үед дахин sync хийнэ үү.",
+                        **_DOCS_RECONCILIATION_TEXT,
                     }
                     for code, message in docs_recovery.items():
                         if code in reasons:

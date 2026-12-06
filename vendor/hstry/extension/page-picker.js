@@ -274,8 +274,9 @@
             : state.inherited
               ? 'Included through a selected group. The checkbox also lets you save this chat separately.'
               : 'Select or remove this individual chat.';
-      c.box.setAttribute('aria-label', ident + '. ' + help);
-      c.box.title = ident + ' — ' + help;
+      const scope = 'Selection applies only to this tab’s account or workspace.';
+      c.box.setAttribute('aria-label', ident + '. ' + help + ' ' + scope);
+      c.box.title = ident + ' — ' + help + ' ' + scope;
     }
     note(s);
   }
@@ -351,7 +352,7 @@
       s.error ||
         (s.controls.size
           ? ''
-          : 'No verified rows here yet. Expand the sidebar, or open AI Memory and turn List mode on again.'),
+          : 'No verified chats or projects in this tab yet. Open the sidebar in the intended account or workspace.'),
     );
   }
   // Coalesce subtree changes while a read is running. A streamed transcript
@@ -414,6 +415,8 @@
         if (e.code === 'page_unavailable') return stop(s);
         s.error = 'Could not save that change. Check the list and try again.';
         if (stale(e)) {
+          if (e.code === 'principal_changed')
+            s.error = 'Account or workspace changed. Check the new selection before trying again.';
           release(s.token);
           s.token = null;
           s.known.clear();
@@ -493,7 +496,7 @@
       s.own.add(s.note);
       snapshot(s);
       (document.body || document.documentElement).append(s.note);
-      if (!s.current) note(s, 'Checking sidebar…');
+      if (!s.current) note(s, 'Checking selections for this tab…');
       const options = { capture: true, signal: s.abort.signal };
       for (const t of [
         'pointerdown',

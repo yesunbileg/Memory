@@ -13,7 +13,7 @@ from ai_memory.store import Store
 from ai_memory.sync import SyncEngine
 from ai_memory.web_docs_journal import DocumentJournal, docs_text, split_document
 from ai_memory.web_docs_protocol import confirmed_revision, editor_commands
-from ai_memory.web_docs_publication import enable_web_docs
+from ai_memory.web_docs_publication import docs_recovery, enable_web_docs
 from ai_memory.web_docs_transport import DocsWebError
 from ai_memory.web_text_delta import text_edits, utf16_length
 
@@ -53,6 +53,8 @@ class Docs:
         if action == "inspect":
             digest = snapshot_sha256(self.documents[id])
             return {"hash": digest, "status": "ready" if digest == known else "changed"}
+        if action == "close":
+            return {}
         assert action == "prepare"
         return {"status": "ready" if snapshot_sha256(self.documents[id]) == known else "conflict"}
 
@@ -1039,3 +1041,122 @@ async def test_overtaken_docs_revision_keeps_link_when_indexing_inventory_tempor
         assert list(docs.documents) == ["document-0"]
         assert "New publication revision after restart." in docs.documents["document-0"]
         assert "Original publication revision." not in docs.documents["document-0"]
+
+
+async def test_unconfirmed_write_suppresses_automatic_retry_but_manual_probe_reconciles(tmp_path):
+    class AmbiguousDocs(Docs):
+        checks = 0
+
+        async def call(self, action, **kwargs):
+            if action == "check":
+                self.checks += 1
+            return await super().call(action, **kwargs)
+
+        async def write(self, doc, *args, recovering):
+            if not self.writes and not hasattr(self, "target"):
+                _, _, _, commands = args
+                self.target = apply_editor_commands(self.documents[doc], commands)
+                raise DocsWebError("docs_web_uncertain")
+            pytest.fail("The retained write must never be sent again")
+
+    docs, notebook = AmbiguousDocs(), Notebook()
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("notebook_id", "notebook")
+        store.set_setting("tui_auto_sync", True)
+        store.ingest(conversation())
+        enable_web_docs(store, 8)
+        engine = SyncEngine(
+            store, SegmentBuilder(store), notebook, tmp_path / "sync", docs_client=docs
+        )
+        assert (await engine.run_once())["blocked"][0]["reason"] == "docs_web_uncertain"
+        assert store.connection.execute("SELECT next_attempt FROM sync_jobs").fetchone()[0] > 0
+        failure = (await engine.run_once())["blocked"][0]
+        assert failure["reason"] == "docs_web_reconciliation_required"
+        assert failure["observation"] == "prior_revision"
+        (recovery,) = docs_recovery(store)["docs_recovery"]
+        assert recovery["reconciliation_observation"] == "prior_revision"
+        assert recovery["state"] == "write_unconfirmed"
+        assert docs.target not in str(recovery)
+        assert store.auto_sync_due() is None
+        checks = docs.checks
+        assert (await engine._run_once_locked(automatic=True))["completed"] == 0
+        assert docs.checks == checks and not notebook.sources
+        (doc,) = docs.documents
+        docs.documents[doc] = docs.target
+        result = await engine.run_once()
+        assert result["completed"] == 1
+        assert result["docs_web_write_payload_bytes"] == 0
+        assert len(notebook.sources) == 1
+        assert tuple(
+            store.connection.execute("SELECT error,failure_phase FROM sync_jobs").fetchone()
+        ) == (None, None)
+
+
+async def test_automatic_drain_can_process_unrelated_job_while_docs_is_held(tmp_path, monkeypatch):
+    with Store(tmp_path / "archive.sqlite") as store:
+        db = store.connection
+        with db:
+            for segment, error in (
+                ("SEG-001", "docs_web_reconciliation_required"),
+                ("SEG-002", None),
+            ):
+                db.execute(
+                    """INSERT INTO segments(id,state,revision,created_at,content_hash)
+                       VALUES(?,'sealed',1,'2026-12-05','fixture')""",
+                    (segment,),
+                )
+                db.execute(
+                    """INSERT INTO sync_jobs(segment_id,revision,title,stage,error)
+                       VALUES(?,1,?,'pending',?)""",
+                    (segment, f"{segment}.md", error),
+                )
+
+        engine = SyncEngine(store, SegmentBuilder(store), Notebook(), tmp_path / "sync")
+        observed = []
+
+        async def process(job):
+            observed.append(job["segment_id"])
+            return True
+
+        monkeypatch.setattr(engine, "_process", process)
+        engine._automatic = True
+        result = {"completed": 0, "deferred": 0, "blocked": []}
+        assert await engine._drain_queue(result, set()) == "complete"
+        assert observed == ["SEG-002"]
+        assert result["completed"] == result["deferred"] == 1
+
+
+async def test_pending_later_docs_part_blocks_all_new_writes_in_the_segment(tmp_path, monkeypatch):
+    from ai_memory.web_docs_publication import DocsPublisher
+
+    docs = Docs()
+    notebook = Notebook()
+    first = await docs.create("first")
+    second = await docs.create("second")
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("notebook_id", "notebook")
+        enable_web_docs(store, 8)
+        db = store.connection
+        with db:
+            db.execute(
+                """INSERT INTO segments(id,state,revision,created_at,content_hash)
+                   VALUES('SEG-001','sealed',1,'2026-12-05','fixture')"""
+            )
+            db.executemany(
+                """INSERT INTO google_docs_parts(segment_id,part,document_id)
+                   VALUES('SEG-001',?,?)""",
+                ((0, first), (1, second)),
+            )
+        journal = DocumentJournal(store, docs, second)
+        retained = {"text": "", "pending": {"id": "retained", "text": "old approved target"}}
+        journal._save(retained)
+        monkeypatch.setattr(
+            "ai_memory.web_docs_publication.split_document", lambda text: [text, "part two"]
+        )
+        publisher = DocsPublisher(store, notebook, docs, lambda *_: None)
+        with pytest.raises(DocsWebError) as error:
+            await publisher.publish("SEG-001", "new part one")
+        assert error.value.code == "docs_web_reconciliation_required"
+        assert error.value.observation == "prior_revision"
+        assert docs.writes == [] and notebook.sources == {}
+        assert journal._load() == retained

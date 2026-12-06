@@ -258,6 +258,7 @@ test('an unverified open chat does not hide verified sidebar rows', async () => 
   const result = await f.message({ type: 'SET_PAGE_LIST_MODE', enabled: true });
   assert.equal(result.enabled, true);
   const boxes = [...f.mounted].filter((element) => element.type === 'checkbox');
+  assert.ok(boxes.every((box) => /this tab’s account/.test(box.getAttribute('aria-label'))));
   assert.deepEqual(
     boxes.map((box) => [box.dataset.memorySyncId, box.checked]),
     [
@@ -265,6 +266,18 @@ test('an unverified open chat does not hide verified sidebar rows', async () => 
       [project, false],
     ],
   );
+});
+
+test('an empty account tab tells the user where to change selection without writing', async () => {
+  const f = fixture({
+    href: 'https://claude.ai/new',
+    read: async () => ({ ok: true, token: 'proof', items: [] }),
+  });
+  assert.equal((await f.message({ type: 'SET_PAGE_LIST_MODE', enabled: true })).enabled, true);
+  const status = [...f.mounted].find((element) => element.getAttribute('role') === 'status');
+  assert.match(status.textContent, /this tab/i);
+  assert.match(status.textContent, /intended account/i);
+  assert.ok(f.sends.every((message) => message.type !== 'SET_PAGE_SELECTION'));
 });
 
 test('a mounted compact Claude drawer gets controls when it becomes visible', async () => {

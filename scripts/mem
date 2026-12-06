@@ -6,4 +6,9 @@ repo=$(dirname -- "$(dirname -- "$launcher")")
 if [ "${1:-}" = --background-sync ]; then
     exec "$repo/.venv/bin/ai-memory" --db "$repo/data/conversations.sqlite" sync --automatic
 fi
-exec uv run --script "$repo/mem.py" "$@"
+python="$repo/.venv/bin/python"
+if [ ! -x "$python" ]; then
+    printf 'mem: Run uv sync --frozen in %s to install the terminal runtime.\n' "$repo" >&2
+    exit 1
+fi
+exec "$python" "$repo/mem.py" "$@"

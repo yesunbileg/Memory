@@ -9,6 +9,10 @@
   --control-line: #8b9097;
   --accent: #315f8d;
   --button: #171717;
+  --chip-bg: #edf1f6;
+  --chip-ink: #47586b;
+  --open-bg: #e7f6ec;
+  --open-ink: #216141;
   --button-hover: #363636;
   --button-ink: #ffffff;
   --switch-on: #315f8d;
@@ -30,6 +34,10 @@
     --control-line: #80848b;
     --accent: #a9c6ff;
     --button: #f0f0f0;
+    --chip-bg: #2a3240;
+    --chip-ink: #ccd7e5;
+    --open-bg: #20372b;
+    --open-ink: #a6dfbc;
     --button-hover: #dcdcdc;
     --button-ink: #171717;
     --switch-on: #5279ae;
@@ -43,7 +51,7 @@
   display: none !important;
 }
 body {
-  width: 352px;
+  width: 432px;
   max-width: 100%;
   margin: 0;
   background: var(--bg);
@@ -426,32 +434,110 @@ textarea {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+.archive-intro {
+  display: grid;
+  gap: 2px;
+}
 .archive h1 {
-  font-size: 13px;
-  color: var(--muted);
-  font-weight: 550;
+  font-size: 15px;
 }
 .selection-list {
   display: grid;
+  gap: 7px;
+}
+.selection-card {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
 }
 .selection-row {
-  display: grid;
-  grid-template-columns: minmax(70px, 1fr) minmax(0, 2fr);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
   align-items: baseline;
-  gap: 12px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--line);
+  gap: 2px 10px;
+  padding: 8px 10px;
 }
-.selection-row:last-child {
-  border-bottom: 0;
+.selection-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 6px;
+}
+.selection-heading h2 {
+  font-weight: 700;
+}
+.account-count,
+.selection-value {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 .selection-value {
-  text-align: end;
-  font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
 .selection-value[data-inactive='false'] {
   color: var(--ink);
+}
+.account-list {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: var(--line);
+  border-top: 1px solid var(--line);
+}
+.account-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 9px;
+  min-width: 0;
+  padding: 7px 10px;
+  background: var(--bg);
+}
+.account-main {
+  display: grid;
+  flex: 1 1 10em;
+  gap: 2px;
+  min-width: 0;
+}
+.account-name {
+  font-size: 12px;
+  font-weight: 650;
+}
+.account-scope {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.account-chip {
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--chip-ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.account-chip[data-state='open'] {
+  background: var(--open-bg);
+  color: var(--open-ink);
+}
+#account-results:not([hidden]) {
+  margin-top: 8px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+@media (forced-colors: active) {
+  .account-chip {
+    border-color: ButtonText;
+  }
 }
 .archive .primary {
   width: 100%;

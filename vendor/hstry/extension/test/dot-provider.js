@@ -64,7 +64,7 @@ test('reads exact room history through its oldest ID pages and exports only visi
             ],
           },
         }),
-        message('m-5', 5, 'Wrong sender', { account_user_id: 'outsider' }),
+        message('m-5', 5, 'Wrong sender', { account_user_id: 'outsider', hidden: true }),
         message('m-6', 6, 'No envelope', { role: 'tool' }),
       ],
     },
@@ -158,6 +158,33 @@ test('identity admission prevents path traversal, mismatched rooms, and ambiguou
     await assert.rejects(fetchDotConversation({ ...principal, read }));
     assert.ok(!calls.some((path) => path.includes('/messages')));
   }
+});
+
+test('the roster must identify one human and the selected Dot before reading any history', async () => {
+  const [human, assistant] = room.members;
+  for (const members of [
+    [human],
+    [assistant],
+    [human, { ...assistant, aeon_id: 'WrongDot~fixture' }],
+    [human, assistant, { account_user_id: 'foreign', aeon_id: 'WrongDot~fixture' }],
+    [human, assistant, { ...assistant, account_user_id: 'duplicate-dot' }],
+    [human, assistant, { ...human, account_user_id: 'another-human' }],
+  ]) {
+    const { calls, read } = fake({ [historyPath]: { items: [] } }, detail, { ...room, members });
+    await assert.rejects(fetchDotConversation({ ...principal, read }), /Dot room/);
+    assert.deepEqual(calls, [dotPath, roomPath]);
+  }
+});
+
+test('rejects a partially matched visible history instead of archiving a partial roster', async () => {
+  const { read } = fake({
+    [historyPath]: { items: [message('m-2', 2, 'Verified human')] },
+    [historyPath + '&before=m-2']: {
+      items: [message('m-1', 1, 'Visible outsider', { account_user_id: 'unmatched' })],
+    },
+    [historyPath + '&before=m-1']: { items: [] },
+  });
+  await assert.rejects(fetchDotConversation({ ...principal, read }), /Dot room roster/);
 });
 
 test('broken, overlapping, duplicate, or explicitly unfinished pages fail closed', async () => {

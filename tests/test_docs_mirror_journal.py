@@ -66,7 +66,14 @@ async def test_mirror_recovers_lost_ack_after_restart_without_persisting_manual_
         remote.lose_reply = True
         with pytest.raises(DocsWebError, match="could not confirm"):
             await journal.sync_mirror(trusted)
-        assert journal._load() == {"text": trusted, "repair": True}
+        assert journal._load() == {
+            "text": trusted,
+            "repair": True,
+            "repair_pending": {
+                "before": snapshot_sha256("manual data outside archive 🧭"),
+                "after": snapshot_sha256(trusted),
+            },
+        }
         assert remote.text == trusted
     with Store(archive, existing=True) as store:
         journal = DocumentJournal(store, remote, "document")
@@ -121,7 +128,7 @@ async def test_new_revision_reconciles_older_pending_write_without_replaying_it(
         if remote_state != "after":
             with pytest.raises(DocsWebError) as error:
                 await journal.sync_mirror(latest)
-            assert error.value.code == "docs_web_uncertain"
+            assert error.value.code == "docs_web_reconciliation_required"
             assert journal._load() == pending
             assert not remote.writes
         else:
@@ -147,7 +154,7 @@ async def test_older_ack_needs_an_exact_server_revision(tmp_path, revision):
         journal._save(pending)
         with pytest.raises(DocsWebError) as error:
             await journal.sync("latest text")
-        assert error.value.code == "docs_web_uncertain"
+        assert error.value.code == "docs_web_reconciliation_required"
         assert journal._load() == pending
         assert not remote.writes
 
@@ -168,3 +175,90 @@ async def test_observed_old_ack_does_not_bypass_rechecked_approval(tmp_path):
         assert error.value.code == "docs_web_conflict"
         assert journal._load() == pending
         assert not remote.writes
+
+
+@pytest.mark.parametrize("remote_state", ["before", "after", "different", "unavailable"])
+async def test_restart_observes_same_pending_write_without_post(tmp_path, remote_state):
+    before = "previous text"
+    after = "approved target"
+    record = {"text": before, "pending": {"id": "old-nonce", "text": after}}
+
+    class ReadOnlyMirror(Mirror):
+        async def call(self, action, **kwargs):
+            if remote_state == "unavailable" and action == "check":
+                raise DocsWebError("docs_web_unavailable")
+            return await super().call(action, **kwargs)
+
+        async def write(self, *args, **kwargs):
+            pytest.fail("A pending write must not send another packet")
+
+    with Store(tmp_path / "archive.sqlite") as store:
+        host = ReadOnlyMirror(after if remote_state == "after" else before)
+        if remote_state == "different":
+            host.text = "unrelated text"
+        journal = DocumentJournal(store, host, "document")
+        journal._save(record)
+        if remote_state == "after":
+            assert await journal.sync(after) == 0
+            assert journal._load() == {"text": after}
+        else:
+            with pytest.raises(DocsWebError) as error:
+                await journal.sync(after)
+            assert error.value.code == "docs_web_reconciliation_required"
+            assert (
+                error.value.observation
+                == {
+                    "before": "prior_revision",
+                    "different": "other_revision",
+                    "unavailable": "read_unavailable",
+                }[remote_state]
+            )
+            assert journal._load() == record
+
+
+async def test_mirror_repair_with_unconfirmed_save_never_replays_old_hash(tmp_path):
+    class AmbiguousRepair(Mirror):
+        attempts = 0
+
+        async def write(self, *args, **kwargs):
+            self.attempts += 1
+            raise DocsWebError("docs_web_uncertain")
+
+    remote = AmbiguousRepair("remote-only edit that must not enter the archive")
+    trusted = "approved document content"
+    archive = tmp_path / "archive.sqlite"
+    with Store(archive) as store:
+        journal = DocumentJournal(store, remote, "document")
+        journal._save({"text": trusted})
+        with pytest.raises(DocsWebError):
+            await journal.sync_mirror(trusted)
+        retained = journal._load()
+        assert "remote-only edit" not in str(retained)
+    with Store(archive, existing=True) as store:
+        journal = DocumentJournal(store, remote, "document")
+        with pytest.raises(DocsWebError) as error:
+            await journal.sync_mirror(trusted)
+        assert error.value.code == "docs_web_reconciliation_required"
+        assert error.value.observation == "prior_revision"
+        assert journal._load() == retained
+        assert remote.attempts == 1
+        remote.text = trusted
+        assert await journal.sync_mirror(trusted) == 0
+        assert journal._load() == {"text": trusted}
+        assert remote.attempts == 1
+
+
+async def test_legacy_repair_journal_does_not_guess_whether_old_save_was_sent(tmp_path):
+    remote = Mirror("old remote model")
+    trusted = "approved document content"
+    with Store(tmp_path / "archive.sqlite") as store:
+        journal = DocumentJournal(store, remote, "document")
+        legacy = {"text": "last trusted content", "repair": True}
+        journal._save(legacy)
+        with pytest.raises(DocsWebError) as error:
+            await journal.sync_mirror(trusted)
+        assert error.value.code == "docs_web_reconciliation_required"
+        assert journal._load() == legacy and remote.writes == []
+        remote.text = trusted
+        assert await journal.sync_mirror(trusted) == 0
+        assert journal._load() == {"text": trusted} and remote.writes == []

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .privacy import reject_unmasked_yaml_default, snapshot_sha256
 from .web_docs_protocol import editor_commands
-from .web_docs_transport import DocsWebError
+from .web_docs_transport import DocsReconciliationRequired, DocsWebError
 from .web_text_delta import text_edits, utf16_length
 
 DOCS_LIMIT = 1_000_000
@@ -92,7 +92,7 @@ class DocumentJournal:
                 self.on_write(sent, time.monotonic() - started)
         return sent
 
-    async def _send(self, record, *, recovering):
+    async def _send(self, record):
         before = record["text"]
         pending = record["pending"]
         after = pending["text"]
@@ -104,10 +104,10 @@ class DocumentJournal:
                 snapshot_sha256(before),
                 snapshot_sha256(after),
                 editor_commands(text_edits(before, after)),
-                recovering=recovering,
+                recovering=False,
             )
         except DocsWebError as error:
-            if not recovering and error.code == "docs_web_not_sent":
+            if error.definitely_not_sent or error.code == "docs_web_not_sent":
                 self._save({"text": before})
             raise
         self.write_payload_bytes += sent
@@ -125,24 +125,56 @@ class DocumentJournal:
         if type(remote.get("revision")) is not int or remote["revision"] < 0:
             raise DocsWebError("docs_web_uncertain")
 
-    async def _observe_superseded_write(self, record):
-        """Only observe the old model; the new approval cannot resend its write."""
-        after = record["pending"]["text"]
-        # Preserve the publication hold even on the observation-only route.
-        reject_unmasked_yaml_default(after)
-        remote = await self.provider.call("check", id=self.document_id)
+    async def _prove_pending_hash(self, before, after):
+        try:
+            remote = await self.provider.call("check", id=self.document_id)
+        except (DocsWebError, OSError, TimeoutError):
+            raise DocsReconciliationRequired("read_unavailable") from None
+        if not isinstance(remote, dict):
+            raise DocsReconciliationRequired("read_unavailable")
+        digest = remote.get("hash")
+        revision = remote.get("revision")
         if (
-            remote.get("hash") != snapshot_sha256(after)
-            or type(remote.get("revision")) is not int
-            or remote["revision"] < 0
+            type(revision) is not int
+            or revision < 0
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
         ):
-            raise DocsWebError("docs_web_uncertain")
-        # Drop the editor session holding the previous nonce before planning
-        # the newly approved write. This does not mutate the document.
-        await self.provider.call("close", id=self.document_id)
+            raise DocsReconciliationRequired("read_unavailable")
+        if digest != after:
+            raise DocsReconciliationRequired(
+                "prior_revision" if digest == before else "other_revision"
+            )
+
+    async def preflight_pending(self):
+        """Observe a held part before any other part of a batch can be changed."""
+        record = self._load()
+        if "pending" in record:
+            reject_unmasked_yaml_default(record["pending"]["text"])
+            await self._prove_pending_hash(
+                snapshot_sha256(record["text"]), snapshot_sha256(record["pending"]["text"])
+            )
+        elif pending := record.get("repair_pending"):
+            await self._prove_pending_hash(pending["before"], pending["after"])
+        elif "repair" in record and "repair_pending" not in record:
+            # A legacy repair journal cannot prove an intermediate snapshot.
+            # The single-document repair path can still verify its exact target.
+            raise DocsReconciliationRequired("read_unavailable")
+
+    async def _observe_pending_write(self, record):
+        """A fresh editor read can confirm a save; it cannot authorize a replay."""
+        after = record["pending"]["text"]
+        reject_unmasked_yaml_default(after)
+        await self._prove_pending_hash(snapshot_sha256(record["text"]), snapshot_sha256(after))
+        # Discard any in-memory packet for this now-proved write before a
+        # later approved revision reuses the editor. Close is never a save.
+        try:
+            await self.provider.call("close", id=self.document_id)
+        except (DocsWebError, OSError, TimeoutError):
+            raise DocsReconciliationRequired("read_unavailable") from None
         self._check_mutation()
         if self._load() != record:
-            raise DocsWebError("docs_web_uncertain")
+            raise DocsReconciliationRequired("journal_changed")
         self._save({"text": after})
 
     async def sync(self, text):
@@ -154,12 +186,7 @@ class DocumentJournal:
         if "repair" in record:
             raise DocsWebError("docs_web_uncertain")
         if "pending" in record:
-            # A large document may still be on its first bounded edit. Its
-            # exact next target, not the final document, authorizes recovery.
-            if record["pending"]["text"] == _next_target(record["text"], text):
-                await self._send(record, recovering=True)
-            else:
-                await self._observe_superseded_write(record)
+            await self._observe_pending_write(record)
             record = self._load()
         while record["text"] != text:
             # Opening the document first keeps a closed browser from creating an uncertain write.
@@ -171,7 +198,7 @@ class DocumentJournal:
             self._check_mutation()
             record["pending"] = {"id": uuid4().hex, "text": _next_target(record["text"], text)}
             self._save(record)
-            await self._send(record, recovering=False)
+            await self._send(record)
             record = self._load()
         return self.write_payload_bytes
 
@@ -205,12 +232,11 @@ class DocumentJournal:
                 else:
                     return await self.sync(text)
             except DocsWebError as error:
-                if error.code != "docs_web_conflict":
+                if error.code != "docs_web_conflict" or "pending" in self._load():
+                    # A conflict reported after submitting a packet does not
+                    # establish that it was never applied.
                     raise
-            # Any previous differential packet was computed against a different
-            # model. Keep only trusted local text and verify the current remote
-            # model again before planning a replacement packet.
-            self._save({"text": self._load()["text"], "repair": True})
+            self._save({"text": self._load()["text"], "repair": True, "repair_pending": None})
 
         self.repaired = True
         if repair_target is not None:
@@ -218,16 +244,45 @@ class DocumentJournal:
             reject_unmasked_yaml_default(text)
         previous_hash = None
         while True:
-            actual = await self.provider.read_repair_base(self.document_id)
-            before = actual.get("text")
-            before_hash = actual.get("hash")
+            record = self._load()
+            retained = record.get("repair_pending")
+            requires_proof = retained is not None or "repair_pending" not in record
+            try:
+                actual = await self.provider.read_repair_base(self.document_id)
+            except (DocsWebError, OSError, TimeoutError):
+                if requires_proof:
+                    raise DocsReconciliationRequired("read_unavailable") from None
+                raise
+            before = actual.get("text") if isinstance(actual, dict) else None
+            before_hash = actual.get("hash") if isinstance(actual, dict) else None
+            revision = actual.get("revision") if isinstance(actual, dict) else None
             if (
                 not isinstance(before, str)
                 or snapshot_sha256(before) != before_hash
-                or type(actual.get("revision")) is not int
-                or actual["revision"] < 0
+                or type(revision) is not int
+                or revision < 0
             ):
+                if requires_proof:
+                    raise DocsReconciliationRequired("read_unavailable")
                 raise DocsWebError("docs_web_uncertain")
+            self._check_mutation()
+            if self._load() != record:
+                raise DocsReconciliationRequired("journal_changed")
+            if retained is not None:
+                if before_hash != retained["after"]:
+                    raise DocsReconciliationRequired(
+                        "prior_revision" if before_hash == retained["before"] else "other_revision"
+                    )
+                await self.provider.call("close", id=self.document_id)
+                self._check_mutation()
+                if self._load() != record:
+                    raise DocsReconciliationRequired("journal_changed")
+                record["repair_pending"] = None
+                self._save(record)
+            elif requires_proof and before != text:
+                # Legacy journals did not retain a candidate hash. Only the
+                # exact approved final text can resolve that ambiguity.
+                raise DocsReconciliationRequired("other_revision")
             if before == text:
                 self._save({"text": text})
                 return self.write_payload_bytes
@@ -236,15 +291,27 @@ class DocumentJournal:
             previous_hash = before_hash
             after = _next_target(before, text)
             reject_unmasked_yaml_default(after)
+            after_hash = snapshot_sha256(after)
             edits = editor_commands(text_edits(before, after))
-            self.write_payload_bytes += await self._write(
-                self.document_id,
-                uuid4().hex,
-                before_hash,
-                snapshot_sha256(after),
-                edits,
-                recovering=False,
-            )
+            # Retain evidence, not remote-only private content, before a write.
+            record["repair_pending"] = {"before": before_hash, "after": after_hash}
+            self._save(record)
+            try:
+                self.write_payload_bytes += await self._write(
+                    self.document_id,
+                    uuid4().hex,
+                    before_hash,
+                    after_hash,
+                    edits,
+                    recovering=False,
+                )
+            except DocsWebError as error:
+                if error.definitely_not_sent or error.code == "docs_web_not_sent":
+                    record["repair_pending"] = None
+                    self._save(record)
+                raise
             if after == text:
                 self._save({"text": text})
                 return self.write_payload_bytes
+            # Keep the proved intermediate digest until a new read confirms
+            # that the editor sees it; a stale read must not replay that write.

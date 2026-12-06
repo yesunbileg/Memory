@@ -104,3 +104,30 @@ async def test_automatic_worker_does_not_open_provider_before_live_retry(tmp_pat
             """)
         assert await sync_archive(store, automatic=True) == {"automatic": "idle"}
         assert store.get_setting("automatic_sync_started_at") is None
+
+
+def test_docs_reconciliation_hold_does_not_hide_independent_automatic_work(tmp_path):
+    with Store(tmp_path / "db") as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+        store.set_setting("tui_auto_sync", True)
+        db = store.connection
+        with db:
+            db.execute(
+                """INSERT INTO segments(id,state,revision,created_at,content_hash)
+                   VALUES('SEG-001','sealed',1,'2026-12-05','fixture')"""
+            )
+            db.execute(
+                """INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt,error)
+                   VALUES('SEG-001',1,'held.md','pending',0,'docs_web_reconciliation_required')"""
+            )
+        assert store.auto_sync_due() is None
+        with db:
+            db.execute(
+                """INSERT INTO segments(id,state,revision,created_at,content_hash)
+                   VALUES('SEG-002','sealed',1,'2026-12-05','fixture')"""
+            )
+            db.execute(
+                """INSERT INTO sync_jobs(segment_id,revision,title,stage,next_attempt)
+                   VALUES('SEG-002',1,'normal.md','pending',1777)"""
+            )
+        assert store.auto_sync_due() == 1777

@@ -6,7 +6,20 @@ import pytest
 from mem_backend import Backend, Citation
 
 
-@pytest.mark.parametrize("width", [54, 100])
+def _rendered_cells(screen, region=None):
+    from textual.strip import Strip
+
+    lines = screen._compositor.render_full_update().strips
+    if region is not None:
+        # Exclude underlying prompt cells on either side of a narrow modal.
+        lines = [
+            [Strip.join(line).crop(region.x, region.right)]
+            for line in lines[region.y : region.bottom]
+        ]
+    return "\n".join("".join(strip.text for strip in line) for line in lines)
+
+
+@pytest.mark.parametrize("width", [40, 54, 100])
 @pytest.mark.parametrize("has_citations", [False, True])
 async def test_indexing_progress_reaches_terminal_cells(width, request, has_citations):
     pytest.importorskip("textual")
@@ -54,8 +67,8 @@ async def test_indexing_progress_reaches_terminal_cells(width, request, has_cita
             pass
 
     def cells():
-        update = app.screen._compositor.render_full_update()
-        return "\n".join("".join(strip.text for strip in line) for line in update.strips)
+        region = app.screen.query_one("#dlg").region if isinstance(app.screen, JobDialog) else None
+        return _rendered_cells(app.screen, region)
 
     async def until(pilot, condition):
         for _ in range(30):
@@ -88,11 +101,12 @@ async def test_indexing_progress_reaches_terminal_cells(width, request, has_cita
                 await pilot.pause(0.25)
                 rendered = cells()
                 request.node.add_report_section("call", f"{width}-column {mode}", rendered)
-                assert "индексжихийг хүлээж" in rendered or "Индекс хүлээж байна" in rendered
-                assert "Багц · 2/5 боловсруулсан · 40%" in rendered
-                assert "Дууссан · 1/5" in rendered
-                assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in rendered
-                assert "Docs · 2.0 KiB · дундаж 4.0 KiB/с" in rendered
+                flat = " ".join(rendered.split())
+                assert "индексжихийг хүлээж" in flat or "Индекс хүлээж байна" in flat
+                assert "Багц · 2/5 боловсруулсан · 40%" in flat
+                assert "Дууссан · 1/5" in flat
+                assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in flat
+                assert "Docs · 2.0 KiB · дундаж 4.0 KiB/с" in flat
                 assert "100%" not in rendered
                 assert app.job.status == "running"
                 if mode == "modal":
@@ -239,8 +253,13 @@ async def test_status_timer_ignores_partially_unmounted_prompt_during_shutdown(t
         await pilot.pause()
 
 
-@pytest.mark.parametrize("width", [54, 100])
-async def test_background_status_fits_after_citation_sidebar_lays_out(tmp_path, width):
+@pytest.mark.parametrize(
+    ("width", "timer_runs"), [(40, True), (40, False), (54, False), (100, False)]
+)
+@pytest.mark.parametrize("docs_seconds", [0, 0.5])
+async def test_background_status_fits_after_citation_sidebar_lays_out(
+    tmp_path, width, timer_runs, docs_seconds
+):
     pytest.importorskip("textual")
     from ai_memory.archive_lock import archive_lock
     from ai_memory.store import Store
@@ -259,8 +278,9 @@ async def test_background_status_fits_after_citation_sidebar_lays_out(tmp_path, 
             pass
 
         def _tick(self):
-            # Verify the first laid-out render, not incidental repair by the timer.
-            pass
+            # Also verify the first layout without incidental repair by the timer.
+            if timer_runs:
+                super()._tick()
 
     app = OfflineMem(Backend(archive))
     async with app.run_test(size=(width, 24)) as pilot:
@@ -281,7 +301,7 @@ async def test_background_status_fits_after_citation_sidebar_lays_out(tmp_path, 
                     "upload_bytes_acknowledged": 8192,
                     "upload_seconds": 2,
                     "docs_write_bytes_acknowledged": 2048,
-                    "docs_write_seconds": 0,
+                    "docs_write_seconds": docs_seconds,
                 }
             )
             assert await app.refresh_archive(force=True)
@@ -298,5 +318,62 @@ async def test_background_status_fits_after_citation_sidebar_lays_out(tmp_path, 
             assert "индексжихийг хүлээж" in cells or "Индекс хүлээж байна" in cells, cells
             assert "Багц · 2/5 боловсруулсан · 40%" in cells
             assert "Дууссан · 1/5" in cells
-            assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in cells
-            assert "Docs · 2.0 KiB" in cells and "Docs · 2.0 KiB · дундаж" not in cells
+            flat = " ".join(cells.split())
+            assert "Markdown · 8.0 KiB · дундаж 4.0 KiB/с" in flat
+            if docs_seconds:
+                assert "Docs · 2.0 KiB · дундаж 4.0 KiB/с" in flat
+            else:
+                assert "Docs · 2.0 KiB" in flat and "Docs · 2.0 KiB · дундаж" not in flat
+
+
+@pytest.mark.parametrize("result_key", ["blocked", "error"])
+async def test_docs_reconciliation_keeps_actionable_tui_status(tmp_path, result_key):
+    pytest.importorskip("textual")
+    from mem import JobDialog, Mem, sync_failure_text
+
+    code = "docs_web_reconciliation_required"
+
+    class OfflineBackend(Backend):
+        def snapshot(self):
+            return {
+                "chats": [],
+                "status": {"notebook_configured": True},
+                "auto_sync_preference": False,
+                "connection": {},
+            }
+
+        def background_sync_timer_active(self):
+            return False
+
+        async def call(self, operation, question="", *, on_progress=None):
+            assert operation == "sync"
+            if result_key == "blocked":
+                return {"blocked": [{"reason": code, "segment_id": "SEG-001"}]}
+            return {"error": {"code": code, "message": "Provider diagnostic, not for this view"}}
+
+    class OfflineMem(Mem):
+        def poll_notebook(self):
+            pass
+
+        def poll_connection(self):
+            pass
+
+    app = OfflineMem(OfflineBackend(tmp_path / "unused.sqlite"))
+    async with app.run_test(size=(54, 24)) as pilot:
+        for _ in range(30):
+            if not app.archive_loading:
+                break
+            await pilot.pause(0.05)
+        assert not app.archive_loading
+        app.start_job("sync")
+        for _ in range(30):
+            await pilot.pause(0.05)
+            if isinstance(app.screen, JobDialog) and app.job.status == "failed":
+                break
+        assert isinstance(app.screen, JobDialog)
+        assert app.job.error_code == code
+        app.screen.refresh_job()
+        await pilot.pause()
+        cells = " ".join(_rendered_cells(app.screen, app.screen.query_one("#dlg").region).split())
+        assert sync_failure_text({"reason": code}) in cells
+        assert "Brave" not in cells

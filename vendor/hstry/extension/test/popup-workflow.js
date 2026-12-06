@@ -485,6 +485,94 @@ test('the empty sync plan points to an eligible tab and lists enabled provider s
   assert.equal(get('scope-gemini').textContent, '1 chat · Paused');
 });
 
+const renderedText = (node) =>
+  [node.textContent, ...node.children.map(renderedText)].filter(Boolean).join(' ');
+
+test('saved scopes show each account and do not count Claude workspaces twice', async () => {
+  const scope = (userId, workspaceId, chats, projects = []) => ({
+    principalId: JSON.stringify([userId, workspaceId]),
+    conversationIds: chats,
+    projectIds: projects,
+  });
+  const { get, calls } = await popup({
+    data: {
+      settings: { archiveId: 'a'.repeat(32), providers: { chatgpt: true, claude: true } },
+      providerSyncScopes: {
+        chatgpt: {
+          entries: [
+            { ...scope('user_a', 'private_chatgpt_1', ['personal']), includeRecents: true },
+            scope('user_b', 'private_chatgpt_2', ['work_a', 'work_b'], ['work_project']),
+          ],
+        },
+        claude: {
+          entries: [
+            scope('user_c', 'private_claude_1', ['a']),
+            scope('user_c', 'private_claude_2', ['b', 'c'], ['p']),
+          ],
+        },
+      },
+    },
+    workerReply: () => ({ ok: true }),
+  });
+  assert.deepEqual(
+    calls.map((call) => call.type),
+    ['checkApi'],
+    'opening is still passive',
+  );
+  assert.match(get('account-count-chatgpt').textContent, /2/);
+  assert.match(get('account-count-claude').textContent, /1/);
+  assert.equal(get('accounts-chatgpt').hidden, false);
+  const chatgpt = renderedText(get('accounts-chatgpt'));
+  assert.match(chatgpt, /Account 1/);
+  assert.match(chatgpt, /Account 2/);
+  assert.match(chatgpt, /1 chat, all Recents/);
+  assert.match(chatgpt, /2 chats, 1 project/);
+  const claude = renderedText(get('accounts-claude'));
+  assert.match(claude, /Account 1/);
+  assert.doesNotMatch(claude, /Account 2/);
+  assert.match(claude, /Workspace.*1 chat.*Workspace.*2 chats, 1 project/);
+  assert.doesNotMatch(chatgpt + claude, /private_|user_[a-c]/, 'opaque identifiers stay private');
+});
+
+test('last sync names the verified missing account without blaming another archive', async () => {
+  const archiveId = 'a'.repeat(32);
+  const first = JSON.stringify(['account_a', 'workspace_a']);
+  const second = JSON.stringify(['account_b', 'workspace_b']);
+  const entry = (principalId) => ({ principalId, projectIds: [], conversationIds: ['chat'] });
+  const data = {
+    settings: { archiveId, providers: { chatgpt: true } },
+    providerSyncScopes: { chatgpt: { entries: [entry(first), entry(second)] } },
+    status: {
+      chatgpt: {
+        captureScope: JSON.stringify([archiveId, 'chatgpt', 'profile', 'browser-local', {}]),
+        lastRunMs: Date.now(),
+        progress: {
+          accountsUnavailable: 1,
+          scopeResults: [
+            { principalId: first, state: 'checked' },
+            { principalId: second, state: 'unavailable' },
+          ],
+        },
+        selectionWarning: 'Open a signed-in tab for 1 account.',
+      },
+    },
+  };
+  const { get, changed } = await popup({ data, workerReply: () => ({ ok: true }) });
+  const [checked, unavailable] = get('account-results').children.map(renderedText);
+  assert.match(checked, /Account 1.*checked in last sync/i);
+  assert.match(unavailable, /Account 2.*signed-in tab/i);
+  data.status.chatgpt.captureScope = JSON.stringify([
+    'b'.repeat(32),
+    'chatgpt',
+    'profile',
+    'browser-local',
+    {},
+  ]);
+  await changed({ status: { newValue: data.status } }, 'local');
+  assert.equal(get('account-results').hidden, true);
+  assert.doesNotMatch(renderedText(get('accounts-chatgpt')), /signed-in tab/i);
+});
+
 test('the popup replaces Sync now with Stop sync while a run is queued or active', async () => {
   const archiveId = 'a'.repeat(32);
   const entry = {

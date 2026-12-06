@@ -9,7 +9,7 @@ from .diagnostics import PublicInputError, failure_code
 from .privacy import MASKING_POLICY, reject_unmasked_yaml_default, snapshot_sha256
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_document
-from .web_docs_transport import DocsWebError
+from .web_docs_transport import DocsReconciliationRequired, DocsWebError
 
 DOCS_SETTING = "docs_web_session"
 _LINK_OWNERSHIP = "docs-link-ownership:"
@@ -114,7 +114,11 @@ def docs_recovery(store, segment_id=None):
                      WHEN json_type(j.value,'$.repair') IS NOT NULL THEN
                          CASE WHEN json_type(j.value,'$.repair')='true'
                               THEN 'repair_unconfirmed' ELSE 'journal_unreadable' END
-                   END AS journal_state
+                   END AS journal_state,
+                   (SELECT j.failure_phase FROM sync_jobs j WHERE j.segment_id=p.segment_id
+                    AND j.error='docs_web_reconciliation_required'
+                    AND j.stage NOT IN ('done','superseded','missing')
+                    ORDER BY j.id DESC LIMIT 1) AS last_reconciliation_observation
                FROM google_docs_parts p JOIN segments s ON s.id=p.segment_id
                LEFT JOIN checkpoints j ON j.key='docs-web:' || p.document_id
                WHERE s.state!='retired' AND (? IS NULL OR p.segment_id=?)
@@ -156,10 +160,14 @@ def docs_recovery(store, segment_id=None):
                 )
             else:
                 next_step = (
-                    "Run sync to verify the existing Doc against the retained write. "
-                    "Do not recreate or relink it while the write is unconfirmed."
+                    "Run manual sync to check the existing Doc against the retained write. "
+                    "The pending packet is never resent. If the saved target cannot be proved, "
+                    "keep the Doc and journal; do not recreate, relink, or clear them."
                 )
             operation.update(state=state, next_step=next_step)
+            observation = row["last_reconciliation_observation"]
+            if observation in DocsReconciliationRequired.observations:
+                operation["reconciliation_observation"] = observation
         elif row["creating"]:
             operation.update(
                 state="title_unconfirmed",
@@ -266,7 +274,11 @@ class DocsPublisher:
         rows = self.db.execute("""SELECT p.* FROM google_docs_parts p
             JOIN google_docs_publications d USING(segment_id)
             WHERE d.updating=0 AND p.part<d.part_count AND p.document_id IS NOT NULL
-                AND p.written_hash=p.indexed_hash ORDER BY p.segment_id,p.part""").fetchall()
+                AND p.written_hash=p.indexed_hash AND NOT EXISTS(
+                    SELECT 1 FROM sync_jobs j WHERE j.segment_id=p.segment_id
+                    AND j.stage NOT IN ('done','superseded','missing')
+                    AND j.error='docs_web_reconciliation_required'
+                ) ORDER BY p.segment_id,p.part""").fetchall()
         blocked = []
         for row in rows:
             source_id, document_id = row["source_id"], row["document_id"]
@@ -476,6 +488,15 @@ class DocsPublisher:
             "SELECT * FROM google_docs_parts WHERE segment_id=? ORDER BY part", (segment_id,)
         ).fetchall()
         active = [row for row in existing if row["part"] < len(parts)]
+        if len(parts) > 1 or len(existing) > 1:
+            # Do not update or register one part until we know that another
+            # part's retained submission has a proved outcome. This includes
+            # an old part that a new, smaller revision would otherwise drop.
+            for row in existing:
+                if row["document_id"]:
+                    await DocumentJournal(
+                        self.store, self.client, row["document_id"]
+                    ).preflight_pending()
         registered = {item["id"]: item for item in inventory}
         attached = {item.get("drive_document_id") for item in inventory}
         covered = set()

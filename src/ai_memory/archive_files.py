@@ -40,7 +40,12 @@ def _publish_database(connection, destination, *, inspect_copy=None):
         try:
             connection.backup(dest)
             dest.execute("PRAGMA journal_mode=DELETE")
-            if dest.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            # quick_check does not detect orphaned rows. Check the copied
+            # snapshot before restore can discard any remote-owned records.
+            if (
+                dest.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+                or dest.execute("PRAGMA foreign_key_check").fetchone() is not None
+            ):
                 raise PublicInputError("Archive integrity check failed")
         finally:
             dest.close()

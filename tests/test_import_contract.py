@@ -446,6 +446,31 @@ def test_checkpoint_failure_rolls_back_archive_packet(tmp_path):
         assert store.status()["conversations"] == 0
 
 
+def test_checkpoint_failure_rolls_back_only_the_nested_import_packet(tmp_path):
+    source = tmp_path / "source.jsonl"
+    turns(source, [("u", "nested packet", 1)])
+    archive = tmp_path / "archive.sqlite"
+    with Store(archive) as store:
+        store.connection.execute("""CREATE TRIGGER synthetic_checkpoint_failure
+            BEFORE INSERT ON checkpoints WHEN NEW.key LIKE 'codex:%'
+            BEGIN SELECT RAISE(ABORT,'synthetic failure'); END""")
+        with store.import_transaction():
+            store.connection.execute("INSERT INTO checkpoints VALUES('outer-before','kept')")
+            result = collect_into(store, "codex", source)
+            assert result["failed_files"] == 1 and result["conversation_ids"] == []
+            store.connection.execute("INSERT INTO checkpoints VALUES('outer-after','kept')")
+
+    with Store(archive) as reopened:
+        assert reopened.status()["conversations"] == reopened.status()["messages"] == 0
+        outer = reopened.connection.execute(
+            "SELECT key,value FROM checkpoints WHERE key LIKE 'outer-%' ORDER BY key"
+        ).fetchall()
+        assert [tuple(row) for row in outer] == [("outer-after", "kept"), ("outer-before", "kept")]
+        assert not reopened.connection.execute(
+            "SELECT 1 FROM checkpoints WHERE key LIKE 'codex:%'"
+        ).fetchone()
+
+
 def test_newer_partial_message_preserves_known_source_model(tmp_path):
     with Store(tmp_path / "archive") as store:
         c = conversation()

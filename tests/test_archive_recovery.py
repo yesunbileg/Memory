@@ -553,3 +553,37 @@ def test_portable_archive_preserves_preexisting_destination_sidecar(tmp_path, op
     assert not destination.exists()
     assert not workspace_for(destination).exists()
     assert portable.read_bytes() == original
+
+
+@pytest.mark.parametrize("operation", ["backup", "restore"])
+def test_portable_archive_rejects_orphan_without_publishing(tmp_path, operation):
+    from ai_memory.archive_files import backup_archive, restore_archive, workspace_for
+    from ai_memory.diagnostics import PublicInputError
+
+    source = tmp_path / "source.sqlite"
+    destination = tmp_path / "result.sqlite"
+    with Store(source) as store:
+        cid = store.ingest(conversation())
+        # Give restore a valid portable file, then simulate damage by an
+        # external SQLite writer that does not enforce foreign keys.
+        if operation == "restore":
+            backup_archive(store, tmp_path / "backup.sqlite")
+            source = tmp_path / "backup.sqlite"
+    with sqlite3.connect(source) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+        assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert db.execute("PRAGMA foreign_key_check").fetchone()[0] == "messages"
+    before = source.read_bytes()
+
+    with pytest.raises(PublicInputError, match="Archive integrity check failed"):
+        if operation == "backup":
+            with Store(source, existing=True) as store:
+                backup_archive(store, destination)
+        else:
+            restore_archive(destination, source)
+
+    assert source.read_bytes() == before
+    assert not destination.exists()
+    assert not workspace_for(destination).exists()
+    assert not list(tmp_path.glob(".memory-db-*"))

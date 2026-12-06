@@ -36,6 +36,7 @@ from .store import LOCAL_ONLY_DOT_SEGMENTS_SQL, Store, digest
 from .sync_activity import progress_fields, sync_activity
 from .sync_schedule import read_hold_roots
 from .web_docs_publication import DOCS_SETTING, docs_source_ownership, retain_docs_link_protection
+from .web_docs_transport import DocsReconciliationRequired
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,7 @@ class SyncEngine:
         self.output_dir = Path(output_dir)
         self.progress = progress
         self._activity = None
+        self._automatic = False
         self.docs_client = docs_client
         self.docs_write_payload_bytes = 0
         self._reset_progress()
@@ -1386,7 +1388,7 @@ class SyncEngine:
                         )
         with db:
             db.execute(
-                "UPDATE sync_jobs SET stage='done',error=NULL,next_attempt=0 WHERE id=?",
+                "UPDATE sync_jobs SET stage='done',error=NULL,failure_phase=NULL,next_attempt=0 WHERE id=?",
                 (job["id"],),
             )
             if finishing_archive:
@@ -1463,8 +1465,36 @@ class SyncEngine:
                             )
                         result["deferred"] += 1
                         continue
-                if job["next_attempt"] > time.time() and not self._pending_snapshot_changed(
-                    job["id"]
+                review = job["error"] == DocsReconciliationRequired.code_value
+                if not self._automatic and job["error"] == "docs_web_uncertain":
+                    # A legacy pending document can be observed immediately
+                    # by a user-initiated sync without bypassing backoff for
+                    # an uncertain create, title, link or regular provider error.
+                    review = (
+                        db.execute(
+                            """SELECT 1 FROM google_docs_parts p JOIN checkpoints c
+                           ON c.key='docs-web:' || p.document_id
+                           WHERE p.segment_id=? AND CASE WHEN json_valid(c.value)
+                           THEN json_type(c.value,'$.pending')='object'
+                             OR json_type(c.value,'$.repair_pending')='object' ELSE 0 END""",
+                            (job["segment_id"],),
+                        ).fetchone()
+                        is not None
+                    )
+                if (
+                    self._automatic
+                    and db.execute(
+                        """SELECT 1 FROM sync_jobs WHERE segment_id=? AND error=?
+                       AND stage NOT IN ('done','superseded','missing')""",
+                        (job["segment_id"], DocsReconciliationRequired.code_value),
+                    ).fetchone()
+                ):
+                    result["deferred"] += 1
+                    continue
+                if (
+                    not review
+                    and job["next_attempt"] > time.time()
+                    and not self._pending_snapshot_changed(job["id"])
                 ):
                     result["deferred"] += 1
                     continue
@@ -1526,6 +1556,22 @@ class SyncEngine:
                                 except Exception:
                                     # Retry cleanup without discarding a committed source.
                                     kind = "failed_source_cleanup"
+                    if isinstance(exc, DocsReconciliationRequired):
+                        with db:
+                            db.execute(
+                                """UPDATE sync_jobs SET error=?,failure_phase=?
+                                   WHERE id=?""",
+                                (kind, exc.observation, job["id"]),
+                            )
+                        result["blocked"].append(
+                            {
+                                "segment_id": job["segment_id"],
+                                "reason": kind,
+                                "observation": exc.observation,
+                            }
+                        )
+                        logger.warning("Sync %s: %s (%s)", job["segment_id"], kind, exc.observation)
+                        continue
                     # The optional child computes only scheduling arithmetic.
                     # No provider operation or persisted stage is replayed here.
                     failed_at = time.time()
@@ -1690,6 +1736,7 @@ class SyncEngine:
         adapter, then retain it across this await. Direct callers use run_once.
         """
         self._reset_progress()
+        self._automatic = automatic
         with sync_activity(
             self.store.path,
             automatic=automatic,
@@ -1710,6 +1757,7 @@ class SyncEngine:
                 return await self._run_with_activity()
             finally:
                 self._activity = None
+                self._automatic = False
 
     async def _run_with_activity(self) -> dict:
         result = {"completed": 0, "deferred": 0, "blocked": []}

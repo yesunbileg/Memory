@@ -11,6 +11,7 @@ import {
 } from './ui.js';
 import { parseConnectionFile, connectionPresentation } from './connection-file.js';
 import { nonempty, scopeFor } from './popup-scope.js';
+import { accountPlan } from './account-overview.js';
 import './page-picker-routes.js';
 import { sendProviderMessage } from './lib/tab-message.js';
 
@@ -107,6 +108,16 @@ el('copy-command').addEventListener('click', async () => {
 el('version').textContent = 'AI Memory ' + chrome.runtime.getManifest().version;
 updateCommand();
 
+function scopeItems(chats, projects, recents) {
+  return [
+    chats && `${chats} ${chats === 1 ? 'chat' : 'chats'}`,
+    projects && `${projects} ${projects === 1 ? 'project' : 'projects'}`,
+    recents && 'all Recents',
+  ]
+    .filter(Boolean)
+    .join(', ');
+}
+
 function describeScope(provider) {
   let chats = 0,
     projects = 0,
@@ -116,12 +127,100 @@ function describeScope(provider) {
     projects += entry.projectIds.length;
     recents ||= entry.includeRecents === true;
   }
-  const items = [
-    chats && `${chats} ${chats === 1 ? 'chat' : 'chats'}`,
-    projects && `${projects} ${projects === 1 ? 'project' : 'projects'}`,
-    recents && 'all Recents',
-  ];
-  return items.filter(Boolean).join(', ');
+  return scopeItems(chats, projects, recents);
+}
+
+const stateChip = {
+  checked: ['open', 'Checked'],
+  unavailable: ['closed', 'Tab needed'],
+  pending: ['unknown', 'In progress'],
+  attention: ['closed', 'Review'],
+  unknown: ['unknown', 'Not checked'],
+};
+
+function renderAccounts(provider, plan, enabled) {
+  const list = el('accounts-' + provider);
+  const count = el('account-count-' + provider);
+  const selected = plan.selectedAccountCount;
+  const total = plan.accountCount;
+  const unverified = plan.selectedUnverifiedCount ?? 0;
+  const selectedKnown = total
+    ? total === selected
+      ? `${selected} ${selected === 1 ? 'account' : 'accounts'} selected`
+      : `${selected}/${total} known accounts selected`
+    : '';
+  const selectedUnverified = unverified
+    ? `${unverified} ${unverified === 1 ? 'unverified scope' : 'unverified scopes'} selected`
+    : '';
+  count.textContent = [selectedKnown, selectedUnverified].filter(Boolean).join(' · ');
+  count.hidden = !count.textContent;
+  list.hidden = !plan.groups.length;
+  list.replaceChildren(
+    ...plan.groups.map((group) => {
+      const row = create('li', 'account-row');
+      const main = create('div', 'account-main');
+      main.append(create('strong', 'account-name', group.label));
+      const multi = group.items.length > 1;
+      for (const item of group.items) {
+        const scope = scopeItems(item.chats, item.projects, item.recents);
+        const state = stateChip[item.state];
+        const detail =
+          multi && enabled && state && item.state !== 'unknown'
+            ? item.state === 'pending'
+              ? state[1]
+              : 'Last check: ' + state[1]
+            : '';
+        main.append(
+          create(
+            'span',
+            'account-scope',
+            [multi ? item.label : '', scope || 'No saved selection', detail]
+              .filter(Boolean)
+              .join(' · '),
+          ),
+        );
+      }
+      row.append(main);
+      const item = group.items[0];
+      const chip = !enabled ? ['unknown', 'Paused'] : !multi && stateChip[item?.state];
+      if (chip) {
+        const status = create('span', 'account-chip', chip[1]);
+        status.dataset.state = chip[0];
+        if (enabled && !['unknown', 'pending'].includes(item?.state)) {
+          status.setAttribute('title', 'Last check: ' + chip[1]);
+          status.setAttribute('aria-label', 'Last check: ' + chip[1]);
+        }
+        row.append(status);
+      }
+      return row;
+    }),
+  );
+}
+
+function renderAccountResults(plans, enabled) {
+  const node = el('account-results');
+  const results = [];
+  for (const provider of enabled) {
+    const groups = plans[provider].groups;
+    for (const group of groups) {
+      for (const item of group.items) {
+        if (!item.result || item.state === 'pending') continue;
+        const label = [names[provider], group.label, group.items.length > 1 ? item.label : null]
+          .filter(Boolean)
+          .join(' · ');
+        const row = create('li', 'account-row');
+        const main = create('div', 'account-main');
+        main.append(
+          create('strong', 'account-name', label),
+          create('span', 'account-result', item.result),
+        );
+        row.append(main);
+        results.push(row);
+      }
+    }
+  }
+  node.replaceChildren(...results);
+  node.hidden = !results.length;
 }
 
 function renderSyncPlan() {
@@ -178,6 +277,14 @@ function renderSyncPlan() {
 function summary() {
   const enabled = renderSyncPlan();
   const runs = statusForPairing(status, settings);
+  const plans = Object.fromEntries(
+    providers.map((provider) => [
+      provider,
+      accountPlan(provider, scopes[provider], runs[provider]),
+    ]),
+  );
+  for (const provider of providers)
+    renderAccounts(provider, plans[provider], settings.providers[provider]);
   const progress = captureProgress(runs, settings.providers);
   clearTimeout(progressTimer);
   if (progress?.refreshAt) progressTimer = setTimeout(summary, progress.refreshAt - Date.now());
@@ -221,6 +328,10 @@ function summary() {
   } else bar.removeAttribute('value');
   const pending = stopError || (stopPending ? 'Stopping sync…' : '') || progress?.text;
   const outcome = pending ? null : captureOutcome(runs, settings.providers, syncSince);
+  renderAccountResults(
+    plans,
+    outcome ? enabled.filter((provider) => runs[provider]?.lastRunMs >= syncSince) : [],
+  );
   const lastRun =
     !syncSince && typeof outcome?.counts === 'string'
       ? Math.max(
@@ -559,7 +670,9 @@ function renderBulk() {
   const { provider } = bulkPage;
   const title = bulkResult?.title;
   el('bulk-account').textContent =
-    title && title !== names[provider] ? `${names[provider]} · ${title}` : names[provider];
+    title && title !== names[provider]
+      ? `${names[provider]} · ${title}`
+      : `${names[provider]} · Current tab`;
   const workspace = el('bulk-workspace');
   el('bulk-workspace-field').hidden = !bulkChoice;
   workspace.disabled = bulkBusy;

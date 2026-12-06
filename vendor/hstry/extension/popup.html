@@ -17,17 +17,46 @@
     </header>
     <main>
       <section id="archive-panel" class="archive" aria-labelledby="archive-title">
-        <h1 id="archive-title">Selected</h1>
+        <div class="archive-intro">
+          <h1 id="archive-title">Selected accounts</h1>
+          <p class="muted">Saved chat and project scope by account.</p>
+        </div>
         <div class="selection-list" aria-label="Saved selections by provider">
-          <div class="selection-row">
-            <span>ChatGPT</span><span id="scope-chatgpt" class="selection-value">—</span>
-          </div>
-          <div class="selection-row">
-            <span>Claude</span><span id="scope-claude" class="selection-value">—</span>
-          </div>
-          <div class="selection-row">
-            <span>Gemini</span><span id="scope-gemini" class="selection-value">—</span>
-          </div>
+          <section class="selection-card" aria-labelledby="provider-chatgpt">
+            <div class="selection-row">
+              <div class="selection-heading">
+                <h2 id="provider-chatgpt">ChatGPT</h2>
+                <span id="account-count-chatgpt" class="account-count muted" hidden></span>
+              </div>
+              <span id="scope-chatgpt" class="selection-value">—</span>
+            </div>
+            <ul
+              id="accounts-chatgpt"
+              class="account-list"
+              aria-label="ChatGPT accounts"
+              hidden
+            ></ul>
+          </section>
+          <section class="selection-card" aria-labelledby="provider-claude">
+            <div class="selection-row">
+              <div class="selection-heading">
+                <h2 id="provider-claude">Claude</h2>
+                <span id="account-count-claude" class="account-count muted" hidden></span>
+              </div>
+              <span id="scope-claude" class="selection-value">—</span>
+            </div>
+            <ul id="accounts-claude" class="account-list" aria-label="Claude accounts" hidden></ul>
+          </section>
+          <section class="selection-card" aria-labelledby="provider-gemini">
+            <div class="selection-row">
+              <div class="selection-heading">
+                <h2 id="provider-gemini">Gemini</h2>
+                <span id="account-count-gemini" class="account-count muted" hidden></span>
+              </div>
+              <span id="scope-gemini" class="selection-value">—</span>
+            </div>
+            <ul id="accounts-gemini" class="account-list" aria-label="Gemini accounts" hidden></ul>
+          </section>
         </div>
         <p id="sync-scope" class="sr-only" hidden></p>
         <p id="plan-hint" class="muted" hidden></p>
@@ -56,6 +85,12 @@
           <p id="last-sync" class="muted"></p>
           <strong id="notice-label"></strong><span id="notice-counts"></span>
           <p id="notice-actions"></p>
+          <ul
+            id="account-results"
+            class="account-list"
+            aria-label="Last sync by account"
+            hidden
+          ></ul>
         </div>
       </section>
       <section id="settings-panel" hidden aria-labelledby="settings-title" class="panel">

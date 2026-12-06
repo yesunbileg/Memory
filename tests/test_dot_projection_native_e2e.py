@@ -33,25 +33,42 @@ const userMessageId = 'Sentinel_' + '1'.repeat(32);
 const assistantMessageId = 'Sentinel_' + '2'.repeat(32);
 const bodies = [];
 
-for (const changed of [false, true, true]) {
+for (const mode of ['create', 'edit', 'foreign-dot', 'foreign-visible-sender', 'replay']) {
+  const changed = mode !== 'create';
+  const invalid = ['foreign-dot', 'foreign-visible-sender'].includes(mode);
   const read = async (path) => {
     if (path === '/backend-api/tbo/' + id)
       return { id, messaging_room_id: roomId, created_at: first, updated_at: changed ? edit : second };
     if (path === room)
-      return { id: roomId, members: [{ account_user_id: userId }, { account_user_id: assistantId, aeon_id: id }] };
+      return { id: roomId, members: [
+        { account_user_id: 'room-human-native-fixture' },
+        { account_user_id: assistantId, aeon_id: mode === 'foreign-dot' ? 'ForeignDot~fixture' : id },
+      ] };
     if (path === room + '/messages?limit=32')
       return { items: [
-        { id: userMessageId, role: 'user', account_user_id: userId, created_at: first,
+        { id: userMessageId, role: 'user', account_user_id: 'room-human-native-fixture', created_at: first,
           updated_at: changed ? edit : first,
           content: { text: changed ? '  Зассан 😀\r\n' : '  Эхний 🐾\r\n' } },
-        { id: assistantMessageId, role: 'user', account_user_id: assistantId, created_at: second,
+        { id: assistantMessageId, role: 'user', created_at: second,
+          account_user_id: mode === 'foreign-visible-sender' ? 'unknown-member' : assistantId,
           content: { text: '  Дотын хариу 🦀  ' } },
       ] };
     if (path === room + '/messages?limit=32&before=' + userMessageId)
       return { items: [] };
     throw Error('Unexpected synthetic path');
   };
-  const { conversation, omitted } = await fetchDotConversation({ id, userId, accountId, read });
+  let projection;
+  try {
+    projection = await fetchDotConversation({ id, userId, accountId, read });
+  } catch (error) {
+    if (invalid && /Dot room/.test(error.message)) {
+      bodies.push(null);
+      continue;
+    }
+    throw error;
+  }
+  if (invalid) throw Error('Unverified Dot identity produced a replacement');
+  const { conversation, omitted } = projection;
   if (omitted !== 0 || !conversation) throw Error('Synthetic text was not projected');
   const groups = requestGroups('dot-web', 'dot-web', 'browser-local', [conversation], archive);
   if (groups.length !== 1 || groups[0].bodies.length !== 1) throw Error('Unexpected packet split');
@@ -82,7 +99,8 @@ def test_real_dot_projection_creates_updates_and_replays_in_native_archive(tmp_p
         timeout=15,
     )
     assert (run.returncode, run.stderr) == (0, "")
-    create, edit, replay = json.loads(run.stdout)
+    create, edit, rejected_roster, rejected_sender, replay = json.loads(run.stdout)
+    assert rejected_roster is rejected_sender is None
     assert replay == edit and edit != create
     args = SimpleNamespace(
         origin=origin, allowed_origin=origin, discover=False, archive_id=archive, db=path

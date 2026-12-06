@@ -8,7 +8,6 @@ const DOT_ID = /^[A-Za-z0-9_-]+(?:~[A-Za-z0-9_-]+)?$/;
 const PRINCIPAL = /^[A-Za-z0-9_-]{1,160}$/;
 const PAGE_SIZE = 32;
 const MAX_PAGES = 256;
-const MAX_MEMBERS = 128;
 const MAX_VISIBLE_BYTES = 8 * 1024 * 1024;
 const MAX_SERIALIZED_BYTES = 14 * 1024 * 1024;
 const MAX_TIMESTAMP = 253_402_300_799_999;
@@ -113,24 +112,25 @@ export async function fetchDotConversation({ id, userId, accountId, read }) {
     throw new Error('Dot room identity could not be verified.');
   const roomPath = '/backend-api/messaging/rooms/' + roomId;
   const room = await read(roomPath);
-  if (
-    room?.id !== roomId ||
-    !Array.isArray(room.members) ||
-    !room.members.length ||
-    room.members.length > MAX_MEMBERS
-  )
+  // This export projects a one-to-one room, not a multiparty roster. Room
+  // account-user IDs are opaque and need not match the signed-in session ID.
+  if (room?.id !== roomId || !Array.isArray(room.members) || room.members.length !== 2)
     throw new Error('Dot room members could not be verified.');
 
   const members = new Map();
+  let hasSelectedDot = false;
   for (const member of room.members) {
+    const isDot = member?.aeon_id != null;
     if (
       !opaqueId(member?.account_user_id) ||
       members.has(member.account_user_id) ||
-      (member.aeon_id != null && !opaqueId(member.aeon_id))
+      (isDot && (member.aeon_id !== id || hasSelectedDot))
     )
       throw new Error('Dot room has unverified or duplicate members.');
-    members.set(member.account_user_id, member.aeon_id == null ? 'user' : 'assistant');
+    if (isDot) hasSelectedDot = true;
+    members.set(member.account_user_id, isDot ? 'assistant' : 'user');
   }
+  if (!hasSelectedDot) throw new Error('Dot room does not identify the selected Dot.');
 
   const metadata = {
     externalId: 'dot:' + id,
@@ -152,7 +152,6 @@ export async function fetchDotConversation({ id, userId, accountId, read }) {
   let bytes = 0;
   let serialized = encoder.encode(JSON.stringify(metadata)).byteLength + 16;
   let omitted = 0;
-  let unmatchedVisibleText = false;
   let before = null;
   let previousOldest = Infinity;
 
@@ -174,8 +173,6 @@ export async function fetchDotConversation({ id, userId, accountId, read }) {
       )
         throw new Error('Dot history ended before the provider confirmed completion.');
       const messages = batches.reverse().flat();
-      if (!messages.length && unmatchedVisibleText)
-        throw new Error('Dot room roster did not match any visible sender.');
       return { conversation: messages.length ? { ...metadata, messages } : null, omitted };
     }
 
@@ -198,7 +195,10 @@ export async function fetchDotConversation({ id, userId, accountId, read }) {
 
       const role = members.get(message.account_user_id);
       const text = candidateText(message);
-      if (!role && text !== null) unmatchedVisibleText = true;
+      // A partially matched capture is not a complete snapshot. The native
+      // importer must never receive it as a replacement for a verified room.
+      if (!role && text !== null)
+        throw new Error('Dot room roster did not match a visible sender.');
       const item = role && text !== null ? visibleText(message, text, role, createdAt) : null;
       const attachments = message.content?.attachments;
       // Content-only export: do not copy or fetch file, link, call, or widget payloads.
