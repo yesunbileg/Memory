@@ -28,39 +28,167 @@ def _require_no_sqlite_sidecars(path):
             raise PublicInputError("Destination has an existing SQLite sidecar; select a new path")
 
 
-def _publish_database(connection, destination, *, inspect_copy=None):
+def _maintenance_run(binary, *args, timeout):
+    import subprocess
+
+    failure = "Archive integrity check failed; native backup verification failed"
+    try:
+        result = subprocess.run(
+            [binary, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise PublicInputError(failure) from None
+    if result.returncode or result.stderr or len(result.stdout) > 1024:
+        raise PublicInputError(failure)
+    return result.stdout
+
+
+def _backup_verifier():
+    """Optional package-local v1 verifier; never select it from PATH or environment."""
+    import stat
+    import sys
+
+    if sys.platform != "linux" or os.uname().machine != "x86_64" or os.geteuid() == 0:
+        return None
+    binary = Path(__file__).resolve().with_name("memory-rust-maintenance")
+    failure = "Bundled Memory backup verifier unavailable"
+    try:
+        record = binary.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise PublicInputError(failure) from None
+    # Match the installed helper ownership/executable policy. This lane-local
+    # selector avoids a change to the shared helper allowlist.
+    if (
+        not stat.S_ISREG(record.st_mode)
+        or record.st_uid not in {0, os.geteuid()}
+        or record.st_mode & 0o6022
+        or not os.access(binary, os.X_OK)
+    ):
+        raise PublicInputError(failure)
+    if _maintenance_run(binary, "--maintenance-protocol", timeout=2) != (
+        b"memory-rust-maintenance-backup-v1\n"
+    ):
+        raise PublicInputError(failure)
+    return binary
+
+
+def _verify_backup_copy(binary, path):
+    """Admit only the exact aggregate v1 receipt for a closed private staging copy."""
+    import stat
+
+    failure = "Archive integrity check failed; native backup verification failed"
+
+    def identity():
+        record = path.lstat()
+        if (
+            not stat.S_ISREG(record.st_mode)
+            or record.st_uid != os.geteuid()
+            or stat.S_IMODE(record.st_mode) != 0o600
+            or record.st_nlink != 1
+            or not record.st_size
+        ):
+            raise PublicInputError(failure)
+        return (
+            record.st_dev,
+            record.st_ino,
+            record.st_size,
+            record.st_mtime_ns,
+            record.st_ctime_ns,
+            record.st_mode,
+            record.st_uid,
+            record.st_nlink,
+        )
+
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate receipt field")
+        return result
+
+    counts = ("pending_snapshots", "immutable_snapshots", "legacy_snapshots", "recovery_bytes")
+    try:
+        _require_no_sqlite_sidecars(path)
+        before = identity()
+        raw = _maintenance_run(binary, "--verify-backup", path, timeout=30)
+        report = json.loads(raw, object_pairs_hook=unique_object)
+        if (
+            not isinstance(report, dict)
+            or set(report) != set(counts)
+            | {"schema_version", "integrity_ok", "recovery_within_native_restore_limits"}
+            or type(report["schema_version"]) is not int
+            or report["schema_version"] != 3
+            or report["integrity_ok"] is not True
+            or any(type(report[key]) is not int or not 0 <= report[key] < 2**64 for key in counts)
+            or report["pending_snapshots"]
+            != report["immutable_snapshots"] + report["legacy_snapshots"]
+            or report["recovery_within_native_restore_limits"]
+            is not (
+                report["legacy_snapshots"] == 0
+                and report["pending_snapshots"] <= 256
+                and report["recovery_bytes"] <= 16 * 1024 * 1024
+            )
+        ):
+            raise PublicInputError(failure)
+        _require_no_sqlite_sidecars(path)
+        if identity() != before:
+            raise PublicInputError(failure)
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        raise PublicInputError(failure) from None
+
+
+def _publish_database(connection, destination, *, inspect_copy=None, verify_copy=None):
     """Check a complete private copy before making its destination visible."""
+    from contextlib import nullcontext
+
+    if inspect_copy is not None and verify_copy is not None:
+        raise ValueError("backup verification cannot replace restore validation")
     path = Path(destination).expanduser().absolute()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, name = tempfile.mkstemp(prefix=".memory-db-", dir=path.parent)
-    os.close(fd)
-    temporary = Path(name)
-    try:
-        dest = sqlite3.connect(temporary)
+    # Native verification requires a canonical private staging directory;
+    # legacy restore/migration and unbundled backup retain their old staging.
+    staging = (
+        tempfile.TemporaryDirectory(prefix=".memory-backup-verify-", dir=path.parent)
+        if verify_copy is not None
+        else nullcontext(path.parent)
+    )
+    with staging as parent:
+        fd, name = tempfile.mkstemp(prefix=".memory-db-", dir=parent)
+        os.close(fd)
+        temporary = Path(name)
         try:
-            connection.backup(dest)
-            dest.execute("PRAGMA journal_mode=DELETE")
-            # quick_check does not detect orphaned rows. Check the copied
-            # snapshot before restore can discard any remote-owned records.
-            if (
-                dest.execute("PRAGMA quick_check").fetchone()[0] != "ok"
-                or dest.execute("PRAGMA foreign_key_check").fetchone() is not None
-            ):
-                raise PublicInputError("Archive integrity check failed")
+            dest = sqlite3.connect(temporary)
+            try:
+                connection.backup(dest)
+                dest.execute("PRAGMA journal_mode=DELETE")
+                # Only the qualified native backup route replaces these
+                # checks with integrity_check and foreign_key_check in Rust.
+                if verify_copy is None and (
+                    dest.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+                    or dest.execute("PRAGMA foreign_key_check").fetchone() is not None
+                ):
+                    raise PublicInputError("Archive integrity check failed")
+            finally:
+                dest.close()
+            if verify_copy is not None:
+                verify_copy(temporary.resolve())
+            result = inspect_copy(temporary) if inspect_copy else path
+            with temporary.open("rb") as file:
+                os.fsync(file.fileno())
+            _require_no_sqlite_sidecars(path)
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                raise PublicInputError("Destination already exists; select a new path") from None
         finally:
-            dest.close()
-        result = inspect_copy(temporary) if inspect_copy else path
-        with temporary.open("rb") as file:
-            os.fsync(file.fileno())
-        _require_no_sqlite_sidecars(path)
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            raise PublicInputError("Destination already exists; select a new path") from None
-    finally:
-        temporary.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
     return result
-
 
 def _valid_title(title):
     return isinstance(title, str) and re.fullmatch(r"SEG-\d+-r\d+-[a-f0-9]{16,64}\.md", title)
@@ -183,7 +311,7 @@ def _snapshots(db):
         yield title, text
 
 
-def _run_native_backup(binary, store, path):
+def _run_native_backup(binary, store, path, verifier=None):
     import stat
     import subprocess
 
@@ -237,6 +365,12 @@ def _run_native_backup(binary, store, path):
             or not record.st_size
         ):
             raise PublicInputError(failure)
+        if verifier is not None:
+            _verify_backup_copy(verifier, stage)
+            # The additional verification may take time. Preserve the source
+            # change fence immediately before publication.
+            if db.execute("PRAGMA data_version").fetchone()[0] != version:
+                raise PublicInputError(changed)
         _require_no_sqlite_sidecars(path)
         try:
             os.link(stage, path)
@@ -255,15 +389,23 @@ def backup_archive(store, destination):
     except ValueError:
         raise PublicInputError("Bundled Memory backup helper unavailable") from None
     with archive_lock(store.path):
+        verifier = _backup_verifier()
         if native is not None:
-            return _run_native_backup(native, store, Path(destination).expanduser().absolute())
+            return _run_native_backup(
+                native, store, Path(destination).expanduser().absolute(), verifier
+            )
         db = store.connection
         # Keep validation and sqlite3_backup pinned to the same WAL snapshot.
         with db:
             db.execute("BEGIN")
             for _ in _snapshots(db):
                 pass
-            result = _publish_database(db, destination)
+            if verifier is None:
+                result = _publish_database(db, destination)
+            else:
+                result = _publish_database(
+                    db, destination, verify_copy=lambda path: _verify_backup_copy(verifier, path)
+                )
     return {"backup": str(result), "schema": SCHEMA_VERSION}
 
 

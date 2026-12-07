@@ -12,6 +12,17 @@ fn main() -> std::process::ExitCode {
     };
     use std::{io::Write, path::Path, process::ExitCode};
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args == ["--maintenance-protocol"] {
+        return if std::io::stdout()
+            .lock()
+            .write_all(b"memory-rust-maintenance-backup-v1\n")
+            .is_ok()
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if let [mode, archive] = args.as_slice() {
         if mode == "--verify-backup" {
             let result =
