@@ -155,11 +155,143 @@ def _comparison_witness(db, source):
     return signature
 
 
+# A bounded structural-only route for fully current publications. Large, small,
+# mixed-revision and legacy archives keep the existing SQL/comparison path.
+_MAX_COUNT_ROWS = 65_536
+_MAX_COUNT_SEGMENTS = 4_096
+_COUNT_SEGMENT_ID = re.compile(r"SEG-[0-9]{3,20}\Z")
+_COUNT_HASH = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _native_current_counts(db, sources):
+    from ._native_helpers import bundled_helper
+
+    if not sources or len(sources) > _MAX_COUNT_SEGMENTS:
+        return None
+    expected = set()
+    for source in sources.values():
+        segment = source["segment_id"]
+        revision = source["revision"]
+        content_hash = source["content_hash"]
+        if (
+            type(segment) is not str
+            or not _COUNT_SEGMENT_ID.fullmatch(segment)
+            or type(revision) is not int
+            or not 0 <= revision <= 2**63 - 1
+            or type(source["source_revision"]) is not int
+            or source["source_revision"] != revision
+            or type(content_hash) is not str
+            or not _COUNT_HASH.fullmatch(content_hash)
+        ):
+            return None
+        expected.add((segment, revision, content_hash))
+    try:
+        binary = bundled_helper("memory-rust-cli")
+        if binary is None:
+            return None
+        segments = sorted(expected)
+        witness = (db.execute("PRAGMA data_version").fetchone()[0], db.total_changes)
+        # One SQLite statement observes both membership and revision/hash/state.
+        # Numeric rowids identify the same message across multiple memberships.
+        # Never send provider identifiers, message bodies, titles or snapshots.
+        rows = db.execute(
+            """SELECT CAST(r.key AS INTEGER),s.revision,s.content_hash,s.state,
+                      m.rowid,m.conversation_id
+               FROM json_each(?) r
+               LEFT JOIN segments s ON s.id=json_extract(r.value,'$[0]')
+               LEFT JOIN segment_messages sm ON sm.segment_id=s.id
+               LEFT JOIN messages m ON m.id=sm.message_id
+               LIMIT ?""",
+            (json.dumps(segments), _MAX_COUNT_ROWS + 1),
+        ).fetchall()
+        if not 16 <= len(rows) <= _MAX_COUNT_ROWS:
+            return None
+        facts = []
+        for row in rows:
+            slot, revision, content_hash, state, message, chat = row
+            if (
+                revision is not None
+                and (type(revision) is not int or not 0 <= revision <= 2**63 - 1)
+                or content_hash is not None
+                and (
+                    type(content_hash) is not str
+                    or content_hash != "" and not _COUNT_HASH.fullmatch(content_hash)
+                )
+                or state not in (None, "open", "sealed", "retired")
+                or (message is None) != (chat is None)
+                or chat is not None
+                and (type(chat) is not str or not _CHAT_ID.fullmatch(chat))
+            ):
+                return None
+            facts.append(tuple(row))
+        packet = json.dumps(
+            {
+                "version": 4,
+                "operation": "count_current_publication",
+                "segments": segments,
+                "rows": facts,
+            },
+            separators=(",", ":"),
+        ).encode()
+        if len(packet) > _MAX_COMPARISON_WIRE:
+            return None
+        result = subprocess.run(
+            [binary, "--render-masked-outbound"],
+            input=packet,
+            capture_output=True,
+            check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            timeout=3,
+        )
+        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_COMPARISON_WIRE:
+            return None
+        receipt = json.loads(result.stdout)
+        if (
+            type(receipt) is not list
+            or len(receipt) != 3
+            or type(receipt[0]) is not int
+            or receipt[0] != 4
+            or receipt[1] != snapshot_sha256(packet)
+            or type(receipt[2]) is not list
+        ):
+            return None
+        counts = {}
+        previous = ""
+        total = 0
+        for item in receipt[2]:
+            if type(item) is not list or len(item) != 2:
+                return None
+            chat, count = item
+            if (
+                type(chat) is not str
+                or not _CHAT_ID.fullmatch(chat)
+                or chat <= previous
+                or type(count) is not int
+                or not 1 <= count <= len(facts)
+            ):
+                return None
+            counts[chat] = count
+            previous = chat
+            total += count
+        if witness != (db.execute("PRAGMA data_version").fetchone()[0], db.total_changes):
+            # An external commit outside a pinned read transaction or a
+            # same-connection write invalidates this receipt; reobserve via SQL.
+            return None
+        return counts if total <= len(facts) else None
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
+        return None
+
+
 def published_message_counts(store, sources, *, comparison_cache=None):
     """Count messages in ready sources whose chat sections still match the archive."""
     from .segments import SegmentBuilder
 
     db = store.connection
+    native = _native_current_counts(db, sources)
+    if native is not None:
+        if comparison_cache is not None:
+            comparison_cache.clear()
+        return native
     current = current_segments(sources)
     unchanged = {}
     for source in sources.values():

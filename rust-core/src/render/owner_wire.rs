@@ -8,6 +8,8 @@ use serde::Deserialize;
 
 #[path = "publication_compare.rs"]
 mod publication_compare;
+#[path = "publication_counts.rs"]
+mod publication_counts;
 
 pub const MAX_OWNER_PACKET: usize = 16 * 1024 * 1024;
 
@@ -59,8 +61,11 @@ pub fn render_masked_owner_packet(input: &[u8]) -> Result<String, RenderError> {
     }
     let packet: Envelope = match serde_json::from_slice(input) {
         Ok(packet) => packet,
-        // The separate strict comparison envelope can emit only structural IDs.
-        Err(_) => return publication_compare::compare_packet(input),
+        // Strict read-only publication envelopes emit only structural IDs/counts.
+        Err(_) => {
+            return publication_compare::compare_packet(input)
+                .or_else(|_| publication_counts::count_packet(input));
+        }
     };
     match packet.version {
         1 if packet.proof_policy.is_none()
