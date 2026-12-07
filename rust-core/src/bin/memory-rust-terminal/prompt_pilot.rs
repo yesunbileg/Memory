@@ -263,6 +263,30 @@ fn turn_auto_off(owner: &LocalOwner, request: u64) -> Result<(), &'static str> {
     applied
 }
 
+// The admitted local owner already rejects configured provider bindings.
+// Read only the two local configuration facts; never read credential values,
+// inspect browser profiles or imply that receiver reachability was checked.
+fn connection_rows(owner: &LocalOwner) -> Result<Vec<String>, &'static str> {
+    owner.read(|tx| {
+        let (notebook, auto): (bool, bool) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='notebook_id' AND value NOT IN ('null','false','\"\"','{}')),
+                    EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|_| IO)?;
+        if notebook || auto {
+            return Err(IO);
+        }
+        Ok([
+            "Memory | Холболт (read-only)",
+            "NotebookLM тохируулаагүй · /setup",
+            "Auto sync унтраалттай",
+            "Receiver: not checked in this local session.",
+            "Setup, login, provider checks and sync are unavailable here.",
+        ].into_iter().map(str::to_owned).collect())
+    })
+}
+
 pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
     let _terminal = Terminal::enter()?;
     let _paste = BracketPaste::enable().map_err(|_| IO)?;
@@ -273,6 +297,7 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
         String::from("Rust owns this limited prompt. No configured provider or automatic sync.");
     let mut dashboard: Vec<String> = Vec::new();
     let mut archive: Option<ChatNavigator> = None;
+    let mut connection: Option<usize> = None;
     let mut counter = 0;
     let mut previous_size = None;
     loop {
@@ -281,7 +306,24 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             return Err(IO);
         }
         if previous_size != Some(dimensions) {
-            if let Some(nav) = archive.as_ref() {
+            if let Some(offset) = connection.as_mut() {
+                let rows = connection_rows(owner)?;
+                let lines: Vec<_> = rows.iter().flat_map(|row| wrap(row, width)).collect();
+                let page = height.saturating_sub(2).max(1);
+                *offset = (*offset).min(lines.len().saturating_sub(page));
+                out.write_all(b"\x1b[H\x1b[2J\x1b[?25l").map_err(|_| IO)?;
+                for line in lines.iter().skip(*offset).take(page) {
+                    write!(out, "{line}\r\n").map_err(|_| IO)?;
+                }
+                let hint = if width >= 40 {
+                    "Up/Down: scroll  Esc/q: return"
+                } else {
+                    "Esc/q: return"
+                };
+                write!(out, "\x1b[{height};1H{hint}").map_err(|_| IO)?;
+                out.flush().map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else if let Some(nav) = archive.as_ref() {
                 owner.check()?;
                 out.write_all(b"\x1b[H\x1b[2J\x1b[?25l").map_err(|_| IO)?;
                 if width >= 32 && height >= 11 {
@@ -310,7 +352,7 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     write!(out, "{line}\r\n").map_err(|_| IO)?;
                 }
                 let hint = if width >= 40 {
-                    "/archive · /dashboard · /auto · /exit"
+                    "/archive · /connect · /auto · /exit"
                 } else {
                     "/archive · /exit"
                 };
@@ -325,6 +367,21 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             continue;
         }
         previous_size = None;
+        if let Some(offset) = connection.as_mut() {
+            owner.check()?;
+            match event {
+                Key::Cancel | Key::Eof | Key::Text('q') | Key::Left => connection = None,
+                Key::Up | Key::Text('k') => *offset = offset.saturating_sub(1),
+                Key::Down | Key::Text('j') => *offset = offset.saturating_add(1),
+                Key::PageUp => *offset = offset.saturating_sub(height.saturating_sub(2)),
+                Key::PageDown => *offset = offset.saturating_add(height.saturating_sub(2)),
+                Key::Paste => {
+                    let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+                }
+                _ => {}
+            }
+            continue;
+        }
         if let Some(nav) = archive.as_mut() {
             if event == Key::Paste {
                 let _ = paste_first_line(&mut input).map_err(|_| IO)?;
@@ -393,6 +450,18 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 }
                 let (name, args) = split_prompt(&cmd);
                 match (name, args) {
+                    (name, "")
+                        if name.eq_ignore_ascii_case("/connect")
+                            || name.eq_ignore_ascii_case("/status") =>
+                    {
+                        connection = Some(0);
+                    }
+                    (name, _)
+                        if name.eq_ignore_ascii_case("/connect")
+                            || name.eq_ignore_ascii_case("/status") =>
+                    {
+                        banner = "Use /connect or /status for read-only settings.".into();
+                    }
                     ("/exit" | "/quit", "") => return Ok(()),
                     ("/dashboard", _) => {
                         dashboard = owner.read(SnapshotSummary::new)?.dashboard(true);
