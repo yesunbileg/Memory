@@ -1,7 +1,9 @@
 """Record a document write before sending its differential Google Docs payload."""
 
 import json
+import os
 import re
+import subprocess
 import time
 from contextlib import suppress
 from uuid import uuid4
@@ -28,6 +30,47 @@ def docs_text(text):
 
 
 def split_document(text):
+    # Explicit local qualification only; never discover a binary on PATH.
+    binary = os.environ.get("MEMORY_RUST_DOCS_SPLIT_BIN")
+    if binary is not None:
+        return _native_split_document(binary, text)
+    return _python_split_document(text)
+
+
+def _native_split_document(binary, text):
+    try:
+        if not os.path.isabs(binary):
+            raise ValueError
+        payload = text.encode("utf-8")
+        if len(payload) > 8 * 1024 * 1024:
+            raise ValueError
+        result = subprocess.run(
+            [binary, "--split-document"],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        )
+        if len(result.stdout) > 64 * 1024 * 1024:
+            raise ValueError
+        parts = json.loads(result.stdout)
+        limit = DOCS_LIMIT - len(INDEX_RECEIPT_PREFIX) - 25
+        if (
+            type(parts) is not list
+            or not parts
+            or any(type(part) is not str or utf16_length(part) > limit for part in parts)
+            or (len(parts) > 1 and any(not part for part in parts))
+            or "".join(parts) != docs_text(text)
+        ):
+            raise ValueError
+        return parts
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        # Never retry through the other planner after an explicitly opted-in failure.
+        raise DocsWebError("docs_web_split_failed") from None
+
+
+def _python_split_document(text):
     text = docs_text(text)
     limit = DOCS_LIMIT - len(INDEX_RECEIPT_PREFIX) - 25
     parts = []
