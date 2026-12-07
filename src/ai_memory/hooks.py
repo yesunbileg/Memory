@@ -82,7 +82,9 @@ def _hook_route(raw: bytes, platform: str) -> dict:
             raise ValueError()
         if not isinstance(route["session_id"], str) or not 0 < len(route["session_id"]) <= 512:
             raise ValueError()
-        if route.get("transcript_path") is not None and not isinstance(route["transcript_path"], str):
+        if route.get("transcript_path") is not None and not isinstance(
+            route["transcript_path"], str
+        ):
             raise ValueError()
         return route
     except (OSError, ValueError, subprocess.TimeoutExpired):

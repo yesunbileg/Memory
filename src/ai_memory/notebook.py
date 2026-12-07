@@ -180,9 +180,11 @@ def _native_inventory_decision(sources) -> bytes | None:
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise NotebookLMError(_INVENTORY_UNAVAILABLE) from None
-    if result.returncode or result.stderr or result.stdout not in {
-        b"valid\n", b"not-list\n", b"invalid-ids\n"
-    }:
+    if (
+        result.returncode
+        or result.stderr
+        or result.stdout not in {b"valid\n", b"not-list\n", b"invalid-ids\n"}
+    ):
         raise NotebookLMError(_INVENTORY_UNAVAILABLE)
     return result.stdout
 

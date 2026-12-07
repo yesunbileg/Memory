@@ -1,4 +1,5 @@
 """Offline executable parity for the A08 NotebookLM inventory policy."""
+
 import os
 import shutil
 import subprocess
@@ -35,8 +36,18 @@ class InventoryParity(unittest.TestCase):
 
     def test_real_native_parity(self):
         cases = [
-            None, {}, (), "not a list", [], [None], [{}], [{"id": 0}],
-            [{"id": True}], [{"id": ""}], [{"id": " "}], [{"id": "\0"}],
+            None,
+            {},
+            (),
+            "not a list",
+            [],
+            [None],
+            [{}],
+            [{"id": 0}],
+            [{"id": True}],
+            [{"id": ""}],
+            [{"id": " "}],
+            [{"id": "\0"}],
             [{"id": "é"}, {"id": "e\u0301"}],
             [{"id": "\ud800"}, {"id": "\ud801"}],
             [{"id": "\ud800"}, {"id": "\ud800"}],
@@ -45,31 +56,44 @@ class InventoryParity(unittest.TestCase):
             [{"id": "x"}, {"id": "x", "ready": False}],
             [{"id": str(i)} for i in range(1000)],
         ]
-        with patch.object(notebook, "_python_source_inventory", wraps=notebook._python_source_inventory) as legacy:
+        with patch.object(
+            notebook, "_python_source_inventory", wraps=notebook._python_source_inventory
+        ) as legacy:
             for case in cases:
                 expected = outcome(legacy._mock_wraps, case)
                 self.assertEqual(outcome(notebook.validate_source_inventory, case), expected)
             legacy.assert_not_called()
 
     def test_native_wire_is_only_ids_and_fixed_output(self):
-        record = {"id": "sample", "title": "SYNTHETIC_PRIVATE_TITLE", "account": "SYNTHETIC_ACCOUNT"}
+        record = {
+            "id": "sample",
+            "title": "SYNTHETIC_PRIVATE_TITLE",
+            "account": "SYNTHETIC_ACCOUNT",
+        }
         wire = notebook._inventory_wire([record])
         self.assertEqual(wire, b'["73616d706c65"]')
-        result = subprocess.run([self.binary, "--validate-inventory-v1"], input=wire, capture_output=True)
+        result = subprocess.run(
+            [self.binary, "--validate-inventory-v1"], input=wire, capture_output=True
+        )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"valid\n", b""))
 
     def test_fake_adapter_inventory_integration(self):
         import asyncio
+
         class SDK:
             async def __aenter__(self):
                 return self
+
             async def __aexit__(self, *args):
                 pass
+
             @property
             def sources(self):
                 return self
+
             async def list(self, notebook_id):
                 return [SimpleNamespace(id="same", title="fake", is_ready=True)] * 2
+
         async def exercise():
             adapter = notebook.NotebookLMAdapter("fake", client_factory=lambda _: SDK())
             try:
@@ -78,14 +102,20 @@ class InventoryParity(unittest.TestCase):
                     notebook.validate_source_inventory(inventory)
             finally:
                 await adapter.close()
-        with patch.object(notebook, "_python_source_inventory", side_effect=AssertionError("fallback")):
+
+        with patch.object(
+            notebook, "_python_source_inventory", side_effect=AssertionError("fallback")
+        ):
             asyncio.run(exercise())
 
     def test_absent_and_out_of_domain_compatibility(self):
         class ID(str):
             pass
+
         case = [{"id": ID("abc")}]
-        with patch.object(notebook, "_python_source_inventory", wraps=notebook._python_source_inventory) as legacy:
+        with patch.object(
+            notebook, "_python_source_inventory", wraps=notebook._python_source_inventory
+        ) as legacy:
             self.assertIs(notebook.validate_source_inventory(case), case)
             with patch.object(notebook, "_INVENTORY_MAX_WIRE", 4):
                 self.assertIs(notebook.validate_source_inventory([{"id": "abc"}])[0]["id"], "abc")

@@ -340,6 +340,16 @@ def _check_protocol(binary: Path, root: Path) -> None:
 
 
 _NATIVE_HELPERS = {
+    "AI_MEMORY_BUILD_NATIVE_PROVIDER_ADAPTER": (
+        "memory-rust-provider-adapter",
+        "--provider-adapter-protocol",
+        b"memory-rust-provider-adapter-v1\n",
+    ),
+    "AI_MEMORY_BUILD_NATIVE_INGEST": (
+        "memory-rust-ingest",
+        "--hook-route-protocol",
+        b"memory-rust-hook-route-v1\n",
+    ),
     "AI_MEMORY_BUILD_NATIVE_CODEX_FIRST": (
         "memory-rust-codex-first",
         "--codex-first-protocol",
