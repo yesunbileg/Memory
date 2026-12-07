@@ -1,7 +1,9 @@
 // Ordinal state only: no provider details, archive path, or content.
 use std::io::{Read, Write};
 
-use memory_rust_catalog::sync_queue::{Dispatch, Stage, dispatch, retry};
+use memory_rust_catalog::sync_queue::{
+    Dispatch, ProcessingFailure, Stage, dispatch, processing_failure, retry,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,6 +21,14 @@ enum Request {
         changed: bool,
         review: bool,
         hold: bool,
+    },
+    ProcessingFailure {
+        version: u8,
+        has_source: bool,
+        owned: bool,
+        mapped: bool,
+        processing: bool,
+        finalize_uncertain: bool,
     },
     Failure {
         version: u8,
@@ -63,6 +73,23 @@ fn plan(request: Request) -> Option<Value> {
                 Dispatch::Skip | Dispatch::Deferred => "defer",
                 _ => "run",
             };
+            Some(json!({"version": 1, "action": action}))
+        }
+        Request::ProcessingFailure {
+            version: 1,
+            has_source,
+            owned,
+            mapped,
+            processing,
+            finalize_uncertain,
+        } => {
+            let action =
+                match processing_failure(has_source, owned, mapped, processing, finalize_uncertain)
+                {
+                    ProcessingFailure::Preserve => "preserve",
+                    ProcessingFailure::HoldUncertain => "hold_uncertain",
+                    ProcessingFailure::Cleanup => "cleanup",
+                };
             Some(json!({"version": 1, "action": action}))
         }
         Request::Failure {
@@ -152,6 +179,43 @@ mod tests {
                 assert_eq!(reply["attempts"], 71);
                 assert_eq!(reply["next_bits"], 3601.25_f64.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn processing_failure_never_cleans_mapped_unowned_or_ambiguous_sources() {
+        for mask in 0_u8..32 {
+            let [has_source, owned, mapped, processing, finalize_uncertain] =
+                [0, 1, 2, 3, 4].map(|bit| mask & (1 << bit) != 0);
+            let expected = if has_source && owned && !mapped && processing {
+                if finalize_uncertain {
+                    "hold_uncertain"
+                } else {
+                    "cleanup"
+                }
+            } else {
+                "preserve"
+            };
+            let request = json!({
+                "phase": "processing_failure", "version": 1,
+                "has_source": has_source, "owned": owned, "mapped": mapped,
+                "processing": processing, "finalize_uncertain": finalize_uncertain,
+            });
+            let mut out = Vec::new();
+            assert!(run(request.to_string().as_bytes(), &mut out).is_some());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out).unwrap(),
+                json!({"version": 1, "action": expected})
+            );
+        }
+        for raw in [
+            br#"{"phase":"processing_failure","version":1,"has_source":true,"owned":true,"mapped":false,"processing":true}"#.as_slice(),
+            br#"{"phase":"processing_failure","version":1,"has_source":true,"owned":1,"mapped":false,"processing":true,"finalize_uncertain":false}"#,
+            br#"{"phase":"processing_failure","version":2,"has_source":true,"owned":true,"mapped":false,"processing":true,"finalize_uncertain":false}"#,
+        ] {
+            let mut out = Vec::new();
+            assert!(run(raw, &mut out).is_none());
+            assert!(out.is_empty());
         }
     }
 

@@ -82,6 +82,33 @@ def native_dispatch(job, now, *, changed, review, hold, use_inprocess=False):
     return None
 
 
+def portable_processing_failure(*, has_source, owned, mapped, processing, finalize_uncertain):
+    """Exact portable decision for the ordinary terminal processing failure."""
+    if not (has_source and owned and not mapped and processing):
+        return "preserve"
+    return "hold_uncertain" if finalize_uncertain else "cleanup"
+
+
+def native_processing_failure(**facts):
+    """Ask Rust for a processing failure decision using only boolean facts.
+
+    The receipt is advisory. Recheck the safety fence at the Python provider
+    boundary; the helper must never grant a destructive action on its own.
+    """
+    if facts.keys() != {"has_source", "owned", "mapped", "processing", "finalize_uncertain"}:
+        return None
+    if any(type(value) is not bool for value in facts.values()):
+        return None
+    result = _receipt("processing_failure", **facts)
+    if (
+        result is not None
+        and result.keys() == {"version", "action"}
+        and result["action"] == portable_processing_failure(**facts)
+    ):
+        return result["action"]
+    return None
+
+
 def native_failure(disposition, now, attempts, *, use_inprocess=False):
     """Return (action, attempts, retry deadline), without mutating the journal."""
     if type(attempts) is not int or not 0 <= attempts < 2**63 - 1:

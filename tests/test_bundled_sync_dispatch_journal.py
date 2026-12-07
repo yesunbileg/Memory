@@ -199,3 +199,193 @@ def test_bundled_journal_cannot_shorten_existing_backoff(tmp_path, monkeypatch):
         ).encode("ascii"),
     )
     assert policy.native_failure(policy.RETRYABLE, NOW, 3) is None
+
+
+def test_native_processing_failure_exhaustive_and_unsafe_receipt(native_policy, monkeypatch):
+    from itertools import product
+
+    names = ("has_source", "owned", "mapped", "processing", "finalize_uncertain")
+    for flags in product((False, True), repeat=5):
+        facts = dict(zip(names, flags, strict=True))
+        assert policy.native_processing_failure(**facts) == policy.portable_processing_failure(
+            **facts
+        )
+    assert len(native_policy) == 32
+    assert all(request["phase"] == "processing_failure" for request, _ in native_policy)
+    monkeypatch.setattr(
+        policy, "_run_local_rust", lambda *_args, **_kwargs: b'{"version":1,"action":"cleanup"}'
+    )
+    assert (
+        policy.native_processing_failure(
+            has_source=True, owned=True, mapped=False, processing=True, finalize_uncertain=True
+        )
+        is None
+    )
+
+
+@pytest.fixture
+def engine_writer(monkeypatch, native_policy):
+    from ai_memory import rust_sync_failure_receipt as bridge
+    from ai_memory import rust_sync_finish_cleanup as owner
+
+    binary = Path(os.environ["AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"])
+    monkeypatch.setattr(owner, "rust_live_sync_clock", SimpleNamespace(_binary=lambda: binary))
+    actual = bridge._run_local_rust
+    calls = []
+
+    def observe(argv, **kwargs):
+        assert argv[1] == "--record-sync-failure"
+        packet = json.loads(os.pread(int(argv[2]), 48 * 1024, 0))
+        raw = actual(argv, **kwargs)
+        calls.append((packet, json.loads(raw)))
+        return raw
+
+    monkeypatch.setattr(bridge, "_run_local_rust", observe)
+    return calls, observe
+
+
+@pytest.mark.parametrize("fault", ["none", "lost_ack", "before_commit", "unqualified", "conflict"])
+async def test_opt_in_engine_failure_handoff_holds_without_replay(
+    tmp_path, native_policy, engine_writer, monkeypatch, fault
+):
+    from ai_memory import rust_sync_failure_receipt as bridge
+    from ai_memory.rust_catalog import _BridgeError
+
+    calls, observe = engine_writer
+    provider = Remote()
+    provider.lose_response = True
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        engine = SyncEngine(
+            store, SegmentBuilder(store), provider, tmp_path / "md", native_failure_writer=True
+        )
+
+        def child(argv, **kwargs):
+            if fault == "before_commit":
+                raise _BridgeError("synthetic interruption")
+            if fault == "conflict":
+                with store.connection as db:
+                    db.execute("UPDATE sync_jobs SET attempts=attempts+1")
+            raw = observe(argv, **kwargs)
+            if fault == "lost_ack":
+                raise _BridgeError("synthetic lost acknowledgement")
+            return raw
+
+        monkeypatch.setattr(bridge, "_run_local_rust", child)
+        if fault == "unqualified":
+            monkeypatch.setattr(bridge, "borrow_archive_writer", lambda _store: None)
+        first = await engine.run_once()
+        row = store.connection.execute(
+            "SELECT stage,attempts,next_attempt,error FROM sync_jobs"
+        ).fetchone()
+        assert row["stage"] == "uncertain"
+        if fault == "none":
+            assert tuple(row) == ("uncertain", 1, NOW + 30, "TimeoutError")
+            assert first["blocked"][0]["reason"] == "TimeoutError"
+            assert calls[0][0]["exception_class"] == "ordinary"
+            assert calls[0][1]["status"] == "committed"
+            assert (await engine.run_once())["deferred"] == 1
+            make_retries_due(store)
+            assert (await engine.run_once())["completed"] == 1
+            assert [action for action, _ in provider.operations] == ["upload", "ready"]
+        else:
+            assert first["blocked"][-1]["reason"] == "native_failure_receipt_hold"
+            assert row["attempts"] == (1 if fault in ("lost_ack", "conflict") else 0)
+            assert row["next_attempt"] == (NOW + 30 if fault == "lost_ack" else 0)
+            if fault == "conflict":
+                assert calls[0][1] == {"version": 2, "status": "conflict"}
+            make_retries_due(store)
+            count = len(calls)
+            assert (await engine.run_once())["blocked"][-1][
+                "reason"
+            ] == "native_failure_receipt_hold"
+            assert len(calls) == count
+            assert [action for action, _ in provider.operations] == ["upload"]
+
+
+@pytest.mark.parametrize("exception", ["quota", "ordinary_quota_code", "review", "cancel"])
+async def test_opt_in_engine_classification_and_control_exits(
+    tmp_path, native_policy, engine_writer, monkeypatch, exception
+):
+    import asyncio
+
+    from ai_memory.notebook import NotebookLMError
+
+    calls, _ = engine_writer
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        engine = SyncEngine(
+            store, SegmentBuilder(store), Remote(), tmp_path / "md", native_failure_writer=True
+        )
+
+        async def fail(_job):
+            if exception == "cancel":
+                raise asyncio.CancelledError
+            if exception == "review":
+                raise DocsReconciliationRequired("other_revision")
+            if exception == "quota":
+                exc = SourceQuota()
+                exc.code = "network_error"
+                raise exc
+            raise NotebookLMError("synthetic diagnostic", code="SourceQuota")
+
+        monkeypatch.setattr(engine, "_process", fail)
+        if exception == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await engine.run_once()
+        else:
+            await engine.run_once()
+        attempts = store.connection.execute("SELECT attempts FROM sync_jobs").fetchone()[0]
+        if exception in ("review", "cancel"):
+            assert attempts == 0
+            assert not calls
+        else:
+            assert attempts == 1
+            packet, reply = calls[0]
+            assert packet["exception_class"] == (
+                "source_quota" if exception == "quota" else "ordinary"
+            )
+            assert reply["action"] == ("retry_stop" if exception == "quota" else "retry_continue")
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_ordinary_processing_failure_uses_native_cleanup_decision(
+    tmp_path, native_policy, ambiguous
+):
+    from ai_memory.notebook import NotebookLMError
+
+    class FailedRemote(Remote):
+        async def upload_tracked(self, path, title, on_registered):
+            source_id = await super().upload(path, title)
+            on_registered(source_id)
+            if ambiguous:
+                raise TimeoutError("synthetic lost finalize")
+            return source_id
+
+        async def wait_ready(self, source_id):
+            raise NotebookLMError("synthetic terminal failure", code="processing_failed")
+
+    provider = FailedRemote()
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        engine = SyncEngine(store, SegmentBuilder(store), provider, tmp_path / "md")
+        result = await engine.run_once()
+        if ambiguous:
+            make_retries_due(store)
+            result = await engine.run_once()
+        decisions = [
+            reply["action"]
+            for request, reply in native_policy
+            if request["phase"] == "processing_failure"
+        ]
+        assert decisions == ["hold_uncertain" if ambiguous else "cleanup"]
+        row = store.connection.execute(
+            "SELECT stage,new_source_id,failure_phase,error FROM sync_jobs"
+        ).fetchone()
+        if ambiguous:
+            assert tuple(row) == ("processing", "source-1", "finalize_uncertain", "UploadUncertain")
+            assert result["blocked"][0]["reason"] == "UploadUncertain"
+            assert [action for action, _ in provider.operations] == ["upload"]
+        else:
+            assert tuple(row) == ("pending", None, None, "processing_failed")
+            assert [action for action, _ in provider.operations] == ["upload", "delete"]

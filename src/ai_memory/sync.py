@@ -37,7 +37,10 @@ from .rust_sync_dispatch_journal import (
     RETRYABLE,
     native_dispatch,
     native_failure,
+    native_processing_failure,
+    portable_processing_failure,
 )
+from .rust_sync_failure_receipt import record_sync_failure
 from .rust_sync_finish_cleanup import finish_cleanup
 from .rust_sync_holds import upload_holds
 from .rust_sync_inventory_inprocess import (
@@ -150,8 +153,14 @@ class SyncEngine:
         *,
         progress: Callable[[dict[str, str | int | float]], None] | None = None,
         docs_client=None,
+        native_failure_writer=False,
     ):
         self.store, self.builder, self.adapter = store, builder, adapter
+        # Native durable failure journaling is an explicit qualified experiment.
+        # A hold is sticky for this engine; do not automatically retry an
+        # ambiguous handoff or an unqualified writer.
+        self._native_failure_writer = native_failure_writer is True
+        self._native_failure_hold = None
         self._markdown_writer_pool = None
         self.output_dir = Path(output_dir)
         self.progress = progress
@@ -1910,34 +1919,37 @@ class SyncEngine:
                         mapped = db.execute(
                             "SELECT 1 FROM source_map WHERE source_id=?", (failed,)
                         ).fetchone()
-                        if (
-                            failed
-                            and self._owns(failed)
-                            and not mapped
-                            and latest["stage"] == "processing"
-                        ):
-                            if latest["failure_phase"] == "finalize_uncertain":
-                                # The provider's delete RPC can return normally
-                                # for an unknown source, so absence after it
-                                # cannot resolve an ambiguous send.
-                                kind = "UploadUncertain"
-                            else:
-                                try:
-                                    self._emit_progress("cleanup", job["segment_id"])
-                                    present = {
-                                        source["id"] for source in await self._list_sources()
-                                    }
-                                    if failed in present:
-                                        await self._delete_verified(failed)
-                                    with db:
-                                        db.execute(
-                                            """UPDATE sync_jobs SET stage='pending',new_source_id=NULL,
-                                               failure_phase=NULL WHERE id=?""",
-                                            (job["id"],),
-                                        )
-                                except Exception:
-                                    # Retry cleanup without discarding a committed source.
-                                    kind = "failed_source_cleanup"
+                        facts = dict(
+                            has_source=bool(failed),
+                            owned=bool(failed and self._owns(failed)),
+                            mapped=bool(mapped),
+                            processing=latest["stage"] == "processing",
+                            finalize_uncertain=latest["failure_phase"] == "finalize_uncertain",
+                        )
+                        decision = (
+                            native_processing_failure(**facts) if self.docs_client is None else None
+                        )
+                        if decision is None:
+                            decision = portable_processing_failure(**facts)
+                        if decision == "hold_uncertain":
+                            # A delete RPC can return normally for an unknown
+                            # source; absence cannot resolve an ambiguous send.
+                            kind = "UploadUncertain"
+                        elif decision == "cleanup":
+                            try:
+                                self._emit_progress("cleanup", job["segment_id"])
+                                present = {source["id"] for source in await self._list_sources()}
+                                if failed in present:
+                                    await self._delete_verified(failed)
+                                with db:
+                                    db.execute(
+                                        """UPDATE sync_jobs SET stage='pending',new_source_id=NULL,
+                                           failure_phase=NULL WHERE id=?""",
+                                        (job["id"],),
+                                    )
+                            except Exception:
+                                # Retry cleanup without discarding a committed source.
+                                kind = "failed_source_cleanup"
                     disposition = RETRYABLE
                     if isinstance(exc, DocsReconciliationRequired):
                         disposition = MANUAL_REVIEW
@@ -1984,13 +1996,41 @@ class SyncEngine:
                         )
                         logger.warning("Sync %s: %s (%s)", job["segment_id"], kind, exc.observation)
                         continue
-                    # The native policy chooses the journal action. The archive
-                    # owner still persists it and never replays the provider call.
-                    with db:
-                        db.execute(
-                            """UPDATE sync_jobs SET attempts=attempts+1,next_attempt=?,error=? WHERE id=?""",
-                            (next_attempt, kind, job["id"]),
+                    if self._native_failure_writer and self.docs_client is None:
+                        # Actual exception type, not its normalized diagnostic,
+                        # determines the quota disposition. The v2 bridge
+                        # refreshes the witness after any verified cleanup.
+                        native = record_sync_failure(
+                            self.store,
+                            job,
+                            kind=kind,
+                            exception_class=(
+                                "source_quota" if isinstance(exc, SourceQuota) else "ordinary"
+                            ),
+                            expected_action=action,
+                            failed_at=failed_at,
+                            enabled=True,
                         )
+                        if native is None or native is False:
+                            # No Python fallback, even when the writer was
+                            # unavailable before handoff. Preserve all durable
+                            # provider witnesses and stop this engine's drain.
+                            self._native_failure_hold = {
+                                "segment_id": job["segment_id"],
+                                "reason": "native_failure_receipt_hold",
+                            }
+                            result["blocked"].append(dict(self._native_failure_hold))
+                            result["deferred"] += 1
+                            return "hold"
+                        action, attempts, next_attempt = native
+                    else:
+                        # Preserve the established portable owner route unless
+                        # the explicitly qualified v2 experiment is enabled.
+                        with db:
+                            db.execute(
+                                """UPDATE sync_jobs SET attempts=attempts+1,next_attempt=?,error=? WHERE id=?""",
+                                (next_attempt, kind, job["id"]),
+                            )
                     failure = {
                         "segment_id": job["segment_id"],
                         "reason": kind,
@@ -2027,7 +2067,7 @@ class SyncEngine:
     async def _drain(self, result):
         changed: set[str] = set()
         outcome = await self._drain_queue(result, changed)
-        if not changed or _has_outbound_conflict(result):
+        if outcome == "hold" or not changed or _has_outbound_conflict(result):
             return outcome
         if outcome == "merge":
             result["deferred"] += len(changed)
@@ -2160,6 +2200,13 @@ class SyncEngine:
 
     async def _run_with_activity(self) -> dict:
         result = {"completed": 0, "deferred": 0, "blocked": []}
+        if self._native_failure_hold is not None:
+            # No automatic replay on this engine after an uncertain handoff.
+            # A new invocation needs authoritative durable reconciliation.
+            result["blocked"].append(dict(self._native_failure_hold))
+            result["deferred"] = 1
+            result["status"] = self.store.status()
+            return result
         self.docs_write_payload_bytes = 0
         hybrid = self.docs_client is not None and self.store.get_setting(cold_archive.ENABLED)
         if needs_local_preparation(self.store):

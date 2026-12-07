@@ -112,6 +112,33 @@ pub fn dispatch(
     })
 }
 
+/// Advisory outcome for an already observed terminal processing failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessingFailure {
+    Preserve,
+    HoldUncertain,
+    Cleanup,
+}
+
+/// Only an owned, unmapped, processing source may be cleaned up. An
+/// ambiguous finalization must retain the exact registration for recovery.
+/// No result alone authorizes a provider operation.
+pub fn processing_failure(
+    has_source: bool,
+    owned: bool,
+    mapped: bool,
+    processing: bool,
+    finalize_uncertain: bool,
+) -> ProcessingFailure {
+    if !has_source || !owned || mapped || !processing {
+        ProcessingFailure::Preserve
+    } else if finalize_uncertain {
+        ProcessingFailure::HoldUncertain
+    } else {
+        ProcessingFailure::Cleanup
+    }
+}
+
 fn valid_epoch(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }
