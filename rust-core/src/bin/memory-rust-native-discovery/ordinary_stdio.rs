@@ -63,8 +63,54 @@ fn sidecar(path: &Path, suffix: &str, uid: u32) -> io::Result<Option<Identity>> 
     }
 }
 
-type EmptyJournal = (Identity, i64, i64, i64, i64);
-type ReadQualification = ([Option<Identity>; 4], Option<EmptyJournal>);
+type ColdJournal = (Identity, u64, u64, i64, i64, i64, i64);
+type ReadQualification = ([Option<Identity>; 4], Option<ColdJournal>);
+
+fn journal_stamp(stat: &Metadata) -> ColdJournal {
+    (
+        identity(stat),
+        stat.len(),
+        stat.nlink(),
+        stat.mtime(),
+        stat.mtime_nsec(),
+        stat.ctime(),
+        stat.ctime_nsec(),
+    )
+}
+
+/// A committed PERSIST transaction invalidates its journal by zeroing the
+/// 28-byte rollback header. An active journal can have zero magic bytes,
+/// but its other header fields are populated. Inspect the entire header,
+/// not just the magic, and pin the observed file across the SQLite read.
+fn cold_journal(
+    path: &Path,
+    stat: &Metadata,
+) -> Result<Option<ColdJournal>, &'static str> {
+    let stamp = journal_stamp(stat);
+    if stat.len() == 0 {
+        return Ok(Some(stamp));
+    }
+    if stat.len() < 512 {
+        return Ok(None);
+    }
+    let mut file = File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| ARCHIVE_CHANGED)?,
+    );
+    if journal_stamp(&file.metadata().map_err(|_| ARCHIVE_CHANGED)?) != stamp {
+        return Err(ARCHIVE_CHANGED);
+    }
+    let mut header = [0; 28];
+    file.read_exact(&mut header).map_err(|_| ARCHIVE_CHANGED)?;
+    if journal_stamp(&file.metadata().map_err(|_| ARCHIVE_CHANGED)?) != stamp {
+        return Err(ARCHIVE_CHANGED);
+    }
+    Ok((header == [0; 28]).then_some(stamp))
+}
 
 /// None denotes a legacy layout, never a selected Rust read failure.
 fn qualify(path: &Path) -> Result<Option<[Option<Identity>; 4]>, &'static str> {
@@ -73,7 +119,7 @@ fn qualify(path: &Path) -> Result<Option<[Option<Identity>; 4]>, &'static str> {
 
 fn qualify_read(
     path: &Path,
-    allow_empty_journal: bool,
+    allow_cold_journal: bool,
 ) -> Result<Option<ReadQualification>, &'static str> {
     let uid = geteuid().as_raw();
     if uid == 0 || !path.is_absolute() {
@@ -103,21 +149,20 @@ fn qualify_read(
         }
     }
     let directory = dir.symlink_metadata().map_err(|_| ARCHIVE_CHANGED)?;
-    let journal = match companion(path, "-journal").symlink_metadata() {
+    let journal_path = companion(path, "-journal");
+    let journal = match journal_path.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Ok(stat) if stat.is_file() && stat.uid() == uid && stat.nlink() == 1 => {
-            // SQLite TRUNCATE may leave an empty, inactive rollback journal.
-            // Never select nonempty journals, or change writable admission.
-            if !allow_empty_journal || stat.len() != 0 || stat.mode() & 0o077 != 0 {
+            // TRUNCATE and PERSIST can leave inactive journals. Only the
+            // read-only rollback scope may consider these; writable and
+            // fresh registration admission stay exactly as before.
+            if !allow_cold_journal || stat.mode() & 0o077 != 0 {
                 return Ok(None);
             }
-            Some((
-                identity(&stat),
-                stat.mtime(),
-                stat.mtime_nsec(),
-                stat.ctime(),
-                stat.ctime_nsec(),
-            ))
+            let Some(stamp) = cold_journal(&journal_path, &stat)? else {
+                return Ok(None);
+            };
+            Some(stamp)
         }
         _ => return Err(ARCHIVE_CHANGED),
     };
@@ -149,8 +194,8 @@ fn current_identity(
     archive: &str,
     scope: IdentityScope,
 ) -> Result<Option<String>, &'static str> {
-    let allow_empty_journal = matches!(scope, IdentityScope::IncludingCleanRollback);
-    let Some((before, journal)) = qualify_read(path, allow_empty_journal)? else {
+    let allow_cold_journal = matches!(scope, IdentityScope::IncludingCleanRollback);
+    let Some((before, journal)) = qualify_read(path, allow_cold_journal)? else {
         return Ok(None);
     };
     let mut file = File::from(
@@ -200,7 +245,7 @@ fn current_identity(
         row.get::<_, i64>(0)
     })
     .map_err(|_| ARCHIVE_CHANGED)?;
-    let (after, after_journal) = qualify_read(path, allow_empty_journal)?.ok_or(ARCHIVE_CHANGED)?;
+    let (after, after_journal) = qualify_read(path, allow_cold_journal)?.ok_or(ARCHIVE_CHANGED)?;
     let companions_match = match mode {
         JournalRead::Wal => after[2].is_some() && after[3].is_some(),
         JournalRead::CleanRollback => {
@@ -219,15 +264,16 @@ fn current_identity(
     {
         return Err(ARCHIVE_CHANGED);
     }
-    // No raw file open/close after beginning the SQLite transaction: on
-    // POSIX that could drop this process's fcntl locks on the database.
+    // No raw DATABASE file open/close after beginning the SQLite transaction:
+    // on POSIX that could drop this process's fcntl locks on the database.
+    // Qualification may inspect the separately owned rollback journal.
     if matches!(scope, IdentityScope::RegistrationWal)
         && memory_rust_catalog::valid_archive(&tx).is_err()
     {
         return Ok(None);
     }
     let found = identity_matches(&tx, archive);
-    if qualify_read(path, allow_empty_journal)?.as_ref() != Some(&(after, journal)) {
+    if qualify_read(path, allow_cold_journal)?.as_ref() != Some(&(after, journal)) {
         return Err(ARCHIVE_CHANGED);
     }
     match found {
