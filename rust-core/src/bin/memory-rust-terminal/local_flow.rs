@@ -212,6 +212,31 @@ pub(super) fn snapshot_flow(total: u64, syncable: u64, width: usize) -> Vec<Stri
     rows
 }
 
+/// The local prompt owns only the archive and connection actions. Reuse the
+/// read-only workflow map without offering remote operations or progress claims.
+pub(super) fn prompt_flow(total: u64, populated: u64, width: usize) -> Vec<String> {
+    let counts = Counts {
+        version: 1,
+        total,
+        syncable: populated,
+        done: 0,
+    };
+    let mut rows = vec![
+        format!(
+            "{} чат · {} chats have messages",
+            grouped(total),
+            grouped(populated)
+        ),
+        "Read-only local flow. Provider operations are unavailable.".to_owned(),
+    ];
+    rows.extend(
+        map(&counts, width.max(24), true)
+            .into_iter()
+            .map(|row| row.text),
+    );
+    rows
+}
+
 fn visible_top(rows: &[Row], selection: usize, top: usize, page: usize) -> usize {
     let button = rows.iter().position(|row| row.action == Some(selection));
     button.map_or(top, |line| {

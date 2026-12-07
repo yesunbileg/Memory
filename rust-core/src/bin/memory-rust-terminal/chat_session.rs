@@ -422,6 +422,10 @@ impl SnapshotSummary {
         .map_err(|_| ENROLLMENT_REJECTED)
     }
 
+    pub(super) fn prompt_flow(self, width: usize) -> Vec<String> {
+        local_flow::prompt_flow(self.chats, self.populated, width)
+    }
+
     pub(super) fn dashboard(self, live_owner: bool) -> Vec<String> {
         vec![
             "Memory | local archive status".into(),

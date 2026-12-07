@@ -298,6 +298,8 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
     let mut dashboard: Vec<String> = Vec::new();
     let mut archive: Option<ChatNavigator> = None;
     let mut connection: Option<usize> = None;
+    // Offset and selected safe action: false=connection, true=archive.
+    let mut flow: Option<(usize, bool)> = None;
     let mut counter = 0;
     let mut previous_size = None;
     loop {
@@ -306,7 +308,35 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             return Err(IO);
         }
         if previous_size != Some(dimensions) {
-            if let Some(offset) = connection.as_mut() {
+            if let Some((offset, archive_selected)) = flow.as_mut() {
+                let rows = owner.read(SnapshotSummary::new)?.prompt_flow(width);
+                let lines: Vec<_> = rows.iter().flat_map(|row| wrap(row, width)).collect();
+                let page = height.saturating_sub(4).max(1);
+                *offset = (*offset).min(lines.len().saturating_sub(page));
+                out.write_all(b"\x1b[H\x1b[2J\x1b[?25l").map_err(|_| IO)?;
+                let title = if width >= 27 {
+                    "Memory | local archive flow"
+                } else {
+                    "Memory | local flow"
+                };
+                write!(out, "{title}\r\n").map_err(|_| IO)?;
+                for line in lines.iter().skip(*offset).take(page) {
+                    write!(out, "{line}\r\n").map_err(|_| IO)?;
+                }
+                let actions = if *archive_selected {
+                    "Tab: Connect [Archive]"
+                } else {
+                    "Tab: [Connect] Archive"
+                };
+                write!(
+                    out,
+                    "\x1b[{};1H{actions}\x1b[{height};1HEnter · ↑↓ · Esc/q",
+                    height - 1
+                )
+                .map_err(|_| IO)?;
+                out.flush().map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else if let Some(offset) = connection.as_mut() {
                 let rows = connection_rows(owner)?;
                 let lines: Vec<_> = rows.iter().flat_map(|row| wrap(row, width)).collect();
                 let page = height.saturating_sub(2).max(1);
@@ -351,10 +381,12 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 {
                     write!(out, "{line}\r\n").map_err(|_| IO)?;
                 }
-                let hint = if width >= 40 {
-                    "/archive · /connect · /auto · /exit"
+                let hint = if width >= 44 {
+                    "/flow · /archive · /connect · /auto · /exit"
+                } else if width >= 40 {
+                    "/flow · /archive · /connect · /exit"
                 } else {
-                    "/archive · /exit"
+                    "/flow · /archive · /exit"
                 };
                 write!(out, "\x1b[{};1H{hint}", height - 1).map_err(|_| IO)?;
                 editor.paint(&mut out, width, height).map_err(|_| IO)?;
@@ -367,6 +399,30 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             continue;
         }
         previous_size = None;
+        if let Some((offset, archive_selected)) = flow.as_mut() {
+            owner.check()?;
+            match event {
+                Key::Cancel | Key::Eof | Key::Text('q') | Key::Left => flow = None,
+                Key::Up | Key::Text('k') => *offset = offset.saturating_sub(1),
+                Key::Down | Key::Text('j') => *offset = offset.saturating_add(1),
+                Key::PageUp => *offset = offset.saturating_sub(height.saturating_sub(4)),
+                Key::PageDown => *offset = offset.saturating_add(height.saturating_sub(4)),
+                Key::Tab | Key::BackTab => *archive_selected = !*archive_selected,
+                Key::Apply => {
+                    if *archive_selected {
+                        archive = Some(prompt_archive(owner, ArchiveCommand::Chats)?);
+                    } else {
+                        connection = Some(0);
+                    }
+                    flow = None;
+                }
+                Key::Paste => {
+                    let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+                }
+                _ => {}
+            }
+            continue;
+        }
         if let Some(offset) = connection.as_mut() {
             owner.check()?;
             match event {
@@ -450,6 +506,12 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 }
                 let (name, args) = split_prompt(&cmd);
                 match (name, args) {
+                    (name, "") if name.eq_ignore_ascii_case("/flow") => {
+                        flow = Some((0, false));
+                    }
+                    (name, _) if name.eq_ignore_ascii_case("/flow") => {
+                        banner = "Use /flow for read-only archive workflow.".into();
+                    }
                     (name, "")
                         if name.eq_ignore_ascii_case("/connect")
                             || name.eq_ignore_ascii_case("/status") =>
