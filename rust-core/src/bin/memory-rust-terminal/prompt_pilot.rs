@@ -189,6 +189,95 @@ impl Editor {
     }
 }
 
+// This draft never changes persistent settings. The admitted owner excludes
+// auto-on, and the existing one-way auto_off worker cannot restore an absent
+// preference. Keep the existing explicit /auto off command separate.
+struct AutoDraft {
+    editor: Editor,
+    review: Option<bool>,
+    error: bool,
+}
+
+impl AutoDraft {
+    fn new() -> Self {
+        let mut editor = Editor::default();
+        editor.insert("off".chars());
+        Self {
+            editor,
+            review: None,
+            error: false,
+        }
+    }
+
+    fn edit_key(&mut self, key: Key) {
+        let editor = &mut self.editor;
+        match key {
+            Key::Text(ch) => editor.insert([ch]),
+            Key::Left => editor.cursor = editor.cursor.saturating_sub(1),
+            Key::Right => editor.cursor = (editor.cursor + 1).min(editor.draft.len()),
+            Key::Start => editor.cursor = 0,
+            Key::End => editor.cursor = editor.draft.len(),
+            Key::Delete if editor.cursor < editor.draft.len() => {
+                editor.draft.remove(editor.cursor);
+            }
+            Key::Backspace if editor.cursor > 0 => {
+                editor.cursor -= 1;
+                editor.draft.remove(editor.cursor);
+            }
+            Key::DeleteWord => editor.delete_word(),
+            Key::ClearLeft => {
+                editor.draft.clear();
+                editor.cursor = 0;
+                editor.invalid = false;
+            }
+            Key::Apply => {
+                let value: String = editor.draft.iter().collect();
+                self.review = if editor.invalid {
+                    None
+                } else {
+                    match auto_mode(&value) {
+                        AutoMode::On => Some(true),
+                        AutoMode::Off => Some(false),
+                        _ => None,
+                    }
+                };
+                self.error = self.review.is_none();
+            }
+            _ => {}
+        }
+    }
+
+    fn paint(&self, out: &mut impl Write, width: usize, height: usize) -> io::Result<()> {
+        write!(out, "\x1b[H\x1b[2J\x1b[?25lMemory | auto settings\r\n")?;
+        write!(out, "Current: off (local)\r\n")?;
+        if let Some(enabled) = self.review {
+            let (value, notice) = if enabled {
+                ("on", "On is held by owner admission.")
+            } else {
+                ("off", "Off already effective; no write.")
+            };
+            write!(out, "Draft: {value}\r\n")?;
+            for line in wrap(notice, width) {
+                write!(out, "{line}\r\n")?;
+            }
+            write!(
+                out,
+                "\x1b[{};1HBackspace: edit\x1b[{height};1HEnter: confirm Esc",
+                height - 1
+            )?;
+        } else {
+            if self.error {
+                write!(out, "Use on or off.\r\n")?;
+            } else {
+                write!(out, "Edit on or off.\r\n")?;
+            }
+            write!(out, "\x1b[{};1HEnter: review Esc", height - 1)?;
+            self.editor.paint(out, width, height)?;
+        }
+        out.flush()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ack {
@@ -298,6 +387,7 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
     let mut dashboard: Vec<String> = Vec::new();
     let mut archive: Option<ChatNavigator> = None;
     let mut connection: Option<usize> = None;
+    let mut auto_draft: Option<AutoDraft> = None;
     // Offset and selected safe action: false=connection, true=archive.
     let mut flow: Option<(usize, bool)> = None;
     let mut counter = 0;
@@ -308,7 +398,11 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             return Err(IO);
         }
         if previous_size != Some(dimensions) {
-            if let Some((offset, archive_selected)) = flow.as_mut() {
+            if let Some(draft) = auto_draft.as_ref() {
+                owner.check()?;
+                draft.paint(&mut out, width, height).map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else if let Some((offset, archive_selected)) = flow.as_mut() {
                 let rows = owner.read(SnapshotSummary::new)?.prompt_flow(width);
                 let lines: Vec<_> = rows.iter().flat_map(|row| wrap(row, width)).collect();
                 let page = height.saturating_sub(4).max(1);
@@ -399,6 +493,30 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             continue;
         }
         previous_size = None;
+        if let Some(draft) = auto_draft.as_mut() {
+            owner.check()?;
+            match event {
+                Key::Cancel | Key::Eof => {
+                    auto_draft = None;
+                    banner = "Auto settings cancelled; no setting written.".into();
+                }
+                Key::Paste => {
+                    let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+                }
+                Key::Apply if draft.review.is_some() => {
+                    banner = if draft.review == Some(true) {
+                        AUTO_ON_HELD.into()
+                    } else {
+                        "Auto sync already off; no setting written. /auto off persists explicitly.".into()
+                    };
+                    auto_draft = None;
+                }
+                Key::Backspace if draft.review.is_some() => draft.review = None,
+                _ if draft.review.is_none() => draft.edit_key(event),
+                _ => {}
+            }
+            continue;
+        }
         if let Some((offset, archive_selected)) = flow.as_mut() {
             owner.check()?;
             match event {
@@ -533,13 +651,18 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                         dashboard.truncate(5);
                         banner.clear();
                     }
+                    ("/auto", arg) if arg.eq_ignore_ascii_case("edit") => {
+                        auto_draft = Some(AutoDraft::new());
+                        dashboard.clear();
+                        banner.clear();
+                    }
                     ("/auto", arg) => match auto_mode(arg) {
                         AutoMode::Status => {
                             let enabled = owner.read(|tx| {
                                 Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')", [], |row| row.get::<_, bool>(0)).map_err(|_| IO)?)
                             })?;
                             banner = format!(
-                                "Auto sync {} · /auto off",
+                                "Auto sync {} · /auto off · /auto edit",
                                 if enabled {
                                     "асаалттай"
                                 } else {
@@ -603,6 +726,26 @@ mod tests {
         for invalid in ["yes", "off now", "on off", "off; /sync", "0", "оff"] {
             assert_eq!(auto_mode(invalid), AutoMode::Invalid);
         }
+    }
+
+    #[test]
+    fn auto_draft_validates_before_review_and_never_submits_prompt_history() {
+        let mut draft = AutoDraft::new();
+        draft.edit_key(Key::Apply);
+        assert_eq!(draft.review, Some(false));
+        draft.review = None;
+        draft.edit_key(Key::ClearLeft);
+        draft.edit_key(Key::Text('x'));
+        draft.edit_key(Key::Apply);
+        assert!(draft.error);
+        assert_eq!(draft.review, None);
+        assert_eq!(draft.editor.draft, vec!['x']);
+        draft.edit_key(Key::ClearLeft);
+        draft.edit_key(Key::Text('O'));
+        draft.edit_key(Key::Text('N'));
+        draft.edit_key(Key::Apply);
+        assert_eq!(draft.review, Some(true));
+        assert!(draft.editor.history.is_empty());
     }
 
     #[test]
