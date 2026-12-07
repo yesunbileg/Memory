@@ -197,6 +197,22 @@ fn main() -> io::Result<()> {
         };
     }
     #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--ordinary-repair-descriptor-protocol" {
+        return io::stdout()
+            .lock()
+            .write_all(b"memory-rust-ordinary-repair-descriptor-v1\n");
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|mode| mode == "--ordinary-repair-descriptor")
+    {
+        return match ordinary_registration::repair_descriptor(&args[1..], &mut io::stdin().lock()) {
+            Some(receipt) => writeln!(io::stdout().lock(), "{receipt}"),
+            None => writeln!(io::stdout().lock(), "descriptor_refused"),
+        };
+    }
+    #[cfg(target_os = "linux")]
     if args.len() == 1 && args[0] == "--ordinary-repair-protocol" {
         return io::stdout()
             .lock()

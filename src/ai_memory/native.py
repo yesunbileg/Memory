@@ -239,10 +239,54 @@ def _json_artifact(value):
     return (json.dumps(value, indent=2) + "\n").encode()
 
 
-def _stored_repair_identity(descriptor):
+def _native_repair_descriptor(content, helper):
+    """Return a sealed identity from the pinned helper, or None for an older helper."""
+    from .rust_catalog import _BridgeError, _run_local_rust
+
+    if helper is None:
+        return None
+    binary, digest = helper
+    try:
+        protocol = _run_local_rust(
+            [binary, "--ordinary-repair-descriptor-protocol"],
+            child_errors=set(),
+            response_limit=128,
+            timeout=2.0,
+        )
+    except _BridgeError:
+        protocol = None
+    if protocol is None:
+        # An older package does not implement this mode. Do not allow a
+        # changed executable to select the Python compatibility parser.
+        if _native_executable_digest(binary) != digest:
+            raise ValueError
+        return None
+    if protocol != b"memory-rust-ordinary-repair-descriptor-v1\n":
+        raise ValueError
+    try:
+        reply = _run_local_rust(
+            [binary, "--ordinary-repair-descriptor", digest],
+            child_errors=set(),
+            request=struct.pack("=I", len(content)) + content,
+            request_limit=65_540,
+            response_limit=128,
+            timeout=2.0,
+        )
+    except _BridgeError:
+        raise ValueError from None
+    match = re.fullmatch(rb"([0-9a-f]{32}) ([0-9a-f]{64})\n", reply)
+    if match is None or match[2] != hashlib.sha256(content).hexdigest().encode("ascii"):
+        raise ValueError
+    return match[1].decode("ascii")
+
+
+def _stored_repair_identity(descriptor, helper=None):
     error = "Native repair cannot verify the stored archive identity."
     try:
         content = _owned_bytes(descriptor, 0o600)
+        native_id = _native_repair_descriptor(content, helper)
+        if native_id is not None:
+            return native_id, content
         pair = json.loads(content)
         archive_id = pair.get("archive_instance_id") if isinstance(pair, dict) else None
         if (
@@ -252,7 +296,7 @@ def _stored_repair_identity(descriptor):
         ):
             raise ValueError
         return archive_id, content
-    except (ValueError, PublicInputError, RecursionError):
+    except (ValueError, PublicInputError, RecursionError, OSError):
         raise PublicInputError(error) from None
 
 
@@ -422,7 +466,12 @@ def register(
         raise PublicInputError("Use a private archive directory, not a symbolic link.")
     descriptor = directory / "extension-connection.json"
     if repair:
-        archive_id, stored_descriptor = _stored_repair_identity(descriptor)
+        helper = (
+            _native_launcher_for("ordinary", require_protocol=False)
+            if os.access("/usr/bin/sha256sum", os.X_OK)
+            else None
+        )
+        archive_id, stored_descriptor = _stored_repair_identity(descriptor, helper)
     else:
         with Store(db_path) as store:
             archive_id = store.archive_instance_id()
@@ -464,11 +513,12 @@ def register(
         "type": "stdio",
         "allowed_origins": [origin],
     }
-    helper = (
-        _native_launcher_for("ordinary", require_protocol=False)
-        if os.access("/usr/bin/sha256sum", os.X_OK)
-        else None
-    )
+    if not repair:
+        helper = (
+            _native_launcher_for("ordinary", require_protocol=False)
+            if os.access("/usr/bin/sha256sum", os.X_OK)
+            else None
+        )
     selected_args = _ordinary_launcher(args, helper)
     selected_discovery_args = _ordinary_launcher(discovery_args, helper)
     artifacts = _ordinary_registration_artifacts(
@@ -489,7 +539,8 @@ def register(
     manifest_bytes = artifacts["host_manifest"]
     if repair:
         if (
-            _owned_bytes(manifest_file, 0o600) != manifest_bytes
+            stored_descriptor != artifacts["descriptor"]
+            or _owned_bytes(manifest_file, 0o600) != manifest_bytes
             or _owned_bytes(descriptor, 0o600) != stored_descriptor
         ):
             raise PublicInputError("Native repair cannot change the registered archive or origin.")

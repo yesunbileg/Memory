@@ -3,7 +3,8 @@
 
 use super::isolated_stdio;
 use serde::Serialize;
-use std::{env, ffi::OsString, fmt::Write as _, path::Path};
+use sha2::{Digest, Sha256};
+use std::{env, ffi::OsString, fmt::Write as _, io::Read, path::Path};
 
 #[derive(Serialize)]
 struct Manifest<'a> {
@@ -189,4 +190,54 @@ pub(super) fn verified_plan(args: &[OsString]) -> Option<Plan> {
 pub(super) fn run(args: &[OsString]) -> Option<String> {
     let encoded = serde_json::to_string(&verified_plan(args)?).ok()?;
     (encoded.len() < 65_536).then_some(encoded)
+}
+
+const MAX_REPAIR_DESCRIPTOR: usize = 65_536;
+
+/// Validate the exact generated descriptor, not a merely equivalent JSON object.
+/// The caller holds the original owned-file snapshot and checks it again before
+/// replacing launchers. This helper has no archive or profile access.
+fn descriptor_archive(content: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(content).ok()?;
+    let archive = value.get("archive_instance_id")?.as_str()?;
+    if archive.len() != 32 || !lower_hex(archive) {
+        return None;
+    }
+    let host = format!("org.ai_memory.archive_{archive}");
+    let canonical = artifact(&Descriptor {
+        schema: 2,
+        application: "ai-memory",
+        transport: "native",
+        native_host: &host,
+        archive_instance_id: archive,
+    })?;
+    (canonical.as_bytes() == content).then(|| archive.to_owned())
+}
+
+pub(super) fn repair_descriptor(args: &[OsString], input: &mut impl Read) -> Option<String> {
+    let [digest] = args else {
+        return None;
+    };
+    let digest = digest.to_str()?;
+    if digest.len() != 64
+        || !lower_hex(digest)
+        || isolated_stdio::verify_executable_hash(digest).is_err()
+    {
+        return None;
+    }
+    let mut prefix = [0; 4];
+    input.read_exact(&mut prefix).ok()?;
+    let size = u32::from_ne_bytes(prefix) as usize;
+    if size > MAX_REPAIR_DESCRIPTOR {
+        return None;
+    }
+    let mut content = vec![0; size];
+    input.read_exact(&mut content).ok()?;
+    // Internal one-shot registration IPC must consume the complete request.
+    let mut extra = [0; 1];
+    if input.read(&mut extra).ok()? != 0 {
+        return None;
+    }
+    let archive = descriptor_archive(&content)?;
+    Some(format!("{archive} {:x}", Sha256::digest(&content)))
 }
