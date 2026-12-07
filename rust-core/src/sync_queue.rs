@@ -139,6 +139,39 @@ pub fn processing_failure(
     }
 }
 
+/// First-pass drain outcome, distinct from a recoverable per-job block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrainOutcome {
+    Complete,
+    Blocked,
+    Merge,
+    Hold,
+    RetryStop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrainContinuation {
+    Finish,
+    DeferChanged,
+    RebuildChanged,
+}
+
+/// Plan the one allowed stale-snapshot revisit. A quota/auth stop and an
+/// ambiguous receipt must not cause another provider dispatch in this drain.
+pub fn drain_continuation(
+    outcome: DrainOutcome,
+    changed: bool,
+    outbound_conflict: bool,
+) -> DrainContinuation {
+    if !changed || outbound_conflict || outcome == DrainOutcome::Hold {
+        DrainContinuation::Finish
+    } else if matches!(outcome, DrainOutcome::Merge | DrainOutcome::RetryStop) {
+        DrainContinuation::DeferChanged
+    } else {
+        DrainContinuation::RebuildChanged
+    }
+}
+
 fn valid_epoch(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }

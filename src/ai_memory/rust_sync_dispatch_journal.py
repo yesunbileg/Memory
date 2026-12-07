@@ -4,6 +4,7 @@ import json
 import math
 import stat
 import struct
+from enum import StrEnum
 
 from . import rust_live_sync_clock
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
@@ -106,6 +107,52 @@ def native_processing_failure(**facts):
         and result["action"] == portable_processing_failure(**facts)
     ):
         return result["action"]
+    return None
+
+
+class DrainNext(StrEnum):
+    FINISH = "finish"
+    DEFER_CHANGED = "defer_changed"
+    REBUILD_CHANGED = "rebuild_changed"
+
+
+_DRAIN_OUTCOMES = {"complete": 0, "blocked": 1, "merge": 2, "hold": 3, "retry_stop": 4}
+
+
+def portable_drain_continuation(outcome, *, changed, outbound_conflict):
+    if not changed or outbound_conflict or outcome == "hold":
+        return DrainNext.FINISH
+    if outcome in ("merge", "retry_stop"):
+        return DrainNext.DEFER_CHANGED
+    return DrainNext.REBUILD_CHANGED
+
+
+def native_drain_continuation(outcome, *, changed, outbound_conflict):
+    """Return a typed next action; malformed receipts cannot authorize a revisit."""
+    if (
+        type(outcome) is not str
+        or outcome not in _DRAIN_OUTCOMES
+        or type(changed) is not bool
+        or type(outbound_conflict) is not bool
+    ):
+        return None
+    result = _receipt(
+        "drain_continuation",
+        outcome=_DRAIN_OUTCOMES[outcome],
+        changed=changed,
+        outbound_conflict=outbound_conflict,
+    )
+    expected = portable_drain_continuation(
+        outcome, changed=changed, outbound_conflict=outbound_conflict
+    )
+    if (
+        type(result) is dict
+        and result.keys() == {"version", "action"}
+        and type(result["version"]) is int
+        and result["version"] == 1
+        and result["action"] == expected.value
+    ):
+        return expected
     return None
 
 

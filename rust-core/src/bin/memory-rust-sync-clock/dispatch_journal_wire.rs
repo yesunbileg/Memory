@@ -2,7 +2,8 @@
 use std::io::{Read, Write};
 
 use memory_rust_catalog::sync_queue::{
-    Dispatch, ProcessingFailure, Stage, dispatch, processing_failure, retry,
+    Dispatch, DrainContinuation, DrainOutcome, ProcessingFailure, Stage, dispatch,
+    drain_continuation, processing_failure, retry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +30,12 @@ enum Request {
         mapped: bool,
         processing: bool,
         finalize_uncertain: bool,
+    },
+    DrainContinuation {
+        version: u8,
+        outcome: u8,
+        changed: bool,
+        outbound_conflict: bool,
     },
     Failure {
         version: u8,
@@ -90,6 +97,27 @@ fn plan(request: Request) -> Option<Value> {
                     ProcessingFailure::HoldUncertain => "hold_uncertain",
                     ProcessingFailure::Cleanup => "cleanup",
                 };
+            Some(json!({"version": 1, "action": action}))
+        }
+        Request::DrainContinuation {
+            version: 1,
+            outcome,
+            changed,
+            outbound_conflict,
+        } => {
+            let outcome = *[
+                DrainOutcome::Complete,
+                DrainOutcome::Blocked,
+                DrainOutcome::Merge,
+                DrainOutcome::Hold,
+                DrainOutcome::RetryStop,
+            ]
+            .get(usize::from(outcome))?;
+            let action = match drain_continuation(outcome, changed, outbound_conflict) {
+                DrainContinuation::Finish => "finish",
+                DrainContinuation::DeferChanged => "defer_changed",
+                DrainContinuation::RebuildChanged => "rebuild_changed",
+            };
             Some(json!({"version": 1, "action": action}))
         }
         Request::Failure {
@@ -212,6 +240,43 @@ mod tests {
             br#"{"phase":"processing_failure","version":1,"has_source":true,"owned":true,"mapped":false,"processing":true}"#.as_slice(),
             br#"{"phase":"processing_failure","version":1,"has_source":true,"owned":1,"mapped":false,"processing":true,"finalize_uncertain":false}"#,
             br#"{"phase":"processing_failure","version":2,"has_source":true,"owned":true,"mapped":false,"processing":true,"finalize_uncertain":false}"#,
+        ] {
+            let mut out = Vec::new();
+            assert!(run(raw, &mut out).is_none());
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn drain_continuation_preserves_batch_stop_and_revisits_only_once() {
+        for outcome in 0_u8..5 {
+            for changed in [false, true] {
+                for conflict in [false, true] {
+                    let expected = if !changed || conflict || outcome == 3 {
+                        "finish"
+                    } else if outcome == 2 || outcome == 4 {
+                        "defer_changed"
+                    } else {
+                        "rebuild_changed"
+                    };
+                    let request = json!({
+                        "phase": "drain_continuation", "version": 1,
+                        "outcome": outcome, "changed": changed, "outbound_conflict": conflict,
+                    });
+                    let mut out = Vec::new();
+                    assert!(run(request.to_string().as_bytes(), &mut out).is_some());
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&out).unwrap(),
+                        json!({"version": 1, "action": expected})
+                    );
+                }
+            }
+        }
+        for raw in [
+            br#"{"phase":"drain_continuation","version":1,"outcome":5,"changed":true,"outbound_conflict":false}"#.as_slice(),
+            br#"{"phase":"drain_continuation","version":1,"outcome":4,"changed":1,"outbound_conflict":false}"#,
+            br#"{"phase":"drain_continuation","version":1,"outcome":4,"changed":true,"outbound_conflict":false,"extra":0}"#,
+            br#"{"phase":"drain_continuation","version":2,"outcome":4,"changed":true,"outbound_conflict":false}"#,
         ] {
             let mut out = Vec::new();
             assert!(run(raw, &mut out).is_none());

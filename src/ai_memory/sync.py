@@ -35,9 +35,12 @@ from .rust_sync_dispatch_journal import (
     BATCH_BLOCKING,
     MANUAL_REVIEW,
     RETRYABLE,
+    DrainNext,
     native_dispatch,
+    native_drain_continuation,
     native_failure,
     native_processing_failure,
+    portable_drain_continuation,
     portable_processing_failure,
 )
 from .rust_sync_failure_receipt import record_sync_failure
@@ -2047,7 +2050,9 @@ class SyncEngine:
                         failure["attempts"],
                     )
                     if action == "retry_stop":
-                        return "blocked"
+                        # A batch-wide stop is not a recoverable per-job block.
+                        # Keep Docs on its established outcome contract.
+                        return "retry_stop" if self.docs_client is None else "blocked"
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -2067,11 +2072,20 @@ class SyncEngine:
     async def _drain(self, result):
         changed: set[str] = set()
         outcome = await self._drain_queue(result, changed)
-        if outcome == "hold" or not changed or _has_outbound_conflict(result):
-            return outcome
-        if outcome == "merge":
-            result["deferred"] += len(changed)
-            return outcome
+        # Only a dirty first pass needs the native continuation decision.
+        # Docs remains on the established portable route.
+        facts = dict(changed=bool(changed), outbound_conflict=_has_outbound_conflict(result))
+        continuation = (
+            native_drain_continuation(outcome, **facts)
+            if changed and self.docs_client is None
+            else None
+        )
+        if continuation is None:
+            continuation = portable_drain_continuation(outcome, **facts)
+        if continuation != DrainNext.REBUILD_CHANGED:
+            if continuation == DrainNext.DEFER_CHANGED:
+                result["deferred"] += len(changed)
+            return "blocked" if outcome == "retry_stop" else outcome
 
         # Capture can continue throughout the sync. Rebuild once and leave
         # further edits pending so a busy conversation cannot stall the run.
@@ -2087,7 +2101,7 @@ class SyncEngine:
         still_changed: set[str] = set()
         outcome = await self._drain_queue(result, still_changed, segment_ids=changed)
         result["deferred"] += len(still_changed)
-        return outcome
+        return "blocked" if outcome == "retry_stop" else outcome
 
     def _build_segments(self, result):
         self._emit_progress("prepare")

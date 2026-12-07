@@ -389,3 +389,140 @@ async def test_ordinary_processing_failure_uses_native_cleanup_decision(
         else:
             assert tuple(row) == ("pending", None, None, "processing_failed")
             assert [action for action, _ in provider.operations] == ["upload", "delete"]
+
+
+def test_native_drain_continuation_parity_and_refusal(native_policy, monkeypatch):
+    from itertools import product
+
+    for outcome, changed, conflict in product(
+        ("complete", "blocked", "merge", "hold", "retry_stop"), (False, True), (False, True)
+    ):
+        facts = dict(changed=changed, outbound_conflict=conflict)
+        assert policy.native_drain_continuation(
+            outcome, **facts
+        ) == policy.portable_drain_continuation(outcome, **facts)
+    assert len(native_policy) == 20
+    assert all(request["phase"] == "drain_continuation" for request, _ in native_policy)
+    monkeypatch.setattr(
+        policy, "_run_local_rust", lambda *_args, **_kwargs: b'{"version":1,"action":"rebuild_changed"}'
+    )
+    assert (
+        policy.native_drain_continuation("retry_stop", changed=True, outbound_conflict=False)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "exit_kind", ["quota", "auth", "manual", "cancel", "lost_ack", "stale_witness"]
+)
+async def test_stale_snapshot_revisit_respects_batch_stop(
+    tmp_path, native_policy, engine_writer, monkeypatch, exit_kind
+):
+    import asyncio
+
+    from ai_memory import rust_sync_failure_receipt as bridge
+    from ai_memory.notebook import NotebookLMError
+    from ai_memory.rust_catalog import _BridgeError
+    from ai_memory.sync import SnapshotError
+
+    receipts, observe = engine_writer
+    provider = Remote()
+    ambiguous = exit_kind in ("lost_ack", "stale_witness")
+    provider.lose_response = ambiguous
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation(external_id="fixture-a"))
+        store.ingest(conversation(external_id="fixture-b"))
+        engine = SyncEngine(
+            store,
+            SegmentBuilder(store, target_words=1),
+            provider,
+            tmp_path / "md",
+            native_failure_writer=ambiguous,
+        )
+        original_process = engine._process
+        original_changed = engine._pending_snapshot_changed
+        attempted = []
+        stale = set()
+
+        def changed(job_id):
+            if job_id in stale:
+                stale.remove(job_id)
+                return True
+            return original_changed(job_id)
+
+        async def process(job):
+            attempted.append(job["id"])
+            if len(attempted) == 1:
+                stale.add(job["id"])
+                raise SnapshotError("synthetic changed snapshot")
+            if len(attempted) == 2:
+                if exit_kind == "quota":
+                    raise SourceQuota()
+                if exit_kind == "auth":
+                    raise NotebookLMError("synthetic auth", code="auth_required")
+                if exit_kind == "manual":
+                    raise DocsReconciliationRequired("other_revision")
+                if exit_kind == "cancel":
+                    raise asyncio.CancelledError
+            return await original_process(job)
+
+        def child(argv, **kwargs):
+            if exit_kind == "stale_witness":
+                with store.connection as db:
+                    db.execute(
+                        "UPDATE sync_jobs SET attempts=attempts+1 WHERE id=?", (attempted[-1],)
+                    )
+            raw = observe(argv, **kwargs)
+            if exit_kind == "lost_ack":
+                raise _BridgeError("synthetic lost acknowledgement")
+            return raw
+
+        monkeypatch.setattr(engine, "_process", process)
+        monkeypatch.setattr(engine, "_pending_snapshot_changed", changed)
+        monkeypatch.setattr(bridge, "_run_local_rust", child)
+        if exit_kind == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await engine.run_once()
+            assert len(attempted) == 2
+            assert not provider.operations
+            assert not any(req["phase"] == "drain_continuation" for req, _ in native_policy)
+            assert (
+                store.connection.execute("SELECT SUM(attempts) FROM sync_jobs").fetchone()[0]
+                == 0
+            )
+            return
+
+        result = await engine.run_once()
+        decisions = [
+            reply["action"] for req, reply in native_policy if req["phase"] == "drain_continuation"
+        ]
+        if exit_kind == "manual":
+            assert decisions == ["rebuild_changed"]
+            assert attempted == [attempted[0], attempted[1], attempted[0]]
+            assert result["completed"] == 1
+            assert store.connection.execute(
+                "SELECT attempts FROM sync_jobs WHERE id=?", (attempted[1],)
+            ).fetchone()[0] == 0
+            assert [op for op, _ in provider.operations] == ["upload", "ready"]
+        else:
+            assert len(attempted) == 2
+            assert store.connection.execute(
+                "SELECT attempts FROM sync_jobs WHERE id=?", (attempted[0],)
+            ).fetchone()[0] == 0
+            assert decisions == ["finish" if ambiguous else "defer_changed"]
+            if ambiguous:
+                assert result["blocked"][-1]["reason"] == "native_failure_receipt_hold"
+                assert len(receipts) == 1
+                expected = "conflict" if exit_kind == "stale_witness" else "committed"
+                assert receipts[0][1]["status"] == expected
+                make_retries_due(store)
+                assert (await engine.run_once())["blocked"][-1][
+                    "reason"
+                ] == "native_failure_receipt_hold"
+                assert len(attempted) == 2
+                assert len(receipts) == 1
+                assert [op for op, _ in provider.operations] == ["upload"]
+            else:
+                assert result["deferred"] >= 1
+                assert not provider.operations
+                assert not receipts
