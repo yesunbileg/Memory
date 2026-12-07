@@ -1,5 +1,6 @@
-"""Admit native entropy negatives only with an independently verified proof."""
+"""Bounded native entropy ranges and independently verified lexical negatives."""
 
+import hashlib
 import os
 import struct
 import subprocess
@@ -102,3 +103,70 @@ def no_possible_candidates(text: str) -> bool:
         return _verify(shape, tokens, output.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
+
+
+# Medium fields use native exact ranges. Larger fields retain the existing
+# shape-only proof; short fields avoid the cost of starting a child.
+EXACT_MIN_CHARS = 4 * 1024
+EXACT_MAX_BYTES = 256 * 1024
+MASKING_POLICY = 3
+_TOKEN_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+
+
+def _exact_reply(data: bytes, reply: bytes) -> list[tuple[int, int]] | None:
+    if not reply.startswith(b"EPC2") or not 36 <= len(reply) <= 36 + _MAX_RUNS * _RUN.size:
+        return None
+    records = reply[36:]
+    if len(records) % _RUN.size:
+        return None
+    digest = hashlib.sha256(data)
+    digest.update(records)
+    if digest.digest() != reply[4:36]:
+        return None
+    result = []
+    cursor = char_cursor = 0
+    for start, end in _RUN.iter_unpack(records):
+        if not cursor <= start < end <= len(data) or end - start < _MIN_TOKEN:
+            return None
+        if (start and data[start - 1] in _TOKEN_BYTES) or (
+            end < len(data) and data[end] in _TOKEN_BYTES
+        ):
+            return None
+        token = data[start:end]
+        if not all(ch in _TOKEN_BYTES for ch in token):
+            return None
+        shape = token.translate(_SHAPE)
+        if b"L" not in shape or b"D" not in shape:
+            return None
+        # ASCII span; decode intervening bytes once for character offsets.
+        char_cursor += len(data[cursor:start].decode("utf-8"))
+        result.append((char_cursor, char_cursor + end - start))
+        char_cursor += end - start
+        cursor = end
+    return result
+
+
+def exact_spans(text: str) -> list[tuple[int, int]] | None:
+    """Return complete entropy ranges, or None to retain the Python oracle."""
+    if not EXACT_MIN_CHARS <= len(text) < EXACT_MAX_BYTES:
+        return None
+    try:
+        binary = bundled_helper("memory-rust-sync-clock")
+        if binary is None:
+            return None
+        data = text.encode("utf-8")
+        if len(data) > EXACT_MAX_BYTES:
+            return None
+        result = subprocess.run(
+            [binary, "--prove-no-entropy-runs"],
+            input=b"EPR2" + data,
+            capture_output=True,
+            timeout=2,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            check=False,
+        )
+        if result.returncode or result.stderr:
+            return None
+        return _exact_reply(data, result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None

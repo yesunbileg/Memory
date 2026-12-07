@@ -27,6 +27,13 @@ impl EntropyPreview {
         &self.indeterminate
     }
 
+    /// Exact ranges for the entropy family only, when every numeric decision
+    /// is outside the uncertainty interval (or mathematically exact).
+    /// This does not certify any other detector or publication decision.
+    pub fn exact_entropy_ranges(&self) -> Option<&[Range<usize>]> {
+        self.indeterminate.is_empty().then_some(&self.findings)
+    }
+
     pub fn requires_python_verification(&self) -> bool {
         true
     }

@@ -673,11 +673,32 @@ def _assignment_patterns(text: str, folded: str):
         yield _MONGOLIAN_PROSE
 
 
+def _native_entropy_grammar() -> bool:
+    # Native policy-3 entropy semantics require the exact audited grammar.
+    patterns = (
+        (_LONG_TOKEN, rust_entropy_proof.PYTHON_TOKEN_PATTERN),
+        (_HEX_TOKEN, r"[a-fA-F0-9-]+"),
+        (_LETTER, r"[A-Za-z]"),
+        (_DIGIT, r"[0-9]"),
+        (_PUBLIC_KEY, r"-----BEGIN (?:[A-Z0-9]+ )*PUBLIC KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PUBLIC KEY-----"),
+    )
+    return (
+        MASKING_POLICY == rust_entropy_proof.MASKING_POLICY
+        and all(p.pattern == expected and p.flags == re.UNICODE for p, expected in patterns)
+        and _TOKEN_DELIMITERS == " \t\r\n\"'`<>|(){}[]"
+    )
+
+
 def _entropy_spans(text: str):
     # A candidate must contain an ASCII letter and an ASCII digit. Ordinary
     # prose without digits cannot contribute any entropy findings.
     if not _DIGIT.search(text):
         return
+    if _native_entropy_grammar():
+        native_spans = rust_entropy_proof.exact_spans(text)
+        if native_spans is not None:
+            yield from native_spans
+            return
     if (
         _LONG_TOKEN.pattern == rust_entropy_proof.PYTHON_TOKEN_PATTERN
         and _LONG_TOKEN.flags == re.UNICODE
