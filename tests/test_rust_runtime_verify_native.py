@@ -1,0 +1,213 @@
+"""Standalone differential qualification of the native runtime verifier.
+
+Run with MEMORY_RUNTIME_VERIFY_BIN pointing to the built executable.
+The fixtures are synthetic; their ELF-looking bytes are never executed.
+"""
+import dataclasses
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+from ai_memory import rust_runtime_trust as oracle
+from stage_rust_runtime import package
+
+COMMIT = "a" * 40
+NAMES = oracle._RUNTIME_FORMATS[2]
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class NativeRuntimeVerify(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        candidate = os.environ.get("MEMORY_RUNTIME_VERIFY_BIN")
+        if not candidate:
+            raise unittest.SkipTest("set MEMORY_RUNTIME_VERIFY_BIN to run native differential tests")
+        cls.binary = Path(candidate).resolve()
+        if not cls.binary.is_file():
+            raise AssertionError("configured verifier binary is absent")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix=".runtime-verify-test-", dir=ROOT)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.release = self.root / "release"
+        self.release.mkdir(mode=0o700)
+        for name in NAMES:
+            p = self.release / name
+            p.write_bytes(b"\x7fELF" + name.encode())
+            p.chmod(0o700)
+
+    def bundle(self, version=2):
+        path = self.root / f"bundle-{version}.tar"
+        package(self.release, path, COMMIT, "rustc 1.85.0 synthetic", format_version=version)
+        return path
+
+    def compare(self, path, *, digest=None, commit=COMMIT, reject=False, exact=True):
+        if digest is None:
+            digest = sha(path)
+        before = set(self.root.iterdir())
+        try:
+            expected = oracle.verify_runtime_bundle(path, expected_sha256=digest, expected_commit=commit)
+        except oracle.RuntimeTrustError as exc:
+            expected = str(exc)
+        actual = subprocess.run(
+            [str(self.binary), str(path), digest, commit],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(before, set(self.root.iterdir()), "verifier created filesystem entries")
+        if reject:
+            self.assertIsInstance(expected, str)
+        if isinstance(expected, str):
+            self.assertEqual(actual.returncode, 1, actual)
+            self.assertEqual(actual.stdout, "")
+            self.assertNotIn(str(path), actual.stderr)
+            if exact:
+                self.assertEqual(actual.stderr.strip(), expected)
+        else:
+            self.assertEqual(actual.returncode, 0, actual.stderr)
+            self.assertEqual(actual.stderr, "")
+            self.assertEqual(json.loads(actual.stdout), json.loads(json.dumps(dataclasses.asdict(expected))))
+
+    def rewrite(self, source, name, transform):
+        dest = self.root / name
+        with tarfile.open(source, "r:") as src, tarfile.open(dest, "w:") as out:
+            for idx, member in enumerate(src):
+                data = src.extractfile(member).read()
+                item = transform(idx, member, data)
+                if item is None:
+                    continue
+                member, data = item
+                member.size = len(data)
+                out.addfile(member, io.BytesIO(data))
+        dest.chmod(0o600)
+        return dest
+
+    def test_packager_v1_v2(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                archive = self.bundle(version)
+                before = archive.read_bytes()
+                self.compare(archive)
+                self.assertEqual(archive.read_bytes(), before)
+
+    def test_multichunk_binary(self):
+        (self.release / NAMES[0]).write_bytes(b"\x7fELF" + b"x" * (2 * 1024 * 1024 + 17))
+        self.compare(self.bundle())
+
+    def test_independent_pins(self):
+        a = self.bundle()
+        for digest, commit in [("b"*64, COMMIT), ("", COMMIT), ("A"*64, COMMIT),
+                               (sha(a), "b"*40), (sha(a), "a")]:
+            with self.subTest(digest=digest, commit=commit):
+                self.compare(a, digest=digest, commit=commit, reject=True)
+
+    def test_manifest_invalid(self):
+        a = self.bundle()
+        def change(kind, raw):
+            m = json.loads(raw)
+            if kind == "extra": m["extra"] = 1
+            elif kind == "duplicate": return b'{"format_version":2,' + raw.lstrip()[1:]
+            elif kind == "entry-duplicate":
+                return raw.replace(b'"bytes":', b'"bytes": 4, "bytes":', 1)
+            elif kind == "entry-array":
+                m["binaries"][0] = [m["binaries"][0][key] for key in ("name", "bytes", "sha256")]
+            elif kind == "root-array":
+                m = [m[key] for key in ("format_version","commit","rust_version","os","architecture","binaries")]
+            elif kind == "missing": del m["binaries"][-1]
+            elif kind == "boolean": m["binaries"][0]["bytes"] = True
+            elif kind == "float": m["binaries"][0]["bytes"] = float(m["binaries"][0]["bytes"])
+            elif kind == "wrong-size": m["binaries"][0]["bytes"] += 1
+            elif kind == "oversize": return b" " * 17000
+            elif kind == "invalid-utf8": return b"\xff\xff"
+            elif kind == "version": m["format_version"] = 3
+            elif kind == "platform": m["architecture"] = "aarch64"
+            elif kind == "rust-version": m["rust_version"] = "rustc \n"
+            elif kind == "name": m["binaries"][0]["name"] = "../escape"
+            return json.dumps(m).encode()
+        for kind in ("extra","duplicate","entry-duplicate","entry-array","root-array","missing",
+                     "boolean","float","wrong-size","oversize","invalid-utf8","version","platform",
+                     "rust-version","name"):
+            with self.subTest(kind=kind):
+                p = self.rewrite(a, kind + ".tar", lambda i,m,d: (m,change(kind,d) if i==0 else d))
+                self.compare(p, reject=True)
+
+    def test_member_invalid(self):
+        a = self.bundle()
+        for kind in ("traversal","absolute","symlink","hardlink","pax","setuid","wrong-mode",
+                     "duplicate","missing","hash","not-elf","mtime","uid"):
+            def transform(i,m,d):
+                if i != 1: return m,d
+                if kind == "traversal": m.name = "bin/../escape"
+                elif kind == "absolute": m.name = "/escape"
+                elif kind == "symlink": m.type,m.linkname = tarfile.SYMTYPE,"/not-read"
+                elif kind == "hardlink": m.type,m.linkname = tarfile.LNKTYPE,"manifest.json"
+                elif kind == "pax": m.pax_headers = {"comment":"unsupported"}
+                elif kind == "setuid": m.mode |= 0o4000
+                elif kind == "wrong-mode": m.mode = 0o644
+                elif kind == "duplicate": m.name = "manifest.json"
+                elif kind == "missing": return None
+                elif kind == "hash": d = d[:-1] + bytes([d[-1] ^ 1])
+                elif kind == "not-elf": d = b"NOPE" + d[4:]
+                elif kind == "mtime": m.mtime = 1
+                elif kind == "uid": m.uid = 1
+                return m,d
+            with self.subTest(kind=kind):
+                self.compare(self.rewrite(a,kind+".tar",transform), reject=True)
+
+    def test_archive_padding_and_trailing(self):
+        a = self.bundle()
+        data = a.read_bytes()
+        with tarfile.open(a) as t:
+            m = t.next()
+            pad = m.offset_data + m.size
+        self.assertNotEqual(pad % 512, 0)
+        for name, bad in (("padding",data[:pad]+b"x"+data[pad+1:]),
+                          ("end",data[:-1]+b"x"),
+                          ("trailing",data+b"\0"*10240),
+                          ("truncated",data[:-1]),
+                          ("second-tar",data+data)):
+            with self.subTest(name=name):
+                p = self.root / name
+                p.write_bytes(bad)
+                p.chmod(0o600)
+                self.compare(p, reject=True)
+
+    def test_unsafe_source_descriptors(self):
+        a = self.bundle()
+        digest = sha(a)
+        link = self.root / "symlink"
+        link.symlink_to(a)
+        self.compare(link, digest=digest, reject=True)
+        hard = self.root / "hardlink"
+        os.link(a, hard)
+        self.compare(a, digest=digest, reject=True)
+        hard.unlink()
+        a.chmod(0o622)
+        self.compare(a, digest=digest, reject=True)
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo, 0o600)
+        self.compare(fifo, digest=digest, reject=True)
+        self.compare(self.root, digest=digest, reject=True)
+        self.compare(self.root/"absent", digest=digest, reject=True)
+        oversize = self.root / "oversize"
+        with oversize.open("wb") as f:
+            f.truncate(oracle._MAX_ARCHIVE + 10240)
+        oversize.chmod(0o600)
+        self.compare(oversize, digest=digest, reject=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
