@@ -570,11 +570,18 @@ def collect_reviewed_codex(store, source, account):
             )
             if records is None:
                 records = collect("codex", selected, account="local", _index={})
-            _, after = _pinned_read(selected, _MAX_WIRE, source_pin)
-            if before != after or stamp != _fingerprint(
-                "codex", selected, selected, selected.name, False
-            ):
-                raise ValueError
+            if prepared is not None:
+                # Reuse the same sealed, pinned executable for the final
+                # source witness. Compare content, fingerprint and physical
+                # identity together; never downgrade a failed second witness.
+                if _native_codex_prepare(executable, selected) != prepared:
+                    raise ValueError
+            else:
+                _, after = _pinned_read(selected, _MAX_WIRE, source_pin)
+                if before != after or stamp != _fingerprint(
+                    "codex", selected, selected, selected.name, False
+                ):
+                    raise ValueError
             if not _canonical_scalar(records):
                 raise ValueError
             wheel_scope, append_from = (None, None)

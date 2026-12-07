@@ -201,9 +201,10 @@ def test_ordinary_collect_uses_native_prepare_and_matches_old_preflight(private_
         assert calls == [
             "--private-codex-prepare",
             "--private-codex-decode",
+            "--private-codex-prepare",
             "--private-codex-first",
         ]
-        assert reads == [source]
+        assert reads == []
         monkeypatch.chdir(roots[1])
         calls.clear()
         reads.clear()
@@ -222,13 +223,28 @@ def test_ordinary_collect_uses_native_prepare_and_matches_old_preflight(private_
         assert _snapshot(dbs[0]) == _snapshot(dbs[1])
 
 
-def test_changed_source_after_native_prepare_never_starts_writer(private_root, monkeypatch):
+@pytest.mark.parametrize("change", ["bytes", "same_bytes_new_inode", "mtime", "refused"])
+def test_changed_source_after_native_prepare_never_starts_writer(private_root, monkeypatch, change):
     source = _source(private_root)
     roots, dbs = _archives(private_root)
     monkeypatch.chdir(roots[0])
     before = _snapshot(dbs[0])
     decode, run_local = bridge._native_codex_records, bridge._run_local_rust
-    calls = []
+    prepare = bridge._native_codex_prepare
+    calls, receipts, reads = [], [], []
+    pinned_read = bridge._pinned_read
+
+    def read(path, *args, **kwargs):
+        if path == source:
+            reads.append(path)
+        return pinned_read(path, *args, **kwargs)
+
+    def witness(*args):
+        value = prepare(*args)
+        receipts.append(value)
+        if change == "refused" and len(receipts) == 2:
+            return None
+        return value
 
     def run(argv, **kwargs):
         calls.append(argv[1])
@@ -237,13 +253,32 @@ def test_changed_source_after_native_prepare_never_starts_writer(private_root, m
     def change_after_decode(*args):
         records = decode(*args)
         assert records
-        with source.open("ab") as stream:
-            stream.write(b"\n")
+        if change == "bytes":
+            with source.open("ab") as stream:
+                stream.write(b"\n")
+        elif change == "same_bytes_new_inode":
+            replacement = source.with_name("replacement.jsonl")
+            replacement.write_bytes(source.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(source)
+        elif change == "mtime":
+            st = source.stat()
+            os.utime(source, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
         return records
 
     monkeypatch.setattr(bridge, "_run_local_rust", run)
     monkeypatch.setattr(bridge, "_native_codex_records", change_after_decode)
+    monkeypatch.setattr(bridge, "_native_codex_prepare", witness)
+    monkeypatch.setattr(bridge, "_pinned_read", read)
     with Store(dbs[0], existing=True) as store:
         assert bridge.collect_reviewed_codex(store, source, "local") is None
-    assert calls == ["--private-codex-prepare", "--private-codex-decode"]
+    assert calls == ["--private-codex-prepare", "--private-codex-decode", "--private-codex-prepare"]
+    assert reads == []
+    assert len(receipts) == 2 and receipts[0] is not None and receipts[1] is not None
+    if change == "refused":
+        assert receipts[0] == receipts[1]
+    else:
+        assert receipts[0] != receipts[1]
+        if change != "bytes":
+            assert receipts[0][1] == receipts[1][1]
     assert _snapshot(dbs[0]) == before

@@ -1092,8 +1092,9 @@ struct PrepareSourceRequest {
     source: PathBuf,
 }
 
-/// Read-only initial source receipt for ordinary wheel-paired Codex collect.
-/// The caller still verifies the source again and owns the writer lease.
+/// Read-only source receipt for ordinary wheel-paired Codex collect.
+/// The caller compares initial and final receipts and owns the writer lease.
+/// The writer independently rechecks the source at its transaction fences.
 pub fn run_private_prepare(fd: &str) -> std::result::Result<Value, &'static str> {
     let inner = || -> Result<Value> {
         let wire = sealed_archive_packet(fd, "memory-codex-prepare-packet")?;
