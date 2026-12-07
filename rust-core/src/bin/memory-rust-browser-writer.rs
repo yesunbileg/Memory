@@ -76,6 +76,32 @@ fn run() -> std::result::Result<(), &'static str> {
             })?;
         return Ok(());
     }
+    if operation == "--preprovisioned-bound-read" {
+        let invalid = "usage: memory-rust-browser-writer --preprovisioned-bound-read ARCHIVE_DIRECTORY SOCKET CLIENT_UID ARCHIVE_ID";
+        let archive = PathBuf::from(args.next().ok_or(invalid)?);
+        let socket = PathBuf::from(args.next().ok_or(invalid)?);
+        let uid = args
+            .next()
+            .and_then(|arg| arg.to_str()?.parse::<u32>().ok())
+            .ok_or(invalid)?;
+        let instance = args.next().ok_or(invalid)?;
+        if args.next().is_some() {
+            return Err(invalid);
+        }
+        let mut owner = IsolatedOwner::open_bound_read_service(
+            &archive,
+            uid,
+            instance.to_str().ok_or(invalid)?,
+        )
+        .map_err(|_| "bound_read_start_refused")?;
+        let listener =
+            BrowserWriterListener::bind(&owner, &socket).map_err(|_| "writer_socket_refused")?;
+        loop {
+            listener
+                .serve_once(&mut owner)
+                .map_err(|_| "writer_listener_failed")?;
+        }
+    }
     if !matches!(
         operation.to_str(),
         Some("--preprovisioned" | "--check-preprovisioned")

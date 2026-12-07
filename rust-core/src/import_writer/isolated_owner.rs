@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+mod bound_read;
 mod conversation_metadata;
 mod provision;
 mod transport;
@@ -183,6 +184,14 @@ fn read_snapshot<T>(
     paths: &Paths,
     project: impl FnOnce(&rusqlite::Transaction<'_>, String) -> T,
 ) -> Result<T> {
+    read_snapshot_with(paths, super::offline_state, project)
+}
+
+fn read_snapshot_with<T>(
+    paths: &Paths,
+    admit: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    project: impl FnOnce(&rusqlite::Transaction<'_>, String) -> T,
+) -> Result<T> {
     paths.check()?;
     let mut db = Connection::open_with_flags(
         paths.root.join(DB),
@@ -200,7 +209,7 @@ fn read_snapshot<T>(
     if journal != "wal" {
         return Err(DetachedImportError::OwnerRequired);
     }
-    super::offline_state(&tx)?;
+    admit(&tx)?;
     let projected = project(&tx, supported_identity(&tx)?);
     tx.rollback().map_err(storage)?;
     paths.check()?;
@@ -215,6 +224,7 @@ pub struct IsolatedOwner {
     db: Connection,
     paths: Paths,
     peer_uid: u32,
+    bound_read: Option<bound_read::Scope>,
 }
 
 impl IsolatedOwner {
@@ -241,6 +251,48 @@ impl IsolatedOwner {
         let paths = Paths::open(root, uid)?;
         read_snapshot(&paths, |_, _| ())?;
         Self::open_owned_paths(paths, peer_uid)
+    }
+
+    /// Explicit bound local read service; never opens a writable SQLite handle.
+    pub fn open_bound_read_service(root: &Path, peer_uid: u32, expected: &str) -> Result<Self> {
+        let uid = geteuid().as_raw();
+        if !distinct_unprivileged(uid, peer_uid) || !valid_identity(expected) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        Self::open_bound_read_owned(root, uid, peer_uid, expected)
+    }
+
+    fn open_bound_read_owned(root: &Path, uid: u32, peer_uid: u32, expected: &str) -> Result<Self> {
+        let paths = Paths::open(root, uid)?;
+        let scope =
+            read_snapshot_with(&paths, |_| Ok(()), |tx, _| bound_read::Scope::capture(tx))??;
+        if !scope.matches_archive(expected) {
+            return Err(DetachedImportError::UnsupportedArchive);
+        }
+        let db = Connection::open_with_flags(
+            paths.root.join(DB),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(storage)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+            .map_err(storage)?;
+        paths.check()?;
+        Ok(Self {
+            db,
+            paths,
+            peer_uid,
+            bound_read: Some(scope),
+        })
+    }
+
+    fn local_read<T>(
+        &self,
+        project: impl FnOnce(&rusqlite::Transaction<'_>, String) -> T,
+    ) -> Result<T> {
+        match &self.bound_read {
+            Some(scope) => read_snapshot_with(&self.paths, |tx| scope.verify(tx), project),
+            None => read_snapshot(&self.paths, project),
+        }
     }
 
     /// Check the explicit layout, schema and identity without binding a
@@ -285,6 +337,7 @@ impl IsolatedOwner {
             paths,
             db,
             peer_uid,
+            bound_read: None,
         })
     }
 
@@ -306,6 +359,9 @@ impl IsolatedOwner {
     // Only reached after SO_PEERCRED. No write-capable handle is exposed
     // to this route; the owner retains the directory fence for the read.
     fn describe_archive(&self) -> Result<String> {
+        if self.bound_read.is_some() {
+            return Err(DetachedImportError::UnsupportedState);
+        }
         read_snapshot(&self.paths, |_, identity| identity)
     }
 
@@ -314,7 +370,10 @@ impl IsolatedOwner {
         expected: &str,
         chat_id: Option<&str>,
     ) -> Result<crate::CatalogResult<Vec<u8>>> {
-        read_snapshot(&self.paths, |tx, identity| {
+        if self.bound_read.is_some() && chat_id.is_none() {
+            return Err(DetachedImportError::UnsupportedState);
+        }
+        self.local_read(|tx, identity| {
             if expected != identity {
                 return Err("archive_changed");
             }
@@ -330,7 +389,7 @@ impl IsolatedOwner {
         expected: &str,
         chat_id: &str,
     ) -> Result<crate::CatalogResult<Vec<u8>>> {
-        read_snapshot(&self.paths, |tx, identity| {
+        self.local_read(|tx, identity| {
             if expected != identity {
                 return Err("archive_changed");
             }
@@ -341,6 +400,9 @@ impl IsolatedOwner {
     /// The MCP local-only projection is narrower than CLI status. Keep the
     /// archive instance check and all provider/mode admission in one read.
     fn read_mcp_local_status(&self, expected: &str) -> Result<crate::CatalogResult<Vec<u8>>> {
+        if self.bound_read.is_some() {
+            return Err(DetachedImportError::UnsupportedState);
+        }
         read_snapshot(&self.paths, |tx, identity| {
             if expected != identity {
                 return Err("archive_changed");
@@ -383,6 +445,9 @@ impl IsolatedOwner {
         normalized: &[Value],
         before_path_recheck: impl FnOnce(),
     ) -> Result<DetachedBrowserReceipt> {
+        if self.bound_read.is_some() {
+            return Err(DetachedImportError::UnsupportedState);
+        }
         self.paths.check()?;
         if normalized.len() > 100
             || serde_json::to_vec(normalized)
@@ -1016,6 +1081,206 @@ mod tests {
         }
         assert_eq!(owner.db.total_changes(), changes);
         assert_eq!(fixture.state().0, 1);
+    }
+
+    #[test]
+    fn bound_read_service_reuses_native_client_and_denies_all_write_routes() {
+        use crate::isolated_service_read::{Kind, test_exchange};
+        use std::{
+            io::{Read, Write},
+            net::Shutdown,
+        };
+        let fixture = Fixture::new();
+        let mut seed = fixture.owner();
+        seed.commit_browser(INSTANCE, &packet()[..1]).unwrap();
+        let id: String = seed
+            .db
+            .query_row("SELECT id FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        seed.db
+            .execute(
+                "INSERT INTO settings VALUES ('notebook_id','\"synthetic-bound\"')",
+                [],
+            )
+            .unwrap();
+        seed.db
+            .execute("INSERT INTO settings VALUES ('tui_auto_sync','false')", [])
+            .unwrap();
+        drop(seed);
+        let uid = geteuid().as_raw();
+        let peer = uid.wrapping_add(1);
+        assert!(matches!(
+            IsolatedOwner::open_browser_service_owned(&fixture.0, uid, peer),
+            Err(DetachedImportError::UnsupportedState)
+        ));
+        assert!(matches!(
+            IsolatedOwner::open_bound_read_owned(&fixture.0, uid, peer, OTHER),
+            Err(DetachedImportError::UnsupportedArchive)
+        ));
+        let keeper = Connection::open(fixture.0.join(DB)).unwrap();
+        keeper
+            .execute_batch("PRAGMA wal_autocheckpoint=0; BEGIN; SELECT * FROM settings; COMMIT;")
+            .unwrap();
+        let mut owner =
+            IsolatedOwner::open_bound_read_owned(&fixture.0, uid, peer, INSTANCE).unwrap();
+        assert!(owner.db.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(owner.db.execute("DELETE FROM conversations", []).is_err());
+        assert!(matches!(
+            Paths::open(&fixture.0, uid),
+            Err(DetachedImportError::Busy)
+        ));
+        let state = fixture.state();
+
+        // Real client framing and shipping owner dispatch. Only the admission
+        // of the private same-UID test socketpair is simulated.
+        let call = |owner: &mut IsolatedOwner, instance: &str, kind: Kind<'_>| {
+            let (server, client) = UnixStream::pair().unwrap();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| transport::serve_authenticated(server, owner));
+                let reply = test_exchange(client, instance, kind);
+                worker.join().unwrap().unwrap();
+                reply
+            })
+        };
+        let raw = call(&mut owner, INSTANCE, Kind::ConversationMetadata(&id)).unwrap();
+        let metadata: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(metadata["id"], id);
+        // Existing sidecars are held by a fixture-only connection; compare
+        // all three files after a warm read, while the WAL remains open.
+        let fingerprint = || {
+            ["archive.sqlite", "archive.sqlite-wal", "archive.sqlite-shm"]
+                .map(|name| fs::read(fixture.0.join(name)).unwrap())
+        };
+        let before = fingerprint();
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::ConversationMetadata(&id)).unwrap(),
+            raw
+        );
+        let show: Value =
+            serde_json::from_str(&call(&mut owner, INSTANCE, Kind::Show(&id)).unwrap()).unwrap();
+        assert!(show["messages"].is_array());
+        let mut projected = show.clone();
+        projected.as_object_mut().unwrap().remove("messages");
+        projected
+            .as_object_mut()
+            .unwrap()
+            .remove("snapshot_conflicts");
+        assert_eq!(projected, metadata);
+        if let Some(python) = std::env::var_os("MEMORY_METADATA_ORACLE_PYTHON") {
+            let result = std::process::Command::new(python)
+                .args(["-c", "import json,sqlite3,sys; from pathlib import Path; from ai_memory.store import Store; s=Store.__new__(Store); s.connection=sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True); s.connection.row_factory=sqlite3.Row; print(json.dumps(s.conversation_metadata(sys.argv[2]))); s.connection.close()"])
+                .arg(fixture.0.join(DB)).arg(&id)
+                .env("PYTHONPATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../src"))
+                .env("PYTHONDONTWRITEBYTECODE","1").output().unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+                metadata
+            );
+            eprintln!("BOUND_STORE_METADATA_PARITY_PASS");
+        }
+        assert_eq!(
+            call(&mut owner, OTHER, Kind::ConversationMetadata(&id)),
+            Err("archive_changed")
+        );
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::ConversationMetadata("missing")),
+            Err("chat_missing")
+        );
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::Status),
+            Err("isolated_writer_unavailable")
+        );
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::McpLocalStatus),
+            Err("isolated_writer_unavailable")
+        );
+        let raw_call = |owner: &mut IsolatedOwner, request: Value| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let payload = serde_json::to_vec(&request).unwrap();
+            client
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .unwrap();
+            client.write_all(&payload).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            transport::serve_authenticated(server, owner).unwrap();
+            let mut size = [0; 4];
+            client.read_exact(&mut size).unwrap();
+            let mut reply = vec![0; u32::from_be_bytes(size) as usize];
+            client.read_exact(&mut reply).unwrap();
+            serde_json::from_slice::<Value>(&reply).unwrap()
+        };
+        for request in [
+            json!({"version":1,"op":"identity"}),
+            json!({"version":1,"op":"check","archive_instance_id":INSTANCE}),
+            json!({"version":1,"archive_instance_id":INSTANCE,"conversations":packet()}),
+        ] {
+            assert_eq!(
+                raw_call(&mut owner, request),
+                json!({"version":1,"error":"unsupported_state"})
+            );
+        }
+        assert_eq!(fixture.state(), state);
+        assert_eq!(fingerprint(), before);
+        eprintln!("BOUND_READ_DB_WAL_SHM_UNCHANGED");
+        keeper
+            .execute(
+                "UPDATE settings SET value='true' WHERE key='tui_auto_sync'",
+                [],
+            )
+            .unwrap();
+        let after_change = fingerprint();
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::ConversationMetadata(&id)),
+            Err("isolated_writer_unavailable")
+        );
+        // SQLite can update SHM read marks when an external writer advances
+        // the WAL; durable DB and WAL bytes must remain unchanged.
+        let refused = fingerprint();
+        assert_eq!(refused[0], after_change[0]);
+        assert_eq!(refused[1], after_change[1]);
+        keeper
+            .execute(
+                "UPDATE settings SET value='false' WHERE key='tui_auto_sync'",
+                [],
+            )
+            .unwrap();
+        keeper
+            .execute(
+                "UPDATE settings SET value='\"different-notebook\"' WHERE key='notebook_id'",
+                [],
+            )
+            .unwrap();
+        let after_change = fingerprint();
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::Show(&id)),
+            Err("isolated_writer_unavailable")
+        );
+        let refused = fingerprint();
+        assert_eq!(refused[0], after_change[0]);
+        assert_eq!(refused[1], after_change[1]);
+        keeper
+            .execute(
+                "UPDATE settings SET value='\"synthetic-bound\"' WHERE key='notebook_id'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::ConversationMetadata(&id)).unwrap(),
+            raw
+        );
+        keeper.execute("INSERT INTO settings VALUES ('notebook_login_profile','\"synthetic-other-profile\"')", []).unwrap();
+        let after_change = fingerprint();
+        assert_eq!(
+            call(&mut owner, INSTANCE, Kind::ConversationMetadata(&id)),
+            Err("isolated_writer_unavailable")
+        );
+        let refused = fingerprint();
+        assert_eq!(refused[0], after_change[0]);
+        assert_eq!(refused[1], after_change[1]);
+        assert_eq!(fixture.state(), state);
+        drop(owner);
+        drop(keeper);
     }
 
     #[test]

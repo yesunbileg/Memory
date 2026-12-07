@@ -253,6 +253,20 @@ pub fn request(
 }
 
 // Called only after the public request has authenticated the endpoint.
+#[cfg(test)]
+pub(crate) fn test_exchange(
+    socket: UnixStream,
+    instance: &str,
+    kind: Kind<'_>,
+) -> Result<String, &'static str> {
+    exchange(
+        socket,
+        instance,
+        kind,
+        Instant::now() + Duration::from_secs(5),
+    )
+}
+
 fn exchange(
     mut socket: UnixStream,
     instance: &str,
