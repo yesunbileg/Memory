@@ -35,6 +35,45 @@ fn route(platform: &str, event: &Value) -> Result<Value, &'static str> {
     }
 }
 
+// Return only source indices, never copies of visible or hidden text. Python
+// retains the exact timestamp rounding, IDs and alias reconciliation.
+fn part_groups(value: &Value) -> Result<Value, &'static str> {
+    let messages = value.as_array().ok_or("invalid_messages")?;
+    let mut plans = Vec::with_capacity(messages.len());
+    for message in messages {
+        let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+        let progress = message.pointer("/metadata/kind").and_then(Value::as_str)
+            == Some("progress");
+        if let Some(parts) = message.get("parts").and_then(Value::as_array) {
+            for (index, part) in parts.iter().enumerate() {
+                if !part.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                    || part.get("visibility").and_then(Value::as_str) == Some("hidden")
+                    || part.get("synthetic").and_then(Value::as_bool) == Some(true)
+                    || part.get("ignored").and_then(Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                let kind = match part.get("type").and_then(Value::as_str) {
+                    Some("text") if progress => "progress",
+                    Some("text") => "text",
+                    Some("thinking") if part.get("visibility").and_then(Value::as_str)
+                        == Some("ui") => "thinking_summary",
+                    _ => continue,
+                };
+                if let Some((previous, indices)) = groups.last_mut() {
+                    if *previous == kind {
+                        indices.push(index);
+                        continue;
+                    }
+                }
+                groups.push((kind, vec![index]));
+            }
+        }
+        plans.push(groups);
+    }
+    Ok(json!(plans))
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--hook-route-protocol" {
@@ -44,7 +83,8 @@ fn main() -> ExitCode {
     let [verb, platform] = args.as_slice() else {
         return ExitCode::from(2);
     };
-    if verb != "--hook-route" {
+    let multipart = verb == "--part-groups" && platform == "v1";
+    if verb != "--hook-route" && !multipart {
         return ExitCode::from(2);
     }
     let Some(platform) = platform.to_str() else {
@@ -63,7 +103,13 @@ fn main() -> ExitCode {
     } else {
         serde_json::from_slice::<Value>(&input)
             .map_err(|_| "invalid_event")
-            .and_then(|event| route(platform, &event))
+            .and_then(|event| {
+                if multipart {
+                    part_groups(&event)
+                } else {
+                    route(platform, &event)
+                }
+            })
     };
     let response = match result {
         Ok(value) => json!({"version": 1, "route": value}),
@@ -79,6 +125,22 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_indices_preserve_order_and_visibility() {
+        let input = json!([{"metadata":{"kind":"progress"}, "parts":[
+            {"type":"text","text":"Монгол"},
+            {"type":"thinking","text":"private"},
+            {"type":"text","text":"🌱"},
+            {"type":"thinking","visibility":"ui","text":"summary"},
+            {"type":"text","text":"ignored","ignored":true},
+            {"type":"text","text":"end"}
+        ]}, {"content":"fallback"}]);
+        assert_eq!(part_groups(&input), Ok(json!([
+            [["progress",[0,2]],["thinking_summary",[3]],["progress",[5]]], []
+        ])));
+        assert_eq!(part_groups(&json!({})), Err("invalid_messages"));
+    }
 
     #[test]
     fn only_routing_fields_leave_the_event() {

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import subprocess
 from datetime import UTC, datetime
 from typing import Any
 from xml.etree.ElementTree import ParseError, fromstring
@@ -119,6 +121,74 @@ def _codex_record_alias(message: dict) -> str | None:
     return f"codex-record:{signature}"
 
 
+def _native_part_plans(messages: list) -> list | None:
+    """Batch source-independent multipart selection through the installed helper."""
+    # Lazy import: hooks imports collectors, which imports this module.
+    from .hooks import _hook_binary
+
+    binary = _hook_binary()
+    if binary is None:
+        return None
+    limit = 16 * 1024 * 1024
+    try:
+        payload = json.dumps(messages, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":")).encode("utf-8")
+        if len(payload) > limit:
+            raise ValueError()
+        result = subprocess.run(
+            [binary, "--part-groups", "v1"],
+            input=payload,
+            capture_output=True,
+            timeout=10,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            check=False,
+        )
+        if result.returncode or result.stderr or len(result.stdout) > limit + 1024:
+            raise ValueError()
+        reply = json.loads(result.stdout)
+        if (not isinstance(reply, dict) or set(reply) != {"version", "route"}
+                or type(reply["version"]) is not int or reply["version"] != 1
+                or not isinstance(reply["route"], list)
+                or len(reply["route"]) != len(messages)):
+            raise ValueError()
+        return reply["route"]
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired):
+        raise ValueError("Invalid native multipart plan") from None
+
+
+def _planned_groups(parts: list, plan: Any) -> list[tuple[str, str, str | None]]:
+    """Materialize trusted native indices using the original Python timestamps."""
+    groups = []
+    last_index = -1
+    last_kind = None
+    if not isinstance(plan, list):
+        raise ValueError("Invalid native multipart plan")
+    for entry in plan:
+        if (not isinstance(entry, list) or len(entry) != 2
+                or entry[0] not in ("text", "progress", "thinking_summary")
+                or entry[0] == last_kind or not isinstance(entry[1], list)
+                or not entry[1]):
+            raise ValueError("Invalid native multipart plan")
+        kind, indices = entry
+        texts = []
+        updates = []
+        for index in indices:
+            if type(index) is not int or not last_index < index < len(parts):
+                raise ValueError("Invalid native multipart plan")
+            part = parts[index]
+            if (not isinstance(part, dict) or not isinstance(part.get("text"), str)
+                    or not part["text"]):
+                raise ValueError("Invalid native multipart plan")
+            texts.append(part["text"])
+            update = _timestamp(part.get("updatedAt"))
+            if update:
+                updates.append(update)
+            last_index = index
+        groups.append((kind, "".join(texts), max(updates, default=None)))
+        last_kind = kind
+    return groups
+
+
 def normalize_conversation(raw: dict, platform: str, account: str) -> dict:
     """Normalize trusted adapter shape while excluding unmarked reasoning.
 
@@ -137,7 +207,8 @@ def normalize_conversation(raw: dict, platform: str, account: str) -> dict:
     models: list[str] = []
     fallback_counts: dict[str, int] = {}
     platform = platform.lower()
-    for message in raw["messages"]:
+    plans = _native_part_plans(raw["messages"])
+    for message_index, message in enumerate(raw["messages"]):
         if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
             continue
         meta = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
@@ -175,7 +246,9 @@ def normalize_conversation(raw: dict, platform: str, account: str) -> dict:
 
         groups: list[tuple[str, str, str | None]] = []
         parts = message.get("parts")
-        if isinstance(parts, list) and parts:
+        if isinstance(parts, list) and parts and plans is not None:
+            groups = _planned_groups(parts, plans[message_index])
+        elif isinstance(parts, list) and parts:
             for part in parts:
                 if not isinstance(part, dict) or not isinstance(part.get("text"), str):
                     continue
