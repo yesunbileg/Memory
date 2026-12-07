@@ -340,6 +340,11 @@ def _check_protocol(binary: Path, root: Path) -> None:
 
 
 _NATIVE_HELPERS = {
+    "AI_MEMORY_BUILD_NATIVE_MAINTENANCE": (
+        "memory-rust-maintenance",
+        "--maintenance-protocol",
+        b"memory-rust-maintenance-backup-v1\n",
+    ),
     "AI_MEMORY_BUILD_NATIVE_PROVIDER_ADAPTER": (
         "memory-rust-provider-adapter",
         "--provider-adapter-protocol",
