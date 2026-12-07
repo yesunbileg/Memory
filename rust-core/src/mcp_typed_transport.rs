@@ -259,12 +259,53 @@ fn control_params(raw: &str, list: bool) -> bool {
     let Some(params) = fields(raw) else {
         return false;
     };
-    optional_raw(&params, "task", |task| {
+    control_fields(&params, list)
+}
+
+fn control_fields(params: &HashMap<String, &RawValue>, list: bool) -> bool {
+    optional_raw(params, "task", |task| {
         fields(task)
             .is_some_and(|task| optional_raw(&task, "ttl", |ttl| raw_integer(ttl) == Some(true)))
-    }) && optional_raw(&params, "_meta", |meta| {
+    }) && optional_raw(params, "_meta", |meta| {
         fields(meta).is_some_and(|meta| optional_raw(&meta, "progressToken", progress_token))
-    }) && (!list || optional_raw(&params, "cursor", raw_string))
+    }) && (!list || optional_raw(params, "cursor", raw_string))
+}
+
+// Decode only provider-owned fields. Public metadata is validated as raw JSON
+// and discarded, including integers beyond serde_json Value's numeric range.
+fn call_params(raw: &str) -> serde_json::Result<Option<(String, serde_json::Map<String, Value>)>> {
+    let Some(params) = fields(raw) else {
+        return Ok(None);
+    };
+    if !control_fields(&params, false) {
+        return Ok(None);
+    }
+    let Some(name) = params
+        .get("name")
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+    else {
+        return Ok(None);
+    };
+    let arguments = match params.get("arguments") {
+        Some(raw) => serde_json::from_str::<Value>(raw.get())?,
+        None => Value::Null,
+    };
+    match arguments {
+        Value::Null => Ok(Some((name, serde_json::Map::new()))),
+        Value::Object(arguments) => Ok(Some((name, arguments))),
+        _ => Ok(None),
+    }
+}
+
+// The pinned SDK has these paginated request envelopes even when the server
+// exposes no corresponding capability. No application classifier is needed.
+fn native_unsupported_list(method: &str, init: &Value) -> bool {
+    let capability = match method {
+        "resources/list" | "resources/templates/list" => "resources",
+        "prompts/list" => "prompts",
+        _ => return false,
+    };
+    init["capabilities"][capability].is_null()
 }
 
 fn result(id: &PublicId, result: Value) -> PublicResponse<'_> {
@@ -722,6 +763,37 @@ fn public(
                 continue;
             }
         }
+        if let Some(id) = id.as_ref() {
+            if method == "tools/call" {
+                let response = match call_params(params_raw) {
+                    Ok(Some((name, arguments))) if initialized => {
+                        match front.admit(id, false, started, |token| {
+                            json!({"op":"call", "token":token, "name":name, "arguments":arguments})
+                        })? {
+                            Admission::Accepted => continue,
+                            Admission::Invalid => invalid(id),
+                            Admission::Full => overloaded(id),
+                        }
+                    }
+                    Ok(_) => invalid(id),
+                    Err(_) => {
+                        send(&mut io::stdout().lock(), &malformed())?;
+                        continue;
+                    }
+                };
+                send(&mut io::stdout().lock(), &response)?;
+                continue;
+            }
+            if native_unsupported_list(method, &init) {
+                let response = if initialized && control_params(params_raw, true) {
+                    unsupported(id)
+                } else {
+                    invalid(id)
+                };
+                send(&mut io::stdout().lock(), &response)?;
+                continue;
+            }
+        }
         let Ok(params) = serde_json::from_str::<Value>(params_raw) else {
             send(&mut io::stdout().lock(), &malformed())?;
             continue;
@@ -751,23 +823,6 @@ fn public(
                 });
                 initialized = true;
                 result(id, reply)
-            }
-            "tools/call"
-                if initialized
-                    && params["name"].is_string()
-                    && control_params(params_raw, false)
-                    && optional(&params["arguments"], Value::is_object) =>
-            {
-                match front.admit(id, false, started, |token| {
-                    json!({
-                        "op":"call","token":token,"name":params["name"],
-                        "arguments":params["arguments"].as_object().cloned().unwrap_or_default(),
-                    })
-                })? {
-                    Admission::Accepted => continue,
-                    Admission::Invalid => invalid(id),
-                    Admission::Full => overloaded(id),
-                }
             }
             method
                 if initialized
@@ -990,6 +1045,30 @@ pub(super) fn serve(trace_fd: Option<i32>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_metadata_uses_bounded_raw_integers_without_forwarding() {
+        let digits = "9".repeat(MAX_INTEGER_ID_DIGITS);
+        let raw = format!(
+            r#"{{"name":"memory_status","arguments":{{"value":1}},"_meta":{{"progressToken":{digits},"private":1e400}},"task":{{"ttl":-{digits}}},"ignored":1e400}}"#
+        );
+        let (name, args) = call_params(&raw).unwrap().unwrap();
+        assert_eq!(name, "memory_status");
+        assert_eq!(args, json!({"value":1}).as_object().unwrap().clone());
+        let over = format!(r#"{{"name":"memory_status","_meta":{{"progressToken":{digits}0}}}}"#);
+        assert!(call_params(&over).unwrap().is_none());
+        let over = format!(r#"{{"name":"memory_status","task":{{"ttl":-{digits}0}}}}"#);
+        assert!(call_params(&over).unwrap().is_none());
+        for raw in [
+            r#"{"name":5}"#,
+            r#"{"name":"memory_status","arguments":[]}"#,
+            r#"{"name":"memory_status","_meta":{"progressToken":1e400}}"#,
+            r#"{"name":"memory_status","task":{"ttl":1.0}}"#,
+        ] {
+            assert!(call_params(raw).unwrap().is_none());
+        }
+        assert!(call_params(r#"{"name":"memory_status","arguments":{"x":1e400}}"#).is_err());
+    }
 
     #[test]
     fn large_result_must_be_one_valid_object_on_one_public_line() {

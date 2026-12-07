@@ -89,7 +89,9 @@ async def test_relay_lists_natively_and_keeps_live_binding_on_canonical_sdk(tmp_
 
 
 @pytest.mark.skipif(LATEST_PROTOCOL_VERSION != "2025-11-25", reason="unqualified SDK")
-@pytest.mark.parametrize("wide_metadata", [False, True], ids=["ordinary", "wide-metadata"])
+@pytest.mark.parametrize(
+    "wide_metadata", [0, 128, 1200], ids=["ordinary", "wide-metadata", "beyond-f64"]
+)
 async def test_official_sdk_unbound_session_can_bind_unbind_and_reuse_stdin(
     tmp_path, wide_metadata
 ):
@@ -174,8 +176,10 @@ gateway.NotebookLMAdapter=FakeProvider
                         {
                             "name": "memory_ask",
                             "arguments": args,
-                            "_meta": {"progressToken": 2**128},
-                            "task": {"ttl": 2**100},
+                            "_meta": {"progressToken": 2**wide_metadata},
+                            "task": {
+                                "ttl": 2**100 if wide_metadata == 128 else -(2**wide_metadata)
+                            },
                         }
                     )
                     response = await session.send_request(
@@ -781,6 +785,23 @@ async def test_typed_sdk_cold_start_and_all_unimplemented_request_envelopes(tmp_
         fixture.append(({"id": method, "method": method, "params": params},))
         bad = {"_meta": ["SYNTHETIC_DO_NOT_ECHO"], **(params or {})}
         fixture.append(({"id": f"invalid-{method}", "method": method, "params": bad},))
+        if method in ("resources/list", "resources/templates/list", "prompts/list"):
+            fixture.append(
+                (
+                    {
+                        "id": f"wide-{method}",
+                        "method": method,
+                        "params": {
+                            "cursor": "synthetic",
+                            "_meta": {"progressToken": 2**1200},
+                            "task": {"ttl": -(2**1200)},
+                        },
+                    },
+                )
+            )
+            fixture.append(
+                ({"id": f"bad-cursor-{method}", "method": method, "params": {"cursor": 5}},)
+            )
 
     async def replay(args):
         child = await asyncio.create_subprocess_exec(
@@ -1090,7 +1111,15 @@ async def test_typed_pending_limit_never_submits_or_replays_an_excess_tool(tmp_p
             }
             writer.write(json.dumps(start).encode() + bytes([10]))
             await writer.drain()
-            await submit({"method": "notifications/initialized"}, *map(call, range(1, 66)))
+            first = call(1)
+            first["params"].update(
+                {
+                    "_meta": {"progressToken": 2**1200, "private": "SYNTHETIC_PRIVATE_META"},
+                    "task": {"ttl": -(2**1200)},
+                    "ignored": {"huge": 10**350},
+                }
+            )
+            await submit({"method": "notifications/initialized"}, first, *map(call, range(2, 66)))
             refused = json.loads(await child.stdout.readline())
             assert refused["id"] == 65 and refused["error"]["code"] == -32000
             await submit(
@@ -1102,11 +1131,29 @@ async def test_typed_pending_limit_never_submits_or_replays_an_excess_tool(tmp_p
             )
             invalid = json.loads(await child.stdout.readline())
             assert invalid["id"] == "invalid-in-full" and invalid["error"]["code"] == -32602
-            await submit({"id": "control", "method": "resources/list"})
+            for method in ("resources/list", "resources/templates/list", "prompts/list"):
+                await submit(
+                    {
+                        "id": method,
+                        "method": method,
+                        "params": {"cursor": "opaque", "_meta": {"progressToken": 2**1200}},
+                    }
+                )
+                reply = json.loads(await child.stdout.readline())
+                assert reply["id"] == method and reply["error"]["code"] == -32601
+            await submit(
+                {
+                    "id": "control",
+                    "method": "resources/read",
+                    "params": {"uri": "fixture://synthetic"},
+                }
+            )
             waiting = [json.loads(await reader.readline()) for _ in range(33)]
             dispatched = [packet for packet in waiting if packet["op"] == "call"]
             (control,) = [packet for packet in waiting if packet["op"] == "classify"]
-            assert control["method"] == "resources/list"
+            assert control["method"] == "resources/read"
+            assert all(set(packet) == {"op", "token", "name", "arguments"} for packet in dispatched)
+            assert "SYNTHETIC_PRIVATE_META" not in json.dumps(dispatched)
             assert [packet["arguments"]["question"] for packet in dispatched] == [
                 f"Synthetic {i}" for i in range(1, 33)
             ]
