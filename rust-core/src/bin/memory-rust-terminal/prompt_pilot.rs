@@ -507,7 +507,8 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     banner = if draft.review == Some(true) {
                         AUTO_ON_HELD.into()
                     } else {
-                        "Auto sync already off; no setting written. /auto off persists explicitly.".into()
+                        "Auto sync already off; no setting written. /auto off persists explicitly."
+                            .into()
                     };
                     auto_draft = None;
                 }

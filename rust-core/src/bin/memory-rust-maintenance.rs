@@ -14,9 +14,8 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [mode, archive] = args.as_slice() {
         if mode == "--verify-backup" {
-            let result = memory_rust_catalog::backup_archive::verify_closed_backup(
-                Path::new(archive),
-            );
+            let result =
+                memory_rust_catalog::backup_archive::verify_closed_backup(Path::new(archive));
             return match result {
                 Ok(report) => {
                     let mut out = std::io::stdout().lock();

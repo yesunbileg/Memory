@@ -93,7 +93,10 @@ fn verified(path: &Path) -> serde_json::Value {
     assert!(out.status.success(), "{out:?}");
     assert!(out.stderr.is_empty());
     assert_eq!(fs::read(path).unwrap(), before);
-    assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
@@ -148,18 +151,37 @@ fn valid_current_and_legacy_match_python_without_mutation() {
     let fixture = Fixture::new();
     let db = fixture.database();
     add_job(&db, 1, "Монгол 🦀\r\n".as_bytes(), false, "pending");
-    add_job(&db, 2, "legacy \"quoted\" \u{0001}\n".as_bytes(), true, "uploading");
-    for (id, stage) in [(3, "done"), (4, "superseded"), (5, "cleanup"), (6, "missing")] {
+    add_job(
+        &db,
+        2,
+        "legacy \"quoted\" \u{0001}\n".as_bytes(),
+        true,
+        "uploading",
+    );
+    for (id, stage) in [
+        (3, "done"),
+        (4, "superseded"),
+        (5, "cleanup"),
+        (6, "missing"),
+    ] {
         add_job(&db, id, b"ignored", false, stage);
     }
-    db.execute("DELETE FROM outbound_revisions WHERE segment_id='SEG-003'", [])
-        .unwrap();
+    db.execute(
+        "DELETE FROM outbound_revisions WHERE segment_id='SEG-003'",
+        [],
+    )
+    .unwrap();
     drop(db);
     let actual = verified(&fixture.path());
     let oracle = python_oracle(&fixture.path());
     assert!(oracle.status.success(), "{oracle:?}");
     let expected: serde_json::Value = serde_json::from_slice(&oracle.stdout).unwrap();
-    for field in ["pending_snapshots", "immutable_snapshots", "legacy_snapshots", "recovery_bytes"] {
+    for field in [
+        "pending_snapshots",
+        "immutable_snapshots",
+        "legacy_snapshots",
+        "recovery_bytes",
+    ] {
         assert_eq!(actual[field], expected[field]);
     }
     assert_eq!(actual["schema_version"], 3);
@@ -199,7 +221,10 @@ fn recovery_limits_are_advisory_and_match_existing_restore_bounds() {
         add_job(&db, id, b"", false, "pending");
     }
     drop(db);
-    assert_eq!(verified(&fixture.path())["recovery_within_native_restore_limits"], true);
+    assert_eq!(
+        verified(&fixture.path())["recovery_within_native_restore_limits"],
+        true
+    );
     let db = Connection::open(fixture.path()).unwrap();
     add_job(&db, 257, b"", false, "pending");
     drop(db);
@@ -235,9 +260,11 @@ fn unsafe_paths_sidecars_wal_and_foreign_keys_are_refused() {
     db.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO settings VALUES('fixture','true');")
         .unwrap();
     refused(&fixture.path());
-    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=OFF;
-        INSERT INTO outbound_revisions VALUES('missing',1,3,'bad',X'00');")
-        .unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=OFF;
+        INSERT INTO outbound_revisions VALUES('missing',1,3,'bad',X'00');",
+    )
+    .unwrap();
     drop(db);
     refused(&fixture.path());
 }

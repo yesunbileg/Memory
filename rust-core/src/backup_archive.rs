@@ -421,10 +421,7 @@ pub fn verify_closed_backup(path: &Path) -> Result<BackupVerification, &'static 
     const CHANGED: &str = "backup_changed";
     let uid = rustix::process::geteuid().as_raw();
     let parent = path.parent().ok_or(UNPROTECTED)?;
-    if uid == 0
-        || !path.is_absolute()
-        || path.canonicalize().ok().as_deref() != Some(path)
-    {
+    if uid == 0 || !path.is_absolute() || path.canonicalize().ok().as_deref() != Some(path) {
         return Err(UNPROTECTED);
     }
     let identity = || -> Result<_, &'static str> {

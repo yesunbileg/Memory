@@ -42,11 +42,14 @@ fn part_groups(value: &Value) -> Result<Value, &'static str> {
     let mut plans = Vec::with_capacity(messages.len());
     for message in messages {
         let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
-        let progress = message.pointer("/metadata/kind").and_then(Value::as_str)
-            == Some("progress");
+        let progress =
+            message.pointer("/metadata/kind").and_then(Value::as_str) == Some("progress");
         if let Some(parts) = message.get("parts").and_then(Value::as_array) {
             for (index, part) in parts.iter().enumerate() {
-                if !part.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                if !part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
                     || part.get("visibility").and_then(Value::as_str) == Some("hidden")
                     || part.get("synthetic").and_then(Value::as_bool) == Some(true)
                     || part.get("ignored").and_then(Value::as_bool) == Some(true)
@@ -56,8 +59,11 @@ fn part_groups(value: &Value) -> Result<Value, &'static str> {
                 let kind = match part.get("type").and_then(Value::as_str) {
                     Some("text") if progress => "progress",
                     Some("text") => "text",
-                    Some("thinking") if part.get("visibility").and_then(Value::as_str)
-                        == Some("ui") => "thinking_summary",
+                    Some("thinking")
+                        if part.get("visibility").and_then(Value::as_str) == Some("ui") =>
+                    {
+                        "thinking_summary"
+                    }
                     _ => continue,
                 };
                 if let Some((previous, indices)) = groups.last_mut() {
@@ -136,9 +142,17 @@ mod tests {
             {"type":"text","text":"ignored","ignored":true},
             {"type":"text","text":"end"}
         ]}, {"content":"fallback"}]);
-        assert_eq!(part_groups(&input), Ok(json!([
-            [["progress",[0,2]],["thinking_summary",[3]],["progress",[5]]], []
-        ])));
+        assert_eq!(
+            part_groups(&input),
+            Ok(json!([
+                [
+                    ["progress", [0, 2]],
+                    ["thinking_summary", [3]],
+                    ["progress", [5]]
+                ],
+                []
+            ]))
+        );
         assert_eq!(part_groups(&json!({})), Err("invalid_messages"));
     }
 

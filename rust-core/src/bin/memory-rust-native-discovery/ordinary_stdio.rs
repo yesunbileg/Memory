@@ -82,10 +82,7 @@ fn journal_stamp(stat: &Metadata) -> ColdJournal {
 /// 28-byte rollback header. An active journal can have zero magic bytes,
 /// but its other header fields are populated. Inspect the entire header,
 /// not just the magic, and pin the observed file across the SQLite read.
-fn cold_journal(
-    path: &Path,
-    stat: &Metadata,
-) -> Result<Option<ColdJournal>, &'static str> {
+fn cold_journal(path: &Path, stat: &Metadata) -> Result<Option<ColdJournal>, &'static str> {
     let stamp = journal_stamp(stat);
     if stat.len() == 0 {
         return Ok(Some(stamp));

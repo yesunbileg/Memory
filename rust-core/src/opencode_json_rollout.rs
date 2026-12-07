@@ -342,7 +342,8 @@ pub fn run_private_select(fd: &str) -> std::result::Result<Value, &'static str> 
         {
             return Err(NO);
         }
-        let (selected, sqlite_donor) = select_explicit_opencode_source(&request.source).ok_or(NO)?;
+        let (selected, sqlite_donor) =
+            select_explicit_opencode_source(&request.source).ok_or(NO)?;
         if !fs::symlink_metadata(&selected).map_err(|_| NO)?.is_file() {
             return Err(NO);
         }
