@@ -311,7 +311,7 @@ def _snapshots(db):
         yield title, text
 
 
-def _run_native_backup(binary, store, path, verifier=None):
+def _run_native_backup(binary, store, path, verifier=None, *, source_version=None):
     import stat
     import subprocess
 
@@ -327,6 +327,8 @@ def _run_native_backup(binary, store, path, verifier=None):
     with tempfile.TemporaryDirectory(prefix=".memory-backup-stage-", dir=path.parent) as work:
         stage = Path(work).resolve() / "candidate.sqlite"
         version = db.execute("PRAGMA data_version").fetchone()[0]
+        if source_version is not None and version != source_version:
+            raise PublicInputError(changed)
         with db:
             # An ordinary SQLite read transaction pins the WAL/SHM already
             # owned by Store. The native reader uses its own pinned snapshot.
@@ -389,12 +391,21 @@ def backup_archive(store, destination):
     except ValueError:
         raise PublicInputError("Bundled Memory backup helper unavailable") from None
     with archive_lock(store.path):
+        db = store.connection
+        # The maintenance capability probe is part of the backup operation.
+        # Do not let a commit during that subprocess reset our source fence.
+        version = db.execute("PRAGMA data_version").fetchone()[0]
         verifier = _backup_verifier()
+        if db.execute("PRAGMA data_version").fetchone()[0] != version:
+            raise PublicInputError("Archive changed during backup; no backup was published")
         if native is not None:
             return _run_native_backup(
-                native, store, Path(destination).expanduser().absolute(), verifier
+                native,
+                store,
+                Path(destination).expanduser().absolute(),
+                verifier,
+                source_version=version,
             )
-        db = store.connection
         # Keep validation and sqlite3_backup pinned to the same WAL snapshot.
         with db:
             db.execute("BEGIN")

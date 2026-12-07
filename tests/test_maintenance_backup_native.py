@@ -232,3 +232,31 @@ def test_native_copy_rechecks_source_after_verifier(package, tmp_path, monkeypat
             assert not output.exists()
     assert observed == ["--maintenance-protocol", "--owner-backup-staging", "--verify-backup"]
     assert not list(tmp_path.glob(".memory-backup-stage-*"))
+
+
+@pytest.mark.parametrize("native_copy", [False, True])
+def test_source_commit_during_capability_probe_refuses_backup(package, tmp_path, monkeypatch, native_copy):
+    from contextlib import closing
+
+    maintenance = stand_in(package)
+    cli = package / "memory-rust-cli"
+    monkeypatch.setattr(_native_helpers, "bundled_helper", lambda name: cli if native_copy else None)
+    source = tmp_path / "source.sqlite"
+    output = tmp_path / "out.sqlite"
+    observed = []
+
+    def run(args, **kwargs):
+        observed.append(args[1])
+        assert args == [maintenance, "--maintenance-protocol"]
+        with closing(sqlite3.connect(source)) as outsider, outsider:
+            outsider.execute("INSERT INTO settings VALUES('external_probe_fixture','true')")
+        return subprocess.CompletedProcess(args, 0, b"memory-rust-maintenance-backup-v1\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with Store(source) as store:
+        with pytest.raises(PublicInputError, match="Archive changed during backup"):
+            archive_files.backup_archive(store, output)
+        assert store.get_setting("external_probe_fixture") is True
+    assert observed == ["--maintenance-protocol"]
+    assert not output.exists()
+    assert not list(tmp_path.glob(".memory-backup-*"))
