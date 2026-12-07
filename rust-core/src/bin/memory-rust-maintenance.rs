@@ -12,6 +12,26 @@ fn main() -> std::process::ExitCode {
     };
     use std::{io::Write, path::Path, process::ExitCode};
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [mode, archive] = args.as_slice() {
+        if mode == "--verify-backup" {
+            let result = memory_rust_catalog::backup_archive::verify_closed_backup(
+                Path::new(archive),
+            );
+            return match result {
+                Ok(report) => {
+                    let mut out = std::io::stdout().lock();
+                    if serde_json::to_writer(&mut out, &report).is_ok()
+                        && out.write_all(b"\n").is_ok()
+                    {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+    }
     let [mode, archive, directory] = args.as_slice() else {
         return ExitCode::from(2);
     };

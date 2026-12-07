@@ -398,3 +398,127 @@ pub fn snapshot_prune_plan(
     candidates.sort_unstable();
     Ok(candidates)
 }
+
+/// Read-only diagnostic for a private, closed portable v3 backup. The caller
+/// must keep the backup closed and unchanged. This is neither proof of
+/// authenticity/source equivalence nor authorization to restore.
+#[cfg(target_os = "linux")]
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+pub struct BackupVerification {
+    pub schema_version: i64,
+    pub integrity_ok: bool,
+    pub pending_snapshots: u64,
+    pub immutable_snapshots: u64,
+    pub legacy_snapshots: u64,
+    pub recovery_bytes: u64,
+    pub recovery_within_native_restore_limits: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub fn verify_closed_backup(path: &Path) -> Result<BackupVerification, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    const UNPROTECTED: &str = "backup_path_unprotected";
+    const CHANGED: &str = "backup_changed";
+    let uid = rustix::process::geteuid().as_raw();
+    let parent = path.parent().ok_or(UNPROTECTED)?;
+    if uid == 0
+        || !path.is_absolute()
+        || path.canonicalize().ok().as_deref() != Some(path)
+    {
+        return Err(UNPROTECTED);
+    }
+    let identity = || -> Result<_, &'static str> {
+        for ancestor in parent.ancestors() {
+            let m = ancestor.symlink_metadata().map_err(|_| UNPROTECTED)?;
+            if !m.is_dir()
+                || (m.uid() != 0 && m.uid() != uid)
+                || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
+            {
+                return Err(UNPROTECTED);
+            }
+        }
+        let directory = parent.symlink_metadata().map_err(|_| UNPROTECTED)?;
+        let file = path.symlink_metadata().map_err(|_| UNPROTECTED)?;
+        if directory.uid() != uid
+            || directory.mode() & 0o7777 != 0o700
+            || !file.is_file()
+            || file.uid() != uid
+            || file.nlink() != 1
+            || file.mode() & 0o7777 != 0o600
+        {
+            return Err(UNPROTECTED);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            match sidecar(path, suffix).symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                _ => return Err("snapshot_required"),
+            }
+        }
+        Ok((
+            (directory.dev(), directory.ino()),
+            (
+                file.dev(),
+                file.ino(),
+                file.len(),
+                file.mtime(),
+                file.mtime_nsec(),
+                file.ctime(),
+                file.ctime_nsec(),
+            ),
+        ))
+    };
+    let before = identity()?;
+    // Reuse the existing header, closed-pager, schema, sidecar and pinned
+    // read-only transaction gates. No application data is written or returned.
+    let report = crate::storage::inspect_detached_snapshot(path, |tx| {
+        let health: String = tx
+            .query_row("PRAGMA main.integrity_check(1)", [], |r| r.get(0))
+            .map_err(|_| "backup_integrity_failed")?;
+        let invalid: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| "backup_integrity_failed")?;
+        if health != "ok" || invalid {
+            return Err("backup_integrity_failed");
+        }
+        let mut report = BackupVerification {
+            schema_version: crate::SCHEMA_VERSION,
+            integrity_ok: true,
+            pending_snapshots: 0,
+            immutable_snapshots: 0,
+            legacy_snapshots: 0,
+            recovery_bytes: 0,
+            recovery_within_native_restore_limits: false,
+        };
+        visit_snapshots(tx, |_, bytes, immutable| {
+            report.pending_snapshots = report
+                .pending_snapshots
+                .checked_add(1)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            if immutable {
+                report.immutable_snapshots += 1;
+            } else {
+                report.legacy_snapshots += 1;
+            }
+            report.recovery_bytes = report
+                .recovery_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            Ok(())
+        })
+        .map_err(|_| "backup_snapshot_unavailable")?;
+        // Mirrors the recovery payload limits of copy_closed_for_restore.
+        // Other restore admission and publication requirements still apply.
+        report.recovery_within_native_restore_limits = report.legacy_snapshots == 0
+            && report.pending_snapshots <= 256
+            && report.recovery_bytes <= 16 * 1024 * 1024;
+        Ok(report)
+    })?;
+    if identity().map_err(|_| CHANGED)? != before {
+        return Err(CHANGED);
+    }
+    Ok(report)
+}
