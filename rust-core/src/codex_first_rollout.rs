@@ -1085,6 +1085,57 @@ pub(super) fn sealed_archive_packet(fd: &str, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareSourceRequest {
+    version: u8,
+    source: PathBuf,
+}
+
+/// Read-only initial source receipt for ordinary wheel-paired Codex collect.
+/// The caller still verifies the source again and owns the writer lease.
+pub fn run_private_prepare(fd: &str) -> std::result::Result<Value, &'static str> {
+    let inner = || -> Result<Value> {
+        let wire = sealed_archive_packet(fd, "memory-codex-prepare-packet")?;
+        let request: PrepareSourceRequest = serde_json::from_slice(&wire).map_err(|_| NO)?;
+        if request.version != 1 {
+            return Err(NO);
+        }
+        private_ancestors(request.source.parent().ok_or(NO)?)?;
+        let mut source = ClosedSource::open(request.source)?;
+        let before = source.file.metadata().map_err(|_| NO)?;
+        // The Python initial reader refuses empty files, even though the
+        // lower-level closed witness can represent an empty byte stream.
+        if before.size() == 0 {
+            return Err(NO);
+        }
+        let (fingerprint, content_sha256) = source.witness()?;
+        if identity(&before) != identity(&source.file.metadata().map_err(|_| NO)?)
+            || identity(&before) != identity(&fs::symlink_metadata(&source.path).map_err(|_| NO)?)
+        {
+            return Err(NO);
+        }
+        let ns = |sec: i64, partial: i64| {
+            sec.checked_mul(1_000_000_000)
+                .and_then(|n| n.checked_add(partial))
+                .ok_or(NO)
+        };
+        Ok(json!({
+            "version": 1,
+            "fingerprint": fingerprint,
+            "content_sha256": content_sha256,
+            "identity": [
+                before.dev(),
+                before.ino(),
+                before.size(),
+                ns(before.mtime(), before.mtime_nsec())?,
+                ns(before.ctime(), before.ctime_nsec())?
+            ]
+        }))
+    };
+    inner().map_err(|_| "codex_prepare_legacy")
+}
+
 fn worker(fd: &str) -> Result<Value> {
     let bytes = sealed_archive_packet(fd, "memory-codex-first-packet")?;
     let request: WorkerRequest = serde_json::from_slice(&bytes).map_err(|_| NO)?;

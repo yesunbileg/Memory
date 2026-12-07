@@ -1,0 +1,249 @@
+"""Installed Codex prepare receipt and ordinary route parity."""
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from ai_memory import rust_codex_first as bridge
+from ai_memory.importer import _fingerprint
+from ai_memory.rust_sync_finish_cleanup import _seal_packet
+from ai_memory.store import Store
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("AI_MEMORY_REQUIRE_NATIVE_COMMAND") != "1",
+    reason="requires installed native command wheel",
+)
+
+
+@pytest.fixture
+def private_root(monkeypatch):
+    if sys.platform != "linux" or os.geteuid() == 0:
+        pytest.skip("requires private non-root Linux fixtures")
+    for name in (*bridge._ENV, "AI_MEMORY_DB"):
+        monkeypatch.delenv(name, raising=False)
+    with tempfile.TemporaryDirectory(prefix="memory-prepare-test-", dir=Path.home()) as work:
+        yield Path(work)
+
+
+def _message(mid, role, text, second):
+    return {
+        "timestamp": f"2026-01-01T12:00:0{second}Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": role,
+            "id": mid,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+        },
+    }
+
+
+def _source(root):
+    source = root / "rollout-synthetic.jsonl"
+    rows = [
+        {
+            "timestamp": "2026-01-01T12:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "native-prepare-synthetic",
+                "timestamp": "2026-01-01T12:00:00.000Z",
+                "cwd": "/synthetic/project",
+                "originator": "cli",
+                "cli_version": "fixture",
+            },
+        },
+        _message("question", "user", "Synthetic question Монгол 🦀", 1),
+        _message("answer", "assistant", "Synthetic answer", 2),
+    ]
+    source.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+    source.chmod(0o600)
+    return source
+
+
+def _receipt(source):
+    raw, identity = bridge._pinned_read(source, bridge._MAX_WIRE, None)
+    return (
+        _fingerprint("codex", source, source, source.name, False),
+        hashlib.sha256(raw).hexdigest(),
+        identity,
+    )
+
+
+def _snapshot(path):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        return list(db.iterdump())
+
+
+def _archives(root):
+    roots = [root / name for name in ("native", "oracle")]
+    for path in roots:
+        path.mkdir(mode=0o700)
+        (path / "data").mkdir(mode=0o700)
+    dbs = [path / "data/conversations.sqlite" for path in roots]
+    with Store(dbs[0]):
+        pass
+    shutil.copyfile(dbs[0], dbs[1])
+    dbs[1].chmod(0o600)
+    return roots, dbs
+
+
+def test_native_prepare_receipt_and_refusals(private_root):
+    source = _source(private_root)
+    artifact, pin, size = bridge._wheel_artifact()
+    binary, _ = bridge._pinned_read(
+        artifact, bridge._MAX_BINARY, pin, executable=True, installed=True
+    )
+    assert len(binary) == size
+    executable = _seal_packet(binary, "memory-codex-first-executable")
+    try:
+        os.fchmod(executable, 0o500)
+        original = source.read_bytes()
+        assert bridge._native_codex_prepare(executable, source) == _receipt(source)
+        with source.open("ab") as stream:
+            stream.write(b"\n")
+        assert bridge._native_codex_prepare(executable, source) == _receipt(source)
+        assert source.read_bytes() == original + b"\n"
+        empty = private_root / "empty.jsonl"
+        empty.touch(mode=0o600)
+        alias = private_root / "alias.jsonl"
+        alias.symlink_to(source)
+        wide = private_root / "wide.jsonl"
+        wide.write_bytes(original)
+        wide.chmod(0o644)
+        wrong = private_root / "wrong.txt"
+        wrong.write_bytes(original)
+        wrong.chmod(0o600)
+        indexed = private_root / "sessions"
+        indexed.mkdir(mode=0o700)
+        indexed_source = indexed / source.name
+        indexed_source.write_bytes(original)
+        indexed_source.chmod(0o600)
+        for denied in (
+            empty,
+            alias,
+            wide,
+            wrong,
+            indexed_source,
+            private_root / "absent.jsonl",
+            Path(source.name),
+        ):
+            assert bridge._native_codex_prepare(executable, denied) is None
+        hardlink = private_root / "hardlink.jsonl"
+        os.link(source, hardlink)
+        assert bridge._native_codex_prepare(executable, source) is None
+        hardlink.unlink()
+        unsealed = os.memfd_create("memory-codex-prepare-packet", os.MFD_ALLOW_SEALING)
+        try:
+            os.write(unsealed, json.dumps({"version": 1, "source": str(source)}).encode())
+            result = subprocess.run(
+                [f"/proc/self/fd/{executable}", "--private-codex-prepare", str(unsealed)],
+                pass_fds=(executable, unsealed),
+                capture_output=True,
+                timeout=5,
+            )
+            assert (result.returncode, result.stdout, result.stderr) == (
+                1,
+                b"",
+                b"codex_prepare_legacy\n",
+            )
+        finally:
+            os.close(unsealed)
+        assert not (private_root / "data").exists()
+    finally:
+        os.close(executable)
+
+
+def test_ordinary_collect_uses_native_prepare_and_matches_old_preflight(private_root, monkeypatch):
+    source = _source(private_root)
+    roots, dbs = _archives(private_root)
+    command = Path(sys.executable).absolute().with_name("ai-memory")
+    assert command.read_bytes().startswith(b"\x7fELF")
+    reads, calls = [], []
+    pinned_read, run_local = bridge._pinned_read, bridge._run_local_rust
+    prepare = bridge._native_codex_prepare
+
+    def read(path, *args, **kwargs):
+        if path == source:
+            reads.append(path)
+        return pinned_read(path, *args, **kwargs)
+
+    def run(argv, **kwargs):
+        if argv[1].startswith("--private-codex-"):
+            calls.append(argv[1])
+            assert Path(argv[0]).readlink().name == "memfd:memory-codex-first-executable (deleted)"
+        return run_local(argv, **kwargs)
+
+    monkeypatch.setattr(bridge, "_pinned_read", read)
+    monkeypatch.setattr(bridge, "_run_local_rust", run)
+    for phase in ("fresh", "append", "replay"):
+        if phase == "append":
+            with source.open("a") as stream:
+                stream.write(
+                    json.dumps(_message("added", "assistant", "Synthetic append", 3)) + "\n"
+                )
+        monkeypatch.chdir(roots[0])
+        calls.clear()
+        reads.clear()
+        with Store(dbs[0], existing=True) as store:
+            actual = bridge.collect_reviewed_codex(store, source, "local")
+        assert actual is not None and actual["unchanged"] is (phase == "replay")
+        assert calls == [
+            "--private-codex-prepare",
+            "--private-codex-decode",
+            "--private-codex-first",
+        ]
+        assert reads == [source]
+        monkeypatch.chdir(roots[1])
+        calls.clear()
+        reads.clear()
+        monkeypatch.setattr(bridge, "_native_codex_prepare", lambda *_: None)
+        with Store(dbs[1], existing=True) as store:
+            expected = bridge.collect_reviewed_codex(store, source, "local")
+        monkeypatch.setattr(bridge, "_native_codex_prepare", prepare)
+        assert actual == expected
+        assert reads == [source, source]
+        assert _snapshot(dbs[0]) == _snapshot(dbs[1])
+        public = subprocess.run(
+            [command, "collect", "codex", source], cwd=roots[0], capture_output=True, timeout=30
+        )
+        assert public.returncode == 0 and public.stderr == b""
+        assert json.loads(public.stdout)["unchanged"] is True
+        assert _snapshot(dbs[0]) == _snapshot(dbs[1])
+
+
+def test_changed_source_after_native_prepare_never_starts_writer(private_root, monkeypatch):
+    source = _source(private_root)
+    roots, dbs = _archives(private_root)
+    monkeypatch.chdir(roots[0])
+    before = _snapshot(dbs[0])
+    decode, run_local = bridge._native_codex_records, bridge._run_local_rust
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1])
+        return run_local(argv, **kwargs)
+
+    def change_after_decode(*args):
+        records = decode(*args)
+        assert records
+        with source.open("ab") as stream:
+            stream.write(b"\n")
+        return records
+
+    monkeypatch.setattr(bridge, "_run_local_rust", run)
+    monkeypatch.setattr(bridge, "_native_codex_records", change_after_decode)
+    with Store(dbs[0], existing=True) as store:
+        assert bridge.collect_reviewed_codex(store, source, "local") is None
+    assert calls == ["--private-codex-prepare", "--private-codex-decode"]
+    assert _snapshot(dbs[0]) == before

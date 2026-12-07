@@ -390,6 +390,52 @@ def _canonical_scalar(records, platform="codex"):
     return True
 
 
+def _native_codex_prepare(executable, selected):
+    """Get a source receipt from the same pinned Rust binary as the writer."""
+    from .rust_sync_finish_cleanup import _seal_packet
+
+    wire = json.dumps({"version": 1, "source": str(selected)}, ensure_ascii=False).encode()
+    fd = _seal_packet(wire, "memory-codex-prepare-packet")
+    try:
+        response = _run_local_rust(
+            [f"/proc/self/fd/{executable}", "--private-codex-prepare", str(fd)],
+            child_errors={"codex_prepare_legacy"},
+            pass_fds=(executable, fd),
+            response_limit=8192,
+            timeout=20,
+        )
+    except _BridgeError:
+        # Older paired binaries and unsupported source scopes remain on
+        # existing Python preflight. No writer has been started.
+        return None
+    finally:
+        os.close(fd)
+    try:
+        payload = json.loads(
+            response, object_pairs_hook=_unique_keys, parse_constant=_invalid_constant
+        )
+        if (
+            isinstance(payload, dict)
+            and payload.keys() == {"version", "fingerprint", "content_sha256", "identity"}
+            and type(payload["version"]) is int
+            and payload["version"] == 1
+            and all(
+                isinstance(payload[key], str) and _SHA.fullmatch(payload[key])
+                for key in ("fingerprint", "content_sha256")
+            )
+            and isinstance(payload["identity"], list)
+            and len(payload["identity"]) == 5
+            and all(type(value) is int for value in payload["identity"])
+            and payload["identity"][0] >= 0
+            and payload["identity"][1] >= 0
+            and 0 < payload["identity"][2] <= _MAX_WIRE
+        ):
+            return payload["fingerprint"], payload["content_sha256"], tuple(payload["identity"])
+    except ValueError:
+        pass
+    return None
+
+
 def _native_codex_records(executable, selected, fingerprint, content_sha256):
     # The sealed reader never receives an archive path or writer lease.
     from .rust_sync_finish_cleanup import _seal_packet
@@ -508,11 +554,15 @@ def collect_reviewed_codex(store, source, account):
             executable = _seal_packet(binary, "memory-codex-first-executable")
             cleanup.callback(os.close, executable)
             os.fchmod(executable, 0o500)
-            source_bytes, before = _pinned_read(selected, _MAX_WIRE, source_pin)
-            if automatic:
-                source_pin = hashlib.sha256(source_bytes).hexdigest()
-            del source_bytes
-            stamp = _fingerprint("codex", selected, selected, selected.name, False)
+            prepared = _native_codex_prepare(executable, selected) if automatic else None
+            if prepared is not None:
+                stamp, source_pin, before = prepared
+            else:
+                source_bytes, before = _pinned_read(selected, _MAX_WIRE, source_pin)
+                if automatic:
+                    source_pin = hashlib.sha256(source_bytes).hexdigest()
+                del source_bytes
+                stamp = _fingerprint("codex", selected, selected, selected.name, False)
             records = (
                 _native_codex_records(executable, selected, stamp, source_pin)
                 if automatic
