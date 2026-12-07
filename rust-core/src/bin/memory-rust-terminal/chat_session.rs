@@ -357,6 +357,45 @@ impl Archive<'_, '_> {
     }
 }
 
+// Reuse the admitted archive's query-only navigator in the raw prompt.
+pub(super) fn prompt_archive(
+    owner: &LocalOwner,
+    command: ArchiveCommand,
+) -> Result<ChatNavigator, &'static str> {
+    let archive = Archive::Owner(owner);
+    match command {
+        ArchiveCommand::Chats => archive.navigator(MAX_ITEMS, List::All),
+        ArchiveCommand::Search(query) => archive.navigator(MAX_ITEMS, List::Search(&query)),
+        ArchiveCommand::Provider(provider) => {
+            archive.navigator(MAX_ITEMS, List::Provider(provider))
+        }
+        _ => Err("invalid_archive_command"),
+    }
+}
+
+pub(super) fn prompt_archive_key(
+    owner: &LocalOwner,
+    navigator: &mut ChatNavigator,
+    key: Key,
+) -> Result<bool, &'static str> {
+    owner.check()?;
+    if key == Key::Quit || (key == Key::Back && !navigator.is_reading()) {
+        return Ok(true);
+    }
+    if let Some(Effect::LoadMessages(request)) = navigator.key(key) {
+        let revision = navigator.selected_revision();
+        if owner
+            .read(|tx| load_page(tx, request, revision))
+            .and_then(|page| navigator.load_messages(&page))
+            .is_err()
+        {
+            navigator.fail_messages();
+        }
+    }
+    owner.check()?;
+    Ok(false)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SnapshotSummary {
     chats: u64,

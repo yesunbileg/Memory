@@ -342,6 +342,10 @@ impl ChatNavigator {
         });
     }
 
+    pub fn is_reading(&self) -> bool {
+        self.reader.is_some()
+    }
+
     pub fn selected_revision(&self) -> Option<i64> {
         self.chats.get(self.selected).map(|row| row.revision)
     }

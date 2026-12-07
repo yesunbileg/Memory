@@ -2,11 +2,12 @@
 
 use crate::{
     archive_picker::{BracketPaste, Key, paste_first_line, read_key},
-    chat_session::{LocalOwner, SnapshotSummary},
+    chat_session::{LocalOwner, SnapshotSummary, prompt_archive, prompt_archive_key},
     inline_reader::{Terminal, size},
     installed_mem::trusted_shim,
     local_flow::wrap,
 };
+use memory_rust_catalog::terminal_chat::{ArchiveCommand, ChatNavigator, Key as ArchiveKey};
 use serde::Deserialize;
 use std::{
     io::{self, Read, Write},
@@ -271,6 +272,7 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
     let mut banner =
         String::from("Rust owns this limited prompt. No configured provider or automatic sync.");
     let mut dashboard: Vec<String> = Vec::new();
+    let mut archive: Option<ChatNavigator> = None;
     let mut counter = 0;
     let mut previous_size = None;
     loop {
@@ -279,29 +281,62 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             return Err(IO);
         }
         if previous_size != Some(dimensions) {
-            write!(
-                out,
-                "\x1b[H\x1b[2J\x1b[1mMemory | native prompt pilot\x1b[0m\r\n"
-            )
-            .map_err(|_| IO)?;
-            for line in dashboard
-                .iter()
-                .chain(std::iter::once(&banner))
-                .flat_map(|text| wrap(text, width))
-                .take(height.saturating_sub(4))
-            {
-                write!(out, "{line}\r\n").map_err(|_| IO)?;
+            if let Some(nav) = archive.as_ref() {
+                owner.check()?;
+                out.write_all(b"\x1b[H\x1b[2J\x1b[?25l").map_err(|_| IO)?;
+                if width >= 32 && height >= 11 {
+                    let frame = nav.render(width, height - 1);
+                    out.write_all(frame.replace('\n', "\r\n").as_bytes())
+                        .map_err(|_| IO)?;
+                    write!(out, "\x1b[{height};1HEsc: back  q: return to prompt")
+                        .map_err(|_| IO)?;
+                } else {
+                    out.write_all(b"Resize or Esc to return.").map_err(|_| IO)?;
+                }
+                out.flush().map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else {
+                write!(
+                    out,
+                    "\x1b[H\x1b[2J\x1b[1mMemory | native prompt pilot\x1b[0m\r\n"
+                )
+                .map_err(|_| IO)?;
+                for line in dashboard
+                    .iter()
+                    .chain(std::iter::once(&banner))
+                    .flat_map(|text| wrap(text, width))
+                    .take(height.saturating_sub(4))
+                {
+                    write!(out, "{line}\r\n").map_err(|_| IO)?;
+                }
+                let hint = if width >= 40 {
+                    "/archive · /dashboard · /auto · /exit"
+                } else {
+                    "/archive · /exit"
+                };
+                write!(out, "\x1b[{};1H{hint}", height - 1).map_err(|_| IO)?;
+                editor.paint(&mut out, width, height).map_err(|_| IO)?;
+                out.flush().map_err(|_| IO)?;
+                previous_size = Some(dimensions);
             }
-            write!(out, "\x1b[{};1H/dashboard · /auto off · /exit", height - 1).map_err(|_| IO)?;
-            editor.paint(&mut out, width, height).map_err(|_| IO)?;
-            out.flush().map_err(|_| IO)?;
-            previous_size = Some(dimensions);
         }
         let event = read_key(&mut input).map_err(|_| IO)?;
         if event == Key::Skip {
             continue;
         }
         previous_size = None;
+        if let Some(nav) = archive.as_mut() {
+            if event == Key::Paste {
+                let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+                continue;
+            }
+            if let Some(key) = archive_key(event) {
+                if prompt_archive_key(owner, nav, key)? {
+                    archive = None;
+                }
+            }
+            continue;
+        }
         match event {
             Key::Text(ch) => editor.insert([ch]),
             Key::Left => editor.cursor = editor.cursor.saturating_sub(1),
@@ -347,6 +382,15 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     continue;
                 }
                 owner.check()?;
+                if let Some(
+                    command @ (ArchiveCommand::Chats
+                    | ArchiveCommand::Search(_)
+                    | ArchiveCommand::Provider(_)),
+                ) = ArchiveCommand::decode(cmd.as_bytes())
+                {
+                    archive = Some(prompt_archive(owner, command)?);
+                    continue;
+                }
                 let (name, args) = split_prompt(&cmd);
                 match (name, args) {
                     ("/exit" | "/quit", "") => return Ok(()),
@@ -393,6 +437,21 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             _ => {}
         }
     }
+}
+
+fn archive_key(key: Key) -> Option<ArchiveKey> {
+    Some(match key {
+        Key::Up | Key::Text('k') => ArchiveKey::Up,
+        Key::Down | Key::Text('j') => ArchiveKey::Down,
+        Key::Apply => ArchiveKey::Open,
+        Key::Cancel | Key::Left | Key::Text('h') => ArchiveKey::Back,
+        Key::PageUp | Key::Text('[') => ArchiveKey::PreviousPage,
+        Key::PageDown | Key::Text(']') => ArchiveKey::NextPage,
+        Key::WheelUp | Key::Text('u') => ArchiveKey::ScrollUp,
+        Key::WheelDown | Key::Text('d') => ArchiveKey::ScrollDown,
+        Key::Eof | Key::Text('q') => ArchiveKey::Quit,
+        _ => return None,
+    })
 }
 
 fn split_prompt(text: &str) -> (&str, &str) {
