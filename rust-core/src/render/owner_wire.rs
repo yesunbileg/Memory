@@ -6,6 +6,9 @@ use super::{
 use crate::detector::prose_negative;
 use serde::Deserialize;
 
+#[path = "publication_compare.rs"]
+mod publication_compare;
+
 pub const MAX_OWNER_PACKET: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -54,8 +57,11 @@ pub fn render_masked_owner_packet(input: &[u8]) -> Result<String, RenderError> {
     if input.len() > MAX_OWNER_PACKET {
         return Err(RenderError::OutputTooLarge);
     }
-    let packet: Envelope =
-        serde_json::from_slice(input).map_err(|_| RenderError::InvalidStructure)?;
+    let packet: Envelope = match serde_json::from_slice(input) {
+        Ok(packet) => packet,
+        // The separate strict comparison envelope can emit only structural IDs.
+        Err(_) => return publication_compare::compare_packet(input),
+    };
     match packet.version {
         1 if packet.proof_policy.is_none()
             && packet.messages.iter().all(|m| m.body_admission.is_none()) => {}

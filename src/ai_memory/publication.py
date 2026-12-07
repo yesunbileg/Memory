@@ -1,6 +1,8 @@
 """Archive-local queries and inventory observations for NotebookLM publication state."""
 
 import json
+import os
+import subprocess
 import re
 import time
 
@@ -78,6 +80,81 @@ def _chat_sections(snapshot):
     return sections
 
 
+_MAX_COMPARISON_WIRE = 16 * 1024 * 1024
+_CHAT_ID = re.compile(r"[A-Z]{2}-[A-F0-9]{16}\Z")
+
+
+def _native_unchanged_sections(old_snapshot, current_snapshot, old_sha256):
+    """Compare only already-masked snapshots; return structural IDs, never text."""
+    from ._native_helpers import bundled_helper
+
+    try:
+        binary = bundled_helper("memory-rust-cli")
+        if binary is None or len(old_snapshot) + len(current_snapshot) > _MAX_COMPARISON_WIRE:
+            return None
+        packet = json.dumps(
+            {
+                "version": 3,
+                "operation": "compare_publication_sections",
+                "old_sha256": old_sha256,
+                "old_snapshot": bytes(old_snapshot).decode(),
+                "current_snapshot": current_snapshot,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+        if len(packet) > _MAX_COMPARISON_WIRE:
+            return None
+        result = subprocess.run(
+            [binary, "--render-masked-outbound"],
+            input=packet,
+            capture_output=True,
+            check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            timeout=3,
+        )
+        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_COMPARISON_WIRE:
+            return None
+        ids = json.loads(result.stdout)
+        if (
+            type(ids) is not list
+            or any(type(id_) is not str or not _CHAT_ID.fullmatch(id_) for id_ in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            return None
+        return ids
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
+        return None
+
+
+def _comparison_witness(db, source):
+    """Reobserve revision/hash and dirty membership before accepting a comparison."""
+    row = db.execute(
+        "SELECT revision,content_hash,state FROM segments WHERE id=?",
+        (source["segment_id"],),
+    ).fetchone()
+    if (
+        row is None
+        or row["state"] == "retired"
+        or row["revision"] != source["revision"]
+        or row["content_hash"] != source["content_hash"]
+        or source["source_revision"] > row["revision"]
+    ):
+        return None
+    signature = (
+        source["source_revision"], source["sha256"], row["revision"], row["content_hash"]
+    )
+    if not row["content_hash"]:
+        revisions = db.execute(
+            """SELECT m.id,m.content_hash,c.revision FROM segment_messages sm
+            JOIN messages m ON m.id=sm.message_id JOIN conversations c ON c.id=m.conversation_id
+            WHERE sm.segment_id=? ORDER BY sm.position""",
+            (source["segment_id"],),
+        )
+        signature += tuple(tuple(row) for row in revisions)
+    return signature
+
+
 def published_message_counts(store, sources, *, comparison_cache=None):
     """Count messages in ready sources whose chat sections still match the archive."""
     from .segments import SegmentBuilder
@@ -90,15 +167,9 @@ def published_message_counts(store, sources, *, comparison_cache=None):
         if segment_id in current:
             continue
         content_hash = source["content_hash"]
-        signature = (source["sha256"], content_hash)
-        if not content_hash:
-            revisions = db.execute(
-                """SELECT m.id,m.content_hash,c.revision FROM segment_messages sm
-                JOIN messages m ON m.id=sm.message_id JOIN conversations c ON c.id=m.conversation_id
-                WHERE sm.segment_id=? ORDER BY sm.position""",
-                (segment_id,),
-            )
-            signature += tuple(tuple(row) for row in revisions)
+        signature = _comparison_witness(db, source)
+        if signature is None:
+            continue
         cached = comparison_cache.get(segment_id) if comparison_cache is not None else None
         if cached and cached[0] == signature:
             unchanged[segment_id] = cached[1]
@@ -109,22 +180,35 @@ def published_message_counts(store, sources, *, comparison_cache=None):
         ).fetchone()
         if not row or snapshot_sha256(row[0]) != source["sha256"]:
             continue
-        old = _chat_sections(bytes(row[0]).decode())
-        new = _chat_sections(
-            SegmentBuilder(store).render_outbound(
-                segment_id,
-                refresh_metadata=not content_hash,
-            )
+        snapshot = SegmentBuilder(store).render_outbound(
+            segment_id,
+            refresh_metadata=not content_hash,
         )
-        unchanged[segment_id] = [
-            chat_id for chat_id, parts in new.items() if old.get(chat_id) == parts
-        ]
+        matches = _native_unchanged_sections(row[0], snapshot, source["sha256"])
+        if matches is None:
+            # Older/absent helpers and oversized requests retain the portable path.
+            old = _chat_sections(bytes(row[0]).decode())
+            new = _chat_sections(snapshot)
+            matches = [chat_id for chat_id, parts in new.items() if old.get(chat_id) == parts]
+        if _comparison_witness(db, source) != signature:
+            continue
+        unchanged[segment_id] = matches
         if comparison_cache is not None:
             comparison_cache[segment_id] = signature, unchanged[segment_id]
     if comparison_cache is not None:
         for segment_id in comparison_cache.keys() - unchanged.keys():
             del comparison_cache[segment_id]
 
+    # A formerly current source may have gone stale after the caller observed
+    # its revision. Never count it as fully published on that old observation.
+    current = {
+        source["segment_id"]
+        for source in sources.values()
+        if source["segment_id"] in current
+        and source["content_hash"]
+        and source["source_revision"] == source["revision"]
+        and _comparison_witness(db, source) is not None
+    }
     return dict(
         db.execute(
             """WITH published AS (
