@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -178,8 +179,53 @@ def test_v1_job_can_reconstruct_original_bytes_without_external_files(tmp_path):
         assert restored["messages"][0]["text"] == fixture["text"]
 
 
-def test_unprovable_pending_backup_never_publishes_an_incomplete_file(tmp_path):
-    from ai_memory.archive_files import backup_archive
+def _assert_backup_refused(store, destination, portable_message, monkeypatch):
+    """Check the actual installed route without assuming Python's error text."""
+    from ai_memory import _native_helpers, archive_files
+    from ai_memory.diagnostics import PublicInputError
+
+    native = _native_helpers.bundled_helper("memory-rust-cli")
+    if native is None:
+        # Portable recovery must retain the detailed legacy refusal contract.
+        with pytest.raises(PublicInputError, match=portable_message):
+            archive_files.backup_archive(store, destination)
+    else:
+        # The native staging command intentionally exports one public failure
+        # rather than private database details. Prove it actually rejected the
+        # malformed archive; a Python fallback or probe failure is not enough.
+        run = subprocess.run
+        rejected = []
+
+        def observe(args, **kwargs):
+            result = run(args, **kwargs)
+            if len(args) > 1 and args[1] == "--owner-backup-staging":
+                assert Path(args[0]) == native
+                assert Path(args[2]) == store.path
+                assert result.returncode != 0
+                rejected.append(Path(args[3]))
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", observe)
+            patch.setattr(
+                archive_files,
+                "_publish_database",
+                lambda *args, **kwargs: pytest.fail("native refusal fell back to Python"),
+            )
+            with pytest.raises(
+                PublicInputError,
+                match="^The verified native backup could not complete; no backup was published$",
+            ):
+                archive_files.backup_archive(store, destination)
+        assert len(rejected) == 1
+        assert not rejected[0].exists()
+        assert not rejected[0].parent.exists()
+    assert not destination.exists()
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not destination.with_name(destination.name + suffix).exists()
+
+
+def test_unprovable_pending_backup_never_publishes_an_incomplete_file(tmp_path, monkeypatch):
 
     with Store(tmp_path / "archive.db") as store:
         store.ingest(conversation())
@@ -190,8 +236,7 @@ def test_unprovable_pending_backup_never_publishes_an_incomplete_file(tmp_path):
                 (row["id"], row["revision"], "SEG-001-r1-aaaaaaaaaaaaaaaa.md"),
             )
         path = tmp_path / "backup.db"
-        with pytest.raises(ValueError, match="snapshot unavailable"):
-            backup_archive(store, path)
+        _assert_backup_refused(store, path, "snapshot unavailable", monkeypatch)
         assert not path.exists()
 
 
@@ -307,8 +352,7 @@ def test_missing_remote_hold_is_backed_up_without_reactivated_restore_job(tmp_pa
         assert backup.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "missing"
 
 
-def test_backup_rejects_wrong_outbound_filename_digest(tmp_path):
-    from ai_memory.archive_files import backup_archive
+def test_backup_rejects_wrong_outbound_filename_digest(tmp_path, monkeypatch):
 
     with Store(tmp_path / "original.db") as store:
         store.ingest(conversation())
@@ -320,8 +364,7 @@ def test_backup_rejects_wrong_outbound_filename_digest(tmp_path):
                 "INSERT INTO sync_jobs(segment_id,revision,title) VALUES(?,?,?)",
                 (seg["id"], seg["revision"], f"{seg['id']}-r{seg['revision']}-aaaaaaaaaaaaaaaa.md"),
             )
-        with pytest.raises(ValueError, match="checksum"):
-            backup_archive(store, tmp_path / "copy.db")
+        _assert_backup_refused(store, tmp_path / "copy.db", "checksum", monkeypatch)
         assert not (tmp_path / "copy.db").exists()
 
 
@@ -488,7 +531,7 @@ async def test_restored_archive_starts_disconnected_and_cannot_remove_original_p
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_portable_backup_and_restore_reject_undecodable_pending_snapshot(tmp_path, legacy):
+def test_portable_backup_and_restore_reject_undecodable_pending_snapshot(tmp_path, legacy, monkeypatch):
     from ai_memory.archive_files import backup_archive, restore_archive, workspace_for
     from ai_memory.diagnostics import PublicInputError
 
@@ -515,8 +558,7 @@ def test_portable_backup_and_restore_reject_undecodable_pending_snapshot(tmp_pat
             store.connection.backup(previous)
 
         new_copy = tmp_path / "new-portable.db"
-        with pytest.raises(PublicInputError, match="Pending snapshot is not valid UTF-8"):
-            backup_archive(store, new_copy)
+        _assert_backup_refused(store, new_copy, "Pending snapshot is not valid UTF-8", monkeypatch)
         assert not new_copy.exists()
 
     old_bytes = prior.read_bytes()
@@ -556,7 +598,7 @@ def test_portable_archive_preserves_preexisting_destination_sidecar(tmp_path, op
 
 
 @pytest.mark.parametrize("operation", ["backup", "restore"])
-def test_portable_archive_rejects_orphan_without_publishing(tmp_path, operation):
+def test_portable_archive_rejects_orphan_without_publishing(tmp_path, operation, monkeypatch):
     from ai_memory.archive_files import backup_archive, restore_archive, workspace_for
     from ai_memory.diagnostics import PublicInputError
 
@@ -576,11 +618,11 @@ def test_portable_archive_rejects_orphan_without_publishing(tmp_path, operation)
         assert db.execute("PRAGMA foreign_key_check").fetchone()[0] == "messages"
     before = source.read_bytes()
 
-    with pytest.raises(PublicInputError, match="Archive integrity check failed"):
-        if operation == "backup":
-            with Store(source, existing=True) as store:
-                backup_archive(store, destination)
-        else:
+    if operation == "backup":
+        with Store(source, existing=True) as store:
+            _assert_backup_refused(store, destination, "Archive integrity check failed", monkeypatch)
+    else:
+        with pytest.raises(PublicInputError, match="Archive integrity check failed"):
             restore_archive(destination, source)
 
     assert source.read_bytes() == before
