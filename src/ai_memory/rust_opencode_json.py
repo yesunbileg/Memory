@@ -263,6 +263,92 @@ def _stable_scope(connection, saved, record, *, configured_key=None):
     )
 
 
+def _native_source_request(executable, command, packet_name, error, body):
+    """Read-only sealed request; it carries no archive path or writer lease."""
+    request = json.dumps(body, allow_nan=False).encode()
+    sealed = _seal_packet(request, packet_name)
+    try:
+        response = _run_local_rust(
+            [f"/proc/self/fd/{executable}", command, str(sealed)],
+            child_errors={error},
+            pass_fds=(executable, sealed),
+            response_limit=8192,
+            timeout=20,
+        )
+    except _BridgeError:
+        return None
+    finally:
+        os.close(sealed)
+    try:
+        result = json.loads(
+            response, object_pairs_hook=_unique_keys, parse_constant=_invalid_constant
+        )
+        if (
+            isinstance(result, dict)
+            and type(result.get("version")) is int
+            and result["version"] == 1
+        ):
+            return result
+    except ValueError:
+        pass
+    return None
+
+
+def _native_select_source(executable, source):
+    # Preserve the caller's home expansion; the child inherits no HOME.
+    expanded = Path(source).expanduser()
+    result = _native_source_request(
+        executable,
+        "--private-opencode-select",
+        "memory-opencode-select-packet",
+        "opencode_select_legacy",
+        {"version": 1, "source": str(expanded)},
+    )
+    if (
+        result is None
+        or result.keys() != {"version", "source", "sqlite_donor", "session_id"}
+        or not isinstance(result["source"], str)
+        or "\x00" in result["source"]
+        or type(result["sqlite_donor"]) is not bool
+    ):
+        return None
+    selected = Path(result["source"])
+    donor = result["sqlite_donor"]
+    sid = result["session_id"]
+    if not selected.is_absolute() or selected != Path(os.path.abspath(expanded)):
+        return None
+    if donor:
+        if selected.name != "opencode.db" or sid is not None:
+            return None
+    elif (
+        not isinstance(sid, str)
+        or not re.fullmatch(r"ses_[a-zA-Z0-9_-]{1,124}", sid)
+        or selected.name != sid + ".json"
+    ):
+        return None
+    return selected, donor, sid
+
+
+def _native_witness(executable, selected, *, sqlite_donor):
+    result = _native_source_request(
+        executable,
+        "--private-opencode-witness",
+        "memory-opencode-witness-packet",
+        "opencode_witness_legacy",
+        {"version": 1, "source": str(selected), "sqlite_donor": sqlite_donor},
+    )
+    if (
+        result is not None
+        and result.keys() == {"version", "fingerprint", "content_sha256"}
+        and all(
+            isinstance(result[key], str) and _SHA.fullmatch(result[key])
+            for key in ("fingerprint", "content_sha256")
+        )
+    ):
+        return result["fingerprint"], result["content_sha256"]
+    return None
+
+
 def _native_records(executable, selected, measured, *, sqlite_donor):
     request = json.dumps(
         {
@@ -339,18 +425,24 @@ def collect_wheel_opencode(store, source, account):
             or stat.S_IMODE(current.st_mode) != 0o600
         ):
             return None
-        selected = selected_source(source)
-        sqlite_donor = selected.name == "opencode.db"
-        if sqlite_donor:
-            sid = None
-            witness = _closed_sqlite_witness
-        else:
-            _, sid = _layout(selected)
-            witness = _graph_witness
         with archive_lock(archive), ExitStack() as cleanup:
             lease = current_archive_lock_fd(archive)
             if lease is None:
                 return None
+            binary, _ = _pinned_read(artifact, _MAX_BINARY, pin, executable=True, installed=True)
+            if len(binary) != wheel_size:
+                return None
+            executable = _seal_packet(binary, "memory-opencode-json-executable")
+            cleanup.callback(os.close, executable)
+            os.fchmod(executable, 0o500)
+            selection = _native_select_source(executable, source)
+            if selection is None:
+                selected = selected_source(source)
+                sqlite_donor = selected.name == "opencode.db"
+                sid = None if sqlite_donor else _layout(selected)[1]
+            else:
+                selected, sqlite_donor, sid = selection
+            witness = _closed_sqlite_witness if sqlite_donor else _graph_witness
             configured_local = None
             owner_version = store.connection.execute("PRAGMA main.data_version").fetchone()[0]
             if not _offline_local(store.connection):
@@ -385,15 +477,10 @@ def collect_wheel_opencode(store, source, account):
             ):
                 # Preserve legacy no-Node replay outside the native donor scope.
                 return None
-            measured = witness(selected)
+            native = _native_witness(executable, selected, sqlite_donor=sqlite_donor)
+            measured = native if native is not None else witness(selected)
             if measured[0] != fingerprint:
                 return None
-            binary, _ = _pinned_read(artifact, _MAX_BINARY, pin, executable=True, installed=True)
-            if len(binary) != wheel_size:
-                return None
-            executable = _seal_packet(binary, "memory-opencode-json-executable")
-            cleanup.callback(os.close, executable)
-            os.fchmod(executable, 0o500)
             if replay:
                 records = []
             else:
@@ -402,7 +489,13 @@ def collect_wheel_opencode(store, source, account):
                     if configured_local is not None:
                         return None
                     records = collect("opencode", selected, account="local")
-            if measured != witness(selected) or (
+            # Do not downgrade an unavailable or changed final native receipt.
+            final = (
+                _native_witness(executable, selected, sqlite_donor=sqlite_donor)
+                if native is not None
+                else witness(selected)
+            )
+            if measured != final or (
                 not replay
                 and (
                     not _canonical_scalar(records, "opencode")

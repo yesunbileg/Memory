@@ -66,6 +66,12 @@ fn run() -> Result<(), &'static str> {
         Some("--private-codex-decode") => {
             memory_rust_catalog::import_writer::codex_rollout_decode::run_private_decode(&fd)?
         }
+        Some("--private-opencode-select") => {
+            memory_rust_catalog::import_writer::opencode_json_rollout::run_private_select(&fd)?
+        }
+        Some("--private-opencode-witness") => {
+            memory_rust_catalog::import_writer::opencode_json_rollout::run_private_witness(&fd)?
+        }
         Some("--private-opencode-decode") => {
             memory_rust_catalog::import_writer::opencode_json_decode::run_private_decode(&fd)?
         }

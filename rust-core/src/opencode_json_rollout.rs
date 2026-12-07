@@ -324,6 +324,79 @@ pub(super) fn sqlite_image(source: &Path) -> Result<((String, String), Vec<u8>)>
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SelectSourceRequest {
+    version: u8,
+    source: PathBuf,
+}
+
+/// Select only the explicit modern JSON session or closed SQLite donor path.
+/// No archive access, source-byte reads, or writer admission.
+pub fn run_private_select(fd: &str) -> std::result::Result<Value, &'static str> {
+    let inner = || -> Result<Value> {
+        let raw = sealed_archive_packet(fd, "memory-opencode-select-packet")?;
+        let request: SelectSourceRequest = serde_json::from_slice(&raw).map_err(|_| NO)?;
+        let spelling = request.source.as_os_str().as_encoded_bytes();
+        if request.version != 1
+            || spelling.is_empty()
+            || (spelling.starts_with(b"//") && !spelling.starts_with(b"///"))
+        {
+            return Err(NO);
+        }
+        let (selected, sqlite_donor) = select_explicit_opencode_source(&request.source).ok_or(NO)?;
+        if !fs::symlink_metadata(&selected).map_err(|_| NO)?.is_file() {
+            return Err(NO);
+        }
+        let session_id = if sqlite_donor {
+            None
+        } else {
+            let (storage, sid) = prepare_explicit_json_source(&selected).ok_or(NO)?;
+            strict_dir(selected.parent().ok_or(NO)?)?;
+            strict_dir(storage)?;
+            Some(sid)
+        };
+        Ok(json!({
+            "version": 1,
+            "source": selected.to_str().ok_or(NO)?,
+            "sqlite_donor": sqlite_donor,
+            "session_id": session_id
+        }))
+    };
+    inner().map_err(|_| "opencode_select_legacy")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WitnessRequest {
+    version: u8,
+    source: PathBuf,
+    sqlite_donor: bool,
+}
+
+/// Read-only exact dependency receipt before and after normalization.
+/// The writer repeats its independent transaction fences.
+pub fn run_private_witness(fd: &str) -> std::result::Result<Value, &'static str> {
+    let inner = || -> Result<Value> {
+        let raw = sealed_archive_packet(fd, "memory-opencode-witness-packet")?;
+        let request: WitnessRequest = serde_json::from_slice(&raw).map_err(|_| NO)?;
+        if request.version != 1 {
+            return Err(NO);
+        }
+        let (fingerprint, content_sha256) = if request.sqlite_donor {
+            sqlite_witness(&request.source)?
+        } else {
+            witness(&request.source)?
+        };
+        Ok(json!({
+            "version": 1,
+            "fingerprint": fingerprint,
+            "content_sha256": content_sha256
+        }))
+    };
+    inner().map_err(|_| "opencode_witness_legacy")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     version: u8,
     archive: PathBuf,
