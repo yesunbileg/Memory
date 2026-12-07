@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+mod conversation_metadata;
 mod provision;
 mod transport;
 pub use provision::{assess_portable, provision_portable};
@@ -321,6 +322,19 @@ impl IsolatedOwner {
                 Some(id) => crate::show::live_show_pretty(tx, id),
                 None => crate::archive_status::cli_pretty(tx, true),
             }
+        })
+    }
+
+    fn read_conversation_metadata(
+        &self,
+        expected: &str,
+        chat_id: &str,
+    ) -> Result<crate::CatalogResult<Vec<u8>>> {
+        read_snapshot(&self.paths, |tx, identity| {
+            if expected != identity {
+                return Err("archive_changed");
+            }
+            conversation_metadata::project(tx, chat_id)
         })
     }
 
@@ -1002,6 +1016,121 @@ mod tests {
         }
         assert_eq!(owner.db.total_changes(), changes);
         assert_eq!(fixture.state().0, 1);
+    }
+
+    #[test]
+    fn protected_metadata_matches_store_without_reading_messages() {
+        use std::{
+            io::{Read, Write},
+            net::Shutdown,
+        };
+        let fixture = Fixture::new();
+        let mut owner = fixture.owner();
+        owner.commit_browser(INSTANCE, &packet()[..1]).unwrap();
+        let id: String = owner
+            .db
+            .query_row("SELECT id FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        let mut expected = read_snapshot(&owner.paths, |tx, _| crate::show::live_show(tx, &id))
+            .unwrap()
+            .unwrap();
+        expected.as_object_mut().unwrap().remove("messages");
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove("snapshot_conflicts");
+        if let Some(python) = std::env::var_os("MEMORY_METADATA_ORACLE_PYTHON") {
+            let output = std::process::Command::new(python)
+                .args(["-c", "import json,sqlite3,sys; from pathlib import Path; from ai_memory.store import Store; s=Store.__new__(Store); s.connection=sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True); s.connection.row_factory=sqlite3.Row; print(json.dumps(s.conversation_metadata(sys.argv[2]))); s.connection.close()"])
+                .arg(fixture.0.join(DB)).arg(&id)
+                .env("PYTHONPATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("../src"))
+                .env("PYTHONDONTWRITEBYTECODE", "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "Python metadata oracle failed: {:?}",
+                output.stderr
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                expected
+            );
+            eprintln!("STORE_METADATA_ORACLE_PASS");
+        }
+        owner
+            .db
+            .execute("UPDATE messages SET text=x'ff'", [])
+            .unwrap();
+        assert!(
+            read_snapshot(&owner.paths, |tx, _| crate::show::live_show(tx, &id))
+                .unwrap()
+                .is_err()
+        );
+        let changes = owner.db.total_changes();
+        let exchange = |owner: &mut IsolatedOwner, data: Value| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let payload = serde_json::to_vec(&data).unwrap();
+            client
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .unwrap();
+            client.write_all(&payload).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            transport::serve_authenticated(server, owner).unwrap();
+            let mut len = [0_u8; 4];
+            client.read_exact(&mut len).unwrap();
+            let mut encoded = vec![0; u32::from_be_bytes(len) as usize];
+            client.read_exact(&mut encoded).unwrap();
+            serde_json::from_slice::<Value>(&encoded).unwrap()
+        };
+        let request = |instance: &str, chat: &str| json!({"version":1,"op":"conversation_metadata","archive_instance_id":instance,"chat_id":chat});
+        let answer = exchange(&mut owner, request(INSTANCE, &id));
+        assert_eq!(answer["archive_instance_id"], INSTANCE);
+        assert_eq!(answer["projection"], "conversation_metadata");
+        assert_eq!(answer["chat_id"], id);
+        let parsed: Value = serde_json::from_str(answer["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed, expected);
+        assert!(parsed.get("messages").is_none());
+        assert_eq!(exchange(&mut owner, request(INSTANCE, &id)), answer);
+        for (archive, chat, error) in [
+            (OTHER, id.as_str(), "archive_changed"),
+            (INSTANCE, "missing", "chat_missing"),
+            (INSTANCE, "", "invalid_request"),
+        ] {
+            assert_eq!(
+                exchange(&mut owner, request(archive, chat)),
+                json!({"version":1,"error":error})
+            );
+        }
+        assert_eq!(owner.db.total_changes(), changes);
+        owner
+            .db
+            .execute("UPDATE conversations SET models='not-json'", [])
+            .unwrap();
+        assert_eq!(
+            exchange(&mut owner, request(INSTANCE, &id)),
+            json!({"version":1,"error":"projection_unsupported"})
+        );
+        owner
+            .db
+            .execute(
+                "UPDATE conversations SET models='[]',title=printf('%.*c',1048577,'x')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            exchange(&mut owner, request(INSTANCE, &id)),
+            json!({"version":1,"error":"projection_too_large"})
+        );
+        owner
+            .db
+            .execute(
+                "INSERT INTO settings VALUES ('notebook_id','\"synthetic-bound\"')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            exchange(&mut owner, request(INSTANCE, &id)),
+            json!({"version":1,"error":"unsupported_state"})
+        );
     }
 
     #[test]

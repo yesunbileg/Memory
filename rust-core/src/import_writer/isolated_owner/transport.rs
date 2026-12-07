@@ -50,6 +50,11 @@ enum Lookup {
         archive_instance_id: String,
         chat_id: String,
     },
+    ConversationMetadata {
+        version: u32,
+        archive_instance_id: String,
+        chat_id: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -78,11 +83,18 @@ impl Request {
                     archive_instance_id,
                 },
             ) => *version == VERSION && valid_identity(archive_instance_id),
-            Self::Lookup(Lookup::Show {
-                version,
-                archive_instance_id,
-                chat_id,
-            }) => {
+            Self::Lookup(
+                Lookup::Show {
+                    version,
+                    archive_instance_id,
+                    chat_id,
+                }
+                | Lookup::ConversationMetadata {
+                    version,
+                    archive_instance_id,
+                    chat_id,
+                },
+            ) => {
                 *version == VERSION
                     && valid_identity(archive_instance_id)
                     && !chat_id.is_empty()
@@ -352,6 +364,16 @@ pub(super) fn serve_authenticated(
             "show",
             Some(&chat_id),
             owner.read_projection(&archive_instance_id, Some(&chat_id)),
+        ),
+        Ok(Request::Lookup(Lookup::ConversationMetadata {
+            archive_instance_id,
+            chat_id,
+            ..
+        })) => project(
+            &archive_instance_id,
+            "conversation_metadata",
+            Some(&chat_id),
+            owner.read_conversation_metadata(&archive_instance_id, &chat_id),
         ),
         Ok(Request::Lookup(lookup @ (Lookup::Identity { .. } | Lookup::Check { .. }))) => {
             let expected = if let Lookup::Check {
