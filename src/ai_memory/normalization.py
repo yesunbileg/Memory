@@ -121,39 +121,144 @@ def _codex_record_alias(message: dict) -> str | None:
     return f"codex-record:{signature}"
 
 
-def _native_part_plans(messages: list) -> list | None:
-    """Batch source-independent multipart selection through the installed helper."""
-    # Lazy import: hooks imports collectors, which imports this module.
-    from .hooks import _hook_binary
+# Keep native requests bounded by projected structure, not conversation text.
+# An oversized or nonstandard individual message uses its existing Python path.
+_PLAN_BYTES = 1024 * 1024
+_PLAN_PARTS = 4096
+_LEGACY_PLAN = object()
+_KINDS = ("text", "progress", "thinking_summary")
 
-    binary = _hook_binary()
-    if binary is None:
+
+class _LegacyProjection(Exception):
+    """A relevant value needs the original Python comparison semantics."""
+
+
+def _marker(value: Any, allowed: tuple[str, ...]) -> str | None:
+    if type(value) is str:
+        return value if value in allowed else None
+    if type(value) in (type(None), bool, int, float):
         return None
-    limit = 16 * 1024 * 1024
+    # Preserve legacy exceptions for unhashable role/channel/kind, as well as
+    # custom Python equality semantics, rather than silently coercing them.
+    raise _LegacyProjection()
+
+
+def _has_text(value: Any) -> bool:
+    if isinstance(value, str) and type(value) is not str:
+        raise _LegacyProjection()
+    return type(value) is str and bool(value)
+
+
+def _project_message(message: Any) -> list | None:
+    if not isinstance(message, dict):
+        return None
+    if type(message) is not dict:
+        raise _LegacyProjection()
+    meta = message.get("metadata")
+    if isinstance(meta, dict) and type(meta) is not dict:
+        raise _LegacyProjection()
+    if not isinstance(meta, dict):
+        meta = {}
+    parts = message.get("parts")
+    projected = None
+    if isinstance(parts, list):
+        if type(parts) is not list or len(parts) > _PLAN_PARTS:
+            raise _LegacyProjection()
+        projected = []
+        for part in parts:
+            if not isinstance(part, dict):
+                projected.append(None)
+                continue
+            if type(part) is not dict:
+                raise _LegacyProjection()
+            projected.append([
+                _marker(part.get("type"), ("text", "thinking")),
+                _marker(part.get("visibility"), ("hidden", "ui")),
+                _has_text(part.get("text")),
+                part.get("synthetic") is True,
+                part.get("ignored") is True,
+            ])
+    return [
+        _marker(message.get("role"), ("user", "assistant")),
+        _marker(meta.get("visibility"), ("hidden", "ui")),
+        _marker(meta.get("source"), ("response_item.agent_message",)),
+        _marker(meta.get("channel"), ("analysis", "justify", "confidence")),
+        _marker(meta.get("kind", "text"), _KINDS),
+        _has_text(message.get("content")),
+        projected,
+    ]
+
+
+def _run_visible_batch(binary, payload: bytes, count: int) -> list:
     try:
-        payload = json.dumps(messages, ensure_ascii=False, allow_nan=False,
-                             separators=(",", ":")).encode("utf-8")
-        if len(payload) > limit:
-            raise ValueError()
         result = subprocess.run(
-            [binary, "--part-groups", "v1"],
+            [binary, "--visible-plans", "v2"],
             input=payload,
             capture_output=True,
             timeout=10,
             env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
             check=False,
         )
-        if result.returncode or result.stderr or len(result.stdout) > limit + 1024:
+        if result.returncode or result.stderr or len(result.stdout) > _PLAN_BYTES * 4:
             raise ValueError()
         reply = json.loads(result.stdout)
-        if (not isinstance(reply, dict) or set(reply) != {"version", "route"}
-                or type(reply["version"]) is not int or reply["version"] != 1
-                or not isinstance(reply["route"], list)
-                or len(reply["route"]) != len(messages)):
+        if (
+            not isinstance(reply, dict) or set(reply) != {"version", "route"}
+            or type(reply["version"]) is not int or reply["version"] != 1
+            or not isinstance(reply["route"], list) or len(reply["route"]) != count
+        ):
             raise ValueError()
+        for plan in reply["route"]:
+            if plan is None:
+                continue
+            if (
+                not isinstance(plan, list) or len(plan) != 2
+                or not isinstance(plan[0], list)
+                or plan[1] not in (None, *_KINDS)
+                or (plan[0] and plan[1] is not None)
+            ):
+                raise ValueError()
         return reply["route"]
     except (OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired):
         raise ValueError("Invalid native multipart plan") from None
+
+
+def _native_part_plans(messages: list) -> list | None:
+    """Native message admission and visible groups, in bounded private batches."""
+    from .hooks import _hook_binary
+
+    binary = _hook_binary()
+    if binary is None:
+        return None
+    plans = [_LEGACY_PLAN] * len(messages)
+    frames: list[bytes] = []
+    positions: list[int] = []
+    size = 2
+
+    def flush():
+        nonlocal size
+        if frames:
+            reply = _run_visible_batch(binary, b"[" + b",".join(frames) + b"]", len(frames))
+            for index, plan in zip(positions, reply, strict=True):
+                plans[index] = plan
+            frames.clear()
+            positions.clear()
+            size = 2
+
+    for index, message in enumerate(messages):
+        try:
+            frame = json.dumps(_project_message(message), separators=(",", ":")).encode("ascii")
+        except _LegacyProjection:
+            continue
+        if len(frame) + 2 > _PLAN_BYTES:
+            continue
+        if size + len(frame) + 1 > _PLAN_BYTES:
+            flush()
+        size += len(frame) + 1
+        frames.append(frame)
+        positions.append(index)
+    flush()
+    return plans
 
 
 def _planned_groups(parts: list, plan: Any) -> list[tuple[str, str, str | None]]:
@@ -209,16 +314,23 @@ def normalize_conversation(raw: dict, platform: str, account: str) -> dict:
     platform = platform.lower()
     plans = _native_part_plans(raw["messages"])
     for message_index, message in enumerate(raw["messages"]):
-        if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
+        plan = plans[message_index] if plans is not None else _LEGACY_PLAN
+        if plan is None:
             continue
+        if plan is _LEGACY_PLAN:
+            if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
+                continue
+        elif not isinstance(message, dict):
+            raise ValueError("Invalid native multipart plan")
         meta = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
-        if (
-            meta.get("visibility") == "hidden"
-            or meta.get("source") == "response_item.agent_message"
-        ):
-            continue
-        if meta.get("channel") in {"analysis", "justify", "confidence"}:
-            continue
+        if plan is _LEGACY_PLAN:
+            if (
+                meta.get("visibility") == "hidden"
+                or meta.get("source") == "response_item.agent_message"
+            ):
+                continue
+            if meta.get("channel") in {"analysis", "justify", "confidence"}:
+                continue
         model = _string(message.get("model"))
         mirror = meta.get("mirror") if platform == "codex" else None
         mirror_id = (
@@ -246,8 +358,19 @@ def normalize_conversation(raw: dict, platform: str, account: str) -> dict:
 
         groups: list[tuple[str, str, str | None]] = []
         parts = message.get("parts")
-        if isinstance(parts, list) and parts and plans is not None:
-            groups = _planned_groups(parts, plans[message_index])
+        if plan is not _LEGACY_PLAN:
+            indices, content_kind = plan
+            if isinstance(parts, list) and parts:
+                if content_kind is not None:
+                    raise ValueError("Invalid native multipart plan")
+                groups = _planned_groups(parts, indices)
+            elif indices:
+                raise ValueError("Invalid native multipart plan")
+            elif content_kind is not None:
+                content = message.get("content")
+                if not isinstance(content, str) or not content:
+                    raise ValueError("Invalid native multipart plan")
+                groups.append((content_kind, content, None))
         elif isinstance(parts, list) and parts:
             for part in parts:
                 if not isinstance(part, dict) or not isinstance(part.get("text"), str):
