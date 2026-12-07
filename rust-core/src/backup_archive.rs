@@ -239,3 +239,162 @@ fn copy_pinned(tx: &Transaction<'_>, destination: &Path) -> Result<PathBuf, &'st
     })?;
     Ok(destination.into())
 }
+
+/// Read-only candidate names, never authorization to unlink. Caller must hold
+/// the WAL lease or supply a closed detached backup; revalidate before deletion.
+#[cfg(target_os = "linux")]
+pub fn snapshot_prune_plan(
+    tx: &Transaction<'_>,
+    directory: &Path,
+) -> Result<Vec<String>, &'static str> {
+    use rustix::fs::{Dir, Mode, OFlags, open, openat};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    crate::valid_archive(tx)?;
+    if !tx
+        .is_readonly(rusqlite::DatabaseName::Main)
+        .unwrap_or(false)
+        || tx
+            .transaction_state(Some(rusqlite::DatabaseName::Main))
+            .ok()
+            != Some(rusqlite::TransactionState::Read)
+        || !tx
+            .pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))
+            .unwrap_or(false)
+        || tx
+            .pragma_query_value(None, "trusted_schema", |r| r.get::<_, bool>(0))
+            .unwrap_or(true)
+    {
+        return Err("unsafe_owner_settings");
+    }
+    let mode: String = tx
+        .query_row("PRAGMA main.journal_mode", [], |r| r.get(0))
+        .map_err(|_| "archive_unavailable")?;
+    if mode == "wal" {
+        crate::validate_live_owner(tx)?;
+    } else if mode != "delete" {
+        return Err("archive_unavailable");
+    }
+    let invalid: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| "archive_integrity_failed")?;
+    if invalid {
+        return Err("archive_integrity_failed");
+    }
+    let dir = match open(
+        directory,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+            return Ok(Vec::new());
+        }
+        Err(_) => return Err("prune_directory_unavailable"),
+    };
+    let info = rustix::fs::fstat(&dir).map_err(|_| "prune_directory_unavailable")?;
+    let uid = rustix::process::geteuid().as_raw();
+    if info.st_uid != uid || info.st_mode & 0o022 != 0 {
+        return Err("prune_directory_unprotected");
+    }
+    let mut candidates = Vec::new();
+    let mut statement = tx
+        .prepare(
+            "SELECT j.stage,j.segment_id,j.revision,o.snapshot,o.sha256
+         FROM main.sync_jobs j LEFT JOIN main.outbound_revisions o
+         ON o.segment_id=j.segment_id AND o.revision=j.revision WHERE j.title=?1 LIMIT 2",
+        )
+        .map_err(|_| "archive_unavailable")?;
+    for entry in Dir::read_from(&dir).map_err(|_| "prune_directory_unavailable")? {
+        let entry = entry.map_err(|_| "prune_directory_unavailable")?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let Some(body) = name
+            .strip_prefix("SEG-")
+            .and_then(|s| s.strip_suffix(".md"))
+        else {
+            continue;
+        };
+        let Some((segment, rest)) = body.split_once("-r") else {
+            continue;
+        };
+        let Some((revision, prefix)) = rest.split_once('-') else {
+            continue;
+        };
+        if segment.is_empty()
+            || revision.is_empty()
+            || !segment.bytes().all(|b| b.is_ascii_digit())
+            || !revision.bytes().all(|b| b.is_ascii_digit())
+            || prefix.len() != 16
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let mut rows = statement.query([name]).map_err(|_| "archive_unavailable")?;
+        let Some(row) = rows.next().map_err(|_| "archive_unavailable")? else {
+            continue;
+        };
+        let (Ok(stage), Ok(segment), Ok(revision), Ok(Some(snapshot)), Ok(Some(sha))) = (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, Option<Vec<u8>>>(3),
+            row.get::<_, Option<String>>(4),
+        ) else {
+            continue;
+        };
+        if rows.next().map_err(|_| "archive_unavailable")?.is_some()
+            || !matches!(stage.as_str(), "done" | "superseded")
+            || name != format!("{segment}-r{revision}-{prefix}.md")
+            || sha != format!("{:x}", Sha256::digest(&snapshot))
+            || !sha.starts_with(prefix)
+        {
+            continue;
+        }
+        let Ok(fd) = openat(
+            &dir,
+            entry.file_name(),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let mut file = fs::File::from(fd);
+        let Ok(before) = file.metadata() else {
+            continue;
+        };
+        if !before.is_file() || before.uid() != uid || before.len() != snapshot.len() as u64 {
+            continue;
+        }
+        let mut buffer = [0u8; 8192];
+        let mut equal = true;
+        for chunk in snapshot.chunks(buffer.len()) {
+            if file.read_exact(&mut buffer[..chunk.len()]).is_err()
+                || &buffer[..chunk.len()] != chunk
+            {
+                equal = false;
+                break;
+            }
+        }
+        if !equal || !matches!(file.read(&mut buffer[..1]), Ok(0)) {
+            continue;
+        }
+        let Ok(after) = file.metadata() else { continue };
+        if before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+        {
+            candidates.push(name.to_owned());
+        }
+    }
+    candidates.sort_unstable();
+    Ok(candidates)
+}
