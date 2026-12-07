@@ -58,6 +58,14 @@ mod linux {
         manifest: Manifest,
     }
 
+    #[derive(Serialize)]
+    pub struct StagePlan {
+        receipt: Verified,
+        manifest_bytes: usize,
+        archive_bytes: u64,
+        offsets: Vec<u64>,
+    }
+
     fn hex_pin(s: &str, len: usize) -> bool {
         s.len() == len
             && s.bytes()
@@ -196,7 +204,7 @@ mod linux {
         zeros(f, (BLOCK - size % BLOCK) % BLOCK)
     }
 
-    fn manifest(f: &mut File, commit: &str) -> Result<Manifest> {
+    fn manifest(f: &mut File, commit: &str) -> Result<(Manifest, usize)> {
         let size = member(f, "manifest.json", 0o644, 2, MAX_MANIFEST)?;
         let mut data = vec![0; size];
         f.read_exact(&mut data).map_err(|_| MANIFEST)?;
@@ -239,7 +247,7 @@ mod linux {
                 return Err(MANIFEST);
             }
         }
-        Ok(m)
+        Ok((m, size))
     }
 
     #[cfg(test)]
@@ -266,11 +274,18 @@ mod linux {
     }
 
     pub fn verify(path: &Path, digest: &str, commit: &str) -> Result<Verified> {
+        Ok(stage_plan(path, digest, commit)?.receipt)
+    }
+
+    /// Plan offsets are captured only from the fully authenticated sealed tar.
+    /// No destination is opened; the caller may reauthenticate and stage it.
+    pub fn stage_plan(path: &Path, digest: &str, commit: &str) -> Result<StagePlan> {
         if !hex_pin(digest, 64) || !hex_pin(commit, 40) {
             return Err("invalid_trust_pin");
         }
         let mut f = snapshot(path, digest)?;
-        let m = manifest(&mut f, commit)?;
+        let (m, manifest_bytes) = manifest(&mut f, commit)?;
+        let mut offsets = Vec::with_capacity(m.binaries.len());
         let mut buffer = vec![0; 1024 * 1024];
         for record in &m.binaries {
             member(
@@ -280,6 +295,7 @@ mod linux {
                 record.bytes,
                 record.bytes,
             )?;
+            offsets.push(f.stream_position().map_err(|_| UNAVAILABLE)?);
             let mut remaining = record.bytes;
             let mut hash = Sha256::new();
             while remaining != 0 {
@@ -302,9 +318,14 @@ mod linux {
         if f.read(&mut buffer[..1]).map_err(|_| UNAVAILABLE)? != 0 {
             return Err(PADDING);
         }
-        Ok(Verified {
-            archive_sha256: digest.to_owned(),
-            manifest: m,
+        Ok(StagePlan {
+            receipt: Verified {
+                archive_sha256: digest.to_owned(),
+                manifest: m,
+            },
+            manifest_bytes,
+            archive_bytes: f.stream_position().map_err(|_| UNAVAILABLE)?,
+            offsets,
         })
     }
 }
@@ -317,19 +338,27 @@ fn main() {
         println!("memory-rust-runtime-verify-v1");
         return;
     }
-    let result = if let [path, digest, commit] = args.as_slice() {
-        match (digest.to_str(), commit.to_str()) {
-            (Some(d), Some(c)) => linux::verify(std::path::Path::new(path), d, c),
-            _ => Err("invalid_trust_pin"),
+    if args.len() == 1 && args[0] == "--runtime-stage-plan-protocol" {
+        println!("memory-rust-runtime-stage-plan-v1");
+        return;
+    }
+    let result = match args.as_slice() {
+        [command, path, digest, commit] if command == "--runtime-stage-plan" => {
+            match (digest.to_str(), commit.to_str()) {
+                (Some(d), Some(c)) => linux::stage_plan(std::path::Path::new(path), d, c)
+                    .map(|out| serde_json::to_string(&out).expect("verified plan serializes")),
+                _ => Err("invalid_trust_pin"),
+            }
         }
-    } else {
-        Err("invalid_arguments")
+        [path, digest, commit] => match (digest.to_str(), commit.to_str()) {
+            (Some(d), Some(c)) => linux::verify(std::path::Path::new(path), d, c)
+                .map(|out| serde_json::to_string(&out).expect("verified receipt serializes")),
+            _ => Err("invalid_trust_pin"),
+        },
+        _ => Err("invalid_arguments"),
     };
     match result {
-        Ok(out) => println!(
-            "{}",
-            serde_json::to_string(&out).expect("verified receipt serializes")
-        ),
+        Ok(out) => println!("{out}"),
         Err(code) => {
             eprintln!("{code}");
             std::process::exit(1);

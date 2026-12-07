@@ -9,6 +9,7 @@ installed read-only frontend for subsequent ordinary show requests.
 import ctypes
 import errno
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -23,10 +24,12 @@ from typing import BinaryIO
 
 from .rust_runtime_trust import (
     _MAX_MANIFEST,
+    _RuntimeStagePlan,
     VerifiedRuntimeBundle,
     _authenticate_copy,
     _member,
     _padding,
+    _plan_runtime_bundle,
     verify_runtime_bundle,
 )
 from .rust_runtime_trust import RuntimeTrustError as RuntimeTrustError
@@ -49,6 +52,7 @@ def install_runtime_bundle(
     required_format: int | None = None,
     native_verifier: Path | None = None,
     native_verifier_sha256: str | None = None,
+    native_stage_plan: bool = False,
 ) -> VerifiedRuntimeBundle:
     """Publish a new owner-only runtime directory once, never replace it.
 
@@ -59,6 +63,9 @@ def install_runtime_bundle(
     The optional native verifier and its independently trusted executable hash
     select the qualified read-only preflight; publication still reauthenticates
     the original bundle in a new private snapshot before writing any member.
+    Explicit native_stage_plan additionally requires the staging-plan protocol;
+    its authenticated offsets drive the real stage copy without Python tar
+    header parsing. Older pinned verifiers remain compatible when not selected.
     """
     path = Path(destination)
     if not path.is_absolute() or ".." in path.parts or not _CHILD.fullmatch(path.name):
@@ -69,9 +76,22 @@ def install_runtime_bundle(
             "native_verifier": native_verifier,
             "native_verifier_sha256": native_verifier_sha256,
         }
-    verified = verify_runtime_bundle(
-        bundle, expected_sha256=expected_sha256, expected_commit=expected_commit, **native_options
-    )
+    if type(native_stage_plan) is not bool:
+        raise RuntimeInstallError("invalid_runtime_stage_selection")
+    plan = None
+    if native_stage_plan:
+        plan = _plan_runtime_bundle(
+            bundle,
+            expected_sha256=expected_sha256,
+            expected_commit=expected_commit,
+            native_verifier=native_verifier,
+            native_verifier_sha256=native_verifier_sha256,
+        )
+        verified = plan.verified
+    else:
+        verified = verify_runtime_bundle(
+            bundle, expected_sha256=expected_sha256, expected_commit=expected_commit, **native_options
+        )
     if required_format is not None and verified.format_version != required_format:
         raise RuntimeInstallError("runtime_activation_requires_v2")
     published = False
@@ -100,6 +120,8 @@ def install_runtime_bundle(
             # Read the same digest again into our own spool. A substituted
             # download cannot supply different bytes after verification.
             _authenticate_copy(bundle, snapshot, verified.archive_sha256)
+            if plan is not None and snapshot.tell() != plan.archive_bytes:
+                raise RuntimeTrustError("invalid_runtime_native_stage_plan")
             snapshot.seek(0)
             stage_name = ".memory-runtime-" + secrets.token_hex(16)
             os.mkdir(stage_name, mode=0o700, dir_fd=parent)
@@ -110,9 +132,14 @@ def install_runtime_bundle(
                 os.mkdir("bin", 0o700, dir_fd=stage)
                 bins = os.open("bin", _directory_flags(), dir_fd=stage)
                 _check_private(bins)
-                provenance = _populate(
-                    snapshot, verified, stage, bins, managed=required_format == 2
-                )
+                if plan is None:
+                    provenance = _populate(
+                        snapshot, verified, stage, bins, managed=required_format == 2
+                    )
+                else:
+                    provenance = _populate_plan(
+                        snapshot, plan, stage, bins, managed=required_format == 2
+                    )
                 os.fsync(bins)
                 os.fsync(stage)
                 _require_same_parent(path.parent, parent)
@@ -206,6 +233,23 @@ def _populate(
         size = _member(snapshot, f"bin/{binary.name}", 0o755, binary.bytes, binary.bytes)
         _write_member(snapshot, size, bins, binary.name)
         _padding(snapshot, size)
+    return _write_provenance(verified, stage, managed=managed)
+
+
+def _populate_plan(
+    snapshot: BinaryIO, plan: _RuntimeStagePlan, stage: int, bins: int, *, managed: bool
+) -> bytes:
+    # The native plan is bound to the reauthenticated archive digest. Only
+    # canonical, validated offsets and allowlisted names reach the stage copy.
+    for offset, binary in zip(plan.offsets, plan.verified.binaries, strict=True):
+        snapshot.seek(offset)
+        _write_file(
+            snapshot, binary.bytes, bins, binary.name, 0o500, expected_sha256=binary.sha256
+        )
+    return _write_provenance(plan.verified, stage, managed=managed)
+
+
+def _write_provenance(verified: VerifiedRuntimeBundle, stage: int, *, managed: bool) -> bytes:
     provenance = asdict(verified)
     if managed:
         provenance["purpose"] = "managed_native_show"
@@ -243,16 +287,26 @@ def _write_member(source: BinaryIO, size: int, directory: int, name: str) -> Non
     _write_file(source, size, directory, name, 0o500)
 
 
-def _write_file(source: BinaryIO, size: int, directory: int, name: str, mode: int) -> None:
+def _write_file(
+    source: BinaryIO, size: int, directory: int, name: str, mode: int,
+    *, expected_sha256: str | None = None,
+) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     with os.fdopen(os.open(name, flags, mode, dir_fd=directory), "wb") as target:
         remaining = size
+        digest = hashlib.sha256() if expected_sha256 is not None else None
         while remaining:
             chunk = source.read(min(remaining, _CHUNK))
             if not chunk:
                 raise RuntimeInstallError("runtime_member_truncated")
+            if digest is not None:
+                if remaining == size and not chunk.startswith(b"\x7fELF"):
+                    raise RuntimeTrustError("invalid_runtime_binary")
+                digest.update(chunk)
             target.write(chunk)
             remaining -= len(chunk)
+        if digest is not None and not hmac.compare_digest(digest.hexdigest(), expected_sha256):
+            raise RuntimeTrustError("runtime_binary_digest_mismatch")
         target.flush()
         os.fchmod(target.fileno(), mode)
         os.fsync(target.fileno())

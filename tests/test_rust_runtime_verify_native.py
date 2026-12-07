@@ -47,6 +47,7 @@ class NativeRuntimeVerify(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix=".runtime-verify-test-", dir=ROOT)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.root.chmod(0o700)
         self.helper = self.root / "trusted-runtime-verifier"
         shutil.copyfile(self.binary, self.helper)
         self.helper.chmod(0o700)
@@ -96,6 +97,32 @@ class NativeRuntimeVerify(unittest.TestCase):
                 self.assertEqual(routed, expected)
         else:
             self.assertEqual(routed, expected)
+        try:
+            with patch.object(
+                oracle, "_verify_contents", side_effect=AssertionError("Python parsed archive")
+            ), patch.object(
+                oracle, "_authenticate_copy", side_effect=AssertionError("Python read archive")
+            ):
+                planned = oracle._plan_runtime_bundle(
+                    path,
+                    expected_sha256=digest,
+                    expected_commit=commit,
+                    native_verifier=self.helper,
+                    native_verifier_sha256=self.helper_pin,
+                )
+        except oracle.RuntimeTrustError as exc:
+            planned = str(exc)
+        if isinstance(expected, str):
+            self.assertIsInstance(planned, str)
+            if exact:
+                self.assertEqual(planned, expected)
+        else:
+            self.assertEqual(planned.verified, expected)
+            with tarfile.open(path, "r:") as source:
+                members = source.getmembers()
+            self.assertEqual(planned.manifest_bytes, members[0].size)
+            self.assertEqual(planned.archive_bytes, path.stat().st_size)
+            self.assertEqual(planned.offsets, tuple(member.offset_data for member in members[1:]))
         self.assertEqual(before, set(self.root.iterdir()), "verifier created filesystem entries")
         if reject:
             self.assertIsInstance(expected, str)
@@ -298,6 +325,72 @@ class NativeRuntimeVerify(unittest.TestCase):
                     expected_commit=COMMIT,
                     native_verifier=self.helper,
                     native_verifier_sha256=self.helper_pin,
+                )
+        self.assertEqual(list(private.iterdir()), [])
+
+    def test_install_native_stage_plan_copy_parity(self):
+        private = self.root / "private"
+        private.mkdir(mode=0o700)
+        (self.release / NAMES[0]).write_bytes(b"\x7fELF" + b"x" * (2 * 1024 * 1024 + 17))
+        for version in (1, 2):
+            with self.subTest(version=version):
+                archive = self.bundle(version)
+                digest = sha(archive)
+                portable = private / f"portable-{version}"
+                native = private / f"planned-{version}"
+                required = 2 if version == 2 else None
+                expected = install.install_runtime_bundle(
+                    archive, portable, expected_sha256=digest, expected_commit=COMMIT,
+                    required_format=required,
+                )
+                with patch.object(
+                    oracle, "_verify_contents", side_effect=AssertionError("Python parsed archive")
+                ), patch.object(
+                    install, "_populate", side_effect=AssertionError("Python staged tar")
+                ), patch.object(
+                    install, "_member", side_effect=AssertionError("Python parsed tar header")
+                ):
+                    actual = install.install_runtime_bundle(
+                        archive, native, expected_sha256=digest, expected_commit=COMMIT,
+                        native_verifier=self.helper, native_verifier_sha256=self.helper_pin,
+                        native_stage_plan=True, required_format=required,
+                    )
+                self.assertEqual(actual, expected)
+                for relative in [Path("manifest.json"), *(Path("bin") / b.name for b in actual.binaries)]:
+                    left, right = portable / relative, native / relative
+                    self.assertEqual(left.read_bytes(), right.read_bytes())
+                    self.assertEqual(stat.S_IMODE(left.stat().st_mode), stat.S_IMODE(right.stat().st_mode))
+                for dest in (portable, native):
+                    self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE((dest / "bin").stat().st_mode), 0o700)
+                    self.assertEqual(sorted(p.name for p in dest.iterdir()), ["bin", "manifest.json"])
+                    self.assertEqual(
+                        sorted(p.name for p in (dest / "bin").iterdir()),
+                        sorted(b.name for b in actual.binaries),
+                    )
+        self.assertEqual(len(list(private.glob("trusted-*.pin"))), 1)
+
+    def test_install_stage_plan_reauthenticates_before_publication(self):
+        archive = self.bundle()
+        private = self.root / "private"
+        private.mkdir(mode=0o700)
+        digest = sha(archive)
+        original = install._plan_runtime_bundle
+
+        def plan_then_tamper(path, **pins):
+            plan = original(path, **pins)
+            with path.open("r+b") as f:
+                f.seek(-1, os.SEEK_END)
+                f.write(b"x")
+            return plan
+
+        with patch.object(install, "_plan_runtime_bundle", side_effect=plan_then_tamper):
+            with self.assertRaisesRegex(oracle.RuntimeTrustError, "^runtime_digest_mismatch$"):
+                install.install_runtime_bundle(
+                    archive, private / "not-published",
+                    expected_sha256=digest, expected_commit=COMMIT,
+                    native_verifier=self.helper, native_verifier_sha256=self.helper_pin,
+                    native_stage_plan=True,
                 )
         self.assertEqual(list(private.iterdir()), [])
 

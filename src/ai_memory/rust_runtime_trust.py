@@ -62,6 +62,35 @@ class VerifiedRuntimeBundle:
     format_version: int = 1
 
 
+@dataclass(frozen=True)
+class _RuntimeStagePlan:
+    verified: VerifiedRuntimeBundle
+    manifest_bytes: int
+    archive_bytes: int
+    offsets: tuple[int, ...]
+
+
+def _check_bundle_pins(digest: str, commit: str) -> None:
+    if (
+        not isinstance(digest, str)
+        or not _SHA256.fullmatch(digest)
+        or not isinstance(commit, str)
+        or not _COMMIT.fullmatch(commit)
+    ):
+        raise RuntimeTrustError("invalid_trust_pin")
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise RuntimeTrustError("unsupported_host")
+
+
+def _check_native_pin(verifier, digest) -> None:
+    if (
+        not isinstance(verifier, Path)
+        or not isinstance(digest, str)
+        or not _SHA256.fullmatch(digest)
+    ):
+        raise RuntimeTrustError("invalid_native_verifier_pin")
+
+
 def verify_runtime_bundle(
     path: Path,
     *,
@@ -76,22 +105,9 @@ def verify_runtime_bundle(
     the verifier executable, not a helper supplied by the bundle being checked.
     No PATH/environment discovery, and no fallback after explicit selection.
     """
-    if (
-        not isinstance(expected_sha256, str)
-        or not _SHA256.fullmatch(expected_sha256)
-        or not isinstance(expected_commit, str)
-        or not _COMMIT.fullmatch(expected_commit)
-    ):
-        raise RuntimeTrustError("invalid_trust_pin")
-    if sys.platform != "linux" or platform.machine() != "x86_64":
-        raise RuntimeTrustError("unsupported_host")
+    _check_bundle_pins(expected_sha256, expected_commit)
     if native_verifier is not None or native_verifier_sha256 is not None:
-        if (
-            not isinstance(native_verifier, Path)
-            or not isinstance(native_verifier_sha256, str)
-            or not _SHA256.fullmatch(native_verifier_sha256)
-        ):
-            raise RuntimeTrustError("invalid_native_verifier_pin")
+        _check_native_pin(native_verifier, native_verifier_sha256)
         return _verify_native(
             path, expected_sha256, expected_commit, native_verifier, native_verifier_sha256
         )
@@ -108,6 +124,7 @@ def verify_runtime_bundle(
 
 
 _NATIVE_PROTOCOL = b"memory-rust-runtime-verify-v1\n"
+_STAGE_PLAN_PROTOCOL = b"memory-rust-runtime-stage-plan-v1\n"
 _NATIVE_REFUSALS = frozenset(
     {
         b"invalid_trust_pin\n",
@@ -200,10 +217,71 @@ def _native_receipt(data: bytes, digest: str, commit: str) -> VerifiedRuntimeBun
     return VerifiedRuntimeBundle(digest, commit, rust_version, "linux", "x86_64", records, version)
 
 
+def _native_stage_receipt(data: bytes, digest: str, commit: str) -> _RuntimeStagePlan:
+    """Accept only a bounded, canonical, contiguous staging plan for the pinned archive."""
+    code = "invalid_runtime_native_stage_plan"
+    if not 2 <= len(data) <= _MAX_MANIFEST or not data.endswith(b"\n") or data.count(b"\n") != 1:
+        raise RuntimeTrustError(code)
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=_json_object)
+        if not isinstance(obj, dict) or set(obj) != {
+            "receipt", "manifest_bytes", "archive_bytes", "offsets"
+        }:
+            raise RuntimeTrustError(code)
+        receipt = json.dumps(obj["receipt"], separators=(",", ":")).encode() + b"\n"
+        verified = _native_receipt(receipt, digest, commit)
+        manifest_bytes, archive_bytes, offsets = (
+            obj["manifest_bytes"], obj["archive_bytes"], obj["offsets"]
+        )
+        if (
+            type(manifest_bytes) is not int
+            or not 2 <= manifest_bytes <= _MAX_MANIFEST
+            or type(archive_bytes) is not int
+            or not tarfile.RECORDSIZE <= archive_bytes <= _MAX_ARCHIVE
+            or not isinstance(offsets, list)
+            or len(offsets) != len(verified.binaries)
+        ):
+            raise RuntimeTrustError(code)
+        block = tarfile.BLOCKSIZE
+        cursor = block + ((manifest_bytes + block - 1) // block) * block
+        for offset, binary in zip(offsets, verified.binaries, strict=True):
+            if type(offset) is not int or offset != cursor + block:
+                raise RuntimeTrustError(code)
+            cursor = offset + ((binary.bytes + block - 1) // block) * block
+        end = cursor + 2 * block
+        record = tarfile.RECORDSIZE
+        if archive_bytes != ((end + record - 1) // record) * record:
+            raise RuntimeTrustError(code)
+    except (UnicodeError, ValueError, RecursionError):
+        raise RuntimeTrustError(code) from None
+    return _RuntimeStagePlan(verified, manifest_bytes, archive_bytes, tuple(offsets))
+
+
+def _plan_runtime_bundle(
+    path: Path, *, expected_sha256: str, expected_commit: str,
+    native_verifier: Path | None, native_verifier_sha256: str | None,
+) -> _RuntimeStagePlan:
+    """Use an independently pinned verifier; never fall back after plan selection."""
+    _check_bundle_pins(expected_sha256, expected_commit)
+    _check_native_pin(native_verifier, native_verifier_sha256)
+    data = _invoke_native(
+        path, expected_sha256, expected_commit, native_verifier, native_verifier_sha256,
+        stage_plan=True,
+    )
+    return _native_stage_receipt(data, expected_sha256, expected_commit)
+
+
 def _verify_native(
     path: Path, digest: str, commit: str, verifier: Path, verifier_digest: str
 ) -> VerifiedRuntimeBundle:
-    """Use one authenticated executable descriptor for probe and verification."""
+    return _native_receipt(_invoke_native(path, digest, commit, verifier, verifier_digest), digest, commit)
+
+
+def _invoke_native(
+    path: Path, digest: str, commit: str, verifier: Path, verifier_digest: str,
+    *, stage_plan: bool = False,
+) -> bytes:
+    """Use one authenticated executable descriptor for probe and operation."""
     import subprocess
 
     try:
@@ -223,10 +301,15 @@ def _verify_native(
                     timeout=120,
                 )
 
-            probe = invoke(["--runtime-verify-protocol"])
-            if probe.returncode != 0 or probe.stderr or probe.stdout != _NATIVE_PROTOCOL:
+            protocol_arg = "--runtime-stage-plan-protocol" if stage_plan else "--runtime-verify-protocol"
+            protocol = _STAGE_PLAN_PROTOCOL if stage_plan else _NATIVE_PROTOCOL
+            probe = invoke([protocol_arg])
+            if probe.returncode != 0 or probe.stderr or probe.stdout != protocol:
                 raise RuntimeTrustError("runtime_native_verifier_protocol_mismatch")
-            result = invoke([os.fspath(path), digest, commit])
+            args = [os.fspath(path), digest, commit]
+            if stage_plan:
+                args.insert(0, "--runtime-stage-plan")
+            result = invoke(args)
         finally:
             os.close(native)
     except RuntimeTrustError:
@@ -237,7 +320,7 @@ def _verify_native(
         raise RuntimeTrustError(result.stderr.decode("ascii").rstrip("\n"))
     if result.returncode != 0 or result.stderr:
         raise RuntimeTrustError("runtime_native_verifier_failed")
-    return _native_receipt(result.stdout, digest, commit)
+    return result.stdout
 
 
 def _stamp(st):
