@@ -1,10 +1,34 @@
 """Calculate plain-text edits without placing unchanged text in an upload."""
 
+import json
+import os
+import stat
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import accumulate
-from unicodedata import category
+from pathlib import Path
+from unicodedata import category, unidata_version
+
+from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 
 _MAX_DIFF_WORK = 1_000_000
+_NATIVE_REQUEST_LIMIT = 8 * 1024 * 1024
+_NATIVE_RESPONSE_LIMIT = 16 * 1024 * 1024
+_NATIVE_BINARY: ContextVar[Path | None] = ContextVar("local_docs_delta_binary", default=None)
+
+
+@contextmanager
+def local_native_text_edits(binary: Path):
+    """Explicit trusted caller qualification only; never read environment or PATH."""
+    binary = Path(binary)
+    if not binary.is_absolute():
+        raise ValueError("Native Docs planner requires an absolute path")
+    token = _NATIVE_BINARY.set(binary)
+    try:
+        yield
+    finally:
+        _NATIVE_BINARY.reset(token)
 
 
 @dataclass(frozen=True)
@@ -144,6 +168,71 @@ def _opcodes_from_operations(operations: list[str]):
 
 def text_edits(before: str, after: str) -> list[TextEdit]:
     """Return non-overlapping edits in descending order, at zero-based UTF-16 offsets."""
+    binary = _NATIVE_BINARY.get()
+    if binary is not None:
+        return _native_text_edits(binary, before, after)
+    return _python_text_edits(before, after)
+
+
+def _native_text_edits(binary: Path, before: str, after: str) -> list[TextEdit]:
+    try:
+        st = binary.lstat()
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid not in {0, os.geteuid()}
+            or st.st_mode & 0o6022
+            or not os.access(binary, os.X_OK)
+            or unidata_version != "15.0.0"
+        ):
+            raise ValueError
+        packet = json.dumps(
+            dict(version=1, unicode_version=unidata_version, before=before, after=after),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        raw = _run_local_rust(
+            [str(binary), "--text-edits-v1"],
+            request=packet,
+            request_limit=_NATIVE_REQUEST_LIMIT,
+            response_limit=_NATIVE_RESPONSE_LIMIT,
+            child_errors=set(),
+        )
+        rows = json.loads(raw, object_pairs_hook=_unique_keys, parse_constant=_invalid_constant)
+        if type(rows) is not list or len(rows) > 256:
+            raise ValueError
+        old = before.encode("utf-16-le")
+        cursor = len(old) // 2
+        pieces = []
+        edits = []
+        for row in rows:
+            if type(row) is not dict or row.keys() != {"start", "end", "text"}:
+                raise ValueError
+            start, end, text = row["start"], row["end"], row["text"]
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or type(text) is not str
+                or not 0 <= start <= end <= cursor
+            ):
+                raise ValueError
+            # A UTF-16 position cannot point into the second half of a surrogate pair.
+            if any(pos * 2 < len(old) and 0xDC <= old[pos * 2 + 1] <= 0xDF for pos in (start, end)):
+                raise ValueError
+            pieces.extend((old[end * 2 : cursor * 2], text.encode("utf-16-le")))
+            cursor = start
+            edits.append(TextEdit(start, end, text))
+        pieces.append(old[: cursor * 2])
+        if b"".join(reversed(pieces)) != after.encode("utf-16-le"):
+            raise ValueError
+        return edits
+    except (OSError, ValueError, RecursionError, _BridgeError):
+        # Keep a retained pending record conservative; do not retry a different planner.
+        from .web_docs_transport import DocsWebError
+
+        raise DocsWebError("docs_web_text_edits_failed") from None
+
+
+def _python_text_edits(before: str, after: str) -> list[TextEdit]:
     if before == after:
         return []
     if after.startswith(before) or before.startswith(after):

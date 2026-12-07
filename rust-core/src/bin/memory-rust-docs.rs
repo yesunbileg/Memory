@@ -1,6 +1,11 @@
 //! Local, opt-in pure Docs document planner. No archive or provider access.
 use std::io::{self, Read, Write};
 
+#[path = "memory-rust-docs/mark_ranges.rs"]
+mod mark_ranges;
+#[path = "memory-rust-docs/text_delta.rs"]
+mod text_delta;
+
 const LIMIT: usize = 1_000_000 - "Memory publication receipt ".len() - 25;
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 
@@ -54,7 +59,15 @@ fn split_document(text: &str) -> Vec<String> {
 }
 
 fn run() -> Result<(), ()> {
-    if std::env::args_os().skip(1).collect::<Vec<_>>() != ["--split-document"] {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args == ["--docs-protocol"] {
+        let mut stdout = io::stdout().lock();
+        return stdout
+            .write_all(b"memory-rust-docs-v1 unicode=15.0.0\n")
+            .map_err(|_| ());
+    }
+    let delta = args == ["--text-edits-v1"];
+    if !delta && args != ["--split-document"] {
         return Err(());
     }
     let mut input = Vec::new();
@@ -66,16 +79,28 @@ fn run() -> Result<(), ()> {
     if input.len() > MAX_INPUT {
         return Err(());
     }
-    let text = std::str::from_utf8(&input).map_err(|_| ())?;
     let mut output = io::BufWriter::new(io::stdout().lock());
-    serde_json::to_writer(&mut output, &split_document(text)).map_err(|_| ())?;
+    if delta {
+        let edits = text_delta::plan(&input)?;
+        serde_json::to_writer(&mut output, &edits).map_err(|_| ())?;
+    } else {
+        let text = std::str::from_utf8(&input).map_err(|_| ())?;
+        serde_json::to_writer(&mut output, &split_document(text)).map_err(|_| ())?;
+    }
     output.flush().map_err(|_| ())?;
     Ok(())
 }
 
 fn main() {
     if run().is_err() {
-        eprintln!("Docs split planning failed");
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|a| a == "--text-edits-v1")
+        {
+            eprintln!("Docs text edit planning failed");
+        } else {
+            eprintln!("Docs split planning failed");
+        }
         std::process::exit(1);
     }
 }
