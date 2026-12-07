@@ -105,7 +105,10 @@ fn visible_plans(value: Value) -> Result<Value, &'static str> {
         if !matches!(role.as_deref(), Some("user" | "assistant"))
             || visibility.as_deref() == Some("hidden")
             || source.as_deref() == Some("response_item.agent_message")
-            || matches!(channel.as_deref(), Some("analysis" | "justify" | "confidence"))
+            || matches!(
+                channel.as_deref(),
+                Some("analysis" | "justify" | "confidence")
+            )
         {
             plans.push(Value::Null);
             continue;
@@ -117,7 +120,11 @@ fn visible_plans(value: Value) -> Result<Value, &'static str> {
                 let Some((part_type, part_visibility, has_text, synthetic, ignored)) = part else {
                     continue;
                 };
-                if !*has_text || *synthetic || *ignored || part_visibility.as_deref() == Some("hidden") {
+                if !*has_text
+                    || *synthetic
+                    || *ignored
+                    || part_visibility.as_deref() == Some("hidden")
+                {
                     continue;
                 }
                 let part_kind = match part_type.as_deref() {
@@ -213,22 +220,47 @@ mod tests {
         let input = json!([
             ["assistant", null, null, "analysis", "text", true, null],
             ["user", null, null, null, "text", true, []],
-            ["assistant", null, null, null, "text", true, [
-                ["thinking", null, true, false, false]
-            ]],
-            ["assistant", "ui", null, null, "thinking_summary", true, null],
-            ["assistant", null, null, null, "progress", false, [
-                ["text", null, true, false, false],
+            [
+                "assistant",
                 null,
-                ["text", null, true, false, false],
-                ["thinking", "ui", true, false, false]
-            ]],
+                null,
+                null,
+                "text",
+                true,
+                [["thinking", null, true, false, false]]
+            ],
+            [
+                "assistant",
+                "ui",
+                null,
+                null,
+                "thinking_summary",
+                true,
+                null
+            ],
+            [
+                "assistant",
+                null,
+                null,
+                null,
+                "progress",
+                false,
+                [
+                    ["text", null, true, false, false],
+                    null,
+                    ["text", null, true, false, false],
+                    ["thinking", "ui", true, false, false]
+                ]
+            ],
             null
         ]);
         assert_eq!(
             visible_plans(input),
             Ok(json!([
-                null, [[], "text"], [[], null], [[], "thinking_summary"],
+                null,
+                [[], "text"],
+                [[], null],
+                [[], "thinking_summary"],
                 [[["progress", [0, 2]], ["thinking_summary", [3]]], null],
                 null
             ]))

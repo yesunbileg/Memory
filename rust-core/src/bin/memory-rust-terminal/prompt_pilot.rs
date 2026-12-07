@@ -445,7 +445,11 @@ impl ProviderScope {
         for (i, (provider, count)) in self.rows.iter().enumerate().skip(self.top).take(page) {
             let cursor = if i == self.active { ">" } else { " " };
             let mark = if self.marks[i] { "[x]" } else { "[ ]" };
-            write!(out, "{cursor} {mark} {} · {count} чат\r\n", provider.label())?;
+            write!(
+                out,
+                "{cursor} {mark} {} · {count} чат\r\n",
+                provider.label()
+            )?;
         }
         write!(
             out,
@@ -771,8 +775,9 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                                     Some(ProviderScope::new(rows, provider_scope.as_deref()));
                             }
                             None => {
-                                banner = "Provider scope unavailable for unknown archive platforms."
-                                    .into();
+                                banner =
+                                    "Provider scope unavailable for unknown archive platforms."
+                                        .into();
                             }
                         }
                     }
