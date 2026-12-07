@@ -38,6 +38,9 @@ pub(super) struct Attempt<'a> {
     pub adopted: bool,
 }
 
+// The synthetic in-process observer is only exercised by tests.
+// Production consumes the sealed ResumeProof below.
+#[cfg(test)]
 pub(super) struct Source {
     pub id: String,
     pub title: String,
@@ -45,6 +48,7 @@ pub(super) struct Source {
     pub bytes: Option<Vec<u8>>,
 }
 
+#[cfg(test)]
 pub(super) struct Inventory {
     pub complete: bool,
     pub session: Session,
@@ -110,6 +114,7 @@ fn eligible(a: &Attempt<'_>, now: f64) -> bool {
 /// Complete current inventory, unique globally valid IDs, one exact target
 /// title/content and ready. An empty prebody registration is not enough.
 /// The caller must authenticate this same session before and after its await.
+#[cfg(test)]
 pub(super) fn observe<'a>(
     db: &Connection,
     attempt: &'a Attempt<'a>,

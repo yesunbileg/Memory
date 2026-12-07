@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Opt-in MCP stdio for closed snapshots, protected WAL, or a reviewed local service.
+//! MCP stdio for ordinary local and configured sessions, plus snapshot inspection.
 //! Also provides a private bounded input gate for the Python MCP gateway.
 
 use memory_rust_catalog::{
@@ -717,8 +717,8 @@ fn main() -> ExitCode {
             // Unsupported shape, still before private bootstrap/public input.
             return ExitCode::from(2);
         }
-        // The leader's existing services constructor only supplies a handler;
-        // all actual tool execution remains behind the typed bootstrap gate.
+        // Construct the scoped handler without reading public input. Tool
+        // execution remains behind the typed bootstrap gate.
         let handler = configured_services::handler(archive, default_storage, trusted_python);
         return typed_transport::serve_configured(trace_fd, handler);
     }

@@ -2,6 +2,7 @@
 
 import json
 import stat
+from itertools import pairwise
 
 from . import rust_live_sync_clock
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
@@ -135,7 +136,7 @@ def plan_queue(db, segment_ids, *, use_inprocess=False):
             (0 if 2 <= facts[i][1] <= 7 else 1 if facts[i][2] else 2, i)
             for i in order
         ]
-        if any(left >= right for left, right in zip(keys, keys[1:])):
+        if any(left >= right for left, right in pairwise(keys)):
             return None
         return [rows[i][0] for i in order]
     except (OSError, ValueError, KeyError, RecursionError, _BridgeError):

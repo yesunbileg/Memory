@@ -6,6 +6,8 @@ import os
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -69,3 +71,54 @@ def test_handoff_refuses_non_linux_before_opening_fd(monkeypatch):
         context.setattr(sys, "platform", "darwin")
         with pytest.raises(ValueError, match="Invalid installed TUI handoff"):
             tui_handoff.read_handoff(str(2**31 - 1), "/not-opened")
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_native_setup_handoff_is_guarded_and_consumed_once(packet, stale):
+    pytest.importorskip("textual")
+    from mem import Mem
+
+    archive = Path(packet["path"])
+    with closing(sqlite3.connect(archive)) as db:
+        fingerprint = tui_handoff.setup_settings_fingerprint(db)
+    fields = {"mode": "attach", "value": "synthetic-notebook", "profile": "", "account": ""}
+    packet["input"] = {"setup": fields, "settings": fingerprint}
+
+    with _memfd(packet, 15) as fd:
+        ticket = tui_handoff.read_handoff(str(os.dup(fd)), packet["path"])
+    if stale:
+        with closing(sqlite3.connect(archive)) as db:
+            db.execute("INSERT INTO settings VALUES ('tui_auto_sync', 'false')")
+            db.commit()
+
+    async def refresh_archive(*, force):
+        assert force
+        return True
+
+    calls = []
+    warnings = []
+    app = SimpleNamespace(
+        backend=SimpleNamespace(db=archive, background_sync_timer_active=lambda: False),
+        _native_handoff=ticket,
+        refresh_archive=refresh_archive,
+        start_job=lambda *args, **kwargs: calls.append((args, kwargs)),
+        poll_notebook=lambda: None,
+        toast=lambda *args: warnings.append(args),
+    )
+    await Mem.load_initial_status(app)
+    await Mem.load_initial_status(app)
+
+    assert app._native_handoff is None
+    if stale:
+        assert calls == []
+        assert warnings == [("Archive or configuration changed; action not run.", "warning")]
+    else:
+        assert warnings == []
+        assert len(calls) == 1
+        args, kwargs = calls[0]
+        assert kwargs == {}
+        assert args[0] == "setup"
+        assert args[1] == {
+            **fields,
+            "native_guard": json.dumps([packet["dev"], packet["ino"], fingerprint], separators=(",", ":")),
+        }

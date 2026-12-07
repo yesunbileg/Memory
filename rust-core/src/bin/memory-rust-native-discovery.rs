@@ -275,7 +275,10 @@ fn main() -> io::Result<()> {
         return writeln!(io::stdout().lock(), "memory-rust-ordinary-repair-single-v1");
     }
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|mode| mode == "--ordinary-repair-single") {
+    if args
+        .first()
+        .is_some_and(|mode| mode == "--ordinary-repair-single")
+    {
         return writeln!(
             io::stdout().lock(),
             "{}",
@@ -283,7 +286,10 @@ fn main() -> io::Result<()> {
         );
     }
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|mode| mode == "--ordinary-repair-pair") {
+    if args
+        .first()
+        .is_some_and(|mode| mode == "--ordinary-repair-pair")
+    {
         return writeln!(
             io::stdout().lock(),
             "{}",

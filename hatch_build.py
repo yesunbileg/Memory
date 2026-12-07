@@ -14,6 +14,11 @@ from pathlib import Path
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 
+def _probe_environment(home: Path) -> dict[str, str]:
+    """Keep verification subprocesses independent of the user environment."""
+    return {"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(home)}
+
+
 @contextmanager
 def _probe_store(root: Path):
     # The Store and privacy policy need only the stdlib. Load them from this
@@ -38,7 +43,7 @@ def _probe(binary: Path, path: Path, policy: int, mode: str, expected: bytes) ->
     result = subprocess.run(
         [binary, path, str(policy), mode],
         cwd=path.parent,
-        env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(path.parent)},
+        env=_probe_environment(path.parent),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
@@ -61,7 +66,7 @@ def _probe_cleanup(binary: Path, directory: Path) -> None:
             [binary, "--plan-cleanup"],
             input=json.dumps({"predecessors": [predecessor], "drive_links": links}).encode("ascii"),
             cwd=directory,
-            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+            env=_probe_environment(directory),
             capture_output=True,
             check=False,
             timeout=2,
@@ -84,7 +89,7 @@ def _probe_reconciliation(binary: Path, directory: Path) -> None:
             [binary, "--reconcile-receipt"],
             input=json.dumps({"version": 1, "evidence": evidence}).encode("ascii"),
             cwd=directory,
-            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+            env=_probe_environment(directory),
             capture_output=True,
             check=False,
             timeout=2,
@@ -105,7 +110,7 @@ def _probe_inventory(binary: Path, directory: Path) -> None:
         [binary, "--inventory-readiness"],
         input=packet,
         cwd=directory,
-        env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+        env=_probe_environment(directory),
         capture_output=True,
         check=False,
         timeout=2,
@@ -127,7 +132,7 @@ def _probe_queue_order(binary: Path, directory: Path) -> None:
             b"[2,7,false,true],[0,8,false,true]]}"
         ),
         cwd=directory,
-        env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+        env=_probe_environment(directory),
         capture_output=True,
         check=False,
         timeout=2,
@@ -145,7 +150,7 @@ def _probe_mask_rendering(binary: Path, directory: Path) -> None:
         [binary, "--render-mask-shape"],
         input=b"MSK1\x05\x00\x00\x00\x01\x00\x00\x00\r\x02\x00\x00\x00\n",
         cwd=directory,
-        env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+        env=_probe_environment(directory),
         capture_output=True,
         check=False,
         timeout=2,
@@ -301,7 +306,7 @@ def _probe_dispatch_and_yaml(binary: Path, directory: Path) -> None:
             [binary, mode],
             input=writer,
             cwd=directory,
-            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+            env=_probe_environment(directory),
             capture_output=True,
             check=False,
             timeout=2,
@@ -430,7 +435,7 @@ print("memory-rust-inventory-abi-v1")
         result = subprocess.run(
             [sys.executable, "-I", "-c", probe, library],
             cwd=directory,
-            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+            env=_probe_environment(directory),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
@@ -462,7 +467,7 @@ def _probe_sibling(binary: Path, argument: str, expected: bytes, directory: Path
         result = subprocess.run(
             [binary, argument],
             cwd=directory,
-            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+            env=_probe_environment(directory),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=2,
@@ -479,7 +484,7 @@ def _probe_sibling(binary: Path, argument: str, expected: bytes, directory: Path
             evidence = subprocess.run(
                 [binary, "--project-heading-citations-v1"],
                 cwd=directory,
-                env={"PATH": os.defpath, "LC_ALL": "C.UTF-8", "HOME": str(directory)},
+                env=_probe_environment(directory),
                 input=fixture,
                 capture_output=True,
                 check=False,

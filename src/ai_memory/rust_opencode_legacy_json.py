@@ -14,10 +14,27 @@ from .archive_lock import archive_lock, current_archive_lock_fd
 from .diagnostics import PublicInputError
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 from .rust_codex_first import (
-    _MAX_BINARY, _MAX_WIRE, _SHA, _canonical_scalar, _offline_local,
-    _pinned_read, _private_dir, _wheel_artifact,
+    _MAX_BINARY,
+    _MAX_WIRE,
+    _SHA,
+    _canonical_scalar,
+    _offline_local,
+    _pinned_read,
+    _private_dir,
+    _wheel_artifact,
 )
 from .rust_sync_finish_cleanup import _seal_packet
+
+
+def _same_private_archive(archive, identity):
+    current = archive.lstat()
+    return (
+        identity == (current.st_dev, current.st_ino)
+        and stat.S_ISREG(current.st_mode)
+        and current.st_uid == os.geteuid()
+        and current.st_nlink == 1
+        and stat.S_IMODE(current.st_mode) == 0o600
+    )
 
 
 class LegacyWriteUnconfirmed(PublicInputError):
@@ -128,17 +145,11 @@ class LegacyJsonDecoder:
                 return None
             identity = store.telemetry_file_identity
 
-            def same_archive():
-                current = archive.lstat()
-                return (identity == (current.st_dev, current.st_ino)
-                        and stat.S_ISREG(current.st_mode) and current.st_uid == os.geteuid()
-                        and current.st_nlink == 1 and stat.S_IMODE(current.st_mode) == 0o600)
-
-            if not same_archive():
+            if not _same_private_archive(archive, identity):
                 return None
             with archive_lock(archive):
                 lease = current_archive_lock_fd(archive)
-                if lease is None or not same_archive() or not _offline_local(store.connection):
+                if lease is None or not _same_private_archive(archive, identity) or not _offline_local(store.connection):
                     return None
                 archive_id, restored = store.connection.execute(
                     """SELECT (SELECT value FROM main.settings WHERE key='archive_instance_id'),
@@ -162,7 +173,7 @@ class LegacyJsonDecoder:
                 finally:
                     os.close(packet)
                 reply = json.loads(response, object_pairs_hook=_unique_keys, parse_constant=_invalid_constant)
-                if (not same_archive() or not isinstance(reply, dict)
+                if (not _same_private_archive(archive, identity) or not isinstance(reply, dict)
                         or type(reply.get("version")) is not int or reply["version"] != 32):
                     raise ValueError
                 status = reply.get("status")

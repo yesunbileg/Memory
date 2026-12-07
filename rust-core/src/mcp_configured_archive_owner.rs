@@ -134,6 +134,17 @@ impl<S: ExistingServices> SqliteArchiveOwner<S> {
 // Keep it across provider awaits AND successful calls; never sample a new
 // baseline after an unexplained commit. Own inventory commits use this handle.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation(counter: &AtomicU64) -> ReadResult<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1).ok_or(BAD)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(previous) => return Ok(previous),
+            Err(observed) => current = observed,
+        }
+    }
+}
 struct GenerationFence {
     connection: Connection,
     files: [(u64, u64, u32, u32); 4],
@@ -190,7 +201,7 @@ impl GenerationFence {
         let version = data_version(&connection)?;
         connection.query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(())).map_err(|_| BAD)?;
         if data_version(&connection)? != version || file_ids(path)? != files { return Err(CHANGED); }
-        let serial = NEXT_GENERATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| BAD)?;
+        let serial = next_generation(&NEXT_GENERATION)?;
         Ok(Self { connection, files, version, generation: format!("{}:{serial}", std::process::id()) })
     }
 
@@ -493,9 +504,17 @@ impl<S: ExistingServices> ArchiveOwner for SqliteArchiveOwner<S> {
 mod tests {
     use super::*;
     #[test]
+    fn generation_serial_does_not_wrap() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_generation(&counter), Ok(u64::MAX - 1));
+        assert_eq!(next_generation(&counter), Err(BAD));
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
     fn data_version_detects_committed_aba_and_ignores_same_handle_commit() {
         use std::os::unix::fs::DirBuilderExt;
-        let serial = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let serial = next_generation(&NEXT_GENERATION).unwrap();
         let dir = std::env::temp_dir().join(format!("mcp-generation-test-{}-{serial}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let path = dir.join("synthetic.sqlite");

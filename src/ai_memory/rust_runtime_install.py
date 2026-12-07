@@ -24,12 +24,12 @@ from typing import BinaryIO
 
 from .rust_runtime_trust import (
     _MAX_MANIFEST,
-    _RuntimeStagePlan,
     VerifiedRuntimeBundle,
     _authenticate_copy,
     _member,
     _padding,
     _plan_runtime_bundle,
+    _RuntimeStagePlan,
     verify_runtime_bundle,
 )
 from .rust_runtime_trust import RuntimeTrustError as RuntimeTrustError
@@ -90,7 +90,10 @@ def install_runtime_bundle(
         verified = plan.verified
     else:
         verified = verify_runtime_bundle(
-            bundle, expected_sha256=expected_sha256, expected_commit=expected_commit, **native_options
+            bundle,
+            expected_sha256=expected_sha256,
+            expected_commit=expected_commit,
+            **native_options,
         )
     if required_format is not None and verified.format_version != required_format:
         raise RuntimeInstallError("runtime_activation_requires_v2")
@@ -243,9 +246,7 @@ def _populate_plan(
     # canonical, validated offsets and allowlisted names reach the stage copy.
     for offset, binary in zip(plan.offsets, plan.verified.binaries, strict=True):
         snapshot.seek(offset)
-        _write_file(
-            snapshot, binary.bytes, bins, binary.name, 0o500, expected_sha256=binary.sha256
-        )
+        _write_file(snapshot, binary.bytes, bins, binary.name, 0o500, expected_sha256=binary.sha256)
     return _write_provenance(plan.verified, stage, managed=managed)
 
 
@@ -288,8 +289,13 @@ def _write_member(source: BinaryIO, size: int, directory: int, name: str) -> Non
 
 
 def _write_file(
-    source: BinaryIO, size: int, directory: int, name: str, mode: int,
-    *, expected_sha256: str | None = None,
+    source: BinaryIO,
+    size: int,
+    directory: int,
+    name: str,
+    mode: int,
+    *,
+    expected_sha256: str | None = None,
 ) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     with os.fdopen(os.open(name, flags, mode, dir_fd=directory), "wb") as target:

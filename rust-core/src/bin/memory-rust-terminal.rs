@@ -15,7 +15,6 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 #[path = "memory-rust-terminal/setup_form.rs"]
 mod setup_form;
 

@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from itertools import islice
 from pathlib import Path
 
@@ -222,16 +222,12 @@ def _publish_activity(archive, identity, automatic):
         segment = event.get("segment_id")
         if isinstance(segment, str) and _SEGMENT.fullmatch(segment):
             payload["segment_id"] = segment
-        try:
+        with suppress(OSError):
             write_private_text(path, json.dumps(payload))
-        except OSError:
-            pass
 
     try:
         publish({"phase": "prepare"})
         yield publish
     finally:
-        try:
+        with suppress(OSError):
             path.unlink(missing_ok=True)
-        except OSError:
-            pass

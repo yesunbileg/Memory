@@ -164,12 +164,11 @@ def _seal_verifier(path: Path, expected: str) -> int:
             or not 4 <= before.st_size <= _MAX_BINARY
         ):
             raise RuntimeTrustError("runtime_native_verifier_unavailable")
-        native = os.memfd_create(
-            "memory-runtime-verify", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC
-        )
-        with os.fdopen(source, "rb", closefd=False) as src, os.fdopen(
-            native, "w+b", closefd=False
-        ) as copy:
+        native = os.memfd_create("memory-runtime-verify", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        with (
+            os.fdopen(source, "rb", closefd=False) as src,
+            os.fdopen(native, "w+b", closefd=False) as copy,
+        ):
             remaining = before.st_size
             while remaining:
                 chunk = src.read(min(remaining, _CHUNK))
@@ -225,13 +224,18 @@ def _native_stage_receipt(data: bytes, digest: str, commit: str) -> _RuntimeStag
     try:
         obj = json.loads(data.decode("utf-8"), object_pairs_hook=_json_object)
         if not isinstance(obj, dict) or set(obj) != {
-            "receipt", "manifest_bytes", "archive_bytes", "offsets"
+            "receipt",
+            "manifest_bytes",
+            "archive_bytes",
+            "offsets",
         }:
             raise RuntimeTrustError(code)
         receipt = json.dumps(obj["receipt"], separators=(",", ":")).encode() + b"\n"
         verified = _native_receipt(receipt, digest, commit)
         manifest_bytes, archive_bytes, offsets = (
-            obj["manifest_bytes"], obj["archive_bytes"], obj["offsets"]
+            obj["manifest_bytes"],
+            obj["archive_bytes"],
+            obj["offsets"],
         )
         if (
             type(manifest_bytes) is not int
@@ -258,14 +262,22 @@ def _native_stage_receipt(data: bytes, digest: str, commit: str) -> _RuntimeStag
 
 
 def _plan_runtime_bundle(
-    path: Path, *, expected_sha256: str, expected_commit: str,
-    native_verifier: Path | None, native_verifier_sha256: str | None,
+    path: Path,
+    *,
+    expected_sha256: str,
+    expected_commit: str,
+    native_verifier: Path | None,
+    native_verifier_sha256: str | None,
 ) -> _RuntimeStagePlan:
     """Use an independently pinned verifier; never fall back after plan selection."""
     _check_bundle_pins(expected_sha256, expected_commit)
     _check_native_pin(native_verifier, native_verifier_sha256)
     data = _invoke_native(
-        path, expected_sha256, expected_commit, native_verifier, native_verifier_sha256,
+        path,
+        expected_sha256,
+        expected_commit,
+        native_verifier,
+        native_verifier_sha256,
         stage_plan=True,
     )
     return _native_stage_receipt(data, expected_sha256, expected_commit)
@@ -274,12 +286,19 @@ def _plan_runtime_bundle(
 def _verify_native(
     path: Path, digest: str, commit: str, verifier: Path, verifier_digest: str
 ) -> VerifiedRuntimeBundle:
-    return _native_receipt(_invoke_native(path, digest, commit, verifier, verifier_digest), digest, commit)
+    return _native_receipt(
+        _invoke_native(path, digest, commit, verifier, verifier_digest), digest, commit
+    )
 
 
 def _invoke_native(
-    path: Path, digest: str, commit: str, verifier: Path, verifier_digest: str,
-    *, stage_plan: bool = False,
+    path: Path,
+    digest: str,
+    commit: str,
+    verifier: Path,
+    verifier_digest: str,
+    *,
+    stage_plan: bool = False,
 ) -> bytes:
     """Use one authenticated executable descriptor for probe and operation."""
     import subprocess
@@ -301,7 +320,9 @@ def _invoke_native(
                     timeout=120,
                 )
 
-            protocol_arg = "--runtime-stage-plan-protocol" if stage_plan else "--runtime-verify-protocol"
+            protocol_arg = (
+                "--runtime-stage-plan-protocol" if stage_plan else "--runtime-verify-protocol"
+            )
             protocol = _STAGE_PLAN_PROTOCOL if stage_plan else _NATIVE_PROTOCOL
             probe = invoke([protocol_arg])
             if probe.returncode != 0 or probe.stderr or probe.stdout != protocol:

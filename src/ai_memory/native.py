@@ -497,9 +497,21 @@ def _ordinary_repair_pair(helper, python, db, directory, extension, archive, pro
     binary, pin = helper
     try:
         reply = _run_local_rust(
-            [binary, "--ordinary-repair-pair", binary, pin, python, str(db),
-             str(directory), extension, archive, str(profile)],
-            child_errors=set(), response_limit=64, timeout=15.0,
+            [
+                binary,
+                "--ordinary-repair-pair",
+                binary,
+                pin,
+                python,
+                str(db),
+                str(directory),
+                extension,
+                archive,
+                str(profile),
+            ],
+            child_errors=set(),
+            response_limit=64,
+            timeout=15.0,
         )
     except _BridgeError:
         reply = None
@@ -520,7 +532,9 @@ def _ordinary_repair_single(helper, python, db, directory, extension, archive, p
     try:
         protocol = _run_local_rust(
             [binary, "--ordinary-repair-single-protocol"],
-            child_errors=set(), response_limit=64, timeout=2.0,
+            child_errors=set(),
+            response_limit=64,
+            timeout=2.0,
         )
     except _BridgeError:
         protocol = None
@@ -535,9 +549,21 @@ def _ordinary_repair_single(helper, python, db, directory, extension, archive, p
         return False
     try:
         reply = _run_local_rust(
-            [binary, "--ordinary-repair-single", binary, pin, python, str(db),
-             str(directory), extension, archive, str(profile)],
-            child_errors=set(), response_limit=64, timeout=15.0,
+            [
+                binary,
+                "--ordinary-repair-single",
+                binary,
+                pin,
+                python,
+                str(db),
+                str(directory),
+                extension,
+                archive,
+                str(profile),
+            ],
+            child_errors=set(),
+            response_limit=64,
+            timeout=15.0,
         )
     except _BridgeError:
         reply = None
@@ -666,7 +692,9 @@ def register(
             # A journal can legitimately have a missing live launcher. Its
             # owner must inspect the durable intent before the legacy parser.
             if not auto_connect:
-                raise PublicInputError("Pending native pair repair requires its original discovery alias.")
+                raise PublicInputError(
+                    "Pending native pair repair requires its original discovery alias."
+                )
             _ordinary_repair_pair(
                 helper, sys.executable, db_path, directory, extension_id, archive_id, root
             )
@@ -691,8 +719,12 @@ def register(
                 _ordinary_repair_pair(
                     helper, sys.executable, db_path, directory, extension_id, archive_id, root
                 )
-            elif auto_connect and changed == 1 and _ordinary_repair_single(
-                helper, sys.executable, db_path, directory, extension_id, archive_id, root
+            elif (
+                auto_connect
+                and changed == 1
+                and _ordinary_repair_single(
+                    helper, sys.executable, db_path, directory, extension_id, archive_id, root
+                )
             ):
                 # Native success is the journal owner's durable receipt.
                 # Never replace either launcher again through Python.
@@ -700,13 +732,20 @@ def register(
             else:
                 with _pair_setup_guard(directory):
                     if not _verified_repair_archive(db_path, archive_id, helper):
-                        raise PublicInputError("Native repair cannot verify the current archive identity.")
+                        raise PublicInputError(
+                            "Native repair cannot verify the current archive identity."
+                        )
                     if (
                         _owned_bytes(descriptor, 0o600) != stored_descriptor
                         or _owned_bytes(manifest_file, 0o600) != manifest_bytes
-                        or (auto_connect and _owned_bytes(discovery_manifest_file, 0o600) != discovery_bytes)
+                        or (
+                            auto_connect
+                            and _owned_bytes(discovery_manifest_file, 0o600) != discovery_bytes
+                        )
                     ):
-                        raise PublicInputError("Native registration changed while it was being repaired.")
+                        raise PublicInputError(
+                            "Native registration changed while it was being repaired."
+                        )
                     _repair_launchers(candidates)
     elif _ordinary_publish_fresh(
         helper, sys.executable, db_path, directory, extension_id, archive_id, root, artifacts

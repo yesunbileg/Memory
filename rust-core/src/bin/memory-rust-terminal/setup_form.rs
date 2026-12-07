@@ -144,21 +144,12 @@ pub(super) fn select_archive(path: &Path, owner: Option<&LocalOwner>) -> Result<
 }
 
 impl Selection {
-    pub(super) fn path(&self) -> &Path { &self.path }
     pub(super) fn is_missing(&self) -> bool { matches!(&self.state, ArchiveState::Missing { .. }) }
     pub(super) fn settings_fingerprint(&self) -> Result<String, &'static str> {
         use sha2::{Digest, Sha256};
         let ArchiveState::Existing { settings, .. } = &self.state else { return Err(REFUSED) };
         let raw = serde_json::to_vec(&settings.0).map_err(|_| REFUSED)?;
         Ok(format!("{:x}", Sha256::digest(raw)))
-    }
-    /// Call within the provider owner's existing lock and validated transaction,
-    /// after checking the file/instance identity, before any remote effect.
-    pub(super) fn verify_existing_settings(&self, tx: &Transaction<'_>) -> Result<(), &'static str> {
-        match &self.state {
-            ArchiveState::Existing { settings: prior, .. } if settings(tx).map_err(|_| CHANGED)? == *prior => Ok(()),
-            _ => Err(CHANGED),
-        }
     }
     /// Repeat at submission and immediately before the provider owner takes
     /// over. This is an observation, not the provider's cooperative lock.
@@ -185,14 +176,6 @@ pub(super) struct Fields {
     value: String,
     profile: String,
     account: String,
-}
-
-impl Fields {
-    /// Consume the validated local draft without a JSON round trip. The mode
-    /// originates exclusively from Form::submit; retain its exact wire value.
-    pub(super) fn into_parts(self) -> (&'static str, String, String, String) {
-        (self.mode, self.value, self.profile, self.account)
-    }
 }
 
 pub(super) struct Request {

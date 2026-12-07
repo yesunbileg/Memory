@@ -11,9 +11,9 @@ from contextlib import ExitStack, contextmanager, suppress
 
 from .privacy import MASKING_POLICY, snapshot_sha256
 from .rust_catalog import _BridgeError
+from .rust_sync_attempt_binding import AttemptBinding
 from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borrow_archive_writer
 from .rust_sync_register_upload import _SOURCE_ID
-from .rust_sync_attempt_binding import AttemptBinding
 
 _LEGACY_CLAIM = object()
 

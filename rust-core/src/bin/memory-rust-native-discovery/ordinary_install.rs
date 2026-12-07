@@ -367,7 +367,9 @@ fn finish_existing_profile(
     profile_artifacts: &[Artifact<'_>],
     archive_fence: &impl Fn() -> R<()>,
 ) -> R<&'static str> {
-    let [host, discovery] = profile_artifacts else { return Err(REFUSED); };
+    let [host, discovery] = profile_artifacts else {
+        return Err(REFUSED);
+    };
     let hosts_path = profile.join(HOSTS);
     let hosts = open_chain(&hosts_path, false)?.ok_or(REFUSED)?;
     if pair_dir_mark(&hosts)? != hosts_mark {
@@ -383,11 +385,23 @@ fn finish_existing_profile(
             let Ok(Some(registry)) = open_chain(registry_path, false) else {
                 return Ok("existing_profile");
             };
-            rustix::fs::flock(&registry, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                .map_err(|_| REFUSED)?;
+            rustix::fs::flock(
+                &registry,
+                rustix::fs::FlockOperation::NonBlockingLockExclusive,
+            )
+            .map_err(|_| REFUSED)?;
             return finish_locked_profile(
-                profile, profile_dir, &hosts_path, &hosts, registry_path, parent,
-                &registry, registry_artifacts, profile_artifacts, None, archive_fence,
+                profile,
+                profile_dir,
+                &hosts_path,
+                &hosts,
+                registry_path,
+                parent,
+                &registry,
+                registry_artifacts,
+                profile_artifacts,
+                None,
+                archive_fence,
             );
         }
     }
@@ -422,24 +436,44 @@ fn finish_existing_profile(
     };
     no_registry()?;
     let mut stage = Stage::create(&parent, registry_artifacts)?;
-    rustix::fs::flock(&stage.dir, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| REFUSED)?;
+    rustix::fs::flock(
+        &stage.dir,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .map_err(|_| REFUSED)?;
     fence()?;
     no_registry()?;
     if content_stamp(&stage.dir, PAIR_ACTIVE)?.is_some() {
         return Err(REFUSED);
     }
-    let stage_marks = registry_artifacts.iter().map(|artifact| {
-        pair_exact(&stage.dir, artifact.name, artifact.mode, artifact.contents.as_bytes())
-    }).collect::<R<Vec<_>>>()?;
+    let stage_marks = registry_artifacts
+        .iter()
+        .map(|artifact| {
+            pair_exact(
+                &stage.dir,
+                artifact.name,
+                artifact.mode,
+                artifact.contents.as_bytes(),
+            )
+        })
+        .collect::<R<Vec<_>>>()?;
     stage.publish(registry_name)?;
     // The registry is now a recoverable publication, not disposable
     // staging. Keep its original lease through both manifest publishes.
     stage.armed = false;
     fsync(&parent).map_err(|_| COMMITTED_UNCONFIRMED)?;
     match finish_locked_profile(
-        profile, profile_dir, &hosts_path, &hosts, registry_path, &parent,
-        &stage.dir, registry_artifacts, profile_artifacts, Some(&stage_marks), archive_fence,
+        profile,
+        profile_dir,
+        &hosts_path,
+        &hosts,
+        registry_path,
+        &parent,
+        &stage.dir,
+        registry_artifacts,
+        profile_artifacts,
+        Some(&stage_marks),
+        archive_fence,
     ) {
         Ok("installed") => Ok("installed"),
         _ => Err(COMMITTED_UNCONFIRMED),
@@ -461,7 +495,9 @@ fn finish_locked_profile(
     fresh_registry: Option<&[PairMark]>,
     archive_fence: &impl Fn() -> R<()>,
 ) -> R<&'static str> {
-    let [host, discovery] = profile_artifacts else { return Err(REFUSED); };
+    let [host, discovery] = profile_artifacts else {
+        return Err(REFUSED);
+    };
     let parent_path = registry_path.parent().ok_or(REFUSED)?;
     let registry_name = registry_path.file_name().ok_or(REFUSED)?;
     still_at(registry_path, registry)?;
@@ -487,22 +523,37 @@ fn finish_locked_profile(
                 _ => Err(REFUSED),
             }
         };
-        let (Ok(host_mark), Ok(discovery_mark)) = (manifest_mark(host), manifest_mark(discovery)) else {
+        let (Ok(host_mark), Ok(discovery_mark)) = (manifest_mark(host), manifest_mark(discovery))
+        else {
             // Do not adopt or replace conflicts. Retain portable alias
             // handling (including auto_connect=false) before any write.
             return Ok("existing_profile");
         };
         (host_mark, discovery_mark)
     };
-    let registry_marks = registry_artifacts.iter().map(|artifact| {
-        pair_exact(registry, artifact.name, artifact.mode, artifact.contents.as_bytes())
-    }).collect::<R<Vec<_>>>()?;
+    let registry_marks = registry_artifacts
+        .iter()
+        .map(|artifact| {
+            pair_exact(
+                registry,
+                artifact.name,
+                artifact.mode,
+                artifact.contents.as_bytes(),
+            )
+        })
+        .collect::<R<Vec<_>>>()?;
     if fresh_registry.is_some_and(|expected| expected != registry_marks.as_slice()) {
         return Err(REFUSED);
     }
     let check_manifest = |artifact: &Artifact<'_>, expected: Option<&PairMark>| -> R<()> {
         if let Some(expected) = expected {
-            if &pair_exact(hosts, artifact.name, artifact.mode, artifact.contents.as_bytes())? != expected {
+            if &pair_exact(
+                hosts,
+                artifact.name,
+                artifact.mode,
+                artifact.contents.as_bytes(),
+            )? != expected
+            {
                 return Err(REFUSED);
             }
         } else if content_stamp(hosts, artifact.name)?.is_some() {
@@ -510,49 +561,79 @@ fn finish_locked_profile(
         }
         Ok(())
     };
-    let fence = |expected_host: Option<&PairMark>, expected_discovery: Option<&PairMark>| -> R<()> {
-        archive_fence()?;
-        still_at(profile, profile_dir)?;
-        still_at(hosts_path, hosts)?;
-        still_at(parent_path, parent)?;
-        still_at(registry_path, registry)?;
-        if content_stamp(registry, PAIR_ACTIVE)?.is_some() {
-            return Err(REFUSED);
-        }
-        for (artifact, expected) in registry_artifacts.iter().zip(&registry_marks) {
-            if &pair_exact(registry, artifact.name, artifact.mode, artifact.contents.as_bytes())? != expected {
+    let fence =
+        |expected_host: Option<&PairMark>, expected_discovery: Option<&PairMark>| -> R<()> {
+            archive_fence()?;
+            still_at(profile, profile_dir)?;
+            still_at(hosts_path, hosts)?;
+            still_at(parent_path, parent)?;
+            still_at(registry_path, registry)?;
+            if content_stamp(registry, PAIR_ACTIVE)?.is_some() {
                 return Err(REFUSED);
             }
-        }
-        check_manifest(host, expected_host)?;
-        check_manifest(discovery, expected_discovery)
-    };
+            for (artifact, expected) in registry_artifacts.iter().zip(&registry_marks) {
+                if &pair_exact(
+                    registry,
+                    artifact.name,
+                    artifact.mode,
+                    artifact.contents.as_bytes(),
+                )? != expected
+                {
+                    return Err(REFUSED);
+                }
+            }
+            check_manifest(host, expected_host)?;
+            check_manifest(discovery, expected_discovery)
+        };
     fence(host_mark.as_ref(), discovery_mark.as_ref())?;
     // Ensure the already-complete launcher/descriptor directory is durable
     // before publishing either browser-visible manifest. These files were synced by
     // their original owner; no file contents are changed by this path.
-    fsync(registry).and_then(|()| fsync(parent))
-        .and_then(|()| fsync(hosts)).and_then(|()| fsync(profile_dir))
+    fsync(registry)
+        .and_then(|()| fsync(parent))
+        .and_then(|()| fsync(hosts))
+        .and_then(|()| fsync(profile_dir))
         .map_err(|_| REFUSED)?;
-    let publish_missing = |artifact: &Artifact<'_>, expected_host: Option<&PairMark>,
-                           expected_discovery: Option<&PairMark>| -> R<PairMark> {
+    let publish_missing = |artifact: &Artifact<'_>,
+                           expected_host: Option<&PairMark>,
+                           expected_discovery: Option<&PairMark>|
+     -> R<PairMark> {
         // Stage outside NativeMessagingHosts so incomplete files are never
         // browser-visible. NOREPLACE protects any concurrently created entry.
         let stage = Stage::create(profile_dir, &[*artifact])?;
-        let mark = pair_exact(&stage.dir, artifact.name, artifact.mode, artifact.contents.as_bytes())?;
+        let mark = pair_exact(
+            &stage.dir,
+            artifact.name,
+            artifact.mode,
+            artifact.contents.as_bytes(),
+        )?;
         fence(expected_host, expected_discovery)?;
         if content_stamp(profile_dir, &stage.name)? != Some(pair_dir_mark(&stage.dir)?) {
             return Err(REFUSED);
         }
-        if pair_exact(&stage.dir, artifact.name, artifact.mode, artifact.contents.as_bytes())? != mark {
+        if pair_exact(
+            &stage.dir,
+            artifact.name,
+            artifact.mode,
+            artifact.contents.as_bytes(),
+        )? != mark
+        {
             return Err(REFUSED);
         }
-        renameat_with(&stage.dir, artifact.name, hosts, artifact.name, RenameFlags::NOREPLACE)
-            .map_err(|_| REFUSED)?;
+        renameat_with(
+            &stage.dir,
+            artifact.name,
+            hosts,
+            artifact.name,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| REFUSED)?;
         // Once visible, never remove the manifest on error or return a
         // portable fallback. Ordinary connect can resume from exact bytes.
-        fsync(&stage.dir).and_then(|()| fsync(hosts))
-            .and_then(|()| fsync(profile_dir)).map_err(|_| COMMITTED_UNCONFIRMED)?;
+        fsync(&stage.dir)
+            .and_then(|()| fsync(hosts))
+            .and_then(|()| fsync(profile_dir))
+            .map_err(|_| COMMITTED_UNCONFIRMED)?;
         Ok(mark)
     };
     let primary_published = host_mark.is_none();
@@ -565,10 +646,16 @@ fn finish_locked_profile(
         None => publish_missing(discovery, Some(&published_host), None).map_err(|error| {
             // The primary is already visible. Even a pre-rename refusal of
             // discovery cannot now be represented as a refused installation.
-            if primary_published { COMMITTED_UNCONFIRMED } else { error }
+            if primary_published {
+                COMMITTED_UNCONFIRMED
+            } else {
+                error
+            }
         })?,
     };
-    fsync(hosts).and_then(|()| fsync(profile_dir)).map_err(|_| COMMITTED_UNCONFIRMED)?;
+    fsync(hosts)
+        .and_then(|()| fsync(profile_dir))
+        .map_err(|_| COMMITTED_UNCONFIRMED)?;
     fence(Some(&published_host), Some(&published_discovery)).map_err(|_| COMMITTED_UNCONFIRMED)?;
     Ok("installed")
 }
@@ -589,7 +676,13 @@ fn publish(
                 return Err(REFUSED);
             }
             return finish_existing_profile(
-                profile, &profile_dir, hosts_mark, registry, registry_artifacts, profile_artifacts, &archive_fence,
+                profile,
+                &profile_dir,
+                hosts_mark,
+                registry,
+                registry_artifacts,
+                profile_artifacts,
+                &archive_fence,
             );
         }
     }
@@ -698,9 +791,14 @@ fn pair_receipt(
     profile: &Path,
 ) -> R<String> {
     let request = [
-        helper.clone(), digest.clone(), python.clone(),
-        db.as_os_str().to_owned(), registry.as_os_str().to_owned(),
-        extension.clone(), archive.into(), profile.as_os_str().to_owned(),
+        helper.clone(),
+        digest.clone(),
+        python.clone(),
+        db.as_os_str().to_owned(),
+        registry.as_os_str().to_owned(),
+        extension.clone(),
+        archive.into(),
+        profile.as_os_str().to_owned(),
     ];
     if repair_pair(&request)? != "pair_repaired" {
         return Err(COMMITTED_UNCONFIRMED);
@@ -708,7 +806,8 @@ fn pair_receipt(
     Ok(serde_json::json!({
         "connection_file": registry.join("extension-connection.json").to_str().ok_or(REFUSED)?,
         "transport": "native", "browser": browser, "auto_connect": true,
-    }).to_string())
+    })
+    .to_string())
 }
 
 pub(super) fn run_fresh(args: &[OsString]) -> R<String> {
@@ -743,7 +842,9 @@ pub(super) fn run_fresh(args: &[OsString]) -> R<String> {
     if let Some(directory) = open_chain(&registry, false)? {
         if content_stamp(&directory, PAIR_ACTIVE)?.is_some() {
             let archive = archive.as_deref().ok_or(REFUSED)?;
-            return pair_receipt(helper, digest, python, db, &registry, extension, archive, browser, profile);
+            return pair_receipt(
+                helper, digest, python, db, &registry, extension, archive, browser, profile,
+            );
         }
     }
     let render = |archive: &str| {
@@ -1036,18 +1137,29 @@ mod tests {
             Ok(())
         });
         assert_eq!(result, Err(COMMITTED_UNCONFIRMED));
-        let parent = open_chain(registry.parent().unwrap(), false).unwrap().unwrap();
+        let parent = open_chain(registry.parent().unwrap(), false)
+            .unwrap()
+            .unwrap();
         let registry_fd = exact_registry(&parent, registry.file_name().unwrap(), REGISTRY).unwrap();
         let registry_mark = pair_dir_mark(&registry_fd).unwrap();
         let hosts_fd = open_chain(&hosts, false).unwrap().unwrap();
         let primary_mark = pair_exact(&hosts_fd, "primary.json", 0o600, b"primary\n").unwrap();
         assert!(!hosts.join("discovery.json").exists());
-        assert_eq!(publish(&profile, &registry, REGISTRY, MANIFESTS, || Ok(())), Ok("installed"));
+        assert_eq!(
+            publish(&profile, &registry, REGISTRY, MANIFESTS, || Ok(())),
+            Ok("installed")
+        );
         let current_registry = open_chain(&registry, false).unwrap().unwrap();
         assert_eq!(pair_dir_mark(&current_registry).unwrap(), registry_mark);
-        assert_eq!(pair_exact(&hosts_fd, "primary.json", 0o600, b"primary\n").unwrap(), primary_mark);
+        assert_eq!(
+            pair_exact(&hosts_fd, "primary.json", 0o600, b"primary\n").unwrap(),
+            primary_mark
+        );
         assert!(pair_exact(&hosts_fd, "discovery.json", 0o600, b"discovery\n").is_ok());
-        assert_eq!(fs::read_link(hosts.join("unrelated.json")).unwrap(), PathBuf::from("/unrelated/never-open"));
+        assert_eq!(
+            fs::read_link(hosts.join("unrelated.json")).unwrap(),
+            PathBuf::from("/unrelated/never-open")
+        );
     }
 
     #[test]
@@ -1062,8 +1174,11 @@ mod tests {
         let registry = root.0.join("native/extension");
         let result = publish(&profile, &registry, REGISTRY, MANIFESTS, || {
             if registry.is_dir() && !hosts.join("primary.json").exists() {
-                let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
-                    .open(hosts.join("primary.json")).unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(hosts.join("primary.json"))
+                    .unwrap();
                 fchmod(&file, Mode::from_bits_truncate(0o600)).unwrap();
                 file.write_all(b"primary\n").unwrap();
             }

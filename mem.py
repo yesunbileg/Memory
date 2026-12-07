@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import asyncio
+import json
 import math
 import re
+import sqlite3
 import time
 import tomllib
 from collections import Counter
@@ -2200,7 +2201,9 @@ class Mem(App):
                 # after both initialization and archive verification succeed.
                 text = ticket["input"]
                 if type(text) is dict:
-                    guard = json.dumps([ticket["dev"], ticket["ino"], text["settings"]], separators=(",", ":"))
+                    guard = json.dumps(
+                        [ticket["dev"], ticket["ino"], text["settings"]], separators=(",", ":")
+                    )
                     self.start_job("setup", dict(text["setup"], native_guard=guard))
                 elif text == "/palette":
                     self.action_palette()

@@ -1311,7 +1311,6 @@ pub(super) fn serve(trace_fd: Option<i32>) -> ExitCode {
 
 // Only the trusted configured startup owner supplies this already-fenced
 // handler. The public protocol and inherited peer bootstrap are unchanged.
-#[allow(dead_code)] // candidate is staged, not the default route
 pub(super) fn serve_configured(
     trace_fd: Option<i32>,
     handler: Arc<configured_dispatch::Handler>,

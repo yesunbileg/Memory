@@ -5,7 +5,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -24,7 +23,7 @@ from .rust_codex_first import (
     _wheel_artifact,
 )
 from .rust_opencode_json import _native_witness
-from .rust_opencode_legacy_json import LegacyWriteUnconfirmed
+from .rust_opencode_legacy_json import LegacyWriteUnconfirmed, _same_private_archive
 from .rust_sync_finish_cleanup import _seal_packet
 
 
@@ -59,13 +58,7 @@ def write_mixed_unit(store, root, source, files, fingerprint, checkpoint, accoun
         _private_dir(archive.parent)
         identity = store.telemetry_file_identity
 
-        def same_archive():
-            current = archive.lstat()
-            return (identity == (current.st_dev, current.st_ino) and stat.S_ISREG(current.st_mode)
-                    and current.st_uid == os.geteuid() and current.st_nlink == 1
-                    and stat.S_IMODE(current.st_mode) == 0o600)
-
-        if not same_archive():
+        if not _same_private_archive(archive, identity):
             return None
         artifact, pin, size = _wheel_artifact()
         binary, _ = _pinned_read(artifact, _MAX_BINARY, pin, executable=True, installed=True)
@@ -114,7 +107,7 @@ def write_mixed_unit(store, root, source, files, fingerprint, checkpoint, accoun
                 return None
             with archive_lock(archive):
                 lease = current_archive_lock_fd(archive)
-                if lease is None or not same_archive() or not _offline_local(store.connection):
+                if lease is None or not _same_private_archive(archive, identity) or not _offline_local(store.connection):
                     return None
                 archive_id, restored = store.connection.execute(
                     """SELECT (SELECT value FROM main.settings WHERE key='archive_instance_id'),
@@ -131,7 +124,7 @@ def write_mixed_unit(store, root, source, files, fingerprint, checkpoint, accoun
                     child_errors={"opencode_mixed_write_unconfirmed"}, inherited_stdin=lease,
                     pass_fds=(executable, packet, selection_fd, decode_fd), response_limit=8192, timeout=20)
                 result = json.loads(raw, object_pairs_hook=_unique_keys, parse_constant=_invalid_constant)
-                if (not same_archive() or type(result) is not dict
+                if (not _same_private_archive(archive, identity) or type(result) is not dict
                         or type(result.get("version")) is not int or result["version"] != 1):
                     raise ValueError
                 status = result.get("status")

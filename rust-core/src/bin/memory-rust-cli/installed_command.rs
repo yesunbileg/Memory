@@ -3,10 +3,14 @@
 
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::Read,
-    os::unix::{ffi::OsStringExt, fs::MetadataExt, process::CommandExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
@@ -96,6 +100,21 @@ fn init_request(args: &[OsString]) -> Option<Request> {
     Some(Request::Init { notebook, storage })
 }
 
+// Keep repeated slashes relative so joining the tail cannot replace HOME.
+fn explicit_current_home_tail(path: &Path) -> Option<&Path> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let tail = if bytes == b"~" {
+        &b""[..]
+    } else {
+        bytes.strip_prefix(b"~/")?
+    };
+    let start = tail
+        .iter()
+        .position(|&byte| byte != b'/')
+        .unwrap_or(tail.len());
+    Some(Path::new(OsStr::from_bytes(&tail[start..])))
+}
+
 // Admit the caller's explicit current home without consulting the passwd
 // database or expanding named users. The ordinary owner and no-replace
 // publication checks still run on the resulting archive paths.
@@ -104,22 +123,13 @@ fn archive_home_path(path: &Path) -> Option<PathBuf> {
     if !bytes.starts_with(b"~") {
         return Some(path.to_path_buf());
     }
-    let tail = if bytes == b"~" {
-        &b""[..]
-    } else {
-        bytes.strip_prefix(b"~/")?
-    };
+    let tail = explicit_current_home_tail(path)?;
     let home = PathBuf::from(env::var_os("HOME")?);
     if !home.is_absolute()
         || home.components().any(|part| matches!(part, std::path::Component::ParentDir))
     {
         return None;
     }
-    let start = tail
-        .iter()
-        .position(|&byte| byte != b'/')
-        .unwrap_or(tail.len());
-    let tail = PathBuf::from(OsString::from_vec(tail[start..].to_vec()));
     if tail.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
         return None;
     }
@@ -582,6 +592,19 @@ pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
 #[cfg(test)]
 mod init_tests {
     use super::*;
+
+    #[test]
+    fn explicit_current_home_tail_never_replaces_home() {
+        assert_eq!(
+            explicit_current_home_tail(Path::new("~")),
+            Some(Path::new("")),
+        );
+        assert!(explicit_current_home_tail(Path::new("~someone/file")).is_none());
+        let path = Path::new(OsStr::from_bytes(b"~///raw-\xff"));
+        let tail = explicit_current_home_tail(path).unwrap();
+        assert!(!tail.is_absolute());
+        assert_eq!(tail.as_os_str().as_bytes(), b"raw-\xff");
+    }
 
     fn parse(options: &[&str]) -> Option<Request> {
         let args: Vec<OsString> = options.iter().copied().map(OsString::from).collect();

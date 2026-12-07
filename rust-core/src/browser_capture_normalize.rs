@@ -437,7 +437,10 @@ struct DirectChatGptMessageMetadata {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum DirectVisiblePart {
-    Text { id: String, text: String },
+    Text {
+        id: String,
+        text: String,
+    },
     Thinking {
         id: String,
         text: String,
@@ -487,8 +490,14 @@ fn canonical_chatgpt_parts(message: &DirectChatGptMessage) -> bool {
         }
         let mut seen = HashSet::new();
         return message.parts.iter().all(|part| match part {
-            Thinking { id, text, visibility } => {
-                visibility == "ui" && !text.is_empty() && canonical_part_id(id)
+            Thinking {
+                id,
+                text,
+                visibility,
+            } => {
+                visibility == "ui"
+                    && !text.is_empty()
+                    && canonical_part_id(id)
                     && seen.insert(id.as_str())
             }
             Text { .. } => false,
@@ -499,9 +508,12 @@ fn canonical_chatgpt_parts(message: &DirectChatGptMessage) -> bool {
             Text { id, text } => !text.is_empty() && canonical_part_id(id),
             Thinking { .. } => false,
         })
-        && message.content.bytes().eq(message.parts.iter().flat_map(|part| match part {
-            Text { text, .. } | Thinking { text, .. } => text.bytes(),
-        }))
+        && message
+            .content
+            .bytes()
+            .eq(message.parts.iter().flat_map(|part| match part {
+                Text { text, .. } | Thinking { text, .. } => text.bytes(),
+            }))
 }
 
 /// Ordinary ChatGPT adapter output: stable ID, exact /c/ URL, verified
@@ -653,12 +665,14 @@ pub fn normalize_direct_claude_capture(body: &[u8]) -> Option<Vec<Value>> {
                 || !source_ids.insert(message.metadata.id.as_str())
                 || message.parts.is_empty()
                 || message.parts.len() > MAX_PARTS_PER_MESSAGE
-                || !message.content.bytes().eq(message.parts.iter().filter_map(|part| {
-                    match part {
+                || !message.content.bytes().eq(message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
                         Text { text, .. } => Some(text.as_str()),
                         Thinking { .. } => None,
-                    }
-                }).flat_map(str::bytes))
+                    })
+                    .flat_map(str::bytes))
             {
                 return None;
             }
@@ -666,14 +680,14 @@ pub fn normalize_direct_claude_capture(body: &[u8]) -> Option<Vec<Value>> {
             for part in &message.parts {
                 let (id, text) = match part {
                     Text { id, text } => (id, text),
-                    Thinking { id, text, visibility }
-                        if visibility == "ui" && message.role == "assistant" => (id, text),
+                    Thinking {
+                        id,
+                        text,
+                        visibility,
+                    } if visibility == "ui" && message.role == "assistant" => (id, text),
                     Thinking { .. } => return None,
                 };
-                if text.is_empty()
-                    || !canonical_part_id(id)
-                    || !seen_parts.insert(id.as_str())
-                {
+                if text.is_empty() || !canonical_part_id(id) || !seen_parts.insert(id.as_str()) {
                     return None;
                 }
                 // Both adapter part constructors assign p-N synchronously.
@@ -899,7 +913,10 @@ mod tests {
         let mut second = workspace["conversations"][0].clone();
         second["externalId"] = json!("second-chat");
         second["metadata"]["url"] = json!("https://chatgpt.com/c/second-chat");
-        workspace["conversations"].as_array_mut().unwrap().push(second);
+        workspace["conversations"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
         assert_eq!(admit(&workspace).unwrap().len(), 2);
         // A different user in the same workspace is not the same principal.
         let mut wrong_user = workspace.clone();
@@ -986,9 +1003,12 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["kind"], "progress");
         assert_eq!(rows[0]["native_id"], "progress-1");
-        assert_eq!(rows[1], json!({"native_id":"summary-1:thinking_summary:0",
+        assert_eq!(
+            rows[1],
+            json!({"native_id":"summary-1:thinking_summary:0",
             "sequence":2,"role":"assistant","kind":"thinking_summary","text":"Visible summary Монгол",
-            "timestamp":"1970-01-01T00:00:00.012Z","model":"shown-model"}));
+            "timestamp":"1970-01-01T00:00:00.012Z","model":"shown-model"})
+        );
         assert_eq!(rows[2]["kind"], "text");
         assert_eq!(rows[2]["native_id"], "answer-1");
         let mut workspace = base.clone();
@@ -998,17 +1018,35 @@ mod tests {
         final_summary["conversations"][0]["messages"][1]["metadata"] = json!({"id":"summary-1"});
         assert_eq!(admit(&final_summary), Some(normalized.clone()));
         for (path, value) in [
-            ("/conversations/0/messages/1/parts/0/visibility", json!("hidden")),
-            ("/conversations/0/messages/1/parts/0/visibility", Value::Null),
+            (
+                "/conversations/0/messages/1/parts/0/visibility",
+                json!("hidden"),
+            ),
+            (
+                "/conversations/0/messages/1/parts/0/visibility",
+                Value::Null,
+            ),
             ("/conversations/0/messages/1/parts/0/text", json!("")),
             ("/conversations/0/messages/1/parts/1/id", json!("p-2")),
             ("/conversations/0/messages/1/content", json!("unprojected")),
             ("/conversations/0/messages/1/role", json!("user")),
             ("/conversations/0/messages/1/metadata/id", json!("record:2")),
-            ("/conversations/0/messages/1/metadata/id", json!("derived:fake:0")),
-            ("/conversations/0/messages/1/metadata/id", json!("progress-1")),
-            ("/conversations/0/messages/1/parts/1", json!({"id":"p-3","type":"text","text":"mixed"})),
-            ("/conversations/0/metadata/capturePrincipal/1", json!("wrong")),
+            (
+                "/conversations/0/messages/1/metadata/id",
+                json!("derived:fake:0"),
+            ),
+            (
+                "/conversations/0/messages/1/metadata/id",
+                json!("progress-1"),
+            ),
+            (
+                "/conversations/0/messages/1/parts/1",
+                json!({"id":"p-3","type":"text","text":"mixed"}),
+            ),
+            (
+                "/conversations/0/metadata/capturePrincipal/1",
+                json!("wrong"),
+            ),
         ] {
             let mut altered = base.clone();
             *altered.pointer_mut(path).unwrap() = value;
@@ -1021,7 +1059,9 @@ mod tests {
         }
         let mut absent = base.clone();
         absent["conversations"][0]["messages"][1]["parts"][0]
-            .as_object_mut().unwrap().remove("visibility");
+            .as_object_mut()
+            .unwrap()
+            .remove("visibility");
         assert!(admit(&absent).is_none());
         let mut hidden = base.clone();
         hidden["conversations"][0]["messages"][1]["metadata"]["visibility"] = json!("hidden");
@@ -1030,10 +1070,18 @@ mod tests {
         internal["conversations"][0]["messages"][1]["metadata"]["channel"] = json!("analysis");
         assert!(admit(&internal).is_none());
         let mut raw = serde_json::to_string(&base).unwrap();
-        raw = raw.replacen(r#""visibility":"ui""#, r#""visibility":"hidden","visibility":"ui""#, 1);
+        raw = raw.replacen(
+            r#""visibility":"ui""#,
+            r#""visibility":"hidden","visibility":"ui""#,
+            1,
+        );
         assert!(normalize_direct_chatgpt_capture(raw.as_bytes()).is_none());
         let mut raw = serde_json::to_string(&base).unwrap();
-        raw = raw.replacen(r#""type":"thinking""#, r#""type":"text","type":"thinking""#, 1);
+        raw = raw.replacen(
+            r#""type":"thinking""#,
+            r#""type":"text","type":"thinking""#,
+            1,
+        );
         assert!(normalize_direct_chatgpt_capture(raw.as_bytes()).is_none());
     }
 
@@ -1140,13 +1188,23 @@ mod tests {
         assert_eq!(rows.len(), 5);
         for (i, (id, kind, text)) in [
             ("native-1", "text", "A"),
-            ("native-1:thinking_summary:0", "thinking_summary", "One summary"),
+            (
+                "native-1:thinking_summary:0",
+                "thinking_summary",
+                "One summary",
+            ),
             ("native-1:text:1", "text", "B"),
             ("native-1:thinking_summary:1", "thinking_summary", "Second"),
             ("native-1:text:2", "text", "C"),
-        ].into_iter().enumerate() {
-            assert_eq!(rows[i], json!({"native_id":id,"sequence":i+1,"role":"assistant",
-                "kind":kind,"text":text,"timestamp":"1970-01-01T00:00:00.012Z"}));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                rows[i],
+                json!({"native_id":id,"sequence":i+1,"role":"assistant",
+                "kind":kind,"text":text,"timestamp":"1970-01-01T00:00:00.012Z"})
+            );
         }
         let mut pure = base.clone();
         pure["conversations"][0]["messages"][0]["content"] = json!("");
@@ -1154,17 +1212,32 @@ mod tests {
             {"type":"thinking","id":"p-1","text":"Only summary","visibility":"ui"}
         ]);
         let pure_rows = admit(&pure).unwrap();
-        assert_eq!(pure_rows[0]["messages"][0]["native_id"], "native-1:thinking_summary:0");
+        assert_eq!(
+            pure_rows[0]["messages"][0]["native_id"],
+            "native-1:thinking_summary:0"
+        );
         assert_eq!(pure_rows[0]["messages"][0]["text"], "Only summary");
         for (path, value) in [
-            ("/conversations/0/messages/0/parts/1/visibility", json!("hidden")),
-            ("/conversations/0/messages/0/parts/1/visibility", Value::Null),
+            (
+                "/conversations/0/messages/0/parts/1/visibility",
+                json!("hidden"),
+            ),
+            (
+                "/conversations/0/messages/0/parts/1/visibility",
+                Value::Null,
+            ),
             ("/conversations/0/messages/0/parts/1/id", json!("p-3")),
             ("/conversations/0/messages/0/parts/1/text", json!("")),
-            ("/conversations/0/messages/0/content", json!("AOne summaryBSecondC")),
+            (
+                "/conversations/0/messages/0/content",
+                json!("AOne summaryBSecondC"),
+            ),
             ("/conversations/0/messages/0/role", json!("user")),
             ("/conversations/0/messages/0/metadata/id", json!("record:1")),
-            ("/conversations/0/metadata/capturePrincipal/1", json!("another-org")),
+            (
+                "/conversations/0/metadata/capturePrincipal/1",
+                json!("another-org"),
+            ),
         ] {
             let mut altered = base.clone();
             *altered.pointer_mut(path).unwrap() = value;
@@ -1172,13 +1245,18 @@ mod tests {
         }
         let mut absent = base.clone();
         absent["conversations"][0]["messages"][0]["parts"][1]
-            .as_object_mut().unwrap().remove("visibility");
+            .as_object_mut()
+            .unwrap()
+            .remove("visibility");
         assert!(admit(&absent).is_none());
         let mut duplicate = base.clone();
-        duplicate["conversations"][0]["messages"].as_array_mut().unwrap().push(json!({
-            "role":"assistant","content":"Another","metadata":{"id":"native-1"},
-            "parts":[{"type":"text","id":"p-7","text":"Another"}]
-        }));
+        duplicate["conversations"][0]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "role":"assistant","content":"Another","metadata":{"id":"native-1"},
+                "parts":[{"type":"text","id":"p-7","text":"Another"}]
+            }));
         assert!(admit(&duplicate).is_none());
     }
 

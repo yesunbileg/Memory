@@ -170,8 +170,12 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
     let original_alias = alias_state(&hosts_dir, &alias_name)?;
     let owned_alias = exact_artifact(&hosts_dir, &alias).ok();
     if content_stamp(&registry_dir, PAIR_ACTIVE)?.is_some() {
-        if !permit_owned_alias || owned_alias.is_none() { return Err(REFUSED); }
-        return pair_receipt(helper, digest, python, db, &registry, extension, &archive, browser, profile);
+        if !permit_owned_alias || owned_alias.is_none() {
+            return Err(REFUSED);
+        }
+        return pair_receipt(
+            helper, digest, python, db, &registry, extension, &archive, browser, profile,
+        );
     }
     if owned_alias.is_some() && !permit_owned_alias {
         return Ok(UNSUPPORTED.to_owned());
@@ -193,7 +197,9 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
         let host_stale = old_host != host.contents;
         let discovery_stale = old_discovery != discovery.contents;
         if host_stale && discovery_stale {
-            return pair_receipt(helper, digest, python, db, &registry, extension, &archive, browser, profile);
+            return pair_receipt(
+                helper, digest, python, db, &registry, extension, &archive, browser, profile,
+            );
         }
         if discovery_stale {
             (
@@ -215,8 +221,11 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
     } else {
         (old_host, host_stamp, host, "paired", None)
     };
-    rustix::fs::flock(&registry_dir, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| REFUSED)?;
+    rustix::fs::flock(
+        &registry_dir,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .map_err(|_| REFUSED)?;
     if content_stamp(&registry_dir, PAIR_ACTIVE)?.is_some() {
         return Err(REFUSED);
     }

@@ -204,7 +204,9 @@ fn generated_words(line: &str) -> Option<Vec<String>> {
                 ' ' => break,
                 '\'' | '"' => loop {
                     let next = chars.next()?;
-                    if next == c { break; }
+                    if next == c {
+                        break;
+                    }
                     word.push(next);
                 },
                 _ => word.push(c),
@@ -216,23 +218,61 @@ fn generated_words(line: &str) -> Option<Vec<String>> {
 }
 
 pub(super) fn prior_launcher(args: &[OsString], discover: bool, body: &[u8]) -> bool {
-    let [_, _, _, db, _, extension, archive] = args else { return false; };
-    let (Some(db), Some(extension), Some(archive)) = (db.to_str(), extension.to_str(), archive.to_str()) else { return false; };
+    let [_, _, _, db, _, extension, archive] = args else {
+        return false;
+    };
+    let (Some(db), Some(extension), Some(archive)) =
+        (db.to_str(), extension.to_str(), archive.to_str())
+    else {
+        return false;
+    };
     let origin = format!("chrome-extension://{extension}/");
     let mode = if discover { "discover" } else { "paired" };
-    let Some(text) = std::str::from_utf8(body).ok() else { return false; };
-    let Some(line) = text.lines().last().and_then(|s| s.strip_prefix("exec ")).and_then(|s| s.strip_suffix(r#" "$@""#)) else { return false; };
-    let Some(words) = generated_words(line) else { return false; };
+    let Some(text) = std::str::from_utf8(body).ok() else {
+        return false;
+    };
+    let Some(line) = text
+        .lines()
+        .last()
+        .and_then(|s| s.strip_prefix("exec "))
+        .and_then(|s| s.strip_suffix(r#" "$@""#))
+    else {
+        return false;
+    };
+    let Some(words) = generated_words(line) else {
+        return false;
+    };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let absolute = |p: &str| Path::new(p).is_absolute() && p.len() <= 4096;
     match words.as_slice() {
-        [binary, "--ordinary-native-stdio", old_mode, digest, python, old_db, old_archive, old_origin]
-            if *old_mode == mode && absolute(binary) && absolute(python) && digest.len() == 64
-                && lower_hex(digest) && *old_db == db && *old_archive == archive && *old_origin == origin.as_str() =>
-            launcher(binary, mode, digest, python, db, archive, &origin).as_bytes() == body,
+        [
+            binary,
+            "--ordinary-native-stdio",
+            old_mode,
+            digest,
+            python,
+            old_db,
+            old_archive,
+            old_origin,
+        ] if *old_mode == mode
+            && absolute(binary)
+            && absolute(python)
+            && digest.len() == 64
+            && lower_hex(digest)
+            && *old_db == db
+            && *old_archive == archive
+            && *old_origin == origin.as_str() =>
+        {
+            launcher(binary, mode, digest, python, db, archive, &origin).as_bytes() == body
+        }
         [python, "-m", "ai_memory.native", tail @ ..] if absolute(python) => {
-            let expected = if discover { vec!["--discover", db, archive, origin.as_str()] } else { vec![db, archive, origin.as_str()] };
-            *tail == expected[..] && format!("#!/bin/sh\nexec {} \"$@\"\n", join(&words)).as_bytes() == body
+            let expected = if discover {
+                vec!["--discover", db, archive, origin.as_str()]
+            } else {
+                vec![db, archive, origin.as_str()]
+            };
+            *tail == expected[..]
+                && format!("#!/bin/sh\nexec {} \"$@\"\n", join(&words)).as_bytes() == body
         }
         _ => false,
     }

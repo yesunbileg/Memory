@@ -1,4 +1,4 @@
-//! Local-only candidate for the normal MCP tool contract. The session must
+//! Local-only implementation of the normal MCP tool contract. The session must
 //! never turn into a compatibility (or provider) command after reading stdin.
 
 use crate::{

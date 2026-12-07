@@ -10,16 +10,16 @@ use rustix::{
 use serde::Serialize;
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::{self, File, Metadata},
     io::{Cursor, ErrorKind, Read},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
 };
 
-use super::output;
+use super::{explicit_current_home_tail, output};
 
 const MAX_SNAPSHOT: u64 = 128 * 1024 * 1024;
 const UNAVAILABLE: &str = "archive_unavailable";
@@ -200,25 +200,15 @@ fn snapshot_argument(path: PathBuf, home: impl FnOnce() -> Option<OsString>) -> 
     if !bytes.starts_with(b"~") {
         return Some(path);
     }
-    let tail = if bytes == b"~" {
-        &b""[..]
-    } else {
-        bytes.strip_prefix(b"~/")?
-    };
+    let tail = explicit_current_home_tail(&path)?;
     let home = PathBuf::from(home()?);
     if !home.is_absolute() {
         return None;
     }
-    // A repeated slash lands in the same relative path as Path.expanduser.
-    // Do not let PathBuf::join treat it as a replacement of HOME.
-    let start = tail
-        .iter()
-        .position(|&byte| byte != b'/')
-        .unwrap_or(tail.len());
-    let expanded = if start == tail.len() {
+    let expanded = if tail.as_os_str().is_empty() {
         home
     } else {
-        home.join(OsStr::from_bytes(&tail[start..]))
+        home.join(tail)
     };
     Some(expanded.components().collect())
 }

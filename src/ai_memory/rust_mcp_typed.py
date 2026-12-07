@@ -107,8 +107,8 @@ async def serve_typed(server, channel):
     tasks = {}
     profiling = os.environ.get("AI_MEMORY_TYPED_PROFILE") == "1"
     try:
-        # This prototype mirrors one known SDK's wire behavior only. Metadata
-        # directly from the package's handlers avoids copying tool schemas.
+        # This transport supports the pinned protocol revision. Read metadata
+        # from the SDK handlers rather than maintaining another tool schema.
         if LATEST_PROTOCOL_VERSION != "2025-11-25":
             return
         options = server.create_initialization_options()
