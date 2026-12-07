@@ -63,8 +63,18 @@ fn sidecar(path: &Path, suffix: &str, uid: u32) -> io::Result<Option<Identity>> 
     }
 }
 
+type EmptyJournal = (Identity, i64, i64, i64, i64);
+type ReadQualification = ([Option<Identity>; 4], Option<EmptyJournal>);
+
 /// None denotes a legacy layout, never a selected Rust read failure.
 fn qualify(path: &Path) -> Result<Option<[Option<Identity>; 4]>, &'static str> {
+    Ok(qualify_read(path, false)?.map(|(files, _)| files))
+}
+
+fn qualify_read(
+    path: &Path,
+    allow_empty_journal: bool,
+) -> Result<Option<ReadQualification>, &'static str> {
     let uid = geteuid().as_raw();
     if uid == 0 || !path.is_absolute() {
         return Ok(None);
@@ -93,21 +103,32 @@ fn qualify(path: &Path) -> Result<Option<[Option<Identity>; 4]>, &'static str> {
         }
     }
     let directory = dir.symlink_metadata().map_err(|_| ARCHIVE_CHANGED)?;
-    match companion(path, "-journal").symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Ok(stat) if stat.is_file() && stat.uid() == uid && stat.nlink() == 1 => return Ok(None),
+    let journal = match companion(path, "-journal").symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Ok(stat) if stat.is_file() && stat.uid() == uid && stat.nlink() == 1 => {
+            // SQLite TRUNCATE may leave an empty, inactive rollback journal.
+            // Never select nonempty journals, or change writable admission.
+            if !allow_empty_journal || stat.len() != 0 || stat.mode() & 0o077 != 0 {
+                return Ok(None);
+            }
+            Some((
+                identity(&stat),
+                stat.mtime(),
+                stat.mtime_nsec(),
+                stat.ctime(),
+                stat.ctime_nsec(),
+            ))
+        }
         _ => return Err(ARCHIVE_CHANGED),
-    }
+    };
 
     let (Ok(wal), Ok(shm)) = (sidecar(path, "-wal", uid), sidecar(path, "-shm", uid)) else {
         return Err(ARCHIVE_CHANGED);
     };
-    Ok(Some([
-        Some(identity(&db)),
-        Some(identity(&directory)),
-        wal,
-        shm,
-    ]))
+    Ok(Some((
+        [Some(identity(&db)), Some(identity(&directory)), wal, shm],
+        journal,
+    )))
 }
 
 #[derive(Clone, Copy)]
@@ -128,7 +149,8 @@ fn current_identity(
     archive: &str,
     scope: IdentityScope,
 ) -> Result<Option<String>, &'static str> {
-    let Some(before) = qualify(path)? else {
+    let allow_empty_journal = matches!(scope, IdentityScope::IncludingCleanRollback);
+    let Some((before, journal)) = qualify_read(path, allow_empty_journal)? else {
         return Ok(None);
     };
     let mut file = File::from(
@@ -149,7 +171,7 @@ fn current_identity(
         return Ok(None);
     }
     let mode = match &header[18..] {
-        [2, 2] => JournalRead::Wal,
+        [2, 2] if journal.is_none() => JournalRead::Wal,
         [1, 1]
             if matches!(scope, IdentityScope::IncludingCleanRollback)
                 && before[2].is_none()
@@ -178,7 +200,7 @@ fn current_identity(
         row.get::<_, i64>(0)
     })
     .map_err(|_| ARCHIVE_CHANGED)?;
-    let after = qualify(path)?.ok_or(ARCHIVE_CHANGED)?;
+    let (after, after_journal) = qualify_read(path, allow_empty_journal)?.ok_or(ARCHIVE_CHANGED)?;
     let companions_match = match mode {
         JournalRead::Wal => after[2].is_some() && after[3].is_some(),
         JournalRead::CleanRollback => {
@@ -189,6 +211,7 @@ fn current_identity(
         }
     };
     if !companions_match
+        || journal != after_journal
         || before
             .iter()
             .zip(&after)
@@ -204,7 +227,7 @@ fn current_identity(
         return Ok(None);
     }
     let found = identity_matches(&tx, archive);
-    if qualify(path)?.as_ref() != Some(&after) {
+    if qualify_read(path, allow_empty_journal)?.as_ref() != Some(&(after, journal)) {
         return Err(ARCHIVE_CHANGED);
     }
     match found {
