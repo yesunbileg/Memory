@@ -226,7 +226,40 @@ class NotebookLMAuthError(NotebookLMError):
         )
 
 
-def _safe_error(error: Exception, *, loading_auth: bool = False) -> NotebookLMError:
+_ERROR_MESSAGES = {
+    "rate_limited": "NotebookLM rate limit reached. Retry later.",
+    "remote_missing": "NotebookLM source is missing.",
+    "processing_failed": "NotebookLM source processing failed.",
+    "not_ready": "NotebookLM source is not ready. Retry sync later.",
+    "timeout": "NotebookLM request timed out. Retry later.",
+    "network_error": "NotebookLM connection failed. Check connectivity and retry.",
+    "notebooklm_error": "NotebookLM request failed. Check login and retry.",
+}
+_PROVIDER_POLICY_UNAVAILABLE = "NotebookLM provider policy unavailable."
+
+
+def _native_provider_response(facts: dict, allowed: set[bytes]) -> bytes | None:
+    """Local policy only; the helper cannot send or retry a provider request."""
+    try:
+        binary = _inventory_binary()
+        if binary is None:
+            return None
+        result = subprocess.run(
+            [binary, "--provider-operation-v1"],
+            input=json.dumps(facts, separators=(",", ":")).encode("ascii"),
+            capture_output=True,
+            timeout=2,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            check=False,
+        )
+        if result.returncode or result.stderr or result.stdout not in allowed:
+            raise NotebookLMError(_PROVIDER_POLICY_UNAVAILABLE)
+        return result.stdout
+    except (NotebookLMError, OSError, ValueError, subprocess.TimeoutExpired):
+        raise NotebookLMError(_PROVIDER_POLICY_UNAVAILABLE) from None
+
+
+def _error_type_facts(error: Exception) -> list[bool]:
     from json import JSONDecodeError
 
     import httpx
@@ -240,25 +273,130 @@ def _safe_error(error: Exception, *, loading_auth: bool = False) -> NotebookLMEr
         SourceTimeoutError,
     )
 
-    if isinstance(error, (AuthError, AuthExtractionError)) or (
-        loading_auth and isinstance(error, (FileNotFoundError, PermissionError, JSONDecodeError))
-    ):
-        return NotebookLMAuthError()
-    if isinstance(error, RateLimitError):
-        return NotebookLMError("NotebookLM rate limit reached. Retry later.", "rate_limited")
-    if isinstance(error, SourceNotFoundError):
-        return NotebookLMError("NotebookLM source is missing.", "remote_missing")
-    if isinstance(error, SourceProcessingError):
-        return NotebookLMError("NotebookLM source processing failed.", "processing_failed")
-    if isinstance(error, SourceTimeoutError):
-        return NotebookLMError("NotebookLM source is not ready. Retry sync later.", "not_ready")
-    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
-        return NotebookLMError("NotebookLM request timed out. Retry later.", "timeout")
-    if isinstance(error, (NetworkError, httpx.RequestError)):
-        return NotebookLMError(
-            "NotebookLM connection failed. Check connectivity and retry.", "network_error"
+    # Keep SDK type identity at the Python boundary; Rust owns precedence.
+    return [
+        isinstance(error, (AuthError, AuthExtractionError)),
+        isinstance(error, (FileNotFoundError, PermissionError, JSONDecodeError)),
+        isinstance(error, RateLimitError),
+        isinstance(error, SourceNotFoundError),
+        isinstance(error, SourceProcessingError),
+        isinstance(error, SourceTimeoutError),
+        isinstance(error, (TimeoutError, httpx.TimeoutException)),
+        isinstance(error, (NetworkError, httpx.RequestError)),
+    ]
+
+
+def _python_provider_error_decision(facts: dict) -> bytes:
+    """Compatibility for installations without a native provider helper."""
+    matches = facts["matches"]
+    code = "notebooklm_error"
+    if matches[0] or (facts["loading_auth"] and matches[1]):
+        code = "auth_required"
+    else:
+        for matched, category in zip(
+            matches[2:],
+            (
+                "rate_limited",
+                "remote_missing",
+                "processing_failed",
+                "not_ready",
+                "timeout",
+                "network_error",
+            ),
+            strict=True,
+        ):
+            if matched:
+                code = category
+                break
+    retain = facts["operation"] == "upload" and facts["valid_id"]
+    not_sent = facts["operation"] != "read" and (
+        facts["commit"] != "unknown" or (retain and facts["start_session"])
+    )
+    return f"{code}|{int(retain)}|{int(not_sent)}\n".encode("ascii")
+
+
+def _plain_sdk_string(value) -> str | None:
+    # CommitState in the pinned SDK is a str enum. Extract its actual value
+    # without invoking arbitrary equality or string-conversion overrides.
+    return str.__str__(value) if isinstance(value, str) else None
+
+
+def _provider_error(
+    error: Exception, *, loading_auth: bool = False, operation: str = "read"
+) -> NotebookLMError:
+    source_id = commit = stage = None
+    try:
+        if operation == "upload":
+            source_id = _plain_sdk_string(getattr(error, "source_id", None))
+            stage = _plain_sdk_string(getattr(error, "stage", None))
+        if operation != "read":
+            commit = _plain_sdk_string(
+                getattr(getattr(error, "operation_metadata", None), "commit_state", None)
+            )
+    except Exception:
+        # A malformed metadata accessor cannot be evidence of a safe retry.
+        source_id = commit = stage = None
+    # Unknown metadata never grants retry permission. Do not serialize arbitrary
+    # SDK strings, IDs or exception messages across the process boundary.
+    facts = {
+        "kind": "error",
+        "operation": operation,
+        "matches": _error_type_facts(error),
+        "loading_auth": loading_auth,
+        "commit": "not_sent"
+        if commit == "not_sent"
+        else "rejected"
+        if commit == "rejected"
+        else "unknown",
+        "valid_id": bool(_valid_source_id(source_id)),
+        "start_session": operation == "upload" and stage == "start_session",
+    }
+    allowed = {
+        f"{code}|{retain}|{not_sent}\n".encode("ascii")
+        for code in (*_ERROR_MESSAGES, "auth_required")
+        for retain in (0, 1)
+        for not_sent in (0, 1)
+        if (not retain or (operation == "upload" and facts["valid_id"]))
+        and (
+            not not_sent
+            or (
+                operation != "read"
+                and (facts["commit"] != "unknown" or (retain and facts["start_session"]))
+            )
         )
-    return NotebookLMError("NotebookLM request failed. Check login and retry.")
+    }
+    try:
+        decision = _native_provider_response(facts, allowed)
+    except NotebookLMError:
+        # A broken installed helper is not permission to resend. Do not retry
+        # the SDK or use a fallback classification after an uncertain dispatch.
+        return NotebookLMError(_PROVIDER_POLICY_UNAVAILABLE)
+    if decision is None:
+        decision = _python_provider_error_decision(facts)
+    code, retain, not_sent = decision.decode("ascii").rstrip("\n").split("|")
+    sanitized = (
+        NotebookLMAuthError()
+        if code == "auth_required"
+        else NotebookLMError(_ERROR_MESSAGES[code], code)
+    )
+    if retain == "1":
+        sanitized.source_id = source_id
+    if operation == "drive" or not_sent == "1":
+        sanitized.definitely_not_sent = not_sent == "1"
+    return sanitized
+
+
+def _safe_error(error: Exception, *, loading_auth: bool = False) -> NotebookLMError:
+    return _provider_error(error, loading_auth=loading_auth)
+
+
+def _registration_allowed(started: bool, matches: bool) -> bool:
+    response = _native_provider_response(
+        {"kind": "registration", "started": started, "matches": matches},
+        {b"allow\n", b"refuse\n"},
+    )
+    # The local once-only fence is also checked before honoring native permission.
+    return not started and matches and response in (None, b"allow\n")
 
 
 def _valid_source_id(source_id):
@@ -312,7 +450,11 @@ def _track_file_registration(sources, notebook_id, filename, on_registration):
 
     async def register_and_record(target, name):
         nonlocal started
-        if started or (target, name) != (notebook_id, filename):
+        try:
+            permitted = _registration_allowed(started, (target, name) == (notebook_id, filename))
+        except NotebookLMError:
+            permitted = False
+        if not permitted:
             raise _registration_error(
                 "NotebookLM source registration did not match the upload.",
                 "upload_registration_failed",
@@ -809,10 +951,7 @@ class NotebookLMAdapter:
                 source = await client.sources.add_drive(self.notebook_id, document_id, title)
             return source.id
         except Exception as error:
-            sanitized = _safe_error(error)
-            outcome = getattr(getattr(error, "operation_metadata", None), "commit_state", None)
-            sanitized.definitely_not_sent = outcome in {"not_sent", "rejected"}
-            raise sanitized from None
+            raise _provider_error(error, operation="drive") from None
 
     async def rename_source(self, source_id: str, title: str) -> None:
         client = await self._connect()
@@ -911,21 +1050,10 @@ class NotebookLMAdapter:
         except NotebookLMError:
             raise
         except Exception as error:
-            sanitized = _safe_error(error)
-            source_id = getattr(error, "source_id", None)
-            # Registration can succeed before the upload body fails. Retain
-            # only its bounded identifier so sync can recover that source;
-            # SDK stage values and diagnostics stay private.
-            if _valid_source_id(source_id):
-                sanitized.source_id = source_id
-            outcome = getattr(getattr(error, "operation_metadata", None), "commit_state", None)
-            # start_session precedes transfer of any document bytes in the pinned SDK.
-            # A reset in upload_finalize is ambiguous even when it carries a registration ID.
-            if outcome in {"not_sent", "rejected"} or (
-                sanitized.source_id and getattr(error, "stage", None) == "start_session"
-            ):
-                sanitized.definitely_not_sent = True
-            raise sanitized from None
+            # Registration may precede a body transfer failure. Rust retains
+            # only bounded identity evidence and distinguishes start_session
+            # from uncertain finalize; this path never retries the SDK.
+            raise _provider_error(error, operation="upload") from None
 
     async def wait_ready(self, source_id: str) -> None:
         client = await self._connect()
