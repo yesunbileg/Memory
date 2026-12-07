@@ -313,6 +313,10 @@ mod linux {
 fn main() {
     // Positional interface: BUNDLE EXPECTED_SHA256 EXPECTED_COMMIT.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--runtime-verify-protocol" {
+        println!("memory-rust-runtime-verify-v1");
+        return;
+    }
     let result = if let [path, digest, commit] = args.as_slice() {
         match (digest.to_str(), commit.to_str()) {
             (Some(d), Some(c)) => linux::verify(std::path::Path::new(path), d, c),

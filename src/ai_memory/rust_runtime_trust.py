@@ -63,9 +63,19 @@ class VerifiedRuntimeBundle:
 
 
 def verify_runtime_bundle(
-    path: Path, *, expected_sha256: str, expected_commit: str
+    path: Path,
+    *,
+    expected_sha256: str,
+    expected_commit: str,
+    native_verifier: Path | None = None,
+    native_verifier_sha256: str | None = None,
 ) -> VerifiedRuntimeBundle:
-    """Authenticate one bounded CI bundle on its supported Linux x86-64 host."""
+    """Authenticate one bounded CI bundle on its supported Linux x86-64 host.
+
+    Native verification is opt-in: the caller must independently trust and pin
+    the verifier executable, not a helper supplied by the bundle being checked.
+    No PATH/environment discovery, and no fallback after explicit selection.
+    """
     if (
         not isinstance(expected_sha256, str)
         or not _SHA256.fullmatch(expected_sha256)
@@ -75,6 +85,16 @@ def verify_runtime_bundle(
         raise RuntimeTrustError("invalid_trust_pin")
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise RuntimeTrustError("unsupported_host")
+    if native_verifier is not None or native_verifier_sha256 is not None:
+        if (
+            not isinstance(native_verifier, Path)
+            or not isinstance(native_verifier_sha256, str)
+            or not _SHA256.fullmatch(native_verifier_sha256)
+        ):
+            raise RuntimeTrustError("invalid_native_verifier_pin")
+        return _verify_native(
+            path, expected_sha256, expected_commit, native_verifier, native_verifier_sha256
+        )
     try:
         # Hash and parse the same private snapshot, not two reads of a pathname.
         # Large bundles spill to a private anonymous temporary file, not a
@@ -85,6 +105,139 @@ def verify_runtime_bundle(
             return _verify_contents(snapshot, expected_sha256, expected_commit)
     except OSError:
         raise RuntimeTrustError("runtime_unavailable") from None
+
+
+_NATIVE_PROTOCOL = b"memory-rust-runtime-verify-v1\n"
+_NATIVE_REFUSALS = frozenset(
+    {
+        b"invalid_trust_pin\n",
+        b"unsupported_host\n",
+        b"runtime_unavailable\n",
+        b"unsafe_runtime_file\n",
+        b"runtime_changed\n",
+        b"runtime_digest_mismatch\n",
+        b"invalid_runtime_member\n",
+        b"invalid_runtime_manifest\n",
+        b"runtime_commit_mismatch\n",
+        b"runtime_platform_mismatch\n",
+        b"invalid_runtime_binary\n",
+        b"runtime_binary_digest_mismatch\n",
+        b"invalid_runtime_padding\n",
+    }
+)
+
+
+def _seal_verifier(path: Path, expected: str) -> int:
+    """Copy only a separately pinned trusted ELF into an immutable executable FD."""
+    import fcntl
+
+    if not path.is_absolute() or not hasattr(os, "memfd_create"):
+        raise RuntimeTrustError("runtime_native_verifier_unavailable")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    source = os.open(path, flags)
+    native = None
+    try:
+        before = os.fstat(source)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_uid not in {0, os.geteuid()}
+            or before.st_mode & 0o6022
+            or not before.st_mode & stat.S_IXUSR
+            or not 4 <= before.st_size <= _MAX_BINARY
+        ):
+            raise RuntimeTrustError("runtime_native_verifier_unavailable")
+        native = os.memfd_create(
+            "memory-runtime-verify", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC
+        )
+        with os.fdopen(source, "rb", closefd=False) as src, os.fdopen(
+            native, "w+b", closefd=False
+        ) as copy:
+            remaining = before.st_size
+            while remaining:
+                chunk = src.read(min(remaining, _CHUNK))
+                if not chunk or (remaining == before.st_size and not chunk.startswith(b"\x7fELF")):
+                    raise RuntimeTrustError("runtime_native_verifier_unavailable")
+                copy.write(chunk)
+                remaining -= len(chunk)
+            if src.read(1) or _stamp(os.fstat(source)) != _stamp(before):
+                raise RuntimeTrustError("runtime_native_verifier_unavailable")
+            copy.flush()
+            os.fchmod(native, 0o500)
+            seals = (
+                getattr(fcntl, "F_SEAL_WRITE", 8)
+                | getattr(fcntl, "F_SEAL_GROW", 4)
+                | getattr(fcntl, "F_SEAL_SHRINK", 2)
+                | getattr(fcntl, "F_SEAL_SEAL", 1)
+            )
+            fcntl.fcntl(native, getattr(fcntl, "F_ADD_SEALS", 1033), seals)
+            if fcntl.fcntl(native, getattr(fcntl, "F_GET_SEALS", 1034)) & seals != seals:
+                raise RuntimeTrustError("runtime_native_verifier_unavailable")
+            copy.seek(0)
+            digest = hashlib.file_digest(copy, "sha256").hexdigest()
+            if not hmac.compare_digest(digest, expected):
+                raise RuntimeTrustError("runtime_native_verifier_digest_mismatch")
+        os.lseek(native, 0, os.SEEK_SET)
+        result, native = native, None
+        return result
+    finally:
+        os.close(source)
+        if native is not None:
+            os.close(native)
+
+
+def _native_receipt(data: bytes, digest: str, commit: str) -> VerifiedRuntimeBundle:
+    """Validate the exact success schema and pins, not the archive a second time."""
+    if not 2 <= len(data) <= _MAX_MANIFEST or not data.endswith(b"\n") or data.count(b"\n") != 1:
+        raise RuntimeTrustError("invalid_runtime_native_receipt")
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=_json_object)
+        if not isinstance(obj, dict) or obj.pop("archive_sha256", None) != digest:
+            raise RuntimeTrustError("invalid_runtime_native_receipt")
+        version, rust_version, records = _validate_manifest(obj, commit)
+    except (UnicodeError, ValueError, RecursionError):
+        raise RuntimeTrustError("invalid_runtime_native_receipt") from None
+    return VerifiedRuntimeBundle(digest, commit, rust_version, "linux", "x86_64", records, version)
+
+
+def _verify_native(
+    path: Path, digest: str, commit: str, verifier: Path, verifier_digest: str
+) -> VerifiedRuntimeBundle:
+    """Use one authenticated executable descriptor for probe and verification."""
+    import subprocess
+
+    try:
+        native = _seal_verifier(verifier, verifier_digest)
+        try:
+            executable = f"/proc/self/fd/{native}"
+
+            def invoke(args):
+                return subprocess.run(
+                    ["memory-rust-runtime-verify", *args],
+                    executable=executable,
+                    pass_fds=(native,),
+                    env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=120,
+                )
+
+            probe = invoke(["--runtime-verify-protocol"])
+            if probe.returncode != 0 or probe.stderr or probe.stdout != _NATIVE_PROTOCOL:
+                raise RuntimeTrustError("runtime_native_verifier_protocol_mismatch")
+            result = invoke([os.fspath(path), digest, commit])
+        finally:
+            os.close(native)
+    except RuntimeTrustError:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeTrustError("runtime_native_verifier_unavailable") from None
+    if result.returncode == 1 and not result.stdout and result.stderr in _NATIVE_REFUSALS:
+        raise RuntimeTrustError(result.stderr.decode("ascii").rstrip("\n"))
+    if result.returncode != 0 or result.stderr:
+        raise RuntimeTrustError("runtime_native_verifier_failed")
+    return _native_receipt(result.stdout, digest, commit)
 
 
 def _stamp(st):
@@ -164,6 +317,10 @@ def _parse_manifest(data: bytes, commit: str) -> tuple[int, str, tuple[VerifiedR
         obj = json.loads(data.decode("utf-8"), object_pairs_hook=_json_object)
     except (UnicodeError, ValueError, RecursionError):
         raise RuntimeTrustError("invalid_runtime_manifest") from None
+    return _validate_manifest(obj, commit)
+
+
+def _validate_manifest(obj, commit: str) -> tuple[int, str, tuple[VerifiedRuntimeBinary, ...]]:
     if not isinstance(obj, dict) or set(obj) != {
         "format_version",
         "commit",

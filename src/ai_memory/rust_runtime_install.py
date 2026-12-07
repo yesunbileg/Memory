@@ -47,18 +47,30 @@ def install_runtime_bundle(
     expected_sha256: str,
     expected_commit: str,
     required_format: int | None = None,
+    native_verifier: Path | None = None,
+    native_verifier_sha256: str | None = None,
 ) -> VerifiedRuntimeBundle:
     """Publish a new owner-only runtime directory once, never replace it.
 
     The destination's existing parent must be privately controlled by the
     current effective user. This protects against unrelated users, not someone
     who can already modify files as that same user.
+
+    The optional native verifier and its independently trusted executable hash
+    select the qualified read-only preflight; publication still reauthenticates
+    the original bundle in a new private snapshot before writing any member.
     """
     path = Path(destination)
     if not path.is_absolute() or ".." in path.parts or not _CHILD.fullmatch(path.name):
         raise RuntimeInstallError("invalid_runtime_destination")
+    native_options = {}
+    if native_verifier is not None or native_verifier_sha256 is not None:
+        native_options = {
+            "native_verifier": native_verifier,
+            "native_verifier_sha256": native_verifier_sha256,
+        }
     verified = verify_runtime_bundle(
-        bundle, expected_sha256=expected_sha256, expected_commit=expected_commit
+        bundle, expected_sha256=expected_sha256, expected_commit=expected_commit, **native_options
     )
     if required_format is not None and verified.format_version != required_format:
         raise RuntimeInstallError("runtime_activation_requires_v2")
