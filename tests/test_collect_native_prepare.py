@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_memory import collectors
 from ai_memory import rust_codex_first as bridge
 from ai_memory.importer import _fingerprint
 from ai_memory.rust_sync_finish_cleanup import _seal_packet
@@ -172,6 +173,15 @@ def test_ordinary_collect_uses_native_prepare_and_matches_old_preflight(private_
     reads, calls = [], []
     pinned_read, run_local = bridge._pinned_read, bridge._run_local_rust
     prepare = bridge._native_codex_prepare
+    select = bridge._native_codex_select_source
+    selections = []
+    legacy_select = collectors.selected_source
+
+    def select_legacy(path):
+        selections.append(path)
+        return legacy_select(path)
+
+    monkeypatch.setattr(collectors, "selected_source", select_legacy)
 
     def read(path, *args, **kwargs):
         if path == source:
@@ -195,23 +205,28 @@ def test_ordinary_collect_uses_native_prepare_and_matches_old_preflight(private_
         monkeypatch.chdir(roots[0])
         calls.clear()
         reads.clear()
+        selections.clear()
         with Store(dbs[0], existing=True) as store:
-            actual = bridge.collect_reviewed_codex(store, source, "local")
+            actual = bridge.collect_reviewed_codex(store, Path("..") / source.name, "local")
         assert actual is not None and actual["unchanged"] is (phase == "replay")
         assert calls == [
+            "--private-codex-select-source",
             "--private-codex-prepare",
             "--private-codex-decode",
             "--private-codex-prepare",
             "--private-codex-first",
         ]
-        assert reads == []
+        assert reads == [] and selections == []
         monkeypatch.chdir(roots[1])
         calls.clear()
         reads.clear()
+        monkeypatch.setattr(bridge, "_native_codex_select_source", lambda *_: None)
         monkeypatch.setattr(bridge, "_native_codex_prepare", lambda *_: None)
         with Store(dbs[1], existing=True) as store:
             expected = bridge.collect_reviewed_codex(store, source, "local")
         monkeypatch.setattr(bridge, "_native_codex_prepare", prepare)
+        monkeypatch.setattr(bridge, "_native_codex_select_source", select)
+        assert selections and selections[0] == source
         assert actual == expected
         assert reads == [source, source]
         assert _snapshot(dbs[0]) == _snapshot(dbs[1])
@@ -272,7 +287,12 @@ def test_changed_source_after_native_prepare_never_starts_writer(private_root, m
     monkeypatch.setattr(bridge, "_pinned_read", read)
     with Store(dbs[0], existing=True) as store:
         assert bridge.collect_reviewed_codex(store, source, "local") is None
-    assert calls == ["--private-codex-prepare", "--private-codex-decode", "--private-codex-prepare"]
+    assert calls == [
+        "--private-codex-select-source",
+        "--private-codex-prepare",
+        "--private-codex-decode",
+        "--private-codex-prepare",
+    ]
     assert reads == []
     assert len(receipts) == 2 and receipts[0] is not None and receipts[1] is not None
     if change == "refused":
@@ -282,3 +302,115 @@ def test_changed_source_after_native_prepare_never_starts_writer(private_root, m
         if change != "bytes":
             assert receipts[0][1] == receipts[1][1]
     assert _snapshot(dbs[0]) == before
+
+
+def test_native_explicit_selection_matches_python_scope(private_root, monkeypatch):
+    source = _source(private_root)
+    monkeypatch.chdir(private_root)
+    child = private_root / "child"
+    child.mkdir(mode=0o700)
+    unicode_dir = private_root / "Монгол"
+    unicode_dir.mkdir(mode=0o700)
+    unicode_source = unicode_dir / source.name
+    shutil.copyfile(source, unicode_source)
+    alias = private_root / "alias.jsonl"
+    alias.symlink_to(source)
+    dir_alias = private_root / "dir-alias"
+    dir_alias.symlink_to(unicode_dir, target_is_directory=True)
+    indexed = []
+    for name in ("sessions", "archived_sessions"):
+        directory = private_root / name
+        directory.mkdir(mode=0o700)
+        candidate = directory / source.name
+        shutil.copyfile(source, candidate)
+        indexed.append(candidate)
+    for name in ("rollout.jsonl.zst", "opencode.db", ".jsonl", "notes.txt"):
+        (private_root / name).write_bytes(b"fixture")
+    directory_source = private_root / "directory.jsonl"
+    directory_source.mkdir(mode=0o700)
+    fifo = private_root / "fifo.jsonl"
+    os.mkfifo(fifo, 0o600)
+    artifact, pin, size = bridge._wheel_artifact()
+    binary, _ = bridge._pinned_read(
+        artifact, bridge._MAX_BINARY, pin, executable=True, installed=True
+    )
+    assert len(binary) == size
+    executable = _seal_packet(binary, "memory-codex-first-executable")
+    try:
+        os.fchmod(executable, 0o500)
+        accepted = [
+            source,
+            Path(source.name),
+            child / ".." / source.name,
+            unicode_source,
+            Path("~") / source.relative_to(Path.home()),
+            Path("./" + source.name),
+            str(private_root) + "//" + source.name,
+        ]
+        for candidate in accepted:
+            assert bridge._native_codex_select_source(executable, candidate) == (
+                collectors.selected_source(candidate)
+            )
+        denied = [
+            alias,
+            dir_alias / source.name,
+            *indexed,
+            private_root / "absent.jsonl",
+            private_root / "rollout.jsonl.zst",
+            private_root / "opencode.db",
+            private_root / ".jsonl",
+            private_root / "notes.txt",
+            directory_source,
+            fifo,
+            private_root / "absent" / ".." / source.name,
+            "/" + str(source),
+        ]
+        for candidate in denied:
+            assert bridge._native_codex_select_source(executable, candidate) is None
+        unsealed = os.memfd_create("memory-codex-select-packet", os.MFD_ALLOW_SEALING)
+        try:
+            os.write(unsealed, json.dumps({"version": 1, "source": str(source)}).encode())
+            result = subprocess.run(
+                [f"/proc/self/fd/{executable}", "--private-codex-select-source", str(unsealed)],
+                pass_fds=(executable, unsealed),
+                capture_output=True,
+                timeout=5,
+            )
+            assert (result.returncode, result.stdout, result.stderr) == (
+                1,
+                b"",
+                b"codex_select_legacy\n",
+            )
+        finally:
+            os.close(unsealed)
+        assert not (private_root / "data").exists()
+    finally:
+        os.close(executable)
+
+
+def test_native_selection_refusal_never_dispatches_writer(private_root, monkeypatch):
+    source = _source(private_root)
+    roots, dbs = _archives(private_root)
+    alias = private_root / "alias.jsonl"
+    alias.symlink_to(source)
+    indexed = private_root / "sessions"
+    indexed.mkdir(mode=0o700)
+    indexed_source = indexed / source.name
+    shutil.copyfile(source, indexed_source)
+    indexed_source.chmod(0o600)
+    monkeypatch.chdir(roots[0])
+    before = _snapshot(dbs[0])
+    run_local = bridge._run_local_rust
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1])
+        return run_local(argv, **kwargs)
+
+    monkeypatch.setattr(bridge, "_run_local_rust", run)
+    for candidate in (alias, indexed_source, private_root / "absent.jsonl"):
+        calls.clear()
+        with Store(dbs[0], existing=True) as store:
+            assert bridge.collect_reviewed_codex(store, candidate, "local") is None
+        assert calls == ["--private-codex-select-source"]
+        assert _snapshot(dbs[0]) == before

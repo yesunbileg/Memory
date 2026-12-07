@@ -1092,6 +1092,65 @@ struct PrepareSourceRequest {
     source: PathBuf,
 }
 
+/// Resolve an explicit Codex rollout without reading source contents.
+/// The lexical absolute spelling must agree with filesystem canonicalization.
+/// Home expansion is performed by the caller, whose environment is not
+/// inherited by the pinned helper. Indexed and non-file sources stay legacy.
+fn select_explicit_codex_source(source: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let bytes = source.as_os_str().as_encoded_bytes();
+    if bytes.is_empty()
+        || bytes.starts_with(b"~")
+        || (bytes.starts_with(b"//") && !bytes.starts_with(b"///"))
+    {
+        return Err(NO);
+    }
+    let absolute = if source.is_absolute() {
+        source.to_owned()
+    } else {
+        env::current_dir().map_err(|_| NO)?.join(source)
+    };
+    let mut lexical = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            Component::CurDir => {}
+            _ => lexical.push(component.as_os_str()),
+        }
+    }
+    let selected = absolute.canonicalize().map_err(|_| NO)?;
+    if selected != lexical || selected.extension().is_none_or(|ext| ext != "jsonl") {
+        return Err(NO);
+    }
+    if selected.ancestors().skip(1).any(|part| {
+        matches!(
+            part.file_name().and_then(|name| name.to_str()),
+            Some("sessions" | "archived_sessions")
+        )
+    }) || !fs::symlink_metadata(&selected).map_err(|_| NO)?.is_file()
+    {
+        return Err(NO);
+    }
+    Ok(selected)
+}
+
+/// Sealed selection request; no archive access or writer authorization.
+pub fn run_private_select(fd: &str) -> std::result::Result<Value, &'static str> {
+    let inner = || -> Result<Value> {
+        let wire = sealed_archive_packet(fd, "memory-codex-select-packet")?;
+        let request: PrepareSourceRequest = serde_json::from_slice(&wire).map_err(|_| NO)?;
+        if request.version != 1 {
+            return Err(NO);
+        }
+        let selected = select_explicit_codex_source(&request.source)?;
+        let selected = selected.to_str().ok_or(NO)?;
+        Ok(json!({"version": 1, "source": selected}))
+    };
+    inner().map_err(|_| "codex_select_legacy")
+}
+
 /// Read-only source receipt for ordinary wheel-paired Codex collect.
 /// The caller compares initial and final receipts and owns the writer lease.
 /// The writer independently rechecks the source at its transaction fences.

@@ -390,6 +390,45 @@ def _canonical_scalar(records, platform="codex"):
     return True
 
 
+def _native_codex_select_source(executable, source):
+    """Resolve an explicit source with the already pinned Rust executable."""
+    from .rust_sync_finish_cleanup import _seal_packet
+
+    # Keep Python's home expansion (including named users); the child has
+    # a minimal environment and must not infer a different HOME.
+    wire = json.dumps({"version": 1, "source": str(Path(source).expanduser())}).encode()
+    fd = _seal_packet(wire, "memory-codex-select-packet")
+    try:
+        response = _run_local_rust(
+            [f"/proc/self/fd/{executable}", "--private-codex-select-source", str(fd)],
+            child_errors={"codex_select_legacy"},
+            pass_fds=(executable, fd),
+            response_limit=8192,
+            timeout=20,
+        )
+    except _BridgeError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        payload = json.loads(
+            response, object_pairs_hook=_unique_keys, parse_constant=_invalid_constant
+        )
+        if (
+            isinstance(payload, dict)
+            and payload.keys() == {"version", "source"}
+            and type(payload["version"]) is int
+            and payload["version"] == 1
+            and isinstance(payload["source"], str)
+            and "\x00" not in payload["source"]
+            and Path(payload["source"]).is_absolute()
+        ):
+            return Path(payload["source"])
+    except ValueError:
+        pass
+    return None
+
+
 def _native_codex_prepare(executable, selected):
     """Get a source receipt from the same pinned Rust binary as the writer."""
     from .rust_sync_finish_cleanup import _seal_packet
@@ -525,11 +564,16 @@ def collect_reviewed_codex(store, source, account):
             or stat.S_IMODE(actual.st_mode) != 0o600
         ):
             raise ValueError
-        selected = selected_source(source)
-        if selected.suffix != ".jsonl" or any(
-            p.name in {"sessions", "archived_sessions"} for p in selected.parents
-        ):
-            raise ValueError
+
+        def legacy_selection():
+            selected = selected_source(source)
+            if selected.suffix != ".jsonl" or any(
+                p.name in {"sessions", "archived_sessions"} for p in selected.parents
+            ):
+                raise ValueError
+            return selected
+
+        selected = None if automatic else legacy_selection()
 
         with archive_lock(archive), ExitStack() as cleanup:
             lease = current_archive_lock_fd(archive)
@@ -554,6 +598,12 @@ def collect_reviewed_codex(store, source, account):
             executable = _seal_packet(binary, "memory-codex-first-executable")
             cleanup.callback(os.close, executable)
             os.fchmod(executable, 0o500)
+            if automatic:
+                selected = _native_codex_select_source(executable, source)
+                if selected is None:
+                    # Older helpers and out-of-scope paths use the existing
+                    # compatibility selection; both witnesses still apply.
+                    selected = legacy_selection()
             prepared = _native_codex_prepare(executable, selected) if automatic else None
             if prepared is not None:
                 stamp, source_pin, before = prepared

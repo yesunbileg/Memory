@@ -57,6 +57,9 @@ fn run() -> Result<(), &'static str> {
     }
     let result = match command.as_deref() {
         Some("--private-codex-first") => run_private_worker(&fd)?,
+        Some("--private-codex-select-source") => {
+            memory_rust_catalog::import_writer::codex_first_rollout::run_private_select(&fd)?
+        }
         Some("--private-codex-prepare") => {
             memory_rust_catalog::import_writer::codex_first_rollout::run_private_prepare(&fd)?
         }
