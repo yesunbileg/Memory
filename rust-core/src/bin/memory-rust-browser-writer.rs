@@ -17,6 +17,34 @@ fn run() -> std::result::Result<(), &'static str> {
     let mut args = env::args_os().skip(1);
     let invalid = "usage: memory-rust-browser-writer [--preprovisioned|--check-preprovisioned] ARCHIVE_DIRECTORY SOCKET CLIENT_UID or [--provision-portable|--assess-portable] EMPTY_PRIVATE_DIRECTORY CLIENT_UID ARCHIVE_ID SHA256 < PORTABLE_ARCHIVE";
     let operation = args.next().ok_or(invalid)?;
+    if operation == "--read-metadata" {
+        use memory_rust_catalog::isolated_service_read::{Kind, request};
+        use std::time::Duration;
+        let invalid = "usage: memory-rust-browser-writer --read-metadata SOCKET SERVICE_UID ARCHIVE_ID CHAT_ID";
+        let endpoint = PathBuf::from(args.next().ok_or(invalid)?);
+        let uid = args
+            .next()
+            .and_then(|arg| arg.to_str()?.parse::<u32>().ok())
+            .ok_or(invalid)?;
+        let instance = args.next().ok_or(invalid)?;
+        let chat = args.next().ok_or(invalid)?;
+        if args.next().is_some() {
+            return Err(invalid);
+        }
+        let payload = request(
+            &endpoint,
+            uid,
+            instance.to_str().ok_or(invalid)?,
+            Kind::ConversationMetadata(chat.to_str().ok_or(invalid)?),
+            Duration::from_secs(10),
+        )?;
+        let mut output = io::stdout().lock();
+        output
+            .write_all(payload.as_bytes())
+            .and_then(|_| output.flush())
+            .map_err(|_| "metadata_output_failed")?;
+        return Ok(());
+    }
     if operation == "--provision-portable" || operation == "--assess-portable" {
         let destination = PathBuf::from(args.next().ok_or(invalid)?);
         let uid = args

@@ -19,6 +19,9 @@ use std::{
 };
 
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
+// JSON string escaping can expand each byte by up to six; allow envelope overhead.
+const MAX_METADATA_RESPONSE: usize = 6 * MAX_METADATA_BYTES + 4096;
 
 const INVALID: &str = "isolated_writer_reply_invalid";
 const UNAVAILABLE: &str = "isolated_writer_unavailable";
@@ -44,6 +47,7 @@ struct Refusal {
 pub enum Kind<'a> {
     Status,
     Show(&'a str),
+    ConversationMetadata(&'a str),
     McpLocalStatus,
 }
 
@@ -52,17 +56,55 @@ impl<'a> Kind<'a> {
         match self {
             Self::Status => "status",
             Self::Show(_) => "show",
+            Self::ConversationMetadata(_) => "conversation_metadata",
             Self::McpLocalStatus => "mcp_local_status",
         }
     }
 
     fn chat(self) -> Option<&'a str> {
-        if let Self::Show(chat) = self {
+        if let Self::Show(chat) | Self::ConversationMetadata(chat) = self {
             Some(chat)
         } else {
             None
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    id: String,
+    #[serde(rename = "external_id")]
+    _external_id: String,
+    #[serde(rename = "platform")]
+    _platform: String,
+    #[serde(rename = "account")]
+    _account: String,
+    title: Value,
+    project: Value,
+    #[serde(rename = "models")]
+    _models: Vec<String>,
+    created_at: Value,
+    updated_at: Value,
+    source_url: Value,
+    #[serde(rename = "revision")]
+    _revision: i64,
+}
+
+fn valid_metadata(payload: &str, id: &str) -> bool {
+    payload.len() <= MAX_METADATA_BYTES
+        && serde_json::from_str::<Metadata>(payload).is_ok_and(|metadata| {
+            metadata.id == id
+                && [
+                    metadata.title,
+                    metadata.project,
+                    metadata.created_at,
+                    metadata.updated_at,
+                    metadata.source_url,
+                ]
+                .iter()
+                .all(|v| v.is_null() || v.is_string())
+        })
 }
 
 fn checked_projection(
@@ -79,6 +121,13 @@ fn checked_projection(
                 && value.chat_id.as_deref() == chat
                 && value.payload.ends_with('\n') =>
         {
+            if let Kind::ConversationMetadata(id) = kind {
+                return if valid_metadata(&value.payload, id) {
+                    Ok(value.payload)
+                } else {
+                    Err(INVALID)
+                };
+            }
             let shape: Value = serde_json::from_str(&value.payload).map_err(|_| INVALID)?;
             if !shape.is_object()
                 || match kind {
@@ -86,6 +135,7 @@ fn checked_projection(
                         shape["id"].as_str() != Some(id) || !shape["messages"].is_array()
                     }
                     Kind::Status => !shape["conversations"].is_u64(),
+                    Kind::ConversationMetadata(_) => unreachable!("validated above"),
                     Kind::McpLocalStatus => {
                         !shape["conversations"].is_u64()
                             || !shape["messages"].is_u64()
@@ -197,8 +247,19 @@ pub fn request(
     if peer.uid.as_raw() != uid || peer.pid.as_raw_nonzero().get() <= 0 {
         return Err("isolated_writer_unverified");
     }
-    let mut socket = UnixStream::from(fd);
+    let socket = UnixStream::from(fd);
     socket.set_nonblocking(false).map_err(|_| UNAVAILABLE)?;
+    exchange(socket, instance, kind, deadline)
+}
+
+// Called only after the public request has authenticated the endpoint.
+fn exchange(
+    mut socket: UnixStream,
+    instance: &str,
+    kind: Kind<'_>,
+    deadline: Instant,
+) -> Result<String, &'static str> {
+    let chat = kind.chat();
     socket
         .set_write_timeout(Some(remaining(deadline)?))
         .map_err(|_| UNAVAILABLE)?;
@@ -215,7 +276,12 @@ pub fn request(
     let mut prefix = [0; 4];
     read_exact(&mut socket, &mut prefix, deadline)?;
     let size = u32::from_be_bytes(prefix) as usize;
-    if !(1..=MAX_RESPONSE).contains(&size) {
+    let limit = if matches!(kind, Kind::ConversationMetadata(_)) {
+        MAX_METADATA_RESPONSE
+    } else {
+        MAX_RESPONSE
+    };
+    if !(1..=limit).contains(&size) {
         return Err(INVALID);
     }
     let mut bytes = vec![0; size];
@@ -286,5 +352,114 @@ mod tests {
             checked_projection(&bytes, key, Kind::Show("synthetic")).unwrap(),
             transcript
         );
+    }
+    #[test]
+    fn metadata_reply_requires_exact_shape_and_correlation() {
+        let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let kind = Kind::ConversationMetadata("chat");
+        let body = json!({"id":"chat","external_id":"native","platform":"chatgpt","account":"synthetic","title":"Монгол","project":null,"models":["model"],"created_at":null,"updated_at":null,"source_url":null,"revision":1});
+        let envelope = |payload: &str| json!({"version":1,"archive_instance_id":instance,"projection":"conversation_metadata","chat_id":"chat","payload":payload});
+        let payload = format!("{body}\n");
+        let good = envelope(&payload);
+        let check = |v: &Value| checked_projection(&serde_json::to_vec(v).unwrap(), instance, kind);
+        assert_eq!(check(&good), Ok(payload.clone()));
+        for (key, value) in [
+            (
+                "archive_instance_id",
+                json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+            ("chat_id", json!("foreign")),
+            ("projection", json!("show")),
+            ("version", json!(2)),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert_eq!(check(&bad), Err(INVALID));
+        }
+        for key in ["id", "title", "project", "models", "revision"] {
+            let mut bad = body.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert_eq!(check(&envelope(&format!("{bad}\n"))), Err(INVALID));
+        }
+        for (key, value) in [
+            ("id", json!("foreign")),
+            ("messages", json!([])),
+            ("snapshot_conflicts", json!([])),
+            ("models", json!([7])),
+            ("title", json!(7)),
+            ("revision", json!("1")),
+        ] {
+            let mut bad = body.clone();
+            bad[key] = value;
+            assert_eq!(check(&envelope(&format!("{bad}\n"))), Err(INVALID));
+        }
+        let duplicate =
+            payload.replacen("\"id\":\"chat\"", "\"id\":\"foreign\",\"id\":\"chat\"", 1);
+        assert_eq!(check(&envelope(&duplicate)), Err(INVALID));
+        let mut huge = body.clone();
+        huge["title"] = json!("x".repeat(MAX_METADATA_BYTES));
+        assert_eq!(check(&envelope(&format!("{huge}\n"))), Err(INVALID));
+        assert_eq!(check(&envelope(payload.trim_end())), Err(INVALID));
+        assert_eq!(
+            check(&json!({"version":1,"error":"chat_missing"})),
+            Err("chat_missing")
+        );
+        assert_eq!(
+            check(&json!({"version":1,"error":"unsupported_state"})),
+            Err(UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn metadata_framed_exchange_replays_and_rejects_trailing_or_oversized_frames() {
+        let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let payload = format!(
+            "{}\n",
+            json!({"id":"chat","external_id":"native","platform":"chatgpt","account":"synthetic","title":null,"project":null,"models":[],"created_at":null,"updated_at":null,"source_url":null,"revision":1})
+        );
+        let body=serde_json::to_vec(&json!({"version":1,"archive_instance_id":instance,"projection":"conversation_metadata","chat_id":"chat","payload":payload})).unwrap();
+        for mode in ["valid", "valid", "trailing", "oversize", "truncated"] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let response = body.clone();
+            let worker = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).unwrap();
+                let n = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+                assert_eq!(bytes.len(), n + 4);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes[4..]).unwrap(),
+                    json!({"version":1,"archive_instance_id":instance,"op":"conversation_metadata","chat_id":"chat"})
+                );
+                let size = if mode == "oversize" {
+                    MAX_METADATA_RESPONSE + 1
+                } else {
+                    response.len()
+                };
+                peer.write_all(&(size as u32).to_be_bytes()).unwrap();
+                if mode != "oversize" {
+                    let n = if mode == "truncated" {
+                        response.len() - 1
+                    } else {
+                        response.len()
+                    };
+                    peer.write_all(&response[..n]).unwrap();
+                    if mode == "trailing" {
+                        peer.write_all(b"x").unwrap();
+                    }
+                }
+            });
+            let actual = exchange(
+                client,
+                instance,
+                Kind::ConversationMetadata("chat"),
+                Instant::now() + Duration::from_secs(2),
+            );
+            worker.join().unwrap();
+            match mode {
+                "valid" => assert_eq!(actual, Ok(payload.clone())),
+                "truncated" => assert_eq!(actual, Err(UNAVAILABLE)),
+                _ => assert_eq!(actual, Err(INVALID)),
+            }
+        }
     }
 }
