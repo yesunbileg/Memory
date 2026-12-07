@@ -2,12 +2,17 @@
 
 use crate::{
     archive_picker::{BracketPaste, Key, paste_first_line, read_key},
-    chat_session::{LocalOwner, SnapshotSummary, prompt_archive, prompt_archive_key},
+    chat_session::{
+        LocalOwner, SnapshotSummary, prompt_archive_key, prompt_provider_counts,
+        prompt_scoped_archive,
+    },
     inline_reader::{Terminal, size},
     installed_mem::trusted_shim,
     local_flow::wrap,
 };
-use memory_rust_catalog::terminal_chat::{ArchiveCommand, ChatNavigator, Key as ArchiveKey};
+use memory_rust_catalog::terminal_chat::{
+    ArchiveCommand, ChatNavigator, Key as ArchiveKey, Provider,
+};
 use serde::Deserialize;
 use std::{
     io::{self, Read, Write},
@@ -376,6 +381,81 @@ fn connection_rows(owner: &LocalOwner) -> Result<Vec<String>, &'static str> {
     })
 }
 
+// The native prompt owns a non-persistent provider scope. The draft is
+// isolated until Enter; Escape and rejected empty selections keep the old scope.
+struct ProviderScope {
+    rows: Vec<(Provider, u64)>,
+    marks: Vec<bool>,
+    active: usize,
+    top: usize,
+}
+
+impl ProviderScope {
+    fn new(rows: Vec<(Provider, u64)>, scope: Option<&[Provider]>) -> Self {
+        let marks = rows
+            .iter()
+            .map(|(provider, _)| scope.is_none_or(|s| s.contains(provider)))
+            .collect();
+        Self {
+            rows,
+            marks,
+            active: 0,
+            top: 0,
+        }
+    }
+
+    fn change(&mut self, key: Key) {
+        let last = self.rows.len() - 1;
+        match key {
+            Key::Up => {
+                self.active = if self.active == 0 {
+                    last
+                } else {
+                    self.active - 1
+                }
+            }
+            Key::Down => self.active = (self.active + 1) % self.rows.len(),
+            Key::PageUp => self.active = self.active.saturating_sub(8),
+            Key::PageDown => self.active = (self.active + 8).min(last),
+            Key::Tab => {
+                self.marks[self.active] = !self.marks[self.active];
+                self.active = (self.active + 1).min(last);
+            }
+            _ => {}
+        }
+    }
+
+    fn picked(&self) -> Vec<Provider> {
+        self.rows
+            .iter()
+            .zip(&self.marks)
+            .filter_map(|((provider, _), marked)| marked.then_some(*provider))
+            .collect()
+    }
+
+    fn paint(&mut self, out: &mut impl Write, height: usize) -> io::Result<()> {
+        let page = height.saturating_sub(4).max(1);
+        self.top = self.top.min(self.rows.len().saturating_sub(page));
+        if self.active < self.top {
+            self.top = self.active;
+        } else if self.active >= self.top + page {
+            self.top = self.active + 1 - page;
+        }
+        write!(out, "\x1b[H\x1b[2J\x1b[?25lProvider шүүлтүүр\r\n")?;
+        for (i, (provider, count)) in self.rows.iter().enumerate().skip(self.top).take(page) {
+            let cursor = if i == self.active { ">" } else { " " };
+            let mark = if self.marks[i] { "[x]" } else { "[ ]" };
+            write!(out, "{cursor} {mark} {} · {count} чат\r\n", provider.label())?;
+        }
+        write!(
+            out,
+            "\x1b[{};1HTab: mark  Enter: apply\x1b[{height};1H↑/↓ move · Esc: cancel",
+            height - 1
+        )?;
+        out.flush()
+    }
+}
+
 pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
     let _terminal = Terminal::enter()?;
     let _paste = BracketPaste::enable().map_err(|_| IO)?;
@@ -388,6 +468,8 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
     let mut archive: Option<ChatNavigator> = None;
     let mut connection: Option<usize> = None;
     let mut auto_draft: Option<AutoDraft> = None;
+    let mut provider_picker: Option<ProviderScope> = None;
+    let mut provider_scope: Option<Vec<Provider>> = None;
     // Offset and selected safe action: false=connection, true=archive.
     let mut flow: Option<(usize, bool)> = None;
     let mut counter = 0;
@@ -398,7 +480,11 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             return Err(IO);
         }
         if previous_size != Some(dimensions) {
-            if let Some(draft) = auto_draft.as_ref() {
+            if let Some(picker) = provider_picker.as_mut() {
+                owner.check()?;
+                picker.paint(&mut out, height).map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else if let Some(draft) = auto_draft.as_ref() {
                 owner.check()?;
                 draft.paint(&mut out, width, height).map_err(|_| IO)?;
                 previous_size = Some(dimensions);
@@ -475,12 +561,14 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 {
                     write!(out, "{line}\r\n").map_err(|_| IO)?;
                 }
-                let hint = if width >= 44 {
-                    "/flow · /archive · /connect · /auto · /exit"
-                } else if width >= 40 {
-                    "/flow · /archive · /connect · /exit"
+                let hint = if width >= 55 {
+                    "/flow · /archive · /provider · /connect · /auto · /exit"
+                } else if width >= 47 {
+                    "/archive · /provider · /connect · /auto · /exit"
+                } else if width >= 36 {
+                    "/flow · /archive · /provider · /exit"
                 } else {
-                    "/flow · /archive · /exit"
+                    "/provider · /archive"
                 };
                 write!(out, "\x1b[{};1H{hint}", height - 1).map_err(|_| IO)?;
                 editor.paint(&mut out, width, height).map_err(|_| IO)?;
@@ -493,6 +581,36 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             continue;
         }
         previous_size = None;
+        if let Some(picker) = provider_picker.as_mut() {
+            owner.check()?;
+            match event {
+                Key::Cancel | Key::Eof => {
+                    provider_picker = None;
+                    banner = "Provider selection cancelled.".into();
+                }
+                Key::Paste => {
+                    let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+                }
+                Key::Apply => {
+                    let picked = picker.picked();
+                    if picked.is_empty() {
+                        banner = "Дор хаяж нэг provider сонгоно уу".into();
+                    } else if prompt_provider_counts(owner)?.as_ref() != Some(&picker.rows) {
+                        banner = "Archive changed; provider selection not applied.".into();
+                    } else {
+                        banner = format!("{} provider сонголоо", picked.len());
+                        provider_scope = if picked.len() == picker.rows.len() {
+                            None
+                        } else {
+                            Some(picked)
+                        };
+                    }
+                    provider_picker = None;
+                }
+                _ => picker.change(event),
+            }
+            continue;
+        }
         if let Some(draft) = auto_draft.as_mut() {
             owner.check()?;
             match event {
@@ -529,7 +647,11 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 Key::Tab | Key::BackTab => *archive_selected = !*archive_selected,
                 Key::Apply => {
                     if *archive_selected {
-                        archive = Some(prompt_archive(owner, ArchiveCommand::Chats)?);
+                        archive = Some(prompt_scoped_archive(
+                            owner,
+                            ArchiveCommand::Chats,
+                            provider_scope.as_deref(),
+                        )?);
                     } else {
                         connection = Some(0);
                     }
@@ -620,11 +742,46 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     | ArchiveCommand::Provider(_)),
                 ) = ArchiveCommand::decode(cmd.as_bytes())
                 {
-                    archive = Some(prompt_archive(owner, command)?);
+                    // Explicit provider routes re-add that provider just as Textual
+                    // open_provider does; ordinary archive/search remains scoped.
+                    if let (ArchiveCommand::Provider(provider), Some(scope)) =
+                        (&command, provider_scope.as_mut())
+                    {
+                        if !scope.contains(provider) {
+                            scope.push(*provider);
+                        }
+                    }
+                    archive = Some(prompt_scoped_archive(
+                        owner,
+                        command,
+                        provider_scope.as_deref(),
+                    )?);
                     continue;
                 }
                 let (name, args) = split_prompt(&cmd);
                 match (name, args) {
+                    (name, "")
+                        if name.eq_ignore_ascii_case("/provider")
+                            || name.eq_ignore_ascii_case("/providers") =>
+                    {
+                        dashboard.clear();
+                        match prompt_provider_counts(owner)? {
+                            Some(rows) => {
+                                provider_picker =
+                                    Some(ProviderScope::new(rows, provider_scope.as_deref()));
+                            }
+                            None => {
+                                banner = "Provider scope unavailable for unknown archive platforms."
+                                    .into();
+                            }
+                        }
+                    }
+                    (name, _)
+                        if name.eq_ignore_ascii_case("/provider")
+                            || name.eq_ignore_ascii_case("/providers") =>
+                    {
+                        banner = "Use /provider for local archive scope.".into();
+                    }
                     (name, "") if name.eq_ignore_ascii_case("/flow") => {
                         flow = Some((0, false));
                     }
@@ -717,6 +874,21 @@ fn split_prompt(text: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_scope_draft_keeps_selection_until_apply() {
+        let rows = vec![(Provider::ChatGpt, 2), (Provider::Claude, 1)];
+        let mut picker = ProviderScope::new(rows.clone(), None);
+        assert_eq!(picker.picked(), vec![Provider::ChatGpt, Provider::Claude]);
+        picker.change(Key::Tab);
+        assert_eq!(picker.picked(), vec![Provider::Claude]);
+        picker.change(Key::Tab);
+        assert!(picker.picked().is_empty());
+        let mut picker = ProviderScope::new(rows, Some(&[Provider::Claude]));
+        assert_eq!(picker.picked(), vec![Provider::Claude]);
+        picker.change(Key::Up);
+        assert_eq!(picker.active, 1);
+    }
 
     #[test]
     fn auto_arguments_match_textual_validation_without_enabling_sync() {

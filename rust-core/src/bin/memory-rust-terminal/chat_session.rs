@@ -11,7 +11,8 @@ use memory_rust_catalog::{
         detached_provider_page, inspect_detached_chronology,
     },
     terminal_chat::{
-        ArchiveCommand, ChatNavigator, Effect, Key, MAX_ITEMS, MessageRequest, render_archive_help,
+        ArchiveCommand, ChatNavigator, Effect, Key, MAX_ITEMS, MessageRequest, Provider,
+        render_archive_help,
     },
 };
 use rusqlite::Transaction;
@@ -371,6 +372,94 @@ pub(super) fn prompt_archive(
         }
         _ => Err("invalid_archive_command"),
     }
+}
+
+/// The ordinary Textual scope begins with the three web providers and adds
+/// locally observed providers in label order. Unknown platform spellings are
+/// not silently merged or omitted: keep the existing unfiltered archive and
+/// refuse the bounded native scope picker.
+pub(super) fn prompt_provider_counts(
+    owner: &LocalOwner,
+) -> Result<Option<Vec<(Provider, u64)>>, &'static str> {
+    owner.read(|tx| {
+        enrolled_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?)?;
+        let (total, counts): (u64, [u64; 5]) = tx
+            .query_row(
+                "SELECT COUNT(*),
+                    COUNT(CASE WHEN platform='chatgpt' THEN 1 END),
+                    COUNT(CASE WHEN platform='claude' THEN 1 END),
+                    COUNT(CASE WHEN platform='gemini' THEN 1 END),
+                    COUNT(CASE WHEN platform='codex' THEN 1 END),
+                    COUNT(CASE WHEN platform='opencode' THEN 1 END)
+                 FROM main.conversations",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        [
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ],
+                    ))
+                },
+            )
+            .map_err(|_| OWNER_UNAVAILABLE)?;
+        if counts.iter().sum::<u64>() != total {
+            return Ok(None);
+        }
+        let providers = [
+            Provider::ChatGpt,
+            Provider::Claude,
+            Provider::Gemini,
+            Provider::Codex,
+            Provider::OpenCode,
+        ];
+        Ok(Some(
+            providers
+                .into_iter()
+                .zip(counts)
+                .enumerate()
+                .filter_map(|(i, row)| (i < 3 || row.1 > 0).then_some(row))
+                .collect(),
+        ))
+    })
+}
+
+/// Scope is a session preference, not a database setting. Both ordinary
+/// browsing and title/project search must respect it before rendering.
+pub(super) fn prompt_scoped_archive(
+    owner: &LocalOwner,
+    command: ArchiveCommand,
+    scope: Option<&[Provider]>,
+) -> Result<ChatNavigator, &'static str> {
+    let Some(scope) = scope else {
+        return prompt_archive(owner, command);
+    };
+    if matches!(&command, ArchiveCommand::Provider(_)) {
+        return prompt_archive(owner, command);
+    }
+    owner.read(|tx| {
+        enrolled_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?)?;
+        let query = match &command {
+            ArchiveCommand::Chats => None,
+            ArchiveCommand::Search(query) => Some(query),
+            _ => return Err("invalid_archive_command"),
+        };
+        let page = detached_matching_page(tx, MAX_ITEMS, &|id, title, platform, project| {
+            scope.iter().any(|p| p.platform() == platform)
+                && query.is_none_or(|q| q.matches(id, title, platform, project))
+        })?;
+        let mut nav = ChatNavigator::new(&page)?;
+        load_labels(tx, &page, &mut nav);
+        Ok(if query.is_some() {
+            nav.search_results()
+        } else {
+            nav
+        })
+    })
 }
 
 pub(super) fn prompt_archive_key(
