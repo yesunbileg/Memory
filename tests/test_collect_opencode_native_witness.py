@@ -255,3 +255,152 @@ def test_final_native_witness_refuses_before_writer(private_root, monkeypatch, k
     else:
         assert receipts[0] != receipts[1]
     assert snapshot(dbs[0]) == before
+
+
+@pytest.mark.parametrize("kind", ["1", "2"])
+def test_configured_donor_single_capture_protocol(private_root, executable, kind):
+    source, extra = _fixture(private_root, kind)
+    for phase in ("fresh", "append"):
+        if phase == "append":
+            _append(source, extra, kind)
+        measured = bridge._closed_sqlite_witness(source)
+        records = bridge._native_records(executable, source, measured, sqlite_donor=True)
+        assert records
+        assert measured[0] == _fingerprint("opencode", source, source, source.name, False)
+        assert bridge._native_configured_donor(executable, source, None) == (measured, records)
+        assert bridge._native_configured_donor(executable, source, measured[0]) == (measured, None)
+    # The replay classification happens before normalization, even if the
+    # closed image has a schema the bounded native normalizer cannot accept.
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(source)) as donor, donor:
+        donor.execute("DROP TABLE project")
+    measured = bridge._closed_sqlite_witness(source)
+    assert bridge._native_configured_donor(executable, source, measured[0]) == (measured, None)
+    assert bridge._native_configured_donor(executable, source, None) is None
+    assert bridge._native_configured_donor(executable, source, "not-a-sha") is None
+    journal = source.with_name("opencode.db-journal")
+    journal.touch(mode=0o600)
+    assert bridge._native_configured_donor(executable, source, measured[0]) is None
+
+
+def _configured_pair(root):
+    roots, dbs = _pair(root)
+    with Store(dbs[0], existing=True) as store:
+        store.archive_instance_id()
+        store.set_setting("notebook_id", "synthetic-configured-never-published")
+        store.set_setting("tui_auto_sync", False)
+    shutil.copyfile(dbs[0], dbs[1])
+    dbs[1].chmod(0o600)
+    return roots, dbs
+
+
+@pytest.mark.parametrize("kind", ["1", "2"])
+def test_configured_donor_ordinary_single_capture_parity(private_root, monkeypatch, kind):
+    from ai_memory import importer
+    from check_isolated_bound_append import snapshot
+
+    source, extra = _fixture(private_root, kind)
+    roots, dbs = _configured_pair(private_root)
+    run_local = bridge._run_local_rust
+    legacy_fingerprint = importer._fingerprint
+    native_prepare = bridge._native_configured_donor
+    calls, stats = [], []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1])
+        assert Path(argv[0]).readlink().name == "memfd:memory-opencode-json-executable (deleted)"
+        return run_local(argv, **kwargs)
+
+    def fingerprint(*args):
+        stats.append(args)
+        return legacy_fingerprint(*args)
+
+    monkeypatch.setattr(bridge, "_run_local_rust", run)
+    monkeypatch.setattr(importer, "_fingerprint", fingerprint)
+    for phase in ("fresh", "append"):
+        if phase == "append":
+            _append(source, extra, kind)
+        monkeypatch.chdir(roots[0])
+        calls.clear()
+        stats.clear()
+        with Store(dbs[0], existing=True) as store:
+            actual = collect_into(store, "opencode", Path("..") / source.relative_to(private_root))
+            assert store._local_collect_no_publish is True
+        assert actual["imported_conversations"] == 1
+        assert calls == [
+            "--private-opencode-select",
+            "--private-opencode-decode",
+            "--private-opencode-witness",
+            "--private-opencode-json",
+        ]
+        assert stats == []
+
+        # Emulate an older helper that declines the v2 preparation request.
+        monkeypatch.chdir(roots[1])
+        calls.clear()
+        stats.clear()
+        monkeypatch.setattr(bridge, "_native_configured_donor", lambda *_: None)
+        with Store(dbs[1], existing=True) as store:
+            expected = collect_into(store, "opencode", source)
+            assert store._local_collect_no_publish is True
+        monkeypatch.setattr(bridge, "_native_configured_donor", native_prepare)
+        assert actual == expected
+        assert calls == [
+            "--private-opencode-select",
+            "--private-opencode-witness",
+            "--private-opencode-decode",
+            "--private-opencode-witness",
+            "--private-opencode-json",
+        ]
+        assert len(stats) == 1
+        assert snapshot(dbs[0]) == snapshot(dbs[1])
+
+    monkeypatch.chdir(roots[0])
+    calls.clear()
+    stats.clear()
+    with Store(dbs[0], existing=True) as store:
+        # Replay is not a configured-local Rust write.
+        assert bridge.collect_wheel_opencode(store, source, "local") is None
+    assert calls == ["--private-opencode-select", "--private-opencode-decode"]
+    assert stats == []
+    assert snapshot(dbs[0]) == snapshot(dbs[1])
+
+
+@pytest.mark.parametrize("kind", ["1", "2"])
+def test_configured_donor_final_witness_refusal(private_root, monkeypatch, kind):
+    from check_isolated_bound_append import snapshot
+
+    source, _ = _fixture(private_root, kind)
+    roots, dbs = _configured_pair(private_root)
+    monkeypatch.chdir(roots[0])
+    before = snapshot(dbs[0])
+    prepare = bridge._native_configured_donor
+    run_local = bridge._run_local_rust
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1])
+        return run_local(argv, **kwargs)
+
+    def change_after_prepare(*args):
+        prepared = prepare(*args)
+        assert prepared is not None and prepared[1]
+        source.with_name("opencode.db-journal").touch(mode=0o600)
+        return prepared
+
+    def unexpected_legacy(_path):
+        pytest.fail("configured donor final witness must not downgrade to Python")
+
+    monkeypatch.setattr(bridge, "_run_local_rust", run)
+    monkeypatch.setattr(bridge, "_native_configured_donor", change_after_prepare)
+    monkeypatch.setattr(bridge, "_closed_sqlite_witness", unexpected_legacy)
+    with Store(dbs[0], existing=True) as store:
+        assert bridge.collect_wheel_opencode(store, source, "local") is None
+    assert calls == [
+        "--private-opencode-select",
+        "--private-opencode-decode",
+        "--private-opencode-witness",
+    ]
+    assert snapshot(dbs[0]) == before

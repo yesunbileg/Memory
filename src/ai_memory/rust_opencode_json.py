@@ -393,6 +393,52 @@ def _native_records(executable, selected, measured, *, sqlite_donor):
     return None
 
 
+def _native_configured_donor(executable, selected, previous):
+    """Capture, classify replay and normalize one closed donor in Rust."""
+    request = json.dumps(
+        {"version": 2, "source": str(selected), "previous": previous},
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode()
+    sealed = _seal_packet(request, "memory-opencode-decode-packet")
+    try:
+        response = _run_local_rust(
+            [f"/proc/self/fd/{executable}", "--private-opencode-decode", str(sealed)],
+            child_errors={"opencode_decode_legacy"},
+            pass_fds=(executable, sealed),
+            response_limit=_MAX_WIRE,
+            timeout=20,
+        )
+    except _BridgeError:
+        # Older helpers or unsupported donors retain the existing preflight.
+        return None
+    finally:
+        os.close(sealed)
+    try:
+        result = json.loads(
+            response, object_pairs_hook=_unique_keys, parse_constant=_invalid_constant
+        )
+        if (
+            isinstance(result, dict)
+            and result.keys() == {"version", "fingerprint", "content_sha256", "normalized"}
+            and type(result["version"]) is int
+            and result["version"] == 2
+            and all(
+                isinstance(result[key], str) and _SHA.fullmatch(result[key])
+                for key in ("fingerprint", "content_sha256")
+            )
+        ):
+            measured = result["fingerprint"], result["content_sha256"]
+            records = result["normalized"]
+            if (previous == measured[0] and records is None) or (
+                previous != measured[0] and isinstance(records, list)
+            ):
+                return measured, records
+    except ValueError:
+        pass
+    return None
+
+
 def collect_wheel_opencode(store, source, account):
     # Directory / DB / legacy-json selection remain the existing adapter's
     # responsibility. No Codex owner pins can authorize this writer.
@@ -466,29 +512,48 @@ def collect_wheel_opencode(store, source, account):
             previous = previous[0] if previous else None
             if previous is not None and not _SHA.fullmatch(previous):
                 return None
-            fingerprint = _fingerprint(
-                "opencode", selected, selected, selected.name, not sqlite_donor
+            prepared = (
+                _native_configured_donor(executable, selected, previous)
+                if configured_local is not None and sqlite_donor and selection is not None
+                else None
             )
-            replay = previous == fingerprint
-            if replay and (
-                not sqlite_donor
-                or configured_local is not None
-                or not _stable_replay_scope(store.connection, key)
-            ):
-                # Preserve legacy no-Node replay outside the native donor scope.
-                return None
-            native = _native_witness(executable, selected, sqlite_donor=sqlite_donor)
-            measured = native if native is not None else witness(selected)
-            if measured[0] != fingerprint:
-                return None
-            if replay:
-                records = []
+            if prepared is not None:
+                # The closed donor receipt has the exact legacy metadata
+                # fingerprint: source stat only, with no WAL companion.
+                # The decoder computed it and normalized from the same image.
+                measured, records = prepared
+                fingerprint = measured[0]
+                replay = previous == fingerprint
+                if replay:
+                    # Configured-local replay remains legacy and parse-less.
+                    return None
+                native = measured
             else:
-                records = _native_records(executable, selected, measured, sqlite_donor=sqlite_donor)
-                if records is None:
-                    if configured_local is not None:
-                        return None
-                    records = collect("opencode", selected, account="local")
+                fingerprint = _fingerprint(
+                    "opencode", selected, selected, selected.name, not sqlite_donor
+                )
+                replay = previous == fingerprint
+                if replay and (
+                    not sqlite_donor
+                    or configured_local is not None
+                    or not _stable_replay_scope(store.connection, key)
+                ):
+                    # Preserve legacy no-Node replay outside the native donor scope.
+                    return None
+                native = _native_witness(executable, selected, sqlite_donor=sqlite_donor)
+                measured = native if native is not None else witness(selected)
+                if measured[0] != fingerprint:
+                    return None
+                if replay:
+                    records = []
+                else:
+                    records = _native_records(
+                        executable, selected, measured, sqlite_donor=sqlite_donor
+                    )
+                    if records is None:
+                        if configured_local is not None:
+                            return None
+                        records = collect("opencode", selected, account="local")
             # Do not downgrade an unavailable or changed final native receipt.
             final = (
                 _native_witness(executable, selected, sqlite_donor=sqlite_donor)

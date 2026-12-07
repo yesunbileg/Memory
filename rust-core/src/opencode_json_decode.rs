@@ -262,10 +262,57 @@ struct Request {
     sqlite_donor: bool,
 }
 
+#[derive(Deserialize)]
+struct DecodeVersion {
+    version: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfiguredDonorRequest {
+    version: u8,
+    source: PathBuf,
+    previous: Option<String>,
+}
+
+/// Prepare a configured-local donor from one closed, bounded SQLite image.
+/// This is read-only: the caller still owns the archive lease, scope and
+/// checkpoint admission. An exact replay stays on the established legacy
+/// no-normalization path, and cannot become a native configured-local write.
+fn prepare_configured_donor(wire: &[u8]) -> Result<Value> {
+    let request: ConfiguredDonorRequest = serde_json::from_slice(wire).map_err(|_| NO)?;
+    if request.version != 2
+        || request.previous.as_deref().is_some_and(|p| {
+            p.len() != 64
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return Err(NO);
+    }
+    let ((fingerprint, content_sha256), image) = sqlite_image(&request.source)?;
+    let normalized = if request.previous.as_ref() == Some(&fingerprint) {
+        None
+    } else {
+        Some(super::opencode_sqlite_decode::decode_sqlite(&image)?)
+    };
+    Ok(json!({
+        "version": 2,
+        "fingerprint": fingerprint,
+        "content_sha256": content_sha256,
+        "normalized": normalized
+    }))
+}
+
 /// Read-only bounded decoder. It never opens an archive or writer lease.
 pub fn run_private_decode(fd: &str) -> std::result::Result<Value, &'static str> {
     let inner = || -> Result<Value> {
         let wire = sealed_archive_packet(fd, "memory-opencode-decode-packet")?;
+        let version: DecodeVersion = serde_json::from_slice(&wire).map_err(|_| NO)?;
+        if version.version == 2 {
+            return prepare_configured_donor(&wire);
+        }
         let packet: Request = serde_json::from_slice(&wire).map_err(|_| NO)?;
         if packet.version != 1 {
             return Err(NO);
