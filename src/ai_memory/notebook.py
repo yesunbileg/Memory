@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -105,8 +106,101 @@ class NotebookLMError(RuntimeError):
         self.source_id: str | None = None
 
 
+_INVENTORY_MAX_WIRE = 8 * 1024 * 1024
+_INVENTORY_HELPER = "memory-rust-provider-adapter"
+_INVENTORY_NOT_LIST = "NotebookLM inventory is not a source list."
+_INVENTORY_INVALID = "NotebookLM inventory contains invalid or repeated source IDs."
+_INVENTORY_UNAVAILABLE = "NotebookLM inventory validation is unavailable."
+
+
+def _inventory_binary() -> Path | None:
+    # Same installed-sibling trust boundary as _native_helpers.bundled_helper.
+    # The leader owns the shared registry and wheel registration.
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        return None
+    path = Path(__file__).resolve().with_name(_INVENTORY_HELPER)
+    try:
+        record = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE) from None
+    if (
+        not stat.S_ISREG(record.st_mode)
+        or record.st_uid not in {0, os.geteuid()}
+        or record.st_mode & 0o6022
+        or not os.access(path, os.X_OK)
+    ):
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE)
+    return path
+
+
+def _inventory_wire(sources) -> bytes | None:
+    # Project only IDs; titles, account data and SDK diagnostics never cross.
+    # Retain the Python path for custom container/string subclass behavior.
+    if type(sources) is not list:
+        return None if isinstance(sources, list) else b"null"
+    if len(sources) > _INVENTORY_MAX_WIRE // 3:
+        return None
+    ids = []
+    size = 2
+    for source in sources:
+        if isinstance(source, dict) and type(source) is not dict:
+            return None
+        source_id = source.get("id") if type(source) is dict else None
+        if isinstance(source_id, str):
+            if type(source_id) is not str or len(source_id) > _INVENTORY_MAX_WIRE // 2:
+                return None
+            encoded = source_id.encode("utf-8", "surrogatepass").hex()
+            size += len(encoded) + 3
+            ids.append(encoded)
+        else:
+            size += 5
+            ids.append(None)
+        if size > _INVENTORY_MAX_WIRE:
+            return None
+    return json.dumps(ids, separators=(",", ":")).encode("ascii")
+
+
+def _native_inventory_decision(sources) -> bytes | None:
+    binary = _inventory_binary()
+    if binary is None:
+        return None
+    wire = _inventory_wire(sources)
+    if wire is None:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "--validate-inventory-v1"],
+            input=wire,
+            capture_output=True,
+            timeout=2,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE) from None
+    if result.returncode or result.stderr or result.stdout not in {
+        b"valid\n", b"not-list\n", b"invalid-ids\n"
+    }:
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE)
+    return result.stdout
+
+
 def validate_source_inventory(sources):
     """Treat malformed or ambiguous observations as unknown, never absence."""
+    decision = _native_inventory_decision(sources)
+    if decision == b"valid\n":
+        return sources
+    if decision == b"not-list\n":
+        raise NotebookLMError(_INVENTORY_NOT_LIST)
+    if decision == b"invalid-ids\n":
+        raise NotebookLMError(_INVENTORY_INVALID)
+    # Compatibility for source-only installs and out-of-domain Python inputs.
+    return _python_source_inventory(sources)
+
+
+def _python_source_inventory(sources):
     seen = set()
     if not isinstance(sources, list):
         raise NotebookLMError("NotebookLM inventory is not a source list.")
