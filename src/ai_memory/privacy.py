@@ -748,6 +748,15 @@ def _residual_proof_grammar() -> bytes:
     return hashlib.sha256(repr(rules).encode("utf-8")).digest()
 
 
+def _residual_clear(text: str) -> bool:
+    """Use the existing whole-field native proof only for the audited policy."""
+    return (
+        MASKING_POLICY == rust_residual_proof.MASKING_POLICY
+        and rust_residual_proof.clear_prose(text)
+        and _residual_proof_grammar() == rust_residual_proof.POLICY_GRAMMAR
+    )
+
+
 def find_sensitive(text: str) -> list[str]:
     if (
         (
@@ -768,11 +777,7 @@ def find_sensitive(text: str) -> list[str]:
         )
     ):
         return []
-    if (
-        MASKING_POLICY == rust_residual_proof.MASKING_POLICY
-        and rust_residual_proof.clear_prose(text)
-        and _residual_proof_grammar() == rust_residual_proof.POLICY_GRAMMAR
-    ):
+    if _residual_clear(text):
         return []
     prose = _clean_prose_scope(text)
     if prose is not None:
@@ -1012,6 +1017,11 @@ def redact_sensitive(text: str) -> str:
         masked_profile = rust_yaml_profile.mask_complete_profile(text)
         if masked_profile is not None:
             return masked_profile
+    # The same complete negative proof covers both detection and masking:
+    # no recognized credential span exists, so identity preserves all offsets.
+    # A refusal or invalid receipt always reaches the canonical masking path.
+    if _residual_clear(text):
+        return text
     prose = _clean_prose_scope(text)
     if prose is not None:
         return _mask_spans(text, list(_entropy_spans(text))) if prose else text
