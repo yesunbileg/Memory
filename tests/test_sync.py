@@ -2162,7 +2162,7 @@ def test_immutable_snapshot_handles_destination_created_before_publish(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interruption", ["timeout-after-finalize", "crash-after-registration"])
 @pytest.mark.parametrize("absent_status", ["remote_missing", "processing_failed"])
-@pytest.mark.parametrize("map_crash", [False, True])
+@pytest.mark.parametrize("map_crash", [False, True, "native-rollback", "native-after-commit"])
 async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omissions(
     tmp_path, monkeypatch, interruption, absent_status, map_crash
 ):
@@ -2170,6 +2170,28 @@ async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omission
 
     class InterruptedUpload(BaseException):
         pass
+
+    native = map_crash in ("native-rollback", "native-after-commit")
+    packets = []
+    if native:
+        import json
+        import os
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from ai_memory import rust_sync_finish_cleanup as owner
+        from ai_memory import rust_sync_link_ready as writer
+        from ai_memory.archive_lock import current_archive_lock_fd
+        from ai_memory.rust_catalog import _BridgeError
+
+        configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
+        binary = Path(configured) if configured else owner.rust_live_sync_clock._binary()
+        if configured:
+            assert binary.is_file(), "configured native sync clock is missing"
+        elif not binary.is_file():
+            pytest.skip("native sync clock not installed or configured")
+        monkeypatch.setattr(owner, "rust_live_sync_clock", SimpleNamespace(_binary=lambda: binary))
+        actual = writer._run_local_rust
 
     class TemporarilyInvisibleRemote(Remote):
         invisible = True
@@ -2215,45 +2237,138 @@ async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omission
             ).fetchone()
         )
 
+    def no_linkage(db):
+        assert not db.execute("SELECT 1 FROM source_map").fetchone()
+        assert not db.execute("SELECT 1 FROM source_receipts").fetchone()
+
+    def committed_linkage(db, packet):
+        assert db.execute("SELECT source_id,segment_id,revision FROM source_map").fetchone()[
+            :
+        ] == (remote.target, packet["segment"], packet["revision"])
+        assert db.execute(
+            "SELECT source_id,segment_id,revision,sha256,remote_state FROM source_receipts"
+        ).fetchone()[:] == (remote.target, packet["segment"], packet["revision"], before[1], "ready")
+        assert db.execute("SELECT stage,failure_phase,error FROM sync_jobs").fetchone()[:] == (
+            "cleanup",
+            None,
+            None,
+        )
+
+    if native:
+        def native_link(argv, **kwargs):
+            assert argv[:2] == [str(binary), "--link-sync-ready"]
+            fd = int(argv[2])
+            assert kwargs["pass_fds"] == (fd,)
+            assert kwargs["inherited_stdin"] == current_archive_lock_fd(store.path)
+            packet = json.loads(os.pread(fd, 48 * 1024, 0))
+            assert packet["source"] == remote.target
+            assert packet["status"] == "processing"
+            assert packet["failure_phase"] == "finalize_uncertain"
+            assert packet["mapped_source"] is None
+            assert remote.sources[remote.target]["ready"] is True
+            packets.append(packet)
+            db = store.connection
+            no_linkage(db)
+            if len(packets) == 1 and map_crash == "native-rollback":
+                journal = (
+                    "SELECT stage,failure_phase,new_source_id,prior_source_ids,attempts,next_attempt,error "
+                    "FROM sync_jobs WHERE id=?"
+                )
+                prior = db.execute(journal, (packet["job_id"],)).fetchone()[:]
+                # A synthetic CHECK, not a trigger (which the owner refuses),
+                # rejects the final UPDATE after receipt and map INSERTs. The
+                # real child must roll back all three writes. No fault hook is
+                # added to production code, and admission remains unchanged.
+                with db:
+                    db.execute(
+                        "ALTER TABLE sync_jobs ADD COLUMN test_reject_cleanup INTEGER "
+                        "CHECK(stage <> 'cleanup')"
+                    )
+                try:
+                    assert owner.borrow_archive_writer(store) is not None
+                    with pytest.raises(_BridgeError, match="^rust_process_failed$"):
+                        actual(argv, **kwargs)
+                    no_linkage(db)
+                    assert db.execute(journal, (packet["job_id"],)).fetchone()[:] == prior
+                finally:
+                    with db:
+                        db.execute("ALTER TABLE sync_jobs DROP COLUMN test_reject_cleanup")
+                # The child has returned an actual transaction error. Simulate
+                # losing the parent before it handles that error.
+                raise InterruptedUpload
+            raw = actual(argv, **kwargs)
+            assert json.loads(raw) == {"version": 1, "status": "committed"}
+            committed_linkage(db, packet)
+            if len(packets) == 1 and map_crash == "native-after-commit":
+                # The native transaction committed, but the parent did not
+                # receive its receipt or advance to cleanup.
+                raise InterruptedUpload
+            return raw
+
+        monkeypatch.setattr(writer, "_run_local_rust", native_link)
+
+        def unexpected_portable_attestation(*_args, **_kwargs):
+            pytest.fail("native crash qualification reached portable attestation")
+
+        monkeypatch.setattr(Store, "attest_source", unexpected_portable_attestation)
+
     expected_operations = ["upload"]
     if map_crash:
-        # A positive poll indexed the original bytes, but persisted mapping
-        # and attestation still need to survive a crash together.
+        # A positive poll indexed the original bytes. Fault the route that
+        # actually owns mapping and attestation, not an unused Python method.
         remote.invisible = False
         with Store(db_path, existing=True) as store, monkeypatch.context() as patch:
             make_retries_due(store)
-            attest_source = store.attest_source
+            if map_crash is True:
+                # This is the portable rollback case, even on a native wheel.
+                # Only its linkage call is selected explicitly; the native
+                # cases above must run the real bundled executable instead.
+                def portable_link(_store, _job, *, checkpoint=False, transport=None):
+                    assert _store is store and not checkpoint and transport is None
+                    return None
 
-            def crash_after_attestation(*args):
-                attest_source(*args)
-                raise InterruptedUpload
+                patch.setattr("ai_memory.sync.link_ready_source", portable_link)
+                attest_source = store.attest_source
 
-            patch.setattr(store, "attest_source", crash_after_attestation)
+                def crash_after_attestation(*args):
+                    attest_source(*args)
+                    raise InterruptedUpload
+
+                patch.setattr(store, "attest_source", crash_after_attestation)
             with pytest.raises(InterruptedUpload):
                 await SyncEngine(store, SegmentBuilder(store), remote, output).run_once()
-            assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
-            assert not store.connection.execute("SELECT 1 FROM source_receipts").fetchone()
+            if map_crash == "native-after-commit":
+                committed_linkage(store.connection, packets[0])
+            else:
+                no_linkage(store.connection)
+            if native:
+                assert len(packets) == 1
         remote.invisible = True
         expected_operations.append("ready")
 
-    held = []
-    for _ in range(2):
-        with Store(db_path, existing=True) as store:
-            make_retries_due(store)
-            engine = SyncEngine(store, SegmentBuilder(store), remote, output)
-            result = await engine.run_once()
-            assert result["completed"] == 0
-            assert engine._dispatch_upload_holds(native=False) == {"SEG-001"}
-            held.append(
-                tuple(
-                    store.connection.execute(
-                        "SELECT stage,failure_phase,new_source_id,prior_source_ids FROM sync_jobs"
-                    ).fetchone()
+    # A rolled-back mapping must retain the original identity during repeated
+    # omissions. A committed mapping instead resumes cleanup, tested below.
+    if map_crash != "native-after-commit":
+        held = []
+        for _ in range(2):
+            with Store(db_path, existing=True) as store:
+                make_retries_due(store)
+                engine = SyncEngine(store, SegmentBuilder(store), remote, output)
+                result = await engine.run_once()
+                assert result["completed"] == 0
+                assert engine._dispatch_upload_holds(native=False) == {"SEG-001"}
+                no_linkage(store.connection)
+                held.append(
+                    tuple(
+                        store.connection.execute(
+                            "SELECT stage,failure_phase,new_source_id,prior_source_ids FROM sync_jobs"
+                        ).fetchone()
+                    )
                 )
-            )
-    assert [operation[0] for operation in remote.operations] == expected_operations
-    assert held == [("processing", "finalize_uncertain", remote.target, "[]")] * 2
-    assert (output / before[0]).read_bytes() == before[2]
+        assert [operation[0] for operation in remote.operations] == expected_operations
+        assert held == [("processing", "finalize_uncertain", remote.target, "[]")] * 2
+        assert (output / before[0]).read_bytes() == before[2]
+        expected_operations.append("ready")
 
     remote.invisible = False
     with Store(db_path, existing=True) as store:
@@ -2264,6 +2379,10 @@ async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omission
         assert store.connection.execute("SELECT source_id FROM source_map").fetchone()[0] == (
             remote.target
         )
+        assert store.connection.execute(
+            "SELECT source_id,sha256,remote_state FROM source_receipts"
+        ).fetchone()[:] == (remote.target, before[1], "ready")
+        assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "done"
         assert (
             tuple(
                 store.connection.execute(
@@ -2273,7 +2392,10 @@ async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omission
             )
             == before
         )
-    assert [operation[0] for operation in remote.operations] == [*expected_operations, "ready"]
+    assert [operation[0] for operation in remote.operations] == expected_operations
+    assert set(remote.sources) == {remote.target}
+    if native:
+        assert len(packets) == (2 if map_crash == "native-rollback" else 1)
 
 
 @pytest.mark.asyncio
