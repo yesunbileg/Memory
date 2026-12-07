@@ -24,5 +24,7 @@ AI_MEMORY_BUILD_NATIVE_CLI="$bin/memory-rust-cli" \
 AI_MEMORY_BUILD_NATIVE_MCP="$bin/memory-rust-mcp" \
 AI_MEMORY_BUILD_NATIVE_HOST="$bin/memory-rust-native-discovery" \
 AI_MEMORY_BUILD_NATIVE_TERMINAL="$bin/memory-rust-terminal" \
+AI_MEMORY_BUILD_NATIVE_PROVIDER_ADAPTER="$bin/memory-rust-provider-adapter" \
+AI_MEMORY_BUILD_NATIVE_INGEST="$bin/memory-rust-ingest" \
 AI_MEMORY_BUILD_NATIVE_INVENTORY_LIB="$bin/libmemory_rust_inventory.so" \
 uv build --wheel --out-dir "$out"
