@@ -1,4 +1,4 @@
-"""Retire a stale unsent job, without dispatch or predecessor transfer."""
+"""Retire a stale unsent job, retaining predecessor obligations without dispatch."""
 
 import json
 import os
@@ -11,12 +11,27 @@ from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borro
 
 def supersede_unsent(store, job, current):
     """True only after durable supersession, False to hold, None before handoff."""
+    old = job["old_source_ids"]
     if (
-        job["old_source_ids"] != "[]"
-        or job["new_source_id"] is not None
+        job["new_source_id"] is not None
         or job["prior_source_ids"] is not None
         or job["failure_phase"] is not None
         or job["stage"] not in ("pending", "blocked")
+    ):
+        return None
+    try:
+        obligations = json.loads(old)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if (
+        type(obligations) is not list
+        or len(obligations) > 1024
+        or any(
+            type(item) is not str
+            or not 0 < len(item) <= 512
+            or any(not " " <= char <= "~" for char in item)
+            for item in obligations
+        )
     ):
         return None
     owner = borrow_archive_writer(store)
@@ -50,6 +65,7 @@ def supersede_unsent(store, job, current):
             error=job["error"],
             current_revision=current["revision"],
             current_state=current["state"],
+            **({"old_source_ids": old} if old != "[]" else {}),
         ),
         separators=(",", ":"),
     ).encode("ascii")
@@ -87,22 +103,51 @@ def supersede_unsent(store, job, current):
         info = _private(path)
         if (info.st_dev, info.st_ino) != identity:
             return False
+        # Check both sides of the same transition in one SQLite snapshot:
+        # independent reads could combine incompatible local generations.
         return (
             db.execute(
-                """SELECT 1 FROM main.sync_jobs j JOIN main.segments s ON s.id=j.segment_id
-               WHERE j.id=? AND j.segment_id=? AND j.revision=? AND j.title=?
-                 AND j.stage='superseded' AND j.attempts=? AND j.next_attempt=? AND j.error IS ?
-                 AND j.old_source_ids='[]' AND j.new_source_id IS NULL
-                 AND j.prior_source_ids IS NULL AND j.failure_phase IS NULL
-                 AND s.revision=? AND s.state=?""",
-                (
-                    *key,
-                    job["attempts"],
-                    job["next_attempt"],
-                    job["error"],
-                    current["revision"],
-                    current["state"],
-                ),
+                """WITH RECURSIVE descendants(id) AS (
+                     SELECT :segment UNION SELECT sp.segment_id FROM main.segment_parents sp
+                     JOIN descendants d ON sp.parent_id=d.id
+                   )
+                   SELECT 1 FROM main.sync_jobs j JOIN main.segments s ON s.id=j.segment_id
+                   WHERE j.id=:id AND j.segment_id=:segment AND j.revision=:revision
+                     AND j.title=:title AND j.stage='superseded'
+                     AND j.attempts=:attempts AND j.next_attempt=:next_attempt
+                     AND j.error IS :error AND j.old_source_ids=:old
+                     AND j.new_source_id IS NULL AND j.prior_source_ids IS NULL
+                     AND j.failure_phase IS NULL
+                     AND s.revision=:current_revision AND s.state=:current_state
+                     AND (:empty OR EXISTS (
+                       SELECT 1 FROM main.sync_jobs target
+                       JOIN main.segments successor ON successor.id=target.segment_id
+                       JOIN descendants d ON d.id=target.segment_id
+                       WHERE successor.state!='retired' AND successor.revision=target.revision
+                         AND target.stage NOT IN ('done','missing','superseded')
+                         AND CASE WHEN json_valid(target.old_source_ids) THEN
+                           json_type(target.old_source_ids)='array' AND NOT EXISTS (
+                             SELECT 1 FROM json_each(:old) wanted
+                             WHERE NOT EXISTS (
+                               SELECT 1 FROM json_each(target.old_source_ids) retained
+                               WHERE retained.type='text' AND wanted.value=retained.value
+                             )
+                           )
+                         ELSE 0 END
+                     ))""",
+                {
+                    "id": key[0],
+                    "segment": key[1],
+                    "revision": key[2],
+                    "title": key[3],
+                    "attempts": job["attempts"],
+                    "next_attempt": job["next_attempt"],
+                    "error": job["error"],
+                    "old": old,
+                    "current_revision": current["revision"],
+                    "current_state": current["state"],
+                    "empty": not obligations,
+                },
             ).fetchone()
             is not None
         )

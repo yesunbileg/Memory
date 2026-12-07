@@ -1,5 +1,5 @@
 //! Ordinary profile browser host: read identity in Rust, preserving the existing writer.
-use super::{ARCHIVE_CHANGED, identity_matches, isolated_stdio, success};
+use super::{ARCHIVE_CHANGED, isolated_stdio, success};
 use memory_rust_catalog::{
     browser_capture_normalize::{
         normalize_direct_chatgpt_capture, normalize_direct_claude_capture,
@@ -10,7 +10,7 @@ use memory_rust_catalog::{
     },
     native_discovery_envelope::MAX_DISCOVERY_BODY,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use rustix::{
     fs::{FlockOperation, MemfdFlags, Mode, OFlags, flock, memfd_create, open},
     io::Errno,
@@ -186,11 +186,16 @@ enum JournalRead {
     CleanRollback,
 }
 
+enum IdentityRead {
+    Assigned(String),
+    Unassigned,
+}
+
 fn current_identity(
     path: &Path,
-    archive: &str,
+    expected: Option<&str>,
     scope: IdentityScope,
-) -> Result<Option<String>, &'static str> {
+) -> Result<Option<IdentityRead>, &'static str> {
     let allow_cold_journal = matches!(scope, IdentityScope::IncludingCleanRollback);
     let Some((before, journal)) = qualify_read(path, allow_cold_journal)? else {
         return Ok(None);
@@ -269,13 +274,22 @@ fn current_identity(
     {
         return Ok(None);
     }
-    let found = identity_matches(&tx, archive);
+    let found = super::archive_identity(&tx);
     if qualify_read(path, allow_cold_journal)?.as_ref() != Some(&(after, journal)) {
         return Err(ARCHIVE_CHANGED);
     }
     match found {
-        Ok(true) => Ok(Some(success(archive))),
-        Ok(false) | Err(ARCHIVE_CHANGED) => Err(ARCHIVE_CHANGED),
+        Ok(Some(actual))
+            if actual.len() == 32
+                && actual
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && expected.is_none_or(|expected| expected == actual) =>
+        {
+            Ok(Some(IdentityRead::Assigned(actual)))
+        }
+        Ok(None) if expected.is_none() => Ok(Some(IdentityRead::Unassigned)),
+        Ok(_) | Err(ARCHIVE_CHANGED) => Err(ARCHIVE_CHANGED),
         Err(_) => Err(UNAVAILABLE),
     }
 }
@@ -289,7 +303,7 @@ pub(super) fn registration_identity(
     let Some(before) = qualify(path)? else {
         return Ok(None);
     };
-    if current_identity(path, archive, IdentityScope::RegistrationWal)?.is_none() {
+    if current_identity(path, Some(archive), IdentityScope::RegistrationWal)?.is_none() {
         return Ok(None);
     }
     let after = qualify(path)?.ok_or(ARCHIVE_CHANGED)?;
@@ -300,6 +314,160 @@ pub(super) fn registration_identity(
         after[0].ok_or(ARCHIVE_CHANGED)?,
         after[1].ok_or(ARCHIVE_CHANGED)?,
     ]))
+}
+
+/// Discover a previously initialized archive's identity without the Python Store.
+pub(super) fn fresh_registration_identity(
+    path: &Path,
+) -> Result<Option<(Option<String>, [Identity; 2])>, &'static str> {
+    let Some(before) = qualify(path)? else {
+        return Ok(None);
+    };
+    let Some(archive) = current_identity(path, None, IdentityScope::RegistrationWal)? else {
+        return Ok(None);
+    };
+    let after = qualify(path)?.ok_or(ARCHIVE_CHANGED)?;
+    if before[..2] != after[..2] {
+        return Err(ARCHIVE_CHANGED);
+    }
+    Ok(Some((
+        match archive {
+            IdentityRead::Assigned(id) => Some(id),
+            IdentityRead::Unassigned => None,
+        },
+        [
+            after[0].ok_or(ARCHIVE_CHANGED)?,
+            after[1].ok_or(ARCHIVE_CHANGED)?,
+        ],
+    )))
+}
+
+pub(super) struct RegistrationLease {
+    lock: File,
+    path: PathBuf,
+    lock_path: PathBuf,
+    lock_identity: Identity,
+    archive_stamp: [Identity; 2],
+}
+
+impl RegistrationLease {
+    pub(super) fn check(&self) -> Result<(), &'static str> {
+        let actual = self
+            .lock_path
+            .symlink_metadata()
+            .map_err(|_| ARCHIVE_CHANGED)?;
+        let held = self.lock.metadata().map_err(|_| ARCHIVE_CHANGED)?;
+        let archive = qualify(&self.path)?.ok_or(ARCHIVE_CHANGED)?;
+        if actual.nlink() == 1
+            && held.nlink() == 1
+            && identity(&actual) == self.lock_identity
+            && identity(&held) == self.lock_identity
+            && archive[..2] == self.archive_stamp.map(Some)
+        {
+            Ok(())
+        } else {
+            Err(ARCHIVE_CHANGED)
+        }
+    }
+}
+
+/// Bootstrap only the UUID row of a current, same-owner WAL archive. Keep the
+/// application's cooperative writer lock held through browser manifest commit.
+pub(super) fn provision_registration_identity(
+    path: &Path,
+    archive_stamp: [Identity; 2],
+    proposed: &str,
+) -> Result<(String, RegistrationLease), &'static str> {
+    let lock_path = companion(path, ".sync.lock");
+    let lock = File::from(
+        open(
+            &lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| UNAVAILABLE)?,
+    );
+    let metadata = lock.metadata().map_err(|_| UNAVAILABLE)?;
+    if !metadata.is_file()
+        || metadata.uid() != geteuid().as_raw()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != 0o600
+    {
+        return Err(UNAVAILABLE);
+    }
+    flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|_| UNAVAILABLE)?;
+    let lease = RegistrationLease {
+        lock,
+        path: path.to_owned(),
+        lock_path,
+        lock_identity: identity(&metadata),
+        archive_stamp,
+    };
+    lease.check()?;
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    conn.busy_timeout(Duration::from_millis(250))
+        .map_err(|_| UNAVAILABLE)?;
+    conn.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL",
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    let wal: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|_| UNAVAILABLE)?;
+    if wal != "wal" {
+        return Err(ARCHIVE_CHANGED);
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| UNAVAILABLE)?;
+    if memory_rust_catalog::valid_archive(&tx).is_err() {
+        return Err(ARCHIVE_CHANGED);
+    }
+    lease.check()?;
+    if let Some(existing) = super::archive_identity(&tx)? {
+        if existing.len() != 32
+            || !existing
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ARCHIVE_CHANGED);
+        }
+        // SQLite's reserved writer lock also orders older Python callers:
+        // observe and retain the ID if they won before our transaction.
+        tx.rollback().map_err(|_| UNAVAILABLE)?;
+        return Ok((existing, lease));
+    }
+    let exact_settings: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='settings' AND sql='CREATE TABLE settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+         AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name='settings' COLLATE NOCASE)",
+        [],
+        |row| row.get(0)
+    ).map_err(|_| UNAVAILABLE)?;
+    if !exact_settings {
+        return Err(ARCHIVE_CHANGED);
+    }
+    let json = serde_json::to_string(proposed).map_err(|_| UNAVAILABLE)?;
+    tx.execute(
+        "INSERT INTO main.settings(key,value) VALUES('archive_instance_id', ?1)",
+        [json],
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    if super::archive_identity(&tx)?.as_deref() != Some(proposed) {
+        return Err(ARCHIVE_CHANGED);
+    }
+    lease.check()?;
+    tx.commit()
+        .map_err(|_| super::ordinary_install::COMMITTED_UNCONFIRMED)?;
+    lease
+        .check()
+        .map_err(|_| super::ordinary_install::COMMITTED_UNCONFIRMED)?;
+    Ok((proposed.to_owned(), lease))
 }
 
 /// Offline ordinary repair takes the UUID from the owned stored descriptor.
@@ -328,13 +496,35 @@ pub(super) fn repair_check(args: &[OsString]) -> &'static str {
     }
     match current_identity(
         Path::new(path),
-        expected,
+        Some(expected),
         IdentityScope::IncludingCleanRollback,
     ) {
         Ok(Some(_)) => "identity_ok",
         Ok(None) => "legacy_layout",
         Err(_) => "identity_changed",
     }
+}
+
+// No account or conversation authority is inferred from a zero-record batch.
+// The result still goes through the ordinary writer's unchanged archive fence.
+fn canonical_empty_capture(body: &[u8], archive: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EmptyCapture<'a> {
+        adapter: &'a str,
+        source: &'a str,
+        archive_instance_id: &'a str,
+        #[serde(rename = "account")]
+        _account: Option<String>,
+        conversations: Vec<serde::de::IgnoredAny>,
+    }
+
+    serde_json::from_slice::<EmptyCapture<'_>>(body).is_ok_and(|packet| {
+        packet.archive_instance_id == archive
+            && matches!(packet.adapter, "chatgpt-web" | "claude-web")
+            && packet.source == packet.adapter
+            && packet.conversations.is_empty()
+    })
 }
 
 // None is explicitly not a write result: either preflight declined or the
@@ -347,6 +537,7 @@ fn ordinary_capture(
     let Some(records) = normalize_direct_dot_capture(body)
         .or_else(|| normalize_direct_chatgpt_capture(body))
         .or_else(|| normalize_direct_claude_capture(body))
+        .or_else(|| canonical_empty_capture(body, archive).then(Vec::new))
     else {
         return Ok(None);
     };
@@ -354,7 +545,7 @@ fn ordinary_capture(
         return Ok(None);
     };
     // Only the guarded Rust read selects a same-user app-owned WAL archive.
-    if current_identity(path, archive, IdentityScope::WalOnly)?.is_none() {
+    if current_identity(path, Some(archive), IdentityScope::WalOnly)?.is_none() {
         return Ok(None);
     }
     let lock_path = companion(path, ".sync.lock");
@@ -639,7 +830,7 @@ pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'
             )),
         };
     }
-    let Some(reply) = current_identity(path, archive, IdentityScope::IncludingCleanRollback)?
+    let Some(reply) = current_identity(path, Some(archive), IdentityScope::IncludingCleanRollback)?
     else {
         return fallback(if discover {
             LegacyMode::Discover
@@ -650,7 +841,10 @@ pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'
     if !discover && operation == Some("discover") {
         Err(INVALID)
     } else {
-        Ok(reply)
+        match reply {
+            IdentityRead::Assigned(actual) => Ok(success(&actual)),
+            IdentityRead::Unassigned => Err(ARCHIVE_CHANGED),
+        }
     }
 }
 
@@ -660,6 +854,45 @@ mod tests {
 
     fn frame(payload: &[u8]) -> Vec<u8> {
         [(payload.len() as u32).to_ne_bytes().as_slice(), payload].concat()
+    }
+
+    #[test]
+    fn canonical_empty_capture_requires_a_strict_adapter_and_binding() {
+        let archive = "a".repeat(32);
+        let canonical = |adapter: &str| {
+            serde_json::json!({
+                "adapter": adapter, "source": adapter, "archive_instance_id": archive,
+                "conversations": [], "account": null
+            })
+            .to_string()
+        };
+        assert!(canonical_empty_capture(
+            canonical("chatgpt-web").as_bytes(),
+            &archive
+        ));
+        assert!(canonical_empty_capture(
+            canonical("claude-web").as_bytes(),
+            &archive
+        ));
+        assert!(!canonical_empty_capture(
+            canonical("gemini-web").as_bytes(),
+            &archive
+        ));
+        for rejected in [
+            canonical("chatgpt-web").replace(
+                r#""source":"chatgpt-web""#,
+                r#""source":"chatgpt-web-workspace""#,
+            ),
+            canonical("chatgpt-web").replace(r#""conversations":[]"#, r#""conversations":[null]"#),
+            canonical("chatgpt-web").replace(
+                r#""conversations":[]"#,
+                r#""conversations":[],"conversations":[]"#,
+            ),
+            canonical("claude-web").replace(r#""account":null"#, r#""account":null,"extra":true"#),
+            canonical("claude-web").replace(&archive, &"b".repeat(32)),
+        ] {
+            assert!(!canonical_empty_capture(rejected.as_bytes(), &archive));
+        }
     }
 
     #[test]

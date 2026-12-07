@@ -47,9 +47,9 @@ def sdk_inventory(monkeypatch, proof, trace):
         if method == RPCMethod.GET_NOTEBOOK.value:
             if after_inventory := proof.get("audit_lock"):
                 after_inventory()
-            rows = [[[PRIOR], proof["title"], None, [None, 2]]]
+            rows = [[[PRIOR], proof["title"], [None, None, None, None, 0], [None, 2]]]
             if proof.get("visible", True):
-                rows.append([[SOURCE_ID], proof["title"], None, [None, 2]])
+                rows.append([[SOURCE_ID], proof["title"], [None, None, None, None, 0], [None, 2]])
             trace.append(("inventory", tuple(row[0][0] for row in rows)))
             data = [["Synthetic notebook", rows, "notebook-1"]]
         elif method == RPCMethod.GET_SOURCE.value:

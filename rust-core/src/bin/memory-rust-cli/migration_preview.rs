@@ -9,10 +9,11 @@ use rustix::{
 };
 use serde::Serialize;
 use std::{
-    ffi::OsString,
+    env,
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata},
     io::{Cursor, ErrorKind, Read},
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
@@ -191,9 +192,40 @@ struct Report {
     blocked: Vec<&'static str>,
 }
 
+fn snapshot_argument(path: PathBuf, home: impl FnOnce() -> Option<OsString>) -> Option<PathBuf> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if !bytes.starts_with(b"~") {
+        return Some(path);
+    }
+    let tail = if bytes == b"~" {
+        &b""[..]
+    } else {
+        bytes.strip_prefix(b"~/")?
+    };
+    let home = PathBuf::from(home()?);
+    if !home.is_absolute() {
+        return None;
+    }
+    // A repeated slash lands in the same relative path as Path.expanduser.
+    // Do not let PathBuf::join treat it as a replacement of HOME.
+    let start = tail
+        .iter()
+        .position(|&byte| byte != b'/')
+        .unwrap_or(tail.len());
+    let expanded = if start == tail.len() {
+        home
+    } else {
+        home.join(OsStr::from_bytes(&tail[start..]))
+    };
+    Some(expanded.components().collect())
+}
+
 pub(super) fn try_run(args: &[OsString]) -> Option<ExitCode> {
-    // Preserve argparse help, unusual abbreviations and --snapshot ~/...
-    // exactly by not admitting them. Do not inspect --db or AI_MEMORY_DB.
+    // Preserve argparse help, unusual abbreviations and named users'
+    // home expansion by not admitting them. Never inspect --db or AI_MEMORY_DB.
     let args = match args {
         [arg, db, rest @ ..] if arg == "--db" && !db.as_encoded_bytes().starts_with(b"-") => rest,
         [arg, rest @ ..] if arg.as_encoded_bytes().starts_with(b"--db=") => rest,
@@ -212,14 +244,36 @@ pub(super) fn try_run(args: &[OsString]) -> Option<ExitCode> {
         }
         _ => return None,
     };
-    if path.as_os_str().as_encoded_bytes().starts_with(b"~") || path.as_os_str().is_empty() {
+    let path = snapshot_argument(path, || env::var_os("HOME"))?;
+    let (report, blocked) = encode_report(&path)?;
+    Some(output(&report, ExitCode::from(u8::from(blocked))))
+}
+
+// The ordinary compatibility frontend has already parsed and expanded the
+// explicit snapshot argument. A completed classification is a successful
+// transport response even when its public CLI exit status will be nonzero.
+// Never interpret --db, use a provider, or reopen the snapshot in Python.
+pub(super) fn try_owner(args: &[OsString]) -> Option<ExitCode> {
+    let [mode, path] = args else { return None };
+    if mode != "--owner-mask-migration-preview-v1" {
         return None;
     }
-    let plan = read(&path).unwrap_or_else(|reason| MaskMigrationPreview {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Some(ExitCode::FAILURE);
+    }
+    Some(match encode_report(path) {
+        Some((report, _)) => output(&report, ExitCode::SUCCESS),
+        None => ExitCode::FAILURE,
+    })
+}
+
+fn encode_report(path: &Path) -> Option<(Vec<u8>, bool)> {
+    let plan = read(path).unwrap_or_else(|reason| MaskMigrationPreview {
         candidates: 0,
         holds: vec![reason],
     });
-    let code = ExitCode::from(u8::from(!plan.holds.is_empty()));
+    let blocked = !plan.holds.is_empty();
     let mut report = serde_json::to_vec_pretty(&Report {
         scope: "local_snapshot_only",
         applied: false,
@@ -229,5 +283,34 @@ pub(super) fn try_run(args: &[OsString]) -> Option<ExitCode> {
     })
     .ok()?;
     report.push(b'\n');
-    Some(output(&report, code))
+    Some((report, blocked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_argument_expands_only_explicit_current_home_with_absolute_home() {
+        let fixture = || Some("/fixture/private".into());
+        for (path, expected) in [
+            ("~", "/fixture/private"),
+            ("~/closed.sqlite", "/fixture/private/closed.sqlite"),
+            ("~///closed.sqlite", "/fixture/private/closed.sqlite"),
+            ("~/./closed.sqlite/", "/fixture/private/closed.sqlite"),
+        ] {
+            assert_eq!(
+                snapshot_argument(path.into(), fixture),
+                Some(expected.into())
+            );
+        }
+        assert!(snapshot_argument("~other/snapshot".into(), fixture).is_none());
+        assert!(snapshot_argument("~/snapshot".into(), || Some("relative".into())).is_none());
+        assert!(snapshot_argument("~/snapshot".into(), || None).is_none());
+        assert!(snapshot_argument("".into(), fixture).is_none());
+        assert_eq!(
+            snapshot_argument("relative/snapshot".into(), || panic!("HOME not needed")),
+            Some("relative/snapshot".into())
+        );
+    }
 }

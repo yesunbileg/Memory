@@ -121,7 +121,142 @@ def borrow_archive_writer(store, *, docs=False):
     return binary, path, lock, identity
 
 
-def finish_cleanup(store, job):
+class CleanupBindingChanged(RuntimeError):
+    """The captured provider observation no longer belongs to this archive scope."""
+
+
+def _verify_cleanup_binding(db, binding):
+    from .notebook import NotebookLMError
+    from .rust_sync_direct_reconciliation import verify_inventory_binding
+
+    try:
+        verify_inventory_binding(db, binding)
+    except NotebookLMError as exc:
+        if exc.code != "SnapshotError":
+            raise
+        raise CleanupBindingChanged("Predecessor cleanup binding changed") from None
+
+
+def capture_cleanup_detach(store, job, steps, *, binding=None):
+    """Capture the exact local cleanup scope before provider deletion."""
+    if binding is None and os.environ.get("AI_MEMORY_EXPERIMENT_NATIVE_CLEANUP_DETACH") != "1":
+        return None
+    owner = borrow_archive_writer(store)
+    if owner is None or not steps or len(steps) > 64:
+        return None
+    if binding is not None:
+        from .rust_docs_ready_writer import _helper_stamp, _pinned_helper
+
+        # The capability process does not inherit archive data or its lock.
+        if not binding[2][1] or any(delete_remote for delete_remote, _ in steps):
+            return None
+        try:
+            stamp = _helper_stamp(owner[0])
+            if not stamp:
+                return None
+            with _pinned_helper(owner[0], stamp) as binary_fd:
+                capability = _run_local_rust(
+                    [f"/proc/self/fd/{binary_fd}", "--cleanup-detach-capability-v3"],
+                    child_errors=set(), pass_fds=(binary_fd,), response_limit=64, timeout=0.75,
+                )
+            if capability != b"memory-cleanup-detach-v3\n":
+                return None
+        except (OSError, ValueError, _BridgeError):
+            return None
+    from .rust_sync_mapped_failure import _read
+
+    db = store.connection
+    try:
+        db.execute("BEGIN")
+        if binding is not None:
+            _verify_cleanup_binding(db, binding)
+        current = _read(db, job["id"], job["new_source_id"])
+        if (
+            current is None
+            or current["stage"] != "cleanup"
+            or current["active_revision"] != current["revision"]
+            or current["active_state"] not in {"open", "sealed"}
+            or current["mapped_source"] != job["new_source_id"]
+            or current["mapped_revision"] != current["revision"]
+            or current["source_owner"] != current["segment"]
+            or not current["notebook"]
+            or current["remote_state"] != "ready"
+            or current["policy"] != MASKING_POLICY
+            or current["held"]
+        ):
+            return None
+        ids = [sid for _, sid in steps]
+        rows = db.execute(
+            """SELECT source_id,segment_id,revision FROM main.source_map
+               WHERE source_id IN (SELECT value FROM json_each(?)) ORDER BY source_id""",
+            (json.dumps(ids),),
+        ).fetchall()
+        if not rows:
+            return None
+        detach = owner, current, [tuple(row) for row in rows], ids
+        if binding is not None:
+            if {row[0] for row in rows} != set(ids) or any(
+                row[1] == current["segment"]
+                or not db.execute(
+                    """SELECT (EXISTS(SELECT 1 FROM main.registered_sources WHERE source_id=?1)
+                              OR EXISTS(SELECT 1 FROM main.source_receipts WHERE source_id=?1))
+                       AND NOT EXISTS(SELECT 1 FROM main.checkpoints WHERE key IN
+                            ('source-adoption:'||?1,'docs-link-ownership:'||?1))""",
+                    (row[0],),
+                ).fetchone()[0]
+                for row in rows
+            ):
+                return None
+            return (*detach, (binding, stamp))
+        return detach
+    finally:
+        db.rollback()
+
+
+def cleanup_detach_current(store, detach):
+    from .rust_sync_mapped_failure import _read
+
+    initial_owner, observed, rows, ids = detach[:4]
+    if borrow_archive_writer(store) != initial_owner:
+        return False
+    db = store.connection
+    try:
+        db.execute("BEGIN")
+        if _read(db, observed["id"], observed["new_source"]) != observed:
+            return False
+        actual = db.execute(
+            """SELECT source_id,segment_id,revision FROM main.source_map
+               WHERE source_id IN (SELECT value FROM json_each(?)) ORDER BY source_id""",
+            (json.dumps(ids),),
+        ).fetchall()
+        return [tuple(row) for row in actual] == rows
+    finally:
+        db.rollback()
+
+
+def _witnessed_done(db, observed, rows, *, binding=None):
+    """Resolve an acknowledgment only from one durable SQLite snapshot."""
+    from .rust_sync_mapped_failure import _read
+
+    try:
+        db.execute("BEGIN")
+        if binding is not None:
+            from .rust_sync_direct_reconciliation import capture_inventory_binding
+
+            if capture_inventory_binding(db)[2] != binding[2]:
+                return False
+        actual = _read(db, observed["id"], observed["new_source"])
+        expected = observed | {"stage": "done", "error": None, "phase": None, "next_attempt_bits": 0}
+        return actual == expected and not db.execute(
+            """SELECT 1 FROM main.source_map
+               WHERE source_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+            (json.dumps([row[0] for row in rows]),),
+        ).fetchone()
+    finally:
+        db.rollback()
+
+
+def finish_cleanup(store, job, *, detach=None):
     """Return true if committed, false for uncertain/conflict, None before handoff.
 
     The synchronous child has no provider credentials or calls and can update
@@ -129,8 +264,8 @@ def finish_cleanup(store, job):
     A child exit or timeout is not evidence it did not commit.
     """
     owner = borrow_archive_writer(store)
-    if owner is None:
-        return None
+    if owner is None or (detach is not None and owner != detach[0]):
+        return False if detach is not None else None
     binary, path, lock, identity = owner
     db = store.connection
 
@@ -141,11 +276,13 @@ def finish_cleanup(store, job):
              AND new_source_id=? AND old_source_ids=?""",
         key,
     ).fetchone()
+    qualified = detach[4] if detach and len(detach) == 5 else None
     if stage is None or stage[0] != "cleanup":
-        return _durable_completion(db, key)
+        return (
+            _witnessed_done(db, *detach[1:3], binding=qualified[0] if qualified else None)
+            if detach else _durable_completion(db, key)
+        )
 
-    # Restrict live ownership to already-attested ordinary mappings. Historical
-    # SQLite shapes keep their original in-process compatibility path.
     ready = db.execute(
         """SELECT 1 FROM source_map m JOIN source_receipts r
                       ON r.source_id=m.source_id AND r.segment_id=m.segment_id AND r.revision=m.revision
@@ -156,44 +293,55 @@ def finish_cleanup(store, job):
         (key[1], key[2], key[4], MASKING_POLICY),
     ).fetchone()
     if ready is None:
-        return None
+        return False if detach else None
 
-    packet = json.dumps(
-        dict(
-            version=1,
-            archive=str(path),
-            device=identity[0],
-            inode=identity[1],
-            job_id=key[0],
-            segment=key[1],
-            revision=key[2],
-            title=key[3],
-            source=key[4],
-            old_sources=key[5],
-            masking_policy=MASKING_POLICY,
-            attempts=stage["attempts"],
-            retry_bits=int.from_bytes(struct.pack(">d", stage["next_attempt"]), "big"),
-            error=stage["error"],
-            failure_phase=stage["failure_phase"],
-            prior_sources=stage["prior_source_ids"],
-        ),
-        separators=(",", ":"),
-    ).encode("ascii")
+    if qualified:
+        _verify_cleanup_binding(db, qualified[0])
+    request = dict(
+        version=3 if qualified else 2 if detach else 1,
+        archive=str(path),
+        device=identity[0],
+        inode=identity[1],
+        job_id=key[0],
+        segment=key[1],
+        revision=key[2],
+        title=key[3],
+        source=key[4],
+        old_sources=key[5],
+        masking_policy=MASKING_POLICY,
+        attempts=stage["attempts"],
+        retry_bits=int.from_bytes(struct.pack(">d", stage["next_attempt"]), "big"),
+        error=stage["error"],
+        failure_phase=stage["failure_phase"],
+        prior_sources=stage["prior_source_ids"],
+    )
+    if detach:
+        request.update(observed=detach[1], maps=detach[2])
+    if qualified:
+        request["archive_instance"] = qualified[0][2][1]
+    packet = json.dumps(request, separators=(",", ":")).encode("ascii")
     if len(packet) > _MAX_PACKET:
-        return None
+        return False if detach else None
     try:
         fd = _seal_packet(packet)
     except (OSError, ValueError):
-        return None
+        return False if detach else None
     try:
-        raw = _run_local_rust(
-            [str(binary), "--finish-sync-cleanup", str(fd)],
-            child_errors=set(),
-            inherited_stdin=lock,
-            pass_fds=(fd,),
-            response_limit=128,
-            timeout=0.75,
+        kwargs = dict(
+            child_errors=set(), inherited_stdin=lock, response_limit=128, timeout=0.75,
         )
+        if qualified:
+            from .rust_docs_ready_writer import _pinned_helper
+
+            with _pinned_helper(binary, qualified[1]) as binary_fd:
+                raw = _run_local_rust(
+                    [f"/proc/self/fd/{binary_fd}", "--finish-sync-cleanup", str(fd)],
+                    pass_fds=(fd, binary_fd), **kwargs,
+                )
+        else:
+            raw = _run_local_rust(
+                [str(binary), "--finish-sync-cleanup", str(fd)], pass_fds=(fd,), **kwargs,
+            )
         reply = json.loads(
             raw.decode(), object_pairs_hook=_unique_keys, parse_constant=_invalid_constant
         )
@@ -215,4 +363,6 @@ def finish_cleanup(store, job):
             return False
     except (OSError, ValueError):
         return False
+    if detach:
+        return _witnessed_done(db, *detach[1:3], binding=qualified[0] if qualified else None)
     return _durable_completion(db, key)

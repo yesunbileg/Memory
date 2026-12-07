@@ -15,6 +15,11 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "memory-rust-terminal/setup_form.rs"]
+mod setup_form;
+
+#[cfg(target_os = "linux")]
 #[path = "memory-rust-terminal/archive_picker.rs"]
 mod archive_picker;
 
@@ -25,6 +30,12 @@ mod chat_session;
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-terminal/prompt_pilot.rs"]
 mod prompt_pilot;
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/sync_worker.rs"]
+mod sync_worker;
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/prompt_sync.rs"]
+mod prompt_sync;
 
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-terminal/inline_reader.rs"]
@@ -171,8 +182,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     #[cfg(target_os = "linux")]
-    if let Some(code) = installed_mem::dispatch_if_installed(&args) {
-        return code;
+    if !matches!(args.as_slice(), [verb, _, _] if verb == "--enrolled-snapshot-probe") {
+        if let Some(code) = installed_mem::dispatch_if_installed(&args) {
+            return code;
+        }
     }
     if args.len() == 1 && args[0] == "--help" {
         println!("{USAGE}");
@@ -276,6 +289,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--citation-picker-v2-protocol" {
+        println!("memory-rust-citation-picker 2");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
     if args.len() == 2 && args[0] == "--citation-passage-v1" {
         let result = args[1]
             .to_str()
@@ -293,12 +311,14 @@ fn main() -> ExitCode {
     if args.len() == 3
         && matches!(
             args[0].to_str(),
-            Some("--archive-search-v1" | "--command-palette-v1" | "--citation-picker-v1")
+            Some("--archive-search-v1" | "--command-palette-v1" | "--citation-picker-v1"
+                | "--citation-picker-v2")
         )
     {
         let mode = match args[0].to_str() {
             Some("--archive-search-v1") => archive_picker::Mode::Archive,
             Some("--command-palette-v1") => archive_picker::Mode::Commands,
+            Some("--citation-picker-v2") => archive_picker::Mode::SourcesTyped,
             _ => archive_picker::Mode::Sources,
         };
         let result = args[1]

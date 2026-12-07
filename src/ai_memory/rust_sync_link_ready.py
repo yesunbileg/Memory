@@ -21,7 +21,7 @@ def _bits(value):
     return int.from_bytes(struct.pack(">d", value), "big")
 
 
-def link_ready_source(store, job, *, checkpoint=False, transport=None):
+def link_ready_source(store, job, *, checkpoint=False, transport=None, resume=None):
     """True after exact durable linkage, False to defer, None if unsupported.
 
     Must be called only after positive provider readiness. The child has
@@ -29,11 +29,13 @@ def link_ready_source(store, job, *, checkpoint=False, transport=None):
     The ordinary new checkpoint, when requested, is a separate durable
     commit before linkage so losing linkage never discards known readiness.
     """
+    if resume is not None and (checkpoint or transport is not None):
+        return False
     db = store.connection
     if transport is None:
         owner = borrow_archive_writer(store)
         if owner is None:
-            return None
+            return False if resume is not None else None
         binary, path, lock, identity = owner
     else:
         # Adoption lent the existing scoped child its archive lock. The
@@ -59,19 +61,24 @@ def link_ready_source(store, job, *, checkpoint=False, transport=None):
         if checkpoint
         else {("ready", None), ("processing", "finalize_uncertain")}
     )
-    if (row["stage"], row["failure_phase"]) not in stages:
+    if resume is None:
+        if (row["stage"], row["failure_phase"]) not in stages:
+            return False
+    elif any(row[name] != job[name] for name in (
+        "stage", "failure_phase", "error", "attempts", "next_attempt", "prior_source_ids"
+    )) or row["mapped_source"] is not None or row["mapped_revision"] is not None:
         return False
     # Do not hand an unclassified historical mapping to a detached writer.
     if row["prior_source_ids"] is None:
-        return None if transport is None else False
+        return None if transport is None and resume is None else False
     verified_at = time.time()
     try:
         retry_bits, observed_bits = _bits(row["next_attempt"]), _bits(verified_at)
     except (TypeError, ValueError, OverflowError, struct.error):
-        return None if transport is None else False
+        return None if transport is None and resume is None else False
     packet = json.dumps(
         dict(
-            version=1,
+            version=2 if resume is not None else 1,
             archive=str(path),
             device=identity[0],
             inode=identity[1],
@@ -91,17 +98,18 @@ def link_ready_source(store, job, *, checkpoint=False, transport=None):
             mapped_source=row["mapped_source"],
             mapped_revision=row["mapped_revision"],
             masking_policy=MASKING_POLICY,
+            **({"resume": resume} if resume is not None else {}),
         ),
         separators=(",", ":"),
     ).encode("ascii")
     if len(packet) > _MAX_PACKET:
-        return None if transport is None else False
+        return None if transport is None and resume is None else False
     fd = None
     if transport is None:
         try:
             fd = _seal_packet(packet, "memory-link-ready")
         except (OSError, ValueError):
-            return None
+            return False if resume is not None else None
     try:
         raw = (
             transport(packet)
@@ -163,4 +171,8 @@ def link_ready_source(store, job, *, checkpoint=False, transport=None):
     if durable is None or type(durable[0]) is not bytes:
         return False
     sha = snapshot_sha256(durable[0])
-    return sha == durable[1] and key[3] == f"{key[1]}-r{key[2]}-{sha[:16]}.md"
+    return (
+        sha == durable[1]
+        and key[3] == f"{key[1]}-r{key[2]}-{sha[:16]}.md"
+        and (resume is None or sha == resume["target_sha256"])
+    )

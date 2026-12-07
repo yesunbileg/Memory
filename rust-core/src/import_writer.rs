@@ -789,12 +789,16 @@ pub fn apply_ordinary_local_browser_packet(
             }
             fence().map_err(|_| Browser::ArchiveChanged)?;
             // A very narrow configured-but-unused NotebookLM archive is
-            // also local-only for ordinary stable ChatGPT or a single
-            // verified Claude account. The shared witness certifies the exact schema,
-            // disabled publication and complete absence of provider state.
+            // also local-only for ordinary stable ChatGPT, one verified Dot
+            // room, or a single verified Claude account. The direct Dot parser
+            // has already checked the exact room URL, namespace and principal;
+            // do not broaden this to mixed rooms or mixed capture families.
+            // All branches retain the same exact-schema, disabled-publication,
+            // no-provider-effects witness before and after the row transaction.
             let allowed_configured_capture = conversations.first().is_some_and(|first| match first
                 .platform
             {
+                "chatgpt" if first.external_id.starts_with("dot:") => conversations.len() == 1,
                 "chatgpt" => conversations.iter().all(|record| {
                     record.platform == "chatgpt" && !record.external_id.starts_with("dot:")
                 }),
@@ -911,6 +915,14 @@ pub mod opencode_json_decode;
 mod opencode_sqlite_decode;
 
 #[cfg(target_os = "linux")]
+#[path = "opencode_directory_select.rs"]
+pub mod opencode_directory_select;
+
+#[cfg(target_os = "linux")]
+#[path = "opencode_mixed_write.rs"]
+pub mod opencode_mixed_write;
+
+#[cfg(target_os = "linux")]
 #[path = "opencode_configured_local.rs"]
 mod opencode_configured_local;
 
@@ -921,3 +933,7 @@ pub mod local_lifecycle_hook;
 #[cfg(target_os = "linux")]
 #[path = "import_writer/lifecycle_codex_index.rs"]
 mod lifecycle_codex_index;
+
+#[cfg(target_os = "linux")]
+#[path = "import_writer/indexed_codex_refresh.rs"]
+mod indexed_codex_refresh;

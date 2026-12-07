@@ -2,8 +2,8 @@
 use std::io::{Read, Write};
 
 use memory_rust_catalog::sync_queue::{
-    Dispatch, DrainContinuation, DrainOutcome, ProcessingFailure, Stage, dispatch,
-    drain_continuation, processing_failure, retry,
+    Dispatch, DrainContinuation, DrainOutcome, Predispatch, PredispatchFacts, ProcessingFailure,
+    Stage, dispatch, drain_continuation, predispatch, processing_failure, retry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +22,22 @@ enum Request {
         changed: bool,
         review: bool,
         hold: bool,
+    },
+    Predispatch {
+        version: u8,
+        stage: u8,
+        now_bits: u64,
+        deadline_bits: u64,
+        local_only: bool,
+        lineage_held: bool,
+        report_cutover: bool,
+        automatic: bool,
+        automatic_review: bool,
+        review_required: bool,
+        uncertain_doc: bool,
+        recoverable_doc: bool,
+        registered: bool,
+        snapshot_changed: bool,
     },
     ProcessingFailure {
         version: u8,
@@ -79,6 +95,51 @@ fn plan(request: Request) -> Option<Value> {
             let action = match status {
                 Dispatch::Skip | Dispatch::Deferred => "defer",
                 _ => "run",
+            };
+            Some(json!({"version": 1, "action": action}))
+        }
+        Request::Predispatch {
+            version: 1,
+            stage,
+            now_bits,
+            deadline_bits,
+            local_only,
+            lineage_held,
+            report_cutover,
+            automatic,
+            automatic_review,
+            review_required,
+            uncertain_doc,
+            recoverable_doc,
+            registered,
+            snapshot_changed,
+        } => {
+            let stage = *[
+                Pending, Blocked, Uploading, Uncertain, Registered, Processing, Ready, Cleanup,
+                Missing, Done, Superseded,
+            ]
+            .get(usize::from(stage))?;
+            let decision = predispatch(PredispatchFacts {
+                stage,
+                local_only,
+                lineage_held,
+                report_cutover,
+                automatic,
+                automatic_review,
+                review_required,
+                uncertain_doc,
+                recoverable_doc,
+                registered,
+                snapshot_changed,
+                now: f64::from_bits(now_bits),
+                deadline: f64::from_bits(deadline_bits),
+            })
+            .ok()?;
+            let action = match decision {
+                Predispatch::Run => "run",
+                Predispatch::Defer => "defer",
+                Predispatch::ReportLocalOnly => "report_local_only",
+                Predispatch::ReportCutover => "report_cutover",
             };
             Some(json!({"version": 1, "action": action}))
         }

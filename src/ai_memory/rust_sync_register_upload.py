@@ -21,6 +21,18 @@ def record_upload_registration(
     None means no native handoff took place. An unconfirmed native outcome
     may not be bypassed with a second write or a second provider attempt.
     """
+    guard = getattr(transport, "registration_authorized", None)
+    if claim is not None and guard is None:
+        try:
+            if store.connection.execute(
+                "SELECT 1 FROM main.checkpoints WHERE key='markdown-attempt-binding:'||?",
+                (claim["id"],),
+            ).fetchone() is not None:
+                return False
+        except sqlite3.Error:
+            return False
+    if guard is not None and guard() is not True:
+        return False
     if transport is None:
         try:
             owner = borrow_archive_writer(store)
@@ -149,4 +161,5 @@ def record_upload_registration(
         ).fetchone()
     except sqlite3.Error:
         return False
-    return durable is not None and snapshot_sha256(durable[0]) == snapshot_sha
+    return (durable is not None and snapshot_sha256(durable[0]) == snapshot_sha
+            and (guard is None or guard() is True))

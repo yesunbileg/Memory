@@ -20,7 +20,7 @@ from ai_memory.sync import SyncEngine
 
 
 @pytest.mark.usefixtures("ffi")
-@pytest.mark.parametrize("shape", ["empty", "exact", "duplicate", "unreadable", "claimed"])
+@pytest.mark.parametrize("shape", ["empty", "exact", "duplicate", "unreadable", "claimed", "mismatch"])
 async def test_retained_recovery_scalar_has_same_entire_journal_and_uncached_provider_effects(
     tmp_path, monkeypatch, shape
 ):
@@ -66,17 +66,21 @@ async def test_retained_recovery_scalar_has_same_entire_journal_and_uncached_pro
             calls.append(kwargs["request"])
             return actual_clock(argv, **kwargs)
 
+        wrappers = {}
+
         def slot(index):
             loaded = actual_symbol(index)
-            if index != 5 or loaded is None:
+            if index != 13 or loaded is None:
                 return loaded
+            if id(loaded) not in wrappers:
+                def capture(*args):
+                    result = loaded(*args)
+                    receipts.append((args, result))
+                    return result
 
-            def capture(*args):
-                result = loaded(*args)
-                receipts.append((args, result))
-                return result
-
-            return capture
+                # The real ctypes symbol is stable for the pinned package.
+                wrappers[id(loaded)] = capture
+            return wrappers[id(loaded)]
 
         with monkeypatch.context() as lane:
             lane.setattr(planner, "_PACKAGE", None)
@@ -104,6 +108,8 @@ async def test_retained_recovery_scalar_has_same_entire_journal_and_uncached_pro
                 remote.sources["second"] = dict(remote.sources[source])
                 if shape == "unreadable":
                     remote.sources["second"]["text"] = None
+            elif shape == "mismatch":
+                remote.sources[source]["text"] = "different synthetic body"
             with Store(archive, existing=True) as store:
                 if shape == "claimed":
                     with store.connection:
@@ -124,10 +130,17 @@ async def test_retained_recovery_scalar_has_same_entire_journal_and_uncached_pro
                     "duplicate": (2, 3, 0, 0),
                     "unreadable": (2, 1, 0, 2),
                     "claimed": (1, 0, 1, 0),
+                    "mismatch": (1, 0, 0, 0),
                 }[shape]
-                assert receipts
-                assert all(args == expected_mask for args, _ in receipts)
-                assert len(receipts) == (1 if shape == "exact" else 2)
+                count, exact, claimed, unreadable = expected_mask
+                mask = (1 << count) - 1
+                expected_phases = [
+                    (0, count, 0, 0, mask, 0, 0, 0, 0),
+                    (1, count, 0, 0, mask, mask, exact, claimed, unreadable),
+                ]
+                assert [args for args, _ in receipts] == expected_phases * (
+                    1 if shape == "exact" else 2
+                )
                 assert not calls
             else:
                 assert len(calls) == (1 if shape == "exact" else 2)

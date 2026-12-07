@@ -11,8 +11,8 @@ use memory_rust_catalog::{
         detached_provider_page, inspect_detached_chronology,
     },
     terminal_chat::{
-        ArchiveCommand, ChatNavigator, Effect, Key, MAX_ITEMS, MessageRequest, Provider,
-        render_archive_help,
+        ArchiveCommand, BODY_CHUNK_CHARS, ChatNavigator, Effect, Key, MAX_ITEMS, MessageRequest,
+        Provider, render_archive_help,
     },
 };
 use rusqlite::Transaction;
@@ -109,10 +109,20 @@ fn provider_unbound(tx: &Transaction<'_>) -> Result<(), &'static str> {
 }
 
 fn enrolled_scope(tx: &Transaction<'_>, chats: &ChronologicalPage) -> Result<(), &'static str> {
+    provider_unbound(tx)?;
+    terminal_scope(tx, chats, false)
+}
+
+const MAX_STREAM_BODY_BYTES: usize = 1024 * 1024;
+
+fn terminal_scope(
+    tx: &Transaction<'_>,
+    chats: &ChronologicalPage,
+    stream: bool,
+) -> Result<(), &'static str> {
     if chats.has_more {
         return Err(ENROLLMENT_REJECTED);
     }
-    provider_unbound(tx)?;
     // Disallow silent native excerpts or a hidden page of conversations in
     // the automatically selected shell. The separate explicit snapshot
     // tool is still available for broader bounded previews.
@@ -120,7 +130,9 @@ fn enrolled_scope(tx: &Transaction<'_>, chats: &ChronologicalPage) -> Result<(),
         .query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM main.messages
-                WHERE typeof(text)!='text' OR length(text)>2048 OR instr(text,char(0))>0
+                WHERE typeof(text)!='text' OR instr(text,char(0))>0
+                   OR (?1 AND length(CAST(text AS BLOB))>?2)
+                   OR (NOT ?1 AND length(text)>2048)
                    OR typeof(sequence)!='integer' OR sequence<=0
                    OR typeof(id)!='text' OR length(id)!=64 OR id GLOB '*[^a-f0-9]*'
                    OR role NOT IN ('user','assistant')
@@ -129,7 +141,7 @@ fn enrolled_scope(tx: &Transaction<'_>, chats: &ChronologicalPage) -> Result<(),
                 SELECT 1 FROM main.messages
                 GROUP BY conversation_id HAVING COUNT(*)>500
              )",
-            [],
+            rusqlite::params![stream, MAX_STREAM_BODY_BYTES as i64],
             |row| row.get(0),
         )
         .map_err(|_| ENROLLMENT_REJECTED)?;
@@ -181,6 +193,8 @@ pub(super) struct LocalOwner {
     pub(super) identity: (u64, u64),
     pub(super) instance: String,
     pub(super) shim: Option<PathBuf>,
+    pub(super) sync_binding: Option<String>,
+    stream: bool,
 }
 
 fn file_identity(path: &Path) -> Result<(u64, u64), &'static str> {
@@ -209,6 +223,40 @@ fn instance(tx: &Transaction<'_>) -> Result<String, &'static str> {
     Ok(value)
 }
 
+// Raw settings are only hashed here. A caller must still own the
+// cooperative archive lock before using these settings for publication.
+fn manual_binding(tx: &Transaction<'_>) -> Result<String, &'static str> {
+    use sha2::{Digest, Sha256};
+    const INVALID: &str = "manual_native_sync_scope_unavailable";
+    let mut statement = tx.prepare(
+        "SELECT key,value FROM main.settings WHERE key IN
+         ('notebook_id','storage_path','notebook_identity','notebook_login_profile',
+          'docs_web_session','tui_auto_sync','cold_archive_plan')
+          ORDER BY key"
+    ).map_err(|_| INVALID)?;
+    let rows = statement.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
+        .map_err(|_| INVALID)?;
+    let mut digest = Sha256::new();
+    let mut bound = false;
+    for item in rows {
+        let (key,raw) = item.map_err(|_| INVALID)?;
+        if raw.len() > 65_536 || raw.contains('\0') { return Err(INVALID); }
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| INVALID)?;
+        if key == "notebook_id" {
+            bound = value.as_str().is_some_and(|id| !id.trim().is_empty());
+        }
+        if matches!(key.as_str(), "docs_web_session" | "tui_auto_sync" | "cold_archive_plan")
+            && !(value.is_null() || value == false || value == "" || value.as_object().is_some_and(|map| map.is_empty()))
+        { return Err(INVALID); }
+        digest.update(key.as_bytes());
+        digest.update([0]);
+        digest.update(raw.as_bytes());
+        digest.update([0]);
+    }
+    if !bound { return Err(INVALID); }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 impl LocalOwner {
     pub(super) fn read<T>(
         &self,
@@ -221,7 +269,11 @@ impl LocalOwner {
             if file_identity(&self.path)? != self.identity || instance(tx)? != self.instance {
                 return Err(OWNER_CHANGED);
             }
-            provider_unbound(tx)?;
+            if let Some(expected) = &self.sync_binding {
+                if manual_binding(tx)? != *expected { return Err(OWNER_CHANGED); }
+            } else {
+                provider_unbound(tx)?;
+            }
             project(tx)
         })
         .ok_or(OWNER_UNAVAILABLE)??;
@@ -263,29 +315,68 @@ impl LocalOwner {
 }
 
 pub fn run_owner(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, summary) = admit_owner(path, shim)?;
+    let (owner, summary) = admit_owner(path, shim, false, false)?;
     browse(Archive::Owner(&owner), MAX_ITEMS, None, Some(summary))
 }
 
 pub fn run_prompt_pilot(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, _) = admit_owner(path, shim)?;
+    let (owner, _) = admit_owner(path, shim, true, false)?;
     crate::prompt_pilot::run(&owner)
+}
+
+pub fn run_sync_prompt(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
+    let (owner, _) = admit_owner(path, shim, true, true)?;
+    crate::prompt_pilot::run(&owner)
+}
+
+// Returning None is meaningful only before opening the native prompt.
+// After receiving input, the launcher must never silently run the other UI.
+pub(super) fn run_ordinary_prompt(
+    path: PathBuf, shim: PathBuf,
+) -> Option<Result<(), &'static str>> {
+    let owner = admit_owner(path.clone(), Some(shim.clone()), true, true)
+        .or_else(|_| admit_owner(path, Some(shim), true, false)).ok()?.0;
+    if owner.sync_binding.is_none() && owner.read(|tx| {
+        tx.query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM main.settings
+                WHERE key IN ('notebook_login_profile','cold_archive_plan')
+                AND value NOT IN ('null','false','""','{}'))"#,
+            [], |row| row.get::<_, bool>(0),
+        ).map_err(|_| OWNER_UNAVAILABLE)
+    }).ok()? {
+        return None;
+    }
+    let mut handoff = None;
+    Some(crate::prompt_pilot::run_normal(&owner, &mut handoff).and_then(|()| {
+        match handoff {
+            Some(line) => crate::installed_mem::finish_handoff(&owner, &line),
+            None => Ok(()),
+        }
+    }))
 }
 
 fn admit_owner(
     path: PathBuf,
     shim: Option<PathBuf>,
+    stream: bool,
+    configured: bool,
 ) -> Result<(LocalOwner, SnapshotSummary), &'static str> {
     if !interactive() {
         return Err("local_browse_requires_tty");
     }
     let identity = file_identity(&path)?;
-    let (archive_instance, summary) = inspect_cli_owner(&path, true, |tx| {
+    let (archive_instance, summary, sync_binding) = inspect_cli_owner(&path, true, |tx| {
         if file_identity(&path)? != identity {
             return Err(OWNER_CHANGED);
         }
-        enrolled_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?)?;
-        Ok((instance(tx)?, SnapshotSummary::new(tx)?))
+        let binding = if configured {
+            Some(manual_binding(tx)?)
+        } else {
+            provider_unbound(tx)?;
+            None
+        };
+        terminal_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?, stream)?;
+        Ok((instance(tx)?, SnapshotSummary::new(tx)?, binding))
     })
     .ok_or(OWNER_UNAVAILABLE)??;
     let owner = LocalOwner {
@@ -293,6 +384,8 @@ fn admit_owner(
         identity,
         instance: archive_instance,
         shim,
+        sync_binding,
+        stream,
     };
     owner.check()?;
     Ok((owner, summary))
@@ -336,9 +429,9 @@ impl Archive<'_, '_> {
                 List::All => match self {
                     Self::Detached(_, page) => nav_for(page),
                     Self::Protected(_) => nav_for(&chronological_first_page(tx, limit)?),
-                    Self::Owner(_) => {
+                    Self::Owner(owner) => {
                         let page = chronological_first_page(tx, limit)?;
-                        enrolled_scope(tx, &page)?;
+                        terminal_scope(tx, &page, owner.stream)?;
                         nav_for(&page)
                     }
                 },
@@ -382,7 +475,7 @@ pub(super) fn prompt_provider_counts(
     owner: &LocalOwner,
 ) -> Result<Option<Vec<(Provider, u64)>>, &'static str> {
     owner.read(|tx| {
-        enrolled_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?)?;
+        terminal_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?, owner.stream)?;
         let (total, counts): (u64, [u64; 5]) = tx
             .query_row(
                 "SELECT COUNT(*),
@@ -442,7 +535,7 @@ pub(super) fn prompt_scoped_archive(
         return prompt_archive(owner, command);
     }
     owner.read(|tx| {
-        enrolled_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?)?;
+        terminal_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?, owner.stream)?;
         let query = match &command {
             ArchiveCommand::Chats => None,
             ArchiveCommand::Search(query) => Some(query),
@@ -462,6 +555,85 @@ pub(super) fn prompt_scoped_archive(
     })
 }
 
+/// Reopen only the exact successfully selected transcript. Refreshing another
+/// chat which shares its title, or silently advancing a changed revision, would
+/// not preserve the user's selection.
+pub(super) fn prompt_reader(
+    owner: &LocalOwner,
+    id: &str,
+    revision: i64,
+    scope: Option<&[Provider]>,
+) -> Result<Option<ChatNavigator>, &'static str> {
+    owner.read(|tx| {
+        let mut page = chronological_first_page(tx, MAX_ITEMS)?;
+        terminal_scope(tx, &page, owner.stream)?;
+        page.items
+            .retain(|row| row.id == id && row.revision == revision);
+        if page.items.is_empty() {
+            return Ok(None);
+        }
+        if let Some(scope) = scope {
+            let platform: String = tx
+                .query_row(
+                    "SELECT platform FROM main.conversations WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "chat_missing")?;
+            if !scope.iter().any(|provider| provider.platform() == platform) {
+                return Ok(None);
+            }
+        }
+        let mut nav = ChatNavigator::new(&page)?;
+        load_labels(tx, &page, &mut nav);
+        let Some(Effect::LoadMessages(request)) = nav.key(Key::Open) else {
+            return Ok(None);
+        };
+        nav.load_message_prefixes(&load_page(tx, request, Some(revision), true)?)?;
+        Ok(Some(nav))
+    })
+}
+
+/// One character-indexed cross-page read against a stable archive owner,
+/// selected conversation revision and exact message ID/sequence.
+pub(super) fn prompt_body_chunk(
+    owner: &LocalOwner,
+    navigator: &mut ChatNavigator,
+    forward: bool,
+) -> Result<(), &'static str> {
+    let Some(chunk) = navigator.adjacent_chunk(forward) else {
+        return Ok(());
+    };
+    let result = owner.read(|tx| {
+        tx.query_row(
+            "SELECT substr(m.text, ?1, ?2)
+             FROM main.messages AS m JOIN main.conversations AS c ON c.id=m.conversation_id
+             WHERE c.id=?3 AND c.revision=?4 AND m.id=?5 AND m.sequence=?6
+               AND typeof(m.text)='text' AND length(m.text)=?7
+               AND length(CAST(m.text AS BLOB))<=?8 AND instr(m.text,char(0))=0",
+            rusqlite::params![
+                chunk.start as i64 + 1,
+                BODY_CHUNK_CHARS as i64,
+                chunk.chat_id,
+                chunk.revision,
+                chunk.message_id,
+                chunk.sequence,
+                chunk.total as i64,
+                MAX_STREAM_BODY_BYTES as i64,
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|_| "message_chunk_unavailable")
+    });
+    if result
+        .and_then(|body| navigator.load_chunk(&chunk, &body))
+        .is_err()
+    {
+        navigator.refuse_chunk();
+    }
+    owner.check()
+}
+
 pub(super) fn prompt_archive_key(
     owner: &LocalOwner,
     navigator: &mut ChatNavigator,
@@ -474,8 +646,8 @@ pub(super) fn prompt_archive_key(
     if let Some(Effect::LoadMessages(request)) = navigator.key(key) {
         let revision = navigator.selected_revision();
         if owner
-            .read(|tx| load_page(tx, request, revision))
-            .and_then(|page| navigator.load_messages(&page))
+            .read(|tx| load_page(tx, request, revision, true))
+            .and_then(|page| navigator.load_message_prefixes(&page))
             .is_err()
         {
             navigator.fail_messages();
@@ -511,10 +683,6 @@ impl SnapshotSummary {
         .map_err(|_| ENROLLMENT_REJECTED)
     }
 
-    pub(super) fn prompt_flow(self, width: usize) -> Vec<String> {
-        local_flow::prompt_flow(self.chats, self.populated, width)
-    }
-
     pub(super) fn dashboard(self, live_owner: bool) -> Vec<String> {
         vec![
             "Memory | local archive status".into(),
@@ -531,6 +699,58 @@ impl SnapshotSummary {
             "Enter: browse  /flow: workflow  /archive: chats".into(),
         ]
     }
+}
+
+pub(super) const NO_CITATIONS: &str = "Нээх боломжтой мессежийн ишлэл алга";
+
+// This is the ordinary connection-status projection for the unbound archive
+// scope already admitted by the local terminal. Never infer a remote check
+// from a binding, read auth storage, or broaden the archive admission.
+pub(super) fn local_connection_rows(
+    tx: &Transaction<'_>,
+    path: Option<&Path>,
+) -> Result<Vec<String>, &'static str> {
+    use memory_rust_catalog::archive_status::{optional_setting, truthy};
+    provider_unbound(tx)?;
+    let notebook = optional_setting(tx, "notebook_id")
+        .ok_or(ENROLLMENT_REJECTED)?
+        .is_some_and(|value| truthy(&value));
+    let auto = optional_setting(tx, "tui_auto_sync")
+        .ok_or(ENROLLMENT_REJECTED)?
+        .is_some_and(|value| value == Value::Bool(true));
+    if notebook || auto {
+        return Err(ENROLLMENT_REJECTED);
+    }
+    let mut rows = vec![
+        "Memory | Холболт (read-only)".into(),
+        "NotebookLM".into(),
+        "NotebookLM тохируулаагүй · /setup".into(),
+        "Шинэ notebook үүсгэх эсвэл бэлэн notebook-ийн линкийг оруулна.".into(),
+        "Auto sync унтраалттай".into(),
+        "Вебээс локал архивт".into(),
+        "Receiver: not checked".into(),
+    ];
+    if let Some(path) = path {
+        // Only the already selected archive path is displayed. Escape terminal
+        // controls and bidi overrides, not the persisted path or its identity.
+        let path_text = match path.to_str() {
+            Some(text) => text.to_owned(),
+            None => format!("{path:?}"),
+        };
+        let mut visible = String::new();
+        for ch in path_text.chars() {
+            if ch.is_control()
+                || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                visible.extend(ch.escape_unicode());
+            } else {
+                visible.push(ch);
+            }
+        }
+        rows.push(visible);
+    }
+    Ok(rows)
 }
 
 #[derive(Clone, Copy)]
@@ -583,26 +803,23 @@ fn browse(
                 .map_err(|_| "output_unavailable")?;
         }
         let frame = if let Some((view, summary)) = snapshot_view.zip(summary) {
-            let summary = if let Some(owner) = owner {
-                owner.read(SnapshotSummary::new)?
-            } else {
-                summary
-            };
             let rows = match view {
-                SnapshotView::Dashboard => summary.dashboard(owner.is_some()),
-                SnapshotView::Connection => [
-                    "Memory | offline connection status",
-                    "NotebookLM: no provider configured in this snapshot.",
-                    "Receiver: not checked in this read-only session.",
-                    "Connect, login, capture and sync are unavailable here.",
-                    "Enter: browse  /dashboard: local counts",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-                SnapshotView::Flow => {
-                    local_flow::snapshot_flow(summary.chats, summary.populated, width)
+                SnapshotView::Dashboard => match owner {
+                    Some(owner) => owner.read(SnapshotSummary::new)?.dashboard(true),
+                    None => summary.dashboard(false),
+                },
+                SnapshotView::Connection => {
+                    let mut rows = archive.read(|tx| {
+                        local_connection_rows(tx, owner.map(|value| value.path.as_path()))
+                    })?;
+                    rows.push("Connect, login, capture and sync are unavailable here.".into());
+                    rows.push("Enter: browse  /dashboard: local counts".into());
+                    local_flow::read_rows(&rows, width)
                 }
+                SnapshotView::Flow => archive.read(|tx| {
+                    let unbound = owner.is_none_or(|value| value.sync_binding.is_none());
+                    local_flow::admitted_flow_rows(tx, width, true, unbound)
+                })?,
             };
             let page = height.saturating_sub(1).max(1);
             view_end = rows.len().saturating_sub(page);
@@ -618,7 +835,7 @@ fn browse(
         } else if help {
             let mut frame = render_archive_help(width, height.saturating_sub(1));
             if summary.is_some() {
-                frame.push_str("/dashboard: local counts  /flow: offline workflow\n/connect or /status: offline connection status\n");
+                frame.push_str("/dashboard: local counts  /flow: offline workflow\n/connect or /status: offline connection status\n/sources: current answer citations\n");
             }
             if owner.is_some() {
                 frame.push_str("/help textual: trusted compatibility help (no provider actions)\n");
@@ -653,6 +870,13 @@ fn browse(
             owner.check()?;
         }
         let key = match command {
+            // This read-only shell cannot run an Ask and holds no answer history.
+            // /sources means citations of the current answer, not the archive's
+            // source_map, remote inventory, or all previously published sources.
+            Input::Sources if summary.is_some() => {
+                notice = Some(concat!("Нээх боломжтой мессежийн ишлэл алга", "\n").as_bytes());
+                continue;
+            }
             Input::PortableHelp if owner.is_some() => {
                 if !owner.unwrap().display_portable_help()? {
                     notice = Some(&b"Textual help unavailable; /help stays native.\n"[..]);
@@ -714,7 +938,7 @@ fn browse(
                 help = false;
                 continue;
             }
-            Input::Snapshot(_) | Input::Command(ArchiveCommand::Unknown) => {
+            Input::Snapshot(_) | Input::Sources | Input::Command(ArchiveCommand::Unknown) => {
                 notice = if summary.is_some() {
                     Some(&b"Unavailable command in this read-only session. Try /help.\n"[..])
                 } else {
@@ -731,7 +955,7 @@ fn browse(
                     Archive::Detached(..) => None,
                 };
                 if archive
-                    .read(|tx| load_page(tx, request, revision))
+                    .read(|tx| load_page(tx, request, revision, false))
                     .and_then(|page| navigator.load_messages(&page))
                     .is_err()
                 {
@@ -773,6 +997,7 @@ fn load_page(
     tx: &Transaction<'_>,
     request: MessageRequest,
     revision: Option<i64>,
+    prefix: bool,
 ) -> Result<Value, &'static str> {
     if let Some(revision) = revision {
         // Do not combine cached metadata/pages and a newer conversation.
@@ -797,13 +1022,18 @@ fn load_page(
         OsString::from("--include-body"),
     ];
     let query = messages::request(&args).ok_or("invalid_message_request")?;
-    messages::page(tx, query)
+    if prefix {
+        messages::prefix_page(tx, query, BODY_CHUNK_CHARS, MAX_STREAM_BODY_BYTES)
+    } else {
+        messages::page(tx, query)
+    }
 }
 
 enum Input {
     Key(Key),
     Command(ArchiveCommand),
     Snapshot(SnapshotView),
+    Sources,
     PortableHelp,
 }
 
@@ -848,7 +1078,11 @@ fn decode_input(bytes: &[u8]) -> Option<Input> {
         return Some(Input::Key(Key::Open));
     }
     let view = std::str::from_utf8(bytes).ok().and_then(|text| {
-        match text.trim().to_ascii_lowercase().as_str() {
+        let command = text.trim().to_ascii_lowercase();
+        if command.split_whitespace().next() == Some("/sources") {
+            return Some(Input::Sources);
+        }
+        match command.as_str() {
             "/dashboard" => Some(Input::Snapshot(SnapshotView::Dashboard)),
             "/flow" => Some(Input::Snapshot(SnapshotView::Flow)),
             "/connect" | "/status" => Some(Input::Snapshot(SnapshotView::Connection)),
@@ -974,6 +1208,19 @@ fn read_owner_input(input: &mut impl BufRead, out: &mut impl Write) -> io::Resul
                 paste.clear();
                 suffix.fill(0);
             }
+            continue;
+        }
+        if byte == 15 {
+            if line.is_empty() && !invalid {
+                return Ok(Some(Input::Sources));
+            }
+            write!(out, "\r\n{NO_CITATIONS}\r\n")?;
+            if !invalid {
+                show_owner_draft(out, &line)?;
+            } else {
+                out.flush()?;
+            }
+            suffix.fill(0);
             continue;
         }
         if byte == 3 || byte == 4 && line.is_empty() {

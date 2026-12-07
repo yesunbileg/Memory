@@ -128,6 +128,15 @@ def plan_queue(db, segment_ids, *, use_inprocess=False):
             or len(set(order)) != len(order)
         ):
             return None
+        # Completeness alone does not prove recovery-before-children-before-
+        # ordinary work. Verify the returned order in linear time, without
+        # sorting again or accepting a later job ahead of its priority class.
+        keys = [
+            (0 if 2 <= facts[i][1] <= 7 else 1 if facts[i][2] else 2, i)
+            for i in order
+        ]
+        if any(left >= right for left, right in zip(keys, keys[1:])):
+            return None
         return [rows[i][0] for i in order]
     except (OSError, ValueError, KeyError, RecursionError, _BridgeError):
         return None

@@ -51,7 +51,8 @@ pub(super) fn valid_id(id: &str) -> bool {
         && bytes.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-fn register(input: &Request, notebook_sha: Option<&str>) -> Option<&'static str> {
+fn register(input: &Request, notebook_sha: Option<&str>,
+    attempt_binding: Option<&super::claim_markdown_wire::AttemptBinding>) -> Option<&'static str> {
     let deadline = f64::from_bits(input.retry_bits);
     let prior: Vec<String> = serde_json::from_str(&input.prior_sources).ok()?;
     let precedents = prior.iter().collect::<std::collections::HashSet<_>>();
@@ -78,6 +79,12 @@ fn register(input: &Request, notebook_sha: Option<&str>) -> Option<&'static str>
         return None;
     }
     owner_transaction(&input.archive, input.device, input.inode, |tx| {
+        let bound = match attempt_binding {
+            Some(binding) => binding.matches_claim(input.job_id, &input.segment, input.revision,
+                &input.title, &input.snapshot_sha256)? && binding.current(tx, input.job_id, true)?,
+            None => super::claim_markdown_wire::unbound(tx, input.job_id)?,
+        };
+        if !bound { return Some(false); }
         if let Some(expected) = notebook_sha {
             let current = super::claim_markdown_wire::notebook_digest(tx)?;
             if current != expected
@@ -178,7 +185,7 @@ fn register(input: &Request, notebook_sha: Option<&str>) -> Option<&'static str>
 
 pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
     let input = read_request(fd, "/memfd:memory-register-upload (deleted)")?;
-    let status = register(&input, None)?;
+    let status = register(&input, None, None)?;
     writeln!(output, "{{\"status\":\"{status}\",\"version\":1}}").ok()?;
     output.flush().ok()
 }
@@ -189,12 +196,13 @@ pub(super) fn after_claim(
     identity: (u64, u64),
     job_id: i64,
     notebook_sha: &str,
+    attempt_binding: Option<&super::claim_markdown_wire::AttemptBinding>,
 ) -> Option<(&'static str, String)> {
     let input: Request = read_request(fd, "/memfd:memory-register-upload (deleted)")?;
     if input.archive != archive || (input.device, input.inode) != identity || input.job_id != job_id
     {
         return None;
     }
-    let status = register(&input, Some(notebook_sha))?;
+    let status = register(&input, Some(notebook_sha), attempt_binding)?;
     Some((status, input.source))
 }

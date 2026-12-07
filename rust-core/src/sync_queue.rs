@@ -112,6 +112,64 @@ pub fn dispatch(
     })
 }
 
+/// One live-selected job's complete local gate, before any provider work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Predispatch {
+    Run,
+    Defer,
+    ReportLocalOnly,
+    ReportCutover,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PredispatchFacts {
+    pub stage: Stage,
+    pub local_only: bool,
+    pub lineage_held: bool,
+    pub report_cutover: bool,
+    pub automatic: bool,
+    pub automatic_review: bool,
+    pub review_required: bool,
+    pub uncertain_doc: bool,
+    pub recoverable_doc: bool,
+    pub registered: bool,
+    pub snapshot_changed: bool,
+    pub now: f64,
+    pub deadline: f64,
+}
+
+pub fn predispatch(f: PredispatchFacts) -> Result<Predispatch, &'static str> {
+    if !valid_epoch(f.now) || !valid_epoch(f.deadline) {
+        return Err("invalid_sync_clock");
+    }
+    if f.stage.is_terminal() {
+        return Ok(Predispatch::Defer);
+    }
+    if f.local_only {
+        return Ok(Predispatch::ReportLocalOnly);
+    }
+    if f.lineage_held && matches!(f.stage, Stage::Pending | Stage::Blocked) {
+        return Ok(if f.report_cutover {
+            Predispatch::ReportCutover
+        } else {
+            Predispatch::Defer
+        });
+    }
+    let review = f.review_required || (!f.automatic && f.uncertain_doc && f.recoverable_doc);
+    let decision = dispatch(
+        f.stage,
+        f.now,
+        if review { f.now } else { f.deadline },
+        f.registered,
+        f.snapshot_changed,
+        f.automatic && f.automatic_review,
+    )?;
+    Ok(match decision {
+        Dispatch::Skip | Dispatch::Deferred => Predispatch::Defer,
+        _ => Predispatch::Run,
+    })
+}
+
 /// Advisory outcome for an already observed terminal processing failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessingFailure {

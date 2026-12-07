@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod mcp_configured_inventory;
 pub mod archive_clock;
 pub mod archive_state_witness;
 pub mod archive_status;
@@ -18,6 +19,7 @@ pub mod isolated_service_read;
 pub mod mask_migration;
 pub mod mcp_input;
 pub mod native_discovery_envelope;
+pub mod mcp_configured_sdk_transport;
 pub mod partition;
 pub mod render;
 #[cfg(target_os = "linux")]

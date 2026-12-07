@@ -12,6 +12,11 @@ from .store import Store
 def _opencode_sessions(root: Path) -> list[Path]:
     """Enumerate both JSON layouts without listing inside unselected symlinks."""
     from .collectors import selected_source
+    from .rust_opencode_directory import select_directory_sessions
+
+    native = select_directory_sessions(root)
+    if native is not None:
+        return native
 
     def entries(directory):
         if not directory.exists() and not directory.is_symlink():
@@ -73,7 +78,8 @@ class _CodexRolloutChanged(Exception):
 
 
 def _refresh_codex_index(
-    store, path, account, file_key, external_id, index, fingerprint, known_ids
+    store, path, account, file_key, external_id, index, fingerprint, known_ids,
+    *, selected_file=None,
 ):
     """Refresh one checkpointed rollout's metadata without reparsing its text."""
     from .collectors import codex_thread_metadata
@@ -88,6 +94,14 @@ def _refresh_codex_index(
     ).fetchone()
     if saved and saved[0] == serialized:
         return None
+    if selected_file is not None:
+        from .rust_codex_index_refresh import refresh_indexed_child
+
+        handled, cid = refresh_indexed_child(
+            store, path, selected_file, account, external_id, index, fingerprint, known_ids,
+        )
+        if handled:
+            return cid
     with store.import_transaction():
         current = store.connection.execute(
             """SELECT
@@ -151,6 +165,15 @@ def collect_into(
     path: Path,
     account: str = "local",
 ) -> dict:
+    if platform.lower() != "opencode":
+        return _collect_into(store, platform, path, account, None)
+    from .rust_opencode_legacy_json import LegacyJsonDecoder
+
+    with LegacyJsonDecoder() as decoder:
+        return _collect_into(store, platform, path, account, decoder)
+
+
+def _collect_into(store, platform, path, account, legacy_decoder) -> dict:
     from .collectors import codex_rollout_files, codex_thread_metadata, collect, selected_source
 
     platform = platform.lower()
@@ -243,6 +266,7 @@ def collect_into(
                             thread_metadata.get(external_id),
                             fingerprint,
                             known_ids[0],
+                            selected_file=file if independent_files and file.parent == path else None,
                         )
                         if cid is not None:
                             ids.append(cid)
@@ -251,14 +275,76 @@ def collect_into(
                     continue
             unchanged_sources += 1
             continue
-        try:
-            conversations = collect(
-                platform,
-                file if independent_files else path,
-                account=account,
-                _index=thread_metadata if platform == "codex" else None,
+        # Keep enumeration, index refresh, unchanged accounting and failure
+        # aggregation in this ordinary directory loop. A direct child has the
+        # same stat fingerprint as an explicit file, but a distinct receipt key.
+        # A dispatched worker error must escape the portable per-file handler:
+        # its commit acknowledgement may have been lost.
+        if (
+            platform == "codex"
+            and independent_files
+            and not thread_metadata
+            and file.parent == path
+            and file.suffix == ".jsonl"
+        ):
+            native = collect_reviewed_codex(
+                store, file, account,
+                directory=(path, fingerprint, checkpoint[0] if checkpoint else None,
+                           known_ids[0] if known_ids else None),
             )
+            if native is not None:
+                ids.extend(native["conversation_ids"])
+                unchanged_sources += native["unchanged"]
+                continue
+        # Keep unconfirmed native writes outside the portable per-file
+        # exception handler. Do not retry such a write in this invocation.
+        if platform == "opencode" and independent_files and opencode_json:
+            from .rust_opencode_mixed_write import write_mixed_unit
+
+            receipt = write_mixed_unit(store, path, file, files, fingerprint, checkpoint, account)
+            if receipt is not None:
+                status = receipt["status"]
+                if status == "written":
+                    ids.append(receipt["conversation_id"])
+                elif status == "unchanged":
+                    unchanged_sources += 1
+                else:
+                    failures.append(_file_failure(relative, status))
+                continue
+        try:
+            native = (legacy_decoder(path, file, fingerprint, account)
+                      if legacy_decoder is not None and independent_files and opencode_json
+                      else None)
+            if native is not None:
+                receipt = legacy_decoder.write(store, path, file, fingerprint, checkpoint, native)
+                if receipt is not None:
+                    status = receipt["status"]
+                    if status == "written":
+                        ids.append(receipt["conversation_id"])
+                    elif status == "unchanged":
+                        unchanged_sources += 1
+                    else:
+                        failures.append(_file_failure(relative, status))
+                    continue
+            conversations = native[0] if native is not None else None
+            if conversations is None:
+                conversations = collect(
+                    platform,
+                    file if independent_files else path,
+                    account=account,
+                    _index=thread_metadata if platform == "codex" else None,
+                )
             with store.import_transaction():
+                if native is not None:
+                    # Preserve the exact per-file legacy receipt. A changed
+                    # graph is deferred before any archive write or fallback.
+                    try:
+                        stable = _fingerprint(platform, path, file, relative, True) == fingerprint
+                    except (OSError, ValueError):
+                        stable = False
+                    if not stable:
+                        failures.append(_file_failure(relative, "source_changed"))
+                        continue
                 current = store.connection.execute(
                     "SELECT value FROM checkpoints WHERE key=?", (file_key,)
                 ).fetchone()
@@ -316,7 +402,11 @@ def collect_into(
             # Timeout exceptions can contain command paths and partial transcript
             # output. Persist only a bounded category, never the exception text.
             failures.append(_file_failure(relative, "timeout"))
-        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+            if legacy_decoder is not None:
+                from .rust_opencode_legacy_json import LegacyWriteUnconfirmed
+                if isinstance(error, LegacyWriteUnconfirmed):
+                    raise
             failures.append(_file_failure(relative, "parse"))
     _save_failures(
         store,

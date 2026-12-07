@@ -1,6 +1,7 @@
 //! Evaluated typed provider bridge. Public RPC identities and protocol frames
 //! stay in Rust; the authenticated in-process application's private peer sees
 //! only validated {token, name, arguments} calls and token cancellation.
+use memory_rust_catalog::mcp_input;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -13,6 +14,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[path = "mcp_configured_dispatch.rs"]
+pub(super) mod configured_dispatch;
 
 const LIMIT: usize = 4 * 1024 * 1024;
 const MAX_ACTIVE: usize = 32;
@@ -28,9 +32,9 @@ const MAX_LARGE_RESULT: usize = 16 * 1024 * 1024;
 const MAX_LARGE_RETAINED: usize = 24 * 1024 * 1024;
 const RESULT_CHUNK: usize = 64 * 1024;
 const LATEST: &str = "2025-11-25";
-const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", LATEST];
+pub(super) const VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", LATEST];
 
-fn line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
+pub(super) fn line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
     bytes.clear();
     if input.take(LIMIT as u64 + 1).read_until(b'\n', bytes)? == 0 {
         return Ok(false);
@@ -46,7 +50,7 @@ fn line(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<bool> {
 
 // Called after the bounded reader found a prefix without a newline. Never
 // inspect or buffer the discarded bytes, and never mistake them for a frame.
-fn resync(input: &mut impl BufRead) -> io::Result<bool> {
+pub(super) fn resync(input: &mut impl BufRead) -> io::Result<bool> {
     let mut remaining = MAX_RESYNC;
     while remaining > 0 {
         let chunk = input.fill_buf()?;
@@ -75,7 +79,7 @@ fn private_frame(value: &Value) -> serde_json::Result<Option<Vec<u8>>> {
 
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
-enum PublicId {
+pub(super) enum PublicId {
     Text(String),
     Integer(Box<RawValue>),
 }
@@ -90,7 +94,28 @@ impl PartialEq for PublicId {
     }
 }
 
-fn public_id(raw: Option<&&RawValue>) -> Result<Option<PublicId>, ()> {
+impl Eq for PublicId {}
+
+impl std::hash::Hash for PublicId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Text(value) => {
+                std::hash::Hash::hash(&0_u8, state);
+                std::hash::Hash::hash(value, state);
+            }
+            Self::Integer(value) => {
+                std::hash::Hash::hash(&1_u8, state);
+                std::hash::Hash::hash(value.get(), state);
+            }
+        }
+    }
+}
+
+pub(super) fn public_error<'a>(id: &'a PublicId, code: i32, message: &str) -> PublicResponse<'a> {
+    PublicResponse::Error { jsonrpc: "2.0", id, error: json!({"code":code,"message":message}) }
+}
+
+pub(super) fn public_id(raw: Option<&&RawValue>) -> Result<Option<PublicId>, ()> {
     let Some(raw) = raw else { return Ok(None) };
     let lexeme = raw.get();
     if lexeme.starts_with('"') {
@@ -121,7 +146,7 @@ fn public_id(raw: Option<&&RawValue>) -> Result<Option<PublicId>, ()> {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum PublicResponse<'a> {
+pub(super) enum PublicResponse<'a> {
     Result {
         jsonrpc: &'static str,
         id: &'a PublicId,
@@ -132,6 +157,19 @@ enum PublicResponse<'a> {
         id: &'a PublicId,
         error: Value,
     },
+}
+
+// Mirror gateway.py's CallToolResult field order and json.dumps text.
+fn unknown_tool_reply(id: &PublicId, error: &mcp_input::ValidationError) -> serde_json::Result<Box<RawValue>> {
+    let code = serde_json::to_string(error.code)?;
+    let message = serde_json::to_string(error.message)?;
+    let text = format!(r#"{{"error": {{"code": {code}, "message": {message}}}}}"#);
+    let payload = format!(
+        r#"{{"content":[{{"type":"text","text":{}}}],"structuredContent":{{"error":{{"code":{code},"message":{message}}}}},"isError":true}}"#,
+        serde_json::to_string(&text)?,
+    );
+    let result = RawValue::from_string(payload)?;
+    serde_json::value::to_raw_value(&PublicResult { jsonrpc: "2.0", id, result: &result })
 }
 
 fn tool_failure<'a>(id: &'a PublicId, code: &str, message: &str) -> PublicResponse<'a> {
@@ -148,13 +186,13 @@ fn tool_failure<'a>(id: &'a PublicId, code: &str, message: &str) -> PublicRespon
     )
 }
 
-fn send(output: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+pub(super) fn send(output: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *output, value)?;
     output.write_all(b"\n")?;
     output.flush()
 }
 
-fn invalid(id: &PublicId) -> PublicResponse<'_> {
+pub(super) fn invalid(id: &PublicId) -> PublicResponse<'_> {
     PublicResponse::Error {
         jsonrpc: "2.0",
         id,
@@ -172,7 +210,7 @@ fn overloaded(id: &PublicId) -> PublicResponse<'_> {
     }
 }
 
-fn unsupported(id: &PublicId) -> PublicResponse<'_> {
+pub(super) fn unsupported(id: &PublicId) -> PublicResponse<'_> {
     PublicResponse::Error {
         jsonrpc: "2.0",
         id,
@@ -212,7 +250,7 @@ fn request_params(params: &Value) -> bool {
         })
 }
 
-fn fields(raw: &str) -> Option<HashMap<String, &RawValue>> {
+pub(super) fn fields(raw: &str) -> Option<HashMap<String, &RawValue>> {
     match raw.as_bytes().first() {
         Some(b'{') => serde_json::from_str(raw).ok(),
         _ if raw == "null" => Some(HashMap::new()),
@@ -255,7 +293,7 @@ fn progress_token(raw: &str) -> bool {
     })
 }
 
-fn control_params(raw: &str, list: bool) -> bool {
+pub(super) fn control_params(raw: &str, list: bool) -> bool {
     let Some(params) = fields(raw) else {
         return false;
     };
@@ -273,7 +311,9 @@ fn control_fields(params: &HashMap<String, &RawValue>, list: bool) -> bool {
 
 // Decode only provider-owned fields. Public metadata is validated as raw JSON
 // and discarded, including integers beyond serde_json Value's numeric range.
-fn call_params(raw: &str) -> serde_json::Result<Option<(String, serde_json::Map<String, Value>)>> {
+pub(super) fn call_params(
+    raw: &str,
+) -> serde_json::Result<Option<(String, serde_json::Map<String, Value>)>> {
     let Some(params) = fields(raw) else {
         return Ok(None);
     };
@@ -299,7 +339,7 @@ fn call_params(raw: &str) -> serde_json::Result<Option<(String, serde_json::Map<
 
 // The pinned SDK has these paginated request envelopes even when the server
 // exposes no corresponding capability. No application classifier is needed.
-fn native_unsupported_list(method: &str, init: &Value) -> bool {
+pub(super) fn native_unsupported_list(method: &str, init: &Value) -> bool {
     let capability = match method {
         "resources/list" | "resources/templates/list" => "resources",
         "prompts/list" => "prompts",
@@ -308,7 +348,40 @@ fn native_unsupported_list(method: &str, init: &Value) -> bool {
     init["capabilities"][capability].is_null()
 }
 
-fn result(id: &PublicId, result: Value) -> PublicResponse<'_> {
+// Only the simplest pinned paginated envelope is owned here. Unfamiliar
+// metadata, fields or capabilities still go through the existing SDK path.
+fn owns_tasks_list(method: &str, params: &Value) -> bool {
+    method == "tasks/list"
+        && (params.is_null()
+            || params.as_object().is_some_and(|fields| {
+                fields.iter().all(|(name, value)| {
+                    name == "cursor" && (value.is_null() || value.is_string())
+                })
+            }))
+}
+
+#[derive(Clone, Copy, Default)]
+struct NativeTaskControls {
+    list: bool,
+    by_id: bool,
+}
+
+impl NativeTaskControls {
+    fn owns(self, method: &str, params: &Value) -> bool {
+        if self.list && owns_tasks_list(method, params) {
+            return true;
+        }
+        // These three pinned SDK request classes require a string taskId.
+        // Metadata, additional fields and malformed shapes stay SDK-owned.
+        self.by_id
+            && matches!(method, "tasks/get" | "tasks/result" | "tasks/cancel")
+            && params.as_object().is_some_and(|fields| {
+                fields.len() == 1 && fields.get("taskId").is_some_and(Value::is_string)
+            })
+    }
+}
+
+pub(super) fn result(id: &PublicId, result: Value) -> PublicResponse<'_> {
     PublicResponse::Result {
         jsonrpc: "2.0",
         id,
@@ -316,7 +389,7 @@ fn result(id: &PublicId, result: Value) -> PublicResponse<'_> {
     }
 }
 
-fn malformed() -> Value {
+pub(super) fn malformed() -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/message","params":{
         "level":"error","logger":"mcp.server.exception_handler","data":"Internal Server Error"
     }})
@@ -474,6 +547,11 @@ struct PublicResult<'a> {
     result: &'a RawValue,
 }
 
+enum NativeReply {
+    UnknownTool(mcp_input::ValidationError),
+    UnsupportedControl,
+}
+
 struct Entry {
     id: PublicId,
     id_bytes: usize,
@@ -482,6 +560,7 @@ struct Entry {
     cancelled: bool,
     emitting: bool,
     started: Option<Instant>,
+    native_reply: Option<NativeReply>,
 }
 
 #[derive(Default)]
@@ -491,12 +570,14 @@ struct Pending {
     tooling: VecDeque<(u64, Vec<u8>)>,
     controls: VecDeque<(u64, Vec<u8>)>,
     cancels: VecDeque<u64>,
+    ready_native: VecDeque<u64>,
     active_tools: usize,
     tools_count: usize,
     controls_count: usize,
     controls_since_tool: usize,
     retained_bytes: usize,
     closed: bool,
+    configured: configured_dispatch::Dispatch,
 }
 
 impl Pending {
@@ -519,6 +600,7 @@ impl Pending {
 struct Front {
     state: Mutex<Pending>,
     changed: Condvar,
+    configured_handler: Option<Arc<configured_dispatch::Handler>>,
 }
 
 enum Admission {
@@ -532,6 +614,49 @@ impl Front {
         self.state.lock().map_err(|_| io::Error::other("pending"))
     }
 
+    fn owns_configured(&self, id: &PublicId) -> io::Result<bool> {
+        let mut state = self.lock()?;
+        state.configured.retire();
+        Ok(state.configured.owns(id))
+    }
+
+    fn admit_tool(
+        &self,
+        id: &PublicId,
+        started: Option<Instant>,
+        name: String,
+        arguments: serde_json::Map<String, Value>,
+    ) -> io::Result<Admission> {
+        if let Some(handler) = self.configured_handler.as_ref().filter(|_| configured_dispatch::handles(&name)) {
+            let mut state = self.lock()?;
+            if state.calls.values().any(|entry| entry.id == *id) {
+                return Ok(Admission::Invalid);
+            }
+            if state.closed {
+                return Ok(Admission::Full);
+            }
+            // A known tool in configured mode never falls through to the
+            // legacy peer after refusal, cancellation or an uncertain result.
+            return Ok(state.configured.admit(
+                id, Arc::clone(handler), name, arguments, configured_dispatch::TIMEOUT,
+            ));
+        }
+        let arguments = Value::Object(arguments);
+        let unknown = if self.configured_handler.is_some() {
+            // Do not turn a mismatch between the dispatch table and validator
+            // into a native rejection of a known tool.
+            match mcp_input::validate(&name, &arguments) {
+                Err(error) if error.code == "unknown_tool" => Some(NativeReply::UnknownTool(error)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.admit_entry(id, false, started, unknown, |token| {
+            json!({"op":"call", "token":token, "name":name, "arguments":arguments})
+        })
+    }
+
     fn admit(
         &self,
         id: &PublicId,
@@ -539,8 +664,38 @@ impl Front {
         started: Option<Instant>,
         frame: impl FnOnce(u64) -> Value,
     ) -> io::Result<Admission> {
+        self.admit_entry(id, classify, started, None, frame)
+    }
+
+    fn admit_control(
+        &self,
+        id: &PublicId,
+        started: Option<Instant>,
+        method: &str,
+        params: &Value,
+        native_task_controls: NativeTaskControls,
+    ) -> io::Result<Admission> {
+        let frame = |token| json!({
+            "op":"classify","token":token,"method":method,"params":params,
+        });
+        if native_task_controls.owns(method, params) {
+            self.admit_entry(id, true, started, Some(NativeReply::UnsupportedControl), frame)
+        } else {
+            self.admit(id, true, started, frame)
+        }
+    }
+
+    fn admit_entry(
+        &self,
+        id: &PublicId,
+        classify: bool,
+        started: Option<Instant>,
+        native_reply: Option<NativeReply>,
+        frame: impl FnOnce(u64) -> Value,
+    ) -> io::Result<Admission> {
         let mut state = self.lock()?;
-        if state.calls.values().any(|entry| entry.id == *id) {
+        state.configured.retire();
+        if state.configured.owns(id) || state.calls.values().any(|entry| entry.id == *id) {
             return Ok(Admission::Invalid);
         }
         if state.closed
@@ -575,6 +730,7 @@ impl Front {
                 cancelled: false,
                 emitting: false,
                 started,
+                native_reply,
             },
         );
         if classify {
@@ -590,6 +746,9 @@ impl Front {
 
     fn cancel(&self, id: &PublicId) -> io::Result<Option<PublicId>> {
         let mut state = self.lock()?;
+        if state.configured.cancel(id) {
+            return Ok(None); // the output worker owns the single cancellation reply
+        }
         let Some((token, active)) = state
             .calls
             .iter()
@@ -601,8 +760,11 @@ impl Front {
             return Ok(None);
         };
         if active {
-            state.calls.get_mut(&token).expect("present").cancelled = true;
-            state.cancels.push_back(token);
+            let entry = state.calls.get_mut(&token).expect("present");
+            entry.cancelled = true;
+            if entry.native_reply.is_none() {
+                state.cancels.push_back(token);
+            }
             self.changed.notify_one();
             return Ok(None);
         }
@@ -641,13 +803,20 @@ impl Front {
             };
             if let Some((token, frame)) = queued {
                 state.retained_bytes -= frame.len();
-                state
+                let entry = state
                     .calls
                     .get_mut(&token)
-                    .ok_or_else(|| io::Error::other("unpaired request"))?
-                    .active = true;
+                    .ok_or_else(|| io::Error::other("unpaired request"))?;
+                entry.active = true;
+                let native = entry.native_reply.is_some();
                 if !classify {
                     state.active_tools += 1;
+                }
+                if native {
+                    // The original frame was retained for admission limits and
+                    // queue fairness, but never leaves this process.
+                    state.ready_native.push_back(token);
+                    continue;
                 }
                 return Ok(Some(frame));
             }
@@ -661,6 +830,7 @@ impl Front {
     fn close(&self) {
         if let Ok(mut state) = self.lock() {
             state.closed = true;
+            state.configured.close();
             self.changed.notify_all();
         }
     }
@@ -673,12 +843,71 @@ fn private_output(mut peer: UnixStream, front: &Front) -> io::Result<()> {
     Ok(())
 }
 
+// Never poll or wait for a configured ticket on the public reader. Reserve
+// stdout before claiming emission; cancellation received before this commit
+// point always wins, even when a successful result is already queued.
+fn configured_output(front: &Front) -> io::Result<()> {
+    loop {
+        {
+            let mut output = io::stdout().lock();
+            let mut state = front.lock()?;
+            if state.closed {
+                return Ok(());
+            }
+            if let Some(emission) = state.configured.poll() {
+                drop(state);
+                emission.write(&mut output)?;
+                front.lock()?.configured.emitted();
+            } else if let Some(token) = state.ready_native.pop_front() {
+                let entry = state.calls.get_mut(&token)
+                    .ok_or_else(|| io::Error::other("unpaired native result"))?;
+                entry.emitting = true;
+                let id = entry.id.clone();
+                let cancelled = entry.cancelled;
+                let reply = entry.native_reply.take().expect("queued native reply");
+                drop(state);
+                if cancelled {
+                    send(&mut output, &cancelled_reply(&id))?;
+                } else {
+                    match reply {
+                        NativeReply::UnknownTool(error) => {
+                            send(&mut output, &unknown_tool_reply(&id, &error)?)?;
+                        }
+                        NativeReply::UnsupportedControl => send(&mut output, &unsupported(&id))?,
+                    }
+                }
+                front.lock()?.remove(token);
+                front.changed.notify_one();
+                continue;
+            }
+        }
+        thread::sleep(configured_dispatch::POLL);
+    }
+}
+
+// Off the public reader. Fail closed if a direct child has not been reaped
+// or its operation has not left by the bounded shutdown grace period.
+fn settle_configured(front: &Front) -> io::Result<()> {
+    front.close();
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        if front.lock()?.configured.settled() {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(io::Error::other("configured request cleanup incomplete"));
+        }
+        thread::sleep(configured_dispatch::POLL);
+    }
+}
+
 fn public(
     mut input: impl BufRead,
     front: &Front,
     init: Value,
     tools: &RawValue,
     profiling: bool,
+    native_task_controls: NativeTaskControls,
 ) -> io::Result<()> {
     let mut initialized = false;
     let mut bytes = Vec::new();
@@ -723,6 +952,18 @@ fn public(
         // Cancellation's public target uses the same lossless strict ID
         // decoder as the original request. Do not send either ID to Python.
         if id.is_none() && method == "notifications/cancelled" {
+            if front.configured_handler.is_some() {
+                let Ok(target) = configured_dispatch::cancellation_target(&bytes) else {
+                    send(&mut io::stdout().lock(), &malformed())?;
+                    continue;
+                };
+                if let Some(target) = target {
+                    if let Some(cancelled) = front.cancel(&target)? {
+                        send(&mut io::stdout().lock(), &cancelled_reply(&cancelled))?;
+                    }
+                }
+                continue;
+            }
             if let Ok(params) = serde_json::from_str::<HashMap<String, &RawValue>>(params_raw) {
                 let Ok(target) = public_id(params.get("requestId")) else {
                     send(&mut io::stdout().lock(), &malformed())?;
@@ -743,6 +984,10 @@ fn public(
             continue;
         }
         if let Some(id) = id.as_ref() {
+            if front.configured_handler.is_some() && front.owns_configured(id)? {
+                send(&mut io::stdout().lock(), &invalid(id))?;
+                continue;
+            }
             if matches!(method, "ping" | "tools/list") {
                 let list = method == "tools/list";
                 let mut output = io::stdout().lock();
@@ -767,9 +1012,7 @@ fn public(
             if method == "tools/call" {
                 let response = match call_params(params_raw) {
                     Ok(Some((name, arguments))) if initialized => {
-                        match front.admit(id, false, started, |token| {
-                            json!({"op":"call", "token":token, "name":name, "arguments":arguments})
-                        })? {
+                        match front.admit_tool(id, started, name, arguments)? {
                             Admission::Accepted => continue,
                             Admission::Invalid => invalid(id),
                             Admission::Full => overloaded(id),
@@ -828,14 +1071,9 @@ fn public(
                 if initialized
                     && !matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") =>
             {
-                // Pydantic's exact URL, literal and method-specific validation
-                // matters only for these unimplemented control requests. The
-                // private peer returns a Boolean, never a public ID or error.
-                match front.admit(id, true, started, |token| {
-                    json!({
-                        "op":"classify","token":token,"method":method,"params":params,
-                    })
-                })? {
+                // Non-native envelopes still need the pinned SDK's exact
+                // method-specific validation. The peer returns one Boolean.
+                match front.admit_control(id, started, method, params, native_task_controls)? {
                     Admission::Accepted => continue,
                     Admission::Invalid => invalid(id),
                     Admission::Full => overloaded(id),
@@ -847,7 +1085,10 @@ fn public(
     }
 }
 
-fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
+fn run(
+    trace: Option<std::fs::File>,
+    configured: Option<Arc<configured_dispatch::Handler>>,
+) -> io::Result<()> {
     let profiling = trace.is_some();
     // Only an inherited anonymous connection can release the stdio gate.
     let mut peer = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
@@ -875,14 +1116,36 @@ fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
     input.get_ref().set_write_timeout(None)?;
     let peer = input.get_ref().try_clone()?;
     let writer_peer = peer.try_clone()?;
-    let front = Arc::new(Front::default());
+    let configured_mode = configured.is_some();
+    let native_task_controls = if configured_mode && init["capabilities"]["tasks"].is_null() {
+        NativeTaskControls {
+            list: startup["native_tasks_list"] == true,
+            by_id: startup["native_task_id_controls"] == true,
+        }
+    } else {
+        NativeTaskControls::default()
+    };
+    let front = Arc::new(Front {
+        configured_handler: configured,
+        ..Front::default()
+    });
     let public_state = front.clone();
     let writer_state = front.clone();
     // Tools are fixed by the private boot frame for this connection. Retain
     // one validated serialization rather than clone the schema on every page.
     let (init, tools) = (init.clone(), serde_json::value::to_raw_value(tools)?);
+    if configured_mode {
+        let output_state = front.clone();
+        let output_peer = peer.try_clone()?;
+        thread::Builder::new().spawn(move || {
+            if configured_output(&output_state).is_err() {
+                output_state.close();
+                let _ = output_peer.shutdown(Shutdown::Both);
+            }
+        })?;
+    }
     thread::spawn(move || {
-        let _ = public(io::stdin().lock(), &public_state, init, &tools, profiling);
+        let _ = public(io::stdin().lock(), &public_state, init, &tools, profiling, native_task_controls);
         public_state.close();
         let _ = peer.shutdown(Shutdown::Write);
     });
@@ -893,6 +1156,20 @@ fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
         writer_state.close();
         let _ = writer_peer.shutdown(Shutdown::Write);
     });
+    let result = read_replies(&front, input, bytes, trace);
+    if configured_mode {
+        settle_configured(&front)?;
+    }
+    result
+}
+
+fn read_replies(
+    front: &Front,
+    mut input: BufReader<UnixStream>,
+    mut bytes: Vec<u8>,
+    mut trace: Option<std::fs::File>,
+) -> io::Result<()> {
+    let profiling = trace.is_some();
     let mut large = LargeInbox::default();
     let mut scratch = vec![0u8; RESULT_CHUNK];
     while line(&mut input, &mut bytes)? {
@@ -906,7 +1183,7 @@ fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
                 let entry = state
                     .calls
                     .get(&token)
-                    .filter(|entry| entry.active && !entry.classify && !entry.emitting)
+                    .filter(|entry| entry.active && !entry.classify && !entry.emitting && entry.native_reply.is_none())
                     .ok_or_else(|| io::Error::other("private manifest without a tool"))?;
                 // Cancellation is recorded under this same lock. Reclaim all
                 // abandoned allocations before admitting another manifest.
@@ -952,6 +1229,7 @@ fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
         if let Some(entry) = state.calls.get_mut(&token) {
             if !entry.active
                 || entry.emitting
+                || entry.native_reply.is_some()
                 || entry.classify != matches!(payload, ReplyKind::Control(_))
             {
                 return Err(io::Error::other("unexpected reply kind"));
@@ -1028,6 +1306,23 @@ fn run(mut trace: Option<std::fs::File>) -> io::Result<()> {
 }
 
 pub(super) fn serve(trace_fd: Option<i32>) -> ExitCode {
+    serve_with(trace_fd, None)
+}
+
+// Only the trusted configured startup owner supplies this already-fenced
+// handler. The public protocol and inherited peer bootstrap are unchanged.
+#[allow(dead_code)] // candidate is staged, not the default route
+pub(super) fn serve_configured(
+    trace_fd: Option<i32>,
+    handler: Arc<configured_dispatch::Handler>,
+) -> ExitCode {
+    serve_with(trace_fd, Some(handler))
+}
+
+fn serve_with(
+    trace_fd: Option<i32>,
+    configured: Option<Arc<configured_dispatch::Handler>>,
+) -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
     let trace = trace_fd.and_then(|fd| {
         std::fs::OpenOptions::new()
@@ -1035,7 +1330,7 @@ pub(super) fn serve(trace_fd: Option<i32>) -> ExitCode {
             .open(format!("/proc/self/fd/{fd}"))
             .ok()
     });
-    if run(trace).is_ok() {
+    if run(trace, configured).is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -1045,6 +1340,149 @@ pub(super) fn serve(trace_fd: Option<i32>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_front_uses_same_id_space_without_private_replay() {
+        let handler: Arc<configured_dispatch::Handler> = Arc::new(|_, _, _| Ok(json!({"content":[]})));
+        let front = Front { configured_handler: Some(handler), ..Front::default() };
+        let one = PublicId::Text("1".into());
+        let two = PublicId::Text("2".into());
+        assert!(matches!(front.admit_tool(&one, None, "memory_status".into(), Default::default()).unwrap(), Admission::Accepted));
+        assert!(matches!(front.admit_tool(&two, None, "memory_ask".into(), Default::default()).unwrap(), Admission::Full));
+        assert!(matches!(front.admit(&one, true, None, |_| json!({})).unwrap(), Admission::Invalid));
+        assert!(front.cancel(&one).unwrap().is_none());
+        let mut state = front.lock().unwrap();
+        assert!(state.tooling.is_empty() && state.cancels.is_empty());
+        let reply = state.configured.poll().expect("cancelled ticket");
+        let mut wire = Vec::new();
+        reply.write(&mut wire).unwrap();
+        assert!(String::from_utf8(wire).unwrap().contains("Request cancelled"));
+        state.configured.emitted();
+    }
+
+    #[test]
+    fn configured_unknown_preserves_legacy_admission_and_cancels_without_peer() {
+        let handler: Arc<configured_dispatch::Handler> = Arc::new(|_, _, _| panic!("no provider"));
+        let front = Front { configured_handler: Some(handler), ..Front::default() };
+        let id = PublicId::Integer(RawValue::from_string("90071992547409930000".into()).unwrap());
+        let tool = || "private-input".to_owned();
+        let queued = || front.admit_tool(&id, None, tool(), Default::default());
+        front.lock().unwrap().tools_count = MAX_TOOLS;
+        assert!(matches!(queued().unwrap(), Admission::Full));
+        front.lock().unwrap().tools_count = 0;
+        assert!(matches!(queued().unwrap(), Admission::Accepted));
+        assert!(matches!(queued().unwrap(), Admission::Invalid));
+        assert!(front.cancel(&id).unwrap().as_ref() == Some(&id));
+        assert!(matches!(queued().unwrap(), Admission::Accepted));
+
+        // The next writer frame is the following legacy sibling, never the
+        // rejected tool. Drive the queue without starting a socket or worker.
+        let sibling = PublicId::Text("sibling".into());
+        front.admit(&sibling, false, None, |_| json!({"op":"test"})).unwrap();
+        assert_eq!(front.next().unwrap().unwrap(), b"{\"op\":\"test\"}\n");
+        assert!(front.cancel(&id).unwrap().is_none());
+        let mut state = front.lock().unwrap();
+        assert!(state.cancels.is_empty());
+        let token = state.ready_native.pop_front().unwrap();
+        let entry = state.calls.get(&token).unwrap();
+        assert!(entry.cancelled);
+        let Some(NativeReply::UnknownTool(error)) = entry.native_reply.as_ref() else {
+            panic!("unpaired native reply");
+        };
+        let reply = unknown_tool_reply(&entry.id, error).unwrap();
+        assert_eq!(
+            reply.get(),
+            r#"{"jsonrpc":"2.0","id":90071992547409930000,"result":{"content":[{"type":"text","text":"{\"error\": {\"code\": \"unknown_tool\", \"message\": \"Unknown memory tool.\"}}"}],"structuredContent":{"error":{"code":"unknown_tool","message":"Unknown memory tool."}},"isError":true}}"#,
+        );
+    }
+
+    #[test]
+    fn configured_tasks_own_only_negotiated_canonical_requests() {
+        let controls = NativeTaskControls { list: true, by_id: true };
+        let task = json!({"taskId": "opaque"});
+        for method in ["tasks/get", "tasks/result", "tasks/cancel"] {
+            assert!(controls.owns(method, &task));
+            assert!(!NativeTaskControls::default().owns(method, &task));
+            assert!(!NativeTaskControls { list: true, by_id: false }.owns(method, &task));
+            for params in [
+                Value::Null,
+                json!({}),
+                json!({"taskId": 7}),
+                json!({"taskId": null}),
+                json!({"taskId": "opaque", "_meta": {}}),
+                json!({"taskId": "opaque", "unfamiliar": true}),
+            ] {
+                assert!(!controls.owns(method, &params));
+            }
+        }
+        assert!(!controls.owns("tasks/unknown", &task));
+        for method in ["tasks/list", "tasks/get", "tasks/result", "tasks/cancel"] {
+            let request = if method == "tasks/list" { json!({"cursor": "opaque"}) } else { task.clone() };
+            assert_canonical_tasks_queue(controls, method, &request);
+        }
+    }
+
+    fn assert_canonical_tasks_queue(controls: NativeTaskControls, method: &str, request: &Value) {
+        let front = Front::default();
+        let id = PublicId::Integer(RawValue::from_string("90071992547409930000".into()).unwrap());
+        let sibling = PublicId::Text("90071992547409930000".into());
+        let bad_cursor = json!({"cursor": 7});
+        assert!(controls.owns("tasks/list", &Value::Null));
+        assert!(controls.owns("tasks/list", &json!({})));
+        assert!(!controls.owns("tasks/list", &json!({"_meta": {}})));
+
+        front.lock().unwrap().controls_count = MAX_CONTROLS;
+        assert!(matches!(
+            front.admit_control(&id, None, method, request, controls).unwrap(),
+            Admission::Full
+        ));
+        front.lock().unwrap().controls_count = 0;
+        assert!(matches!(
+            front.admit_control(&id, None, method, request, controls).unwrap(),
+            Admission::Accepted
+        ));
+        assert!(matches!(
+            front.admit_control(&id, None, method, request, controls).unwrap(),
+            Admission::Invalid
+        ));
+        assert!(front.cancel(&id).unwrap().is_none());
+
+        // The same-spelling string ID can proceed through the private SDK
+        // because its shape is not owned by the native control slice.
+        assert!(matches!(
+            front.admit_control(&sibling, None, method, &bad_cursor, controls).unwrap(),
+            Admission::Accepted
+        ));
+        let private: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
+        assert_eq!(private["op"], "classify");
+        assert_eq!(private["method"], method);
+        assert_eq!(private["params"], bad_cursor);
+        assert!(front.cancel(&id).unwrap().is_none());
+        let mut state = front.lock().unwrap();
+        assert_eq!(state.cancels.len(), 0);
+        let token = state.ready_native.pop_front().unwrap();
+        let entry = state.calls.get(&token).unwrap();
+        assert!(entry.id == id);
+        assert!(entry.classify && !entry.cancelled);
+        assert!(matches!(entry.native_reply, Some(NativeReply::UnsupportedControl)));
+        let mut wire = Vec::new();
+        send(&mut wire, &unsupported(&entry.id)).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&wire).unwrap(),
+            concat!(r#"{"jsonrpc":"2.0","id":90071992547409930000,"error":{"code":-32601,"message":"Method not found"}}"#, "\n"),
+        );
+    }
+
+    #[test]
+    fn ordinary_front_keeps_existing_private_tool_admission() {
+        let front = Front::default();
+        let id = PublicId::Text("ordinary".into());
+        assert!(matches!(front.admit_tool(&id, None, "memory_status".into(), Default::default()).unwrap(), Admission::Accepted));
+        let frame = front.next().unwrap().unwrap();
+        let private: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(private["op"], "call");
+        assert_eq!(private["name"], "memory_status");
+    }
 
     #[test]
     fn call_metadata_uses_bounded_raw_integers_without_forwarding() {

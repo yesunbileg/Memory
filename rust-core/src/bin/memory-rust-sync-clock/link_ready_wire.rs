@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 
 use super::finish_cleanup_wire::{owner_transaction, read_request};
 
+#[path = "../../native_sync_recovery/resume_ambiguous.rs"]
+mod resume_ambiguous;
+use resume_ambiguous::{Attempt, Outcome, ResumeProof, prepare_sealed};
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -31,6 +35,8 @@ struct Request {
     mapped_source: Option<String>,
     mapped_revision: Option<i64>,
     masking_policy: i64,
+    #[serde(default)]
+    resume: Option<ResumeProof>,
 }
 
 fn transition(
@@ -40,7 +46,10 @@ fn transition(
 ) -> Option<&'static str> {
     let observed = f64::from_bits(input.observed_bits);
     let deadline = f64::from_bits(input.retry_bits);
-    if input.version != 1
+    if input.version != (if input.resume.is_some() { 2 } else { 1 })
+        || (input.resume.is_some() && (checkpoint_only || adopted_notebook.is_some()
+            || input.masking_policy != 3 || input.old_sources != "[]"
+            || input.mapped_source.is_some() || input.prior_sources.is_none()))
         || input.job_id < 1
         || input.revision < 1
         || input.masking_policy < 1
@@ -52,7 +61,7 @@ fn transition(
         || !observed.is_finite()
         || observed < 0.0
         || input.mapped_source.is_some() != input.mapped_revision.is_some()
-        || !matches!(
+        || (input.resume.is_none() && !matches!(
             (
                 input.status.as_str(),
                 input.failure_phase.as_deref(),
@@ -61,12 +70,21 @@ fn transition(
             ("ready", None, false)
                 | ("processing", Some("finalize_uncertain"), false)
                 | ("processing", Some("readiness"), true)
-        )
+        ))
     {
         return None;
     }
 
     owner_transaction(&input.archive, input.device, input.inode, |tx| {
+        let tagged: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.checkpoints
+              WHERE key='markdown-attempt-binding:'||?1)",
+            [input.job_id],
+            |r| r.get(0),
+        ).ok()?;
+        if tagged != input.resume.is_some() {
+            return Some(false);
+        }
         if let Some(notebook) = adopted_notebook {
             if super::claim_markdown_wire::notebook_digest(tx)? != notebook
                 || !tx
@@ -148,6 +166,31 @@ fn transition(
         {
             return Some(false);
         }
+        if let Some(proof) = &input.resume {
+            let attempt = Attempt {
+                archive_instance: &proof.archive_instance,
+                job: input.job_id,
+                segment: &input.segment,
+                revision: input.revision,
+                title: &input.title,
+                source: &input.source,
+                stage: &input.status,
+                phase: input.failure_phase.as_deref(),
+                error: input.error.as_deref(),
+                attempts: input.attempts,
+                retry: deadline,
+                prior: input.prior_sources.as_deref()?,
+                sha: &sha,
+                bytes: &bytes,
+                adopted: proof.adopted,
+            };
+            match prepare_sealed(tx, &attempt, proof, observed).ok()? {
+                Outcome::Held => return Some(false),
+                Outcome::Prepared | Outcome::AlreadyPrepared => (),
+            }
+            // No separately visible ready stage or phase clearing. The
+            // existing three writes below and phase repair commit together.
+        }
         if checkpoint_only {
             // Keep the prior durable readiness checkpoint, even if the
             // separate linkage transaction is later interrupted or conflicts.
@@ -181,7 +224,8 @@ fn transition(
 pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
     let mut input: Request = read_request(fd, "/memfd:memory-link-ready (deleted)")?;
     let status =
-        if input.status == "processing" && input.failure_phase.as_deref() == Some("readiness") {
+        if input.resume.is_none() && input.status == "processing"
+            && input.failure_phase.as_deref() == Some("readiness") {
             match transition(&input, true, None)? {
                 "committed" => {
                     input.status = "ready".to_owned();
@@ -207,7 +251,7 @@ pub(super) fn adopt_followup(
     notebook_sha: &str,
 ) -> Option<&'static str> {
     let input: Request = read_request(fd, "/memfd:memory-link-ready (deleted)")?;
-    if input.archive != archive
+    if input.resume.is_some() || input.archive != archive
         || (input.device, input.inode) != identity
         || input.job_id != job_id
         || input.source != source

@@ -225,6 +225,17 @@ pub fn compact_message_heading(
     spans: impl FnOnce(&str) -> Result<Vec<Range<usize>>, OracleFailure>,
     finds_secret: impl FnMut(&str) -> Result<bool, OracleFailure>,
 ) -> Result<MaskedText, RenderError> {
+    let heading = compact_heading_text(role, platform, kind, clock)?;
+    Ok(mask_for_upload(&heading, spans, finds_secret))
+}
+
+/// Formatting only: this result is not MaskedText or outbound authorization.
+fn compact_heading_text(
+    role: &str,
+    platform: &str,
+    kind: &str,
+    clock: Option<CompactClock>,
+) -> Result<String, RenderError> {
     let speaker = if role == "user" {
         "User"
     } else {
@@ -262,7 +273,7 @@ pub fn compact_message_heading(
     } else {
         format!("### {speaker}{kind}")
     };
-    Ok(mask_for_upload(&heading, spans, finds_secret))
+    Ok(heading)
 }
 
 pub struct ConversationMeta {

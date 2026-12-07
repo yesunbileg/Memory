@@ -293,6 +293,9 @@ fn reconcile_receipt(input: impl io::Read, mut output: impl io::Write) -> Option
     output.flush().ok()
 }
 
+#[path = "../sync_inventory_policy.rs"]
+mod sync_inventory_policy;
+
 fn inventory_receipt(input: impl io::Read, mut output: impl io::Write) -> Option<()> {
     use serde::Deserialize;
     use std::io::Read as _;
@@ -324,15 +327,12 @@ fn inventory_receipt(input: impl io::Read, mut output: impl io::Write) -> Option
         return None;
     }
 
-    let mut states = Vec::with_capacity(request.facts.len());
-    for &(readiness, drive) in &request.facts {
-        states.push(match (readiness, drive) {
-            (None, 0) | (Some(_), 2) => 0, // Missing or unrelated Drive object.
-            (Some(false), 0 | 1) => 1,
-            (Some(true), 0 | 1) => 2, // Undisclosed Drive ID may keep observation ready.
-            _ => return None,
-        });
-    }
+    let facts = request
+        .facts
+        .iter()
+        .map(|&(readiness, drive)| sync_inventory_policy::observation(readiness, drive))
+        .collect::<Option<Vec<_>>>()?;
+    let states: Vec<_> = facts.iter().map(|item| item.state).collect();
 
     let mut seen = vec![false; request.facts.len()];
     let mut recover = Vec::with_capacity(request.groups.len());
@@ -345,7 +345,7 @@ fn inventory_receipt(input: impl io::Read, mut output: impl io::Write) -> Option
             if std::mem::replace(seen.get_mut(row)?, true) {
                 return None;
             }
-            complete &= request.facts[row] == (Some(true), 0);
+            complete &= facts[row].exact;
         }
         recover.push(complete);
     }
@@ -379,12 +379,28 @@ mod claim_markdown_wire;
 mod append_fresh_wire;
 
 #[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/mapped_failure_wire.rs"]
+mod mapped_failure_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/pending_revision_wire.rs"]
+mod pending_revision_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/successor_wire.rs"]
+mod successor_wire;
+
+#[cfg(target_os = "linux")]
 #[path = "memory-rust-sync-clock/supersede_unsent_wire.rs"]
 mod supersede_unsent_wire;
 
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-sync-clock/finish_cleanup_wire.rs"]
 mod finish_cleanup_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/mapped_inventory_wire.rs"]
+mod mapped_inventory_wire;
 
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-sync-clock/failure_journal_wire.rs"]
@@ -397,6 +413,13 @@ mod register_upload_wire;
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-sync-clock/link_ready_wire.rs"]
 mod link_ready_wire;
+
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/docs_ready_inventory_wire.rs"]
+mod docs_ready_inventory_wire;
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-sync-clock/docs_enable_wire.rs"]
+mod docs_enable_wire;
 
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-sync-clock/confirm_docs_write_wire.rs"]
@@ -676,6 +699,78 @@ fn main() -> ExitCode {
             };
         }
         #[cfg(target_os = "linux")]
+        Some("--pending-revision-capability-v1") => {
+            use std::io::Write as _;
+            return if args.next().is_none()
+                && writeln!(io::stdout().lock(), "memory-sync-pending-revision-v1").is_ok()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--commit-sync-pending-revision") => {
+            return match args.next().and_then(|fd| {
+                if args.next().is_some() {
+                    return None;
+                }
+                pending_revision_wire::run(fd.to_str()?, io::stdout().lock())
+            }) {
+                Some(()) => ExitCode::SUCCESS,
+                None => ExitCode::FAILURE,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--successor-capability-v1") => {
+            use std::io::Write as _;
+            return if args.next().is_none()
+                && writeln!(io::stdout().lock(), "memory-sync-successor-v1").is_ok()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--prepare-sync-successor") => {
+            return match args.next().and_then(|fd| {
+                if args.next().is_some() {
+                    return None;
+                }
+                successor_wire::run(fd.to_str()?, io::stdout().lock())
+            }) {
+                Some(()) => ExitCode::SUCCESS,
+                None => ExitCode::FAILURE,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--mapped-failure-capability-v2") => {
+            use std::io::Write as _;
+            return if args.next().is_none()
+                && writeln!(io::stdout().lock(), "memory-mapped-failure-v2").is_ok()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--requeue-mapped-failure") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| mapped_failure_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
         Some("--record-sync-failure") => {
             let fd = args.next();
             return if args.next().is_none()
@@ -691,6 +786,17 @@ fn main() -> ExitCode {
             };
         }
         #[cfg(target_os = "linux")]
+        Some("--cleanup-detach-capability-v3") => {
+            use std::io::Write as _;
+            return if args.next().is_none()
+                && writeln!(io::stdout().lock(), "memory-cleanup-detach-v3").is_ok()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
         Some("--finish-sync-cleanup") => {
             let fd = args.next();
             return if args.next().is_none()
@@ -698,6 +804,21 @@ fn main() -> ExitCode {
                     .as_deref()
                     .and_then(std::ffi::OsStr::to_str)
                     .and_then(|fd| finish_cleanup_wire::run(fd, io::stdout().lock()))
+                    .is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--commit-mapped-inventory") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| mapped_inventory_wire::run(fd, io::stdout().lock()))
                     .is_some()
             {
                 ExitCode::SUCCESS
@@ -796,6 +917,81 @@ fn main() -> ExitCode {
             };
         }
         #[cfg(target_os = "linux")]
+        Some("--refresh-sync-docs-ready-session") => {
+            let values = [args.next(), args.next(), args.next()];
+            return if args.next().is_none()
+                && values.each_ref().map(|item| item.as_deref().and_then(std::ffi::OsStr::to_str))
+                    .into_iter().collect::<Option<Vec<_>>>()
+                    .and_then(|fds| docs_ready_inventory_wire::session(
+                        fds[0], [fds[1], fds[2]], io::stdout().lock()
+                    )).is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--docs-enable-capability-v1") => {
+            if args.next().is_some() {
+                return ExitCode::FAILURE;
+            }
+            println!("memory-docs-enable-v1");
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(target_os = "linux")]
+        Some("--commit-docs-enable") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd.as_deref().and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| docs_enable_wire::run(fd, 1, io::stdout().lock())).is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--docs-enable-capability-v2") => {
+            if args.next().is_some() {
+                return ExitCode::FAILURE;
+            }
+            println!("memory-docs-enable-v2");
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(target_os = "linux")]
+        Some("--normalize-docs-enable") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd.as_deref().and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| docs_enable_wire::run(fd, 2, io::stdout().lock())).is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
+        Some("--docs-ready-writer-capability-v1") => {
+            if args.next().is_some() {
+                return ExitCode::FAILURE;
+            }
+            println!("memory-docs-ready-writer-v1");
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(target_os = "linux")]
+        Some("--refresh-sync-docs-ready") => {
+            let fd = args.next();
+            return if args.next().is_none()
+                && fd.as_deref().and_then(std::ffi::OsStr::to_str)
+                    .and_then(|fd| docs_ready_inventory_wire::run(fd, io::stdout().lock())).is_some()
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        #[cfg(target_os = "linux")]
         Some("--confirm-docs-write") => {
             let fd = args.next();
             return if args.next().is_none()
@@ -832,7 +1028,8 @@ fn main() -> ExitCode {
             mode @ ("--plan-cleanup"
             | "--reconcile-receipt"
             | "--inventory-readiness"
-            | "--queue-order"),
+            | "--queue-order"
+            | "--upload-holds"),
         ) => {
             if args.next().is_some() {
                 return ExitCode::FAILURE;
@@ -843,6 +1040,7 @@ fn main() -> ExitCode {
                 "--plan-cleanup" => cleanup_wire::run(input, output),
                 "--reconcile-receipt" => reconcile_receipt(input, output),
                 "--queue-order" => queue_order_wire::run(input, output),
+                "--upload-holds" => queue_order_wire::run_holds(input, output),
                 _ => inventory_receipt(input, output),
             };
             return if result.is_some() {

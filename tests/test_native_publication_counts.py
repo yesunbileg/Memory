@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_store import conversation
@@ -136,7 +137,11 @@ def test_real_current_publication_count_invokes_native(binary, tmp_path, monkeyp
             return result
 
         monkeypatch.setattr(_native_helpers, "bundled_helper", lambda _: binary)
-        monkeypatch.setattr(publication.subprocess, "run", run)
+        monkeypatch.setattr(
+            publication,
+            "subprocess",
+            SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
+        )
 
         def forbidden(_):
             pytest.fail("portable count route ran after native success")
@@ -181,7 +186,11 @@ def test_python_receipt_refusal_and_legacy_fallback(tmp_path, monkeypatch):
                 args, 0, json.dumps([4, "0" * 64, [[chat, 1]]]).encode(), b""
             )
 
-        monkeypatch.setattr(publication.subprocess, "run", run)
+        monkeypatch.setattr(
+            publication,
+            "subprocess",
+            SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
+        )
         assert publication.published_message_counts(store, sources) == {chat: 20}
         assert len(calls) == 1
 

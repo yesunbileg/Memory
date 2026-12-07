@@ -5,9 +5,10 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    io::Read,
+    os::unix::{ffi::OsStringExt, fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
 };
 
 use super::{
@@ -17,6 +18,8 @@ use super::{
 
 #[path = "automatic_idle.rs"]
 mod automatic_idle;
+#[path = "browser_connect.rs"]
+mod browser_connect;
 #[path = "docs_recovery.rs"]
 mod docs_recovery;
 #[path = "local_lifecycle_hook.rs"]
@@ -30,7 +33,10 @@ mod protected_backup;
 
 enum Request {
     AutoDisable,
+    AutoEnable,
     AutoStatus,
+    CodexCollect(PathBuf),
+    OpenCodeCollect(PathBuf),
     AutomaticIdle,
     DocsRecovery(Option<String>),
     Backup(PathBuf),
@@ -90,6 +96,56 @@ fn init_request(args: &[OsString]) -> Option<Request> {
     Some(Request::Init { notebook, storage })
 }
 
+// Admit the caller's explicit current home without consulting the passwd
+// database or expanding named users. The ordinary owner and no-replace
+// publication checks still run on the resulting archive paths.
+fn archive_home_path(path: &Path) -> Option<PathBuf> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if !bytes.starts_with(b"~") {
+        return Some(path.to_path_buf());
+    }
+    let tail = if bytes == b"~" {
+        &b""[..]
+    } else {
+        bytes.strip_prefix(b"~/")?
+    };
+    let home = PathBuf::from(env::var_os("HOME")?);
+    if !home.is_absolute()
+        || home.components().any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let start = tail
+        .iter()
+        .position(|&byte| byte != b'/')
+        .unwrap_or(tail.len());
+    let tail = PathBuf::from(OsString::from_vec(tail[start..].to_vec()));
+    if tail.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return None;
+    }
+    Some(home.join(tail).components().collect())
+}
+
+fn collect_request(platform: &OsString, options: &[OsString]) -> Option<Request> {
+    let source = match options {
+        [source] => source,
+        [source, account] if account == "--account=local" => source,
+        [account, source] if account == "--account=local" => source,
+        [source, flag, account] if flag == "--account" && account == "local" => source,
+        [flag, account, source] if flag == "--account" && account == "local" => source,
+        _ => return None,
+    };
+    if source.is_empty() || source.as_encoded_bytes().starts_with(b"-") {
+        return None;
+    }
+    let source = archive_home_path(Path::new(source))?;
+    match platform.to_str()? {
+        "codex" => Some(Request::CodexCollect(source)),
+        "opencode" => Some(Request::OpenCodeCollect(source)),
+        _ => None,
+    }
+}
+
 fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
     let default = env::var_os("AI_MEMORY_DB").unwrap_or_else(|| "data/conversations.sqlite".into());
     let (database, tail): (OsString, &[OsString]) = match args {
@@ -99,10 +155,7 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
         }
         _ => (default, args),
     };
-    if database.is_empty()
-        || database.as_encoded_bytes().starts_with(b"-")
-        || database.as_encoded_bytes().starts_with(b"~")
-    {
+    if database.is_empty() || database.as_encoded_bytes().starts_with(b"-") {
         return None;
     }
     let read = match tail {
@@ -111,15 +164,15 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
         [auto] if auto == "auto" => Request::AutoStatus,
         [auto, status] if auto == "auto" && status == "status" => Request::AutoStatus,
         [auto, off] if auto == "auto" && off == "off" => Request::AutoDisable,
+        [auto, on] if auto == "auto" && on == "on" => Request::AutoEnable,
         [backup, destination]
             if backup == "backup"
                 && !destination.is_empty()
-                && !destination.as_encoded_bytes().starts_with(b"-")
-                && !destination.as_encoded_bytes().starts_with(b"~") =>
+                && !destination.as_encoded_bytes().starts_with(b"-") =>
         {
-            let chosen = Path::new(destination);
-            let path = absolute_file(chosen).ok()?;
-            if path != env::current_dir().ok()?.join(chosen) || path.to_str().is_none() {
+            let chosen = archive_home_path(Path::new(destination))?;
+            let path = absolute_file(&chosen).ok()?;
+            if path != env::current_dir().ok()?.join(&chosen) || path.to_str().is_none() {
                 return None;
             }
             Request::Backup(path)
@@ -127,12 +180,11 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
         [restore, source]
             if restore == "restore"
                 && !source.is_empty()
-                && !source.as_encoded_bytes().starts_with(b"-")
-                && !source.as_encoded_bytes().starts_with(b"~") =>
+                && !source.as_encoded_bytes().starts_with(b"-") =>
         {
-            let chosen = Path::new(source);
-            let path = absolute_file(chosen).ok()?;
-            if path != env::current_dir().ok()?.join(chosen) {
+            let chosen = archive_home_path(Path::new(source))?;
+            let path = absolute_file(&chosen).ok()?;
+            if path != env::current_dir().ok()?.join(&chosen) {
                 return None;
             }
             Request::Restore(path)
@@ -155,6 +207,9 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
                 flag.to_str()?.strip_prefix("--segment-id=")?.to_owned(),
             ))
         }
+        [collect, platform, options @ ..] if collect == "collect" => {
+            collect_request(platform, options)?
+        }
         [status] if status == "status" => Request::Status,
         [show, id]
             if show == "show" && !id.is_empty() && !id.as_encoded_bytes().starts_with(b"-") =>
@@ -163,7 +218,18 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
         }
         _ => return None,
     };
-    let path = Path::new(&database);
+    // Expand the archive path only for these owner-protected commands.
+    let path = if matches!(
+        read,
+        Request::Backup(_) | Request::Restore(_) | Request::CodexCollect(_) | Request::OpenCodeCollect(_)
+    ) {
+        archive_home_path(Path::new(&database))?
+    } else if database.as_encoded_bytes().starts_with(b"~") {
+        return None;
+    } else {
+        PathBuf::from(database)
+    };
+    let path = path.as_path();
     let database = if matches!(read, Request::Init { .. }) {
         let full = if path.is_absolute() {
             path.to_owned()
@@ -232,11 +298,43 @@ fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
             None
         };
     }
+    if let Request::CodexCollect(source) = &verb {
+        if !installed_scope {
+            return None;
+        }
+        return Some(match memory_rust_catalog::import_writer::codex_first_rollout::ordinary_cli_codex(
+            &database, source,
+        )? {
+            Ok(report) => output(&report, ExitCode::SUCCESS),
+            Err(_) => output(
+                b"{\"error\": {\"code\": \"codex_commit_unconfirmed\", \"message\": \"Inspect the archive before retrying this import.\"}}\n",
+                ExitCode::FAILURE,
+            ),
+        });
+    }
+    if let Request::OpenCodeCollect(source) = &verb {
+        if !installed_scope {
+            return None;
+        }
+        return Some(match memory_rust_catalog::import_writer::opencode_json_rollout::ordinary_cli_opencode(
+            &database, source,
+        )? {
+            Ok(report) => output(&report, ExitCode::SUCCESS),
+            Err("opencode_scope_refused") => output(
+                b"{\"error\": {\"code\": \"opencode_scope_refused\", \"message\": \"The existing archive did not match this donor batch; nothing was imported.\"}}\n",
+                ExitCode::FAILURE,
+            ),
+            Err(_) => output(
+                b"{\"error\": {\"code\": \"opencode_commit_unconfirmed\", \"message\": \"Inspect the archive before retrying this import.\"}}\n",
+                ExitCode::FAILURE,
+            ),
+        });
+    }
     // Admitting the archive and selecting a projection are separate. If a
     // selected archive changes during the read, do not open it via Python.
     let archive = live_show::ProtectedArchive::new(database.clone()).ok();
     match verb {
-        Request::Init { .. } | Request::Restore(_) | Request::AutomaticIdle => None,
+        Request::Init { .. } | Request::Restore(_) | Request::AutomaticIdle | Request::CodexCollect(_) | Request::OpenCodeCollect(_) => None,
         Request::AutoDisable if installed_scope => Some(
             match live_show::disable_cli_auto(&database, super::auto_projection)? {
                 Ok(report) => output(&report, ExitCode::SUCCESS),
@@ -246,7 +344,16 @@ fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
                 ),
             },
         ),
-        Request::AutoDisable => None,
+        Request::AutoEnable if installed_scope => Some(
+            match live_show::enable_cli_auto_idle(&database, super::auto_projection)? {
+                Ok(report) => output(&report, ExitCode::SUCCESS),
+                Err(_) => output(
+                    b"{\"error\":{\"code\":\"auto_enable_unconfirmed\",\"message\":\"Check automatic publication status before retrying.\"}}\n",
+                    ExitCode::FAILURE,
+                ),
+            },
+        ),
+        Request::AutoDisable | Request::AutoEnable => None,
         Request::Backup(destination) => {
             if archive.is_none() && !installed_scope {
                 return None;
@@ -332,8 +439,95 @@ fn trusted_script(path: &Path, uid: u32) -> bool {
     })
 }
 
+fn mcp_database(args: &[OsString], default: Option<OsString>) -> Option<PathBuf> {
+    match args {
+        [verb] if verb == "mcp" => Some(
+            default
+                .unwrap_or_else(|| "data/conversations.sqlite".into())
+                .into(),
+        ),
+        [flag, path, verb] if flag == "--db" && verb == "mcp" => Some(path.into()),
+        [flag, verb] if verb == "mcp" => Some(
+            OsString::from_vec(flag.as_encoded_bytes().strip_prefix(b"--db=")?.to_vec()).into(),
+        ),
+        _ => None,
+    }
+}
+
+fn trusted_mcp_elf(path: &Path, uid: u32) -> bool {
+    // The launcher never follows a helper found through PATH or a writable
+    // install ancestor. The trusted package owner is root or this user.
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.ancestors().any(|ancestor| {
+        !fs::symlink_metadata(ancestor).is_ok_and(|m| {
+            m.is_dir()
+                && (m.uid() == 0 || m.uid() == uid)
+                && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0)
+        })
+    }) || !trusted_script(path, uid)
+    {
+        return false;
+    }
+    // A Python/shell shim is never a candidate for this explicit native
+    // route. A packaged binary copied from the wheel is one normal file.
+    fs::File::open(path).is_ok_and(|mut file| {
+        let mut elf = [0; 4];
+        file.metadata().is_ok_and(|m| m.nlink() == 1)
+            && file.read_exact(&mut elf).is_ok()
+            && elf == *b"\x7fELF"
+    })
+}
+
+fn native_local_mcp(this: &Path, uid: u32, args: &[OsString]) -> Option<ExitCode> {
+    let preference = env::var_os("AI_MEMORY_MCP_LOCAL_CANDIDATE");
+    let strict = preference.as_deref() == Some("1".as_ref());
+    if preference.is_some() && !strict {
+        return None;
+    }
+    let db = mcp_database(args, env::var_os("AI_MEMORY_DB"))?;
+    let helper = this.with_file_name("memory-rust-mcp-isolated");
+    let archive = (!db.as_os_str().is_empty()
+        && !db.as_os_str().as_encoded_bytes().starts_with(b"-"))
+    .then(|| absolute_file(&db).ok())
+    .flatten()
+    .filter(|_| trusted_mcp_elf(&helper, uid));
+    if let Some(archive) = archive {
+        // Choose the runtime before consuming any MCP frame. Only the same
+        // protected Rust owner may admit the normal local route; configured
+        // or unsupported installations continue to their existing owner.
+        if !strict {
+            let admitted = Command::new(&helper)
+                .arg("--ordinary-local-check-v1")
+                .arg(&archive)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !admitted { return None; }
+        }
+        // Recheck the archive on entry. No compatibility fallback after
+        // selecting native, even if the binding changes between processes.
+        let _error = Command::new(helper)
+            .arg("--ordinary-local-v1")
+            .arg(archive)
+            .exec();
+    } else if !strict {
+        return None;
+    }
+    eprintln!("ai-memory: installed native local MCP command unavailable.");
+    Some(ExitCode::from(78))
+}
+
 pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     let this = env::current_exe().ok()?;
+    if this.file_name().is_some_and(|name| name == "memory-rust-cli") {
+        if let Some(code) = migration_preview::try_owner(args) {
+            return Some(code);
+        }
+    }
     if this.file_name().is_none_or(|name| name != "ai-memory") {
         return None;
     }
@@ -341,6 +535,9 @@ pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     // A wheel installs these siblings in the same trust boundary. Never
     // consult PATH, the current directory, or the chosen archive to execute.
     let uid = rustix::process::geteuid().as_raw();
+    if let Some(code) = native_local_mcp(&this, uid, args) {
+        return Some(code);
+    }
     let acceptable = trusted_script(&shim, uid);
     // The other installed binary identifies the full native wheel even if
     // the compatibility script was removed. A copied standalone reader
@@ -348,6 +545,12 @@ pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     let installed_scope =
         acceptable || trusted_script(&this.with_file_name("memory-rust-mcp-isolated"), uid);
     if installed_scope {
+        if acceptable {
+            let host = this.with_file_name("memory-rust-native-discovery");
+            if let Some(code) = browser_connect::try_run(args, &shim, &host, uid) {
+                return Some(code);
+            }
+        }
         if let Some(code) =
             local_lifecycle_hook::try_run(args, acceptable.then_some(shim.as_path()))
         {
@@ -386,6 +589,30 @@ mod init_tests {
     }
 
     #[test]
+    fn mcp_scope_only_matches_the_stock_invocations() {
+        let command = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        let default = Some("chosen-default.sqlite".into());
+        assert_eq!(
+            mcp_database(&command(&["mcp"]), default),
+            Some("chosen-default.sqlite".into()),
+        );
+        for pair in [
+            ["--db", "non-default.sqlite", "mcp"].as_slice(),
+            ["--db=non-default.sqlite", "mcp"].as_slice(),
+        ] {
+            assert_eq!(
+                mcp_database(&command(pair), None),
+                Some("non-default.sqlite".into()),
+            );
+        }
+        assert!(mcp_database(&command(&["mcp", "--help"]), None).is_none());
+        assert!(mcp_database(&command(&["--db", "x", "status"]), None).is_none());
+        let encoded = OsString::from_vec(b"--db=fixture-\xff".to_vec());
+        let path = mcp_database(&[encoded, "mcp".into()], None).unwrap();
+        assert_eq!(path.as_os_str().as_encoded_bytes(), b"fixture-\xff");
+    }
+
+    #[test]
     fn init_accepts_attached_and_mixed_notebook_options() {
         for options in [
             ["--notebook-id", "synthetic-notebook"].as_slice(),
@@ -420,5 +647,63 @@ mod init_tests {
         ] {
             assert!(parse(options).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_browser_route_test {
+    use super::*;
+
+    #[test]
+    fn candidate_accepts_only_supported_connect_and_explicit_repair_arguments() {
+        fn matches_command(args: &[&str]) -> bool {
+            browser_connect::parse(&args.iter().map(OsString::from).collect::<Vec<_>>()).is_some()
+        }
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(matches_command(&["connect", "--extension-id", id]));
+        assert!(matches_command(&[
+            "--db",
+            "archive",
+            "connect",
+            "--browser",
+            "chromium",
+            "--extension-id",
+            id
+        ]));
+        assert!(matches_command(&[
+            "connect",
+            "--extension-id",
+            id,
+            "--repair-native"
+        ]));
+        assert!(!matches_command(&[
+            "connect",
+            "--repair-native",
+            "--extension-id",
+            id,
+            "--repair-native"
+        ]));
+        assert!(!matches_command(&["connect", "--repair-native"]));
+        assert!(!matches_command(&[
+            "connect",
+            "--extension-id",
+            id,
+            "--extension-id",
+            id
+        ]));
+        assert!(!matches_command(&[
+            "connect",
+            "--extension-id",
+            id,
+            "--port",
+            "8080"
+        ]));
+        assert!(!matches_command(&[
+            "connect",
+            "--extension-id",
+            id,
+            "--browser",
+            ""
+        ]));
     }
 }

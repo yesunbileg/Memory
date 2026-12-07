@@ -11,6 +11,8 @@ mod terminal_search_casefold;
 
 pub const MAX_ITEMS: usize = 50;
 const MAX_BODY_CHARS: usize = 2_048;
+#[doc(hidden)]
+pub const BODY_CHUNK_CHARS: usize = MAX_BODY_CHARS;
 const MAX_BACK_PAGES: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +203,16 @@ pub struct MessageRequest {
     pub after_sequence: i64,
 }
 
+#[doc(hidden)]
+pub struct BodyChunk {
+    pub chat_id: String,
+    pub revision: i64,
+    pub message_id: String,
+    pub sequence: i64,
+    pub start: usize,
+    pub total: usize,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     LoadMessages(MessageRequest),
@@ -244,10 +256,12 @@ impl ChatRow {
 }
 
 struct Message {
+    id: String,
     sequence: i64,
     role: &'static str,
     text: String,
     clipped: bool,
+    span: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -346,6 +360,18 @@ impl ChatNavigator {
         self.reader.is_some()
     }
 
+    /// A highlighted row is not an active chat until its transcript was
+    /// loaded successfully under the selected revision.
+    #[doc(hidden)]
+    pub fn opened_chat(&self) -> Option<(&str, i64)> {
+        let reader = self.reader.as_ref()?;
+        if reader.failed || reader.pending.is_some() {
+            return None;
+        }
+        let row = self.chats.get(self.selected)?;
+        Some((&row.id, row.revision))
+    }
+
     pub fn selected_revision(&self) -> Option<i64> {
         self.chats.get(self.selected).map(|row| row.revision)
     }
@@ -416,11 +442,76 @@ impl ChatNavigator {
         None
     }
 
+    #[doc(hidden)]
+    pub fn adjacent_chunk(&self, forward: bool) -> Option<BodyChunk> {
+        let chat = self.chats.get(self.selected)?;
+        let reader = self.reader.as_ref()?;
+        if reader.failed || reader.pending.is_some() {
+            return None;
+        }
+        let message = reader.page.messages.get(reader.message)?;
+        let (current, total) = message.span?;
+        let start = if forward {
+            let next = current.checked_add(BODY_CHUNK_CHARS)?;
+            (next < total).then_some(next)?
+        } else {
+            current.checked_sub(BODY_CHUNK_CHARS)?
+        };
+        Some(BodyChunk {
+            chat_id: chat.id.clone(),
+            revision: chat.revision,
+            message_id: message.id.clone(),
+            sequence: message.sequence,
+            start,
+            total,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn load_chunk(&mut self, chunk: &BodyChunk, body: &str) -> Result<(), &'static str> {
+        let bad = "invalid_message_chunk";
+        let chat = self.chats.get(self.selected).ok_or(bad)?;
+        let reader = self.reader.as_mut().ok_or(bad)?;
+        let message = reader.page.messages.get_mut(reader.message).ok_or(bad)?;
+        if chat.id != chunk.chat_id
+            || chat.revision != chunk.revision
+            || message.id != chunk.message_id
+            || message.sequence != chunk.sequence
+            || message.span.map(|(_, total)| total) != Some(chunk.total)
+            || chunk.start >= chunk.total
+            || body.chars().count() != (chunk.total - chunk.start).min(BODY_CHUNK_CHARS)
+        {
+            return Err(bad);
+        }
+        message.text = sanitized(body).0;
+        message.span = Some((chunk.start, chunk.total));
+        reader.body_scroll = 0;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn refuse_chunk(&mut self) {
+        if let Some(reader) = &mut self.reader {
+            reader.page.messages.clear();
+            reader.page.next = None;
+            reader.failed = true;
+        }
+    }
+
     /// Consume the v1 envelope for the pending request. Never display unexpected data.
     pub fn load_messages(&mut self, response: &Value) -> Result<(), &'static str> {
+        self.load_message_page(response, false)
+    }
+
+    #[doc(hidden)]
+    pub fn load_message_prefixes(&mut self, response: &Value) -> Result<(), &'static str> {
+        self.load_message_page(response, true)
+    }
+
+    fn load_message_page(&mut self, response: &Value, prefixes: bool) -> Result<(), &'static str> {
         let reader = self.reader.as_mut().ok_or("no_pending_request")?;
         let (after, action) = reader.pending.ok_or("no_pending_request")?;
-        let page = read_page(response, &self.chats[self.selected].id, after)?;
+        let page = read_page(response, &self.chats[self.selected].id, after, prefixes)?;
         match action {
             PageMove::Open => reader.stack.clear(),
             PageMove::Next => reader.stack.push(reader.page.after),
@@ -551,6 +642,7 @@ fn read_page(
     response: &Value,
     expected_chat: &str,
     after: i64,
+    prefixes: bool,
 ) -> Result<LoadedPage, &'static str> {
     let bad = "invalid_message_page";
     if response["page_version"].as_u64() != Some(1)
@@ -576,20 +668,37 @@ fn read_page(
             Some("assistant") => "Assistant",
             _ => return Err(bad),
         };
-        if !row["id"].as_str().is_some_and(valid_message_id)
-            || !matches!(
-                row["kind"].as_str(),
-                Some("text" | "progress" | "thinking_summary")
-            )
-        {
+        let id = row["id"]
+            .as_str()
+            .filter(|id| valid_message_id(id))
+            .ok_or(bad)?;
+        if !matches!(
+            row["kind"].as_str(),
+            Some("text" | "progress" | "thinking_summary")
+        ) {
             return Err(bad);
         }
-        let (text, clipped) = sanitized(row["text"].as_str().ok_or(bad)?);
+        let body = row["text"].as_str().ok_or(bad)?;
+        let (text, clipped) = sanitized(body);
+        let span = if prefixes {
+            let total = row["body_chars"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(bad)?;
+            if clipped || body.chars().count() != total.min(BODY_CHUNK_CHARS) {
+                return Err(bad);
+            }
+            Some((0, total))
+        } else {
+            None
+        };
         messages.push(Message {
+            id: id.to_owned(),
             sequence,
             role,
             text,
             clipped,
+            span,
         });
         previous = sequence;
     }
@@ -678,6 +787,13 @@ fn render_reader(reader: &Reader, chat: &ChatRow, width: usize, height: usize) -
     }
     if let Some(message) = reader.page.messages.get(reader.message) {
         lines.push(format!("{} · message {}", message.role, message.sequence));
+        if let Some((offset, total)) = message.span.filter(|(_, total)| *total > BODY_CHUNK_CHARS) {
+            lines.push(format!(
+                "Chars {}-{total_end}/{total}  < >: chunk",
+                offset + 1,
+                total_end = (offset + BODY_CHUNK_CHARS).min(total),
+            ));
+        }
         let body = wrap(&message.text, width);
         let slots = height - lines.len() - 1;
         let start = reader.body_scroll.min(body.len().saturating_sub(slots));

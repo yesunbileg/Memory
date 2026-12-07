@@ -19,6 +19,10 @@ use super::{
     register_upload_wire::{after_claim, valid_id},
 };
 
+#[path = "../../native_sync_recovery/claim_attempt_binding.rs"]
+mod claim_attempt_binding;
+pub(super) use claim_attempt_binding::{AttemptBinding, unbound};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
@@ -35,6 +39,8 @@ struct Claim {
     snapshot_sha256: String,
     notebook_sha256: String,
     masking_policy: i64,
+    #[serde(default)]
+    attempt_binding: Option<AttemptBinding>,
 }
 
 pub(super) fn notebook_digest(db: &Connection) -> Option<String> {
@@ -65,7 +71,7 @@ fn claim(input: &Claim) -> Option<&'static str> {
         ids.len() == ids.iter().collect::<std::collections::HashSet<_>>().len()
             && ids.iter().all(|id| valid_id(id))
     };
-    if input.version != 1
+    if !matches!((input.version, input.attempt_binding.is_some()), (1, false) | (2, true))
         || input.job_id < 1
         || input.revision < 1
         || input.masking_policy != 3
@@ -90,6 +96,15 @@ fn claim(input: &Claim) -> Option<&'static str> {
         return None;
     }
     owner_transaction(&input.archive, input.device, input.inode, |tx| {
+        if let Some(binding) = &input.attempt_binding {
+            if !old.is_empty() || !binding.matches_claim(input.job_id, &input.segment,
+                input.revision, &input.title, &input.snapshot_sha256)?
+                || !binding.current(tx, input.job_id, false)? {
+                return Some(false);
+            }
+        } else if !unbound(tx, input.job_id)? {
+            return Some(false);
+        }
         if notebook_digest(tx)? != input.notebook_sha256
             || holds_new_claim(tx, &input.segment, input.masking_policy).ok()?
         {
@@ -135,10 +150,16 @@ fn claim(input: &Claim) -> Option<&'static str> {
         if old != observed {
             return Some(false);
         }
-        Some(tx.execute(
+        let changed = tx.execute(
             "UPDATE main.sync_jobs SET stage='uploading',old_source_ids=?2,prior_source_ids=?3,failure_phase=NULL WHERE id=?1",
             params![input.job_id,input.old_sources,input.prior_sources],
-        ).ok()? == 1)
+        ).ok()?;
+        if changed != 1 { return None; }
+        if let Some(binding) = &input.attempt_binding {
+            // Both writes commit together; insert conflict drops the owner tx.
+            binding.insert(tx, input.job_id)?;
+        }
+        Some(true)
     })
 }
 
@@ -149,6 +170,11 @@ fn settle_body(input: &Claim, source: &str, error: Option<&str>) -> Option<&'sta
         if notebook_digest(tx)? != input.notebook_sha256 {
             return Some(false);
         }
+        let binding_matches = match &input.attempt_binding {
+            Some(binding) => binding.current(tx, input.job_id, true)?,
+            None => unbound(tx, input.job_id)?,
+        };
+        if !binding_matches { return Some(false); }
         let snapshot: Option<Vec<u8>> = tx.query_row(
             "SELECT o.snapshot FROM main.sync_jobs j
              JOIN main.registered_sources r ON r.source_id=j.new_source_id
@@ -220,6 +246,7 @@ struct ArchiveSlot {
     device: u64,
     inode: u64,
     notebook_sha256: String,
+    bound: bool,
 }
 
 fn checked_slot(
@@ -231,7 +258,7 @@ fn checked_slot(
 ) -> Option<ArchiveSlot> {
     let input: Claim = read_request(fd, "/memfd:memory-claim-markdown (deleted)")?;
     if previous.is_some_and(|p| {
-        p.archive != input.archive
+        p.bound || input.attempt_binding.is_some() || p.archive != input.archive
             || p.device != input.device
             || p.inode != input.inode
             || p.notebook_sha256 != input.notebook_sha256
@@ -255,6 +282,7 @@ fn checked_slot(
         (input.device, input.inode),
         input.job_id,
         &input.notebook_sha256,
+        input.attempt_binding.as_ref(),
     )?;
     writeln!(out, "{{\"status\":\"{status}\",\"version\":1}}").ok()?;
     out.flush().ok()?;
@@ -286,6 +314,7 @@ fn checked_slot(
         device: input.device,
         inode: input.inode,
         notebook_sha256: input.notebook_sha256,
+        bound: input.attempt_binding.is_some(),
     })
 }
 

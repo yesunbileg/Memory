@@ -6,10 +6,20 @@ use super::{
 use crate::detector::prose_negative;
 use serde::Deserialize;
 
+#[path = "compact_prepare.rs"]
+mod compact_prepare;
 #[path = "publication_compare.rs"]
 mod publication_compare;
 #[path = "publication_counts.rs"]
 mod publication_counts;
+#[path = "webhook_policy.rs"]
+mod webhook_policy;
+#[path = "jwt_policy.rs"]
+mod jwt_policy;
+#[path = "query_policy.rs"]
+mod query_policy;
+#[path = "policy_batch.rs"]
+mod policy_batch;
 
 pub const MAX_OWNER_PACKET: usize = 16 * 1024 * 1024;
 
@@ -61,10 +71,23 @@ pub fn render_masked_owner_packet(input: &[u8]) -> Result<String, RenderError> {
     }
     let packet: Envelope = match serde_json::from_slice(input) {
         Ok(packet) => packet,
-        // Strict read-only publication envelopes emit only structural IDs/counts.
+        // Strict local preparation envelopes do not authorize publication.
         Err(_) => {
+            if let Ok(spans) = webhook_policy::scan_packet(input) {
+                return Ok(spans);
+            }
+            if let Ok(spans) = jwt_policy::scan_packet(input) {
+                return Ok(spans);
+            }
+            if let Ok(spans) = query_policy::scan_packet(input) {
+                return Ok(spans);
+            }
+            if let Ok(spans) = policy_batch::scan_packet(input) {
+                return Ok(spans);
+            }
             return publication_compare::compare_packet(input)
-                .or_else(|_| publication_counts::count_packet(input));
+                .or_else(|_| publication_counts::count_packet(input))
+                .or_else(|_| compact_prepare::prepare_packet(input));
         }
     };
     match packet.version {

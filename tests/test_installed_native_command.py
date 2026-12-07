@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,9 @@ def test_installed_native_entrypoint_can_run_without_compatibility_for_protected
             with Store(fresh, existing=True) as empty:
                 assert json.loads(made.stdout) == empty.status()
                 assert empty.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+                fresh_identity = empty.get_setting("archive_instance_id")
+                assert fresh_identity == uuid.UUID(hex=fresh_identity).hex
+                assert uuid.UUID(hex=fresh_identity).version == 4
             configured = tmp_path / "configured.sqlite"
             storage = tmp_path / "synthetic-auth-source.json"
             ready = subprocess.run(
@@ -80,6 +84,9 @@ def test_installed_native_entrypoint_can_run_without_compatibility_for_protected
             )
             assert not ready.stderr and not storage.exists()
             with Store(configured, existing=True) as owner:
+                configured_identity = owner.get_setting("archive_instance_id")
+                assert configured_identity != fresh_identity
+                assert uuid.UUID(hex=configured_identity).version == 4
                 assert owner.get_setting("notebook_id") == "synthetic-notebook"
                 assert owner.get_setting("storage_path") == str(storage)
                 assert json.loads(ready.stdout) == owner.status()
@@ -839,3 +846,48 @@ def test_installed_opencode_selected_source_matches_python(tmp_path, monkeypatch
     assert donor.read_bytes() == b"synthetic donor"
     assert alias.is_symlink() and directory_alias.is_symlink()
     assert not (project / "ses_missing.json").exists()
+
+
+@pytest.mark.skipif(
+    os.environ.get("AI_MEMORY_REQUIRE_NATIVE_COMMAND") != "1",
+    reason="run in the installed Rust-first Linux wheel",
+)
+@pytest.mark.parametrize("case", ["unbound", "bound_empty", "bound_due"])
+def test_installed_auto_enable_preserves_original_wake_path(tmp_path, case):
+    from ai_memory.segments import SegmentBuilder
+    from ai_memory.sync import SyncEngine
+
+    command = Path(sys.executable).absolute().parent / "ai-memory"
+    archive = tmp_path / "auto-enable.sqlite"
+    marker = tmp_path / "compatibility-entry"
+    tripwire = tmp_path / "tripwire"
+    tripwire.mkdir()
+    (tripwire / "sitecustomize.py").write_text(
+        f"import os, pathlib\npathlib.Path({str(marker)!r}).touch()\nos._exit(73)\n"
+    )
+    with Store(archive) as store:
+        if case != "unbound":
+            store.set_setting("notebook_id", "synthetic")
+        if case == "bound_due":
+            store.ingest(conversation(title="Idle enable wake fixture"))
+            builder = SegmentBuilder(store)
+            builder.build()
+            SyncEngine(store, builder, None, tmp_path / "sync")._enqueue()
+        before = list(store.connection.iterdump())
+        result = subprocess.run(
+            [command, "--db", archive, "auto", "on"],
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": str(tripwire)},
+            capture_output=True,
+            timeout=8,
+        )
+        if case == "bound_due":
+            assert result.returncode == 73 and marker.exists()
+            assert list(store.connection.iterdump()) == before
+        else:
+            assert result.returncode == 0 and not result.stderr and not marker.exists()
+            assert json.loads(result.stdout) == {
+                "automatic_publication": True,
+                "notebook_configured": case == "bound_empty",
+            }
+            assert store.get_setting("tui_auto_sync") is True

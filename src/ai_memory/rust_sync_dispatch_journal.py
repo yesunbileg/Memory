@@ -78,7 +78,18 @@ def native_dispatch(job, now, *, changed, review, hold, use_inprocess=False):
     if result is not None and result.keys() == {"version", "action"}:
         if result["action"] == "defer":
             return False
-        if result["action"] == "run" and not hold:
+        # The child has the same positive-receipt fence as the scalar path.
+        # A changed snapshot cannot accelerate a registered/uncertain job.
+        if (
+            result["action"] == "run"
+            and not hold
+            and stage < _STAGE_CODE["missing"]
+            and (
+                review
+                or job["next_attempt"] <= now
+                or (changed and stage < 2 and job["new_source_id"] is None)
+            )
+        ):
             return True
     return None
 
@@ -199,4 +210,113 @@ def native_failure(disposition, now, attempts, *, use_inprocess=False):
     # an in-range but too-early receipt would let a regression shorten backoff.
     if math.isfinite(deadline) and now < deadline == now + min(3600, 30 << min(attempts, 7)):
         return action, result["attempts"], deadline
+    return None
+
+
+class Predispatch(StrEnum):
+    RUN = "run"
+    DEFER = "defer"
+    REPORT_LOCAL_ONLY = "report_local_only"
+    REPORT_CUTOVER = "report_cutover"
+
+
+_PREDISPATCH_FLAGS = (
+    "local_only",
+    "lineage_held",
+    "report_cutover",
+    "automatic",
+    "automatic_review",
+    "review_required",
+    "uncertain_doc",
+    "recoverable_doc",
+    "registered",
+    "snapshot_changed",
+)
+
+
+def _predispatch_fence(stage, facts):
+    """Independent hard holds, not permission to send or resolve an attempt."""
+    if stage >= _STAGE_CODE["missing"]:
+        return Predispatch.DEFER
+    if facts["local_only"]:
+        return Predispatch.REPORT_LOCAL_ONLY
+    if stage < 2 and facts["lineage_held"]:
+        return Predispatch.REPORT_CUTOVER if facts["report_cutover"] else Predispatch.DEFER
+    if facts["automatic"] and facts["automatic_review"]:
+        return Predispatch.DEFER
+    return None
+
+
+def _predispatch_deadline(stage, now, deadline, facts):
+    return (
+        facts["review_required"]
+        or (not facts["automatic"] and facts["uncertain_doc"] and facts["recoverable_doc"])
+        or not deadline > now
+        or (stage < 2 and not facts["registered"] and facts["snapshot_changed"])
+    )
+
+
+def portable_predispatch(job, now, **facts):
+    stage = _STAGE_CODE.get(job["stage"], _STAGE_CODE["missing"])
+    return _predispatch_fence(stage, facts) or (
+        Predispatch.RUN
+        if _predispatch_deadline(stage, now, job["next_attempt"], facts)
+        else Predispatch.DEFER
+    )
+
+
+def _native_predispatch_scalar(stage, now_bits, deadline_bits, flags):
+    # Resolve the optional extension only through the existing pinned library.
+    from .rust_sync_inventory_inprocess import _call_slot
+
+    library = _call_slot(3)
+    if library is None:
+        return None
+    import ctypes
+
+    entry = getattr(library, "memory_inventory_predispatch_v1", None)
+    if entry is None:
+        return None
+    entry.argtypes = (ctypes.c_uint64,) * 4
+    entry.restype = ctypes.c_uint64
+    action = entry(stage, now_bits, deadline_bits, flags)
+    actions = tuple(Predispatch)
+    return actions[action] if action < len(actions) else None
+
+
+def native_predispatch(job, now, *, use_inprocess=False, **facts):
+    """Read-only Rust admission receipt bound to this still-selected job's facts."""
+    if facts.keys() != set(_PREDISPATCH_FLAGS) or any(
+        type(value) is not bool for value in facts.values()
+    ):
+        return None
+    try:
+        stage = _STAGE_CODE[job["stage"]]
+        now_bits = _bits(now)
+        deadline_bits = _bits(job["next_attempt"])
+    except (KeyError, OverflowError, TypeError, ValueError):
+        return None
+    action = None
+    if use_inprocess:
+        flags = sum(int(facts[name]) << bit for bit, name in enumerate(_PREDISPATCH_FLAGS))
+        action = _native_predispatch_scalar(stage, now_bits, deadline_bits, flags)
+    if action is None:
+        result = _receipt(
+            "predispatch", stage=stage, now_bits=now_bits, deadline_bits=deadline_bits, **facts
+        )
+        if result is None or result.keys() != {"version", "action"}:
+            return None
+        try:
+            action = Predispatch(result["action"])
+        except (TypeError, ValueError):
+            return None
+    # The live Python owner retains only hard fences and a positive receipt
+    # check. The helper cannot bypass a held lineage or widen retry eligibility.
+    fence = _predispatch_fence(stage, facts)
+    if fence is not None:
+        return action if action == fence else None
+    if action == Predispatch.DEFER:
+        return action
+    if action == Predispatch.RUN and _predispatch_deadline(stage, now, job["next_attempt"], facts):
+        return action
     return None

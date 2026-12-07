@@ -684,7 +684,7 @@ class Backend:
             fields = question if isinstance(question, dict) else {"profile": question}
             limits = {"profile": 256, "account": 256}
             if operation == "setup":
-                limits.update(mode=6, value=512)
+                limits.update(mode=6, value=512, native_guard=128)
             if any(
                 key not in limits
                 or not isinstance(value, str)

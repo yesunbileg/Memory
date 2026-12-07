@@ -110,6 +110,7 @@ pub(super) fn identity(meta: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i6
 struct ClosedSource {
     path: PathBuf,
     file: File,
+    directory_root: Option<PathBuf>,
 }
 
 impl ClosedSource {
@@ -144,7 +145,15 @@ impl ClosedSource {
             .map_err(|_| NO)?,
         );
 
-        Ok(Self { path, file })
+        Ok(Self { path, file, directory_root: None })
+    }
+
+    fn receipt_key(&self) -> Result<String> {
+        if let Some(root) = &self.directory_root {
+            let relative = self.path.file_name().and_then(|p| p.to_str()).ok_or(NO)?;
+            return Ok(format!("codex:local:{}:{relative}", root.to_str().ok_or(NO)?));
+        }
+        Ok(format!("codex:local:{}", self.path.to_str().ok_or(NO)?))
     }
 
     fn witness(&mut self) -> Result<(String, String)> {
@@ -338,7 +347,7 @@ pub(super) fn ranks(c: &crate::import::PreparedConversation<'_>) -> Result<(Stri
 /// Same archive type, but an independent local-only scope: local caches can
 /// exist, provider bindings and provider rows cannot. The separate
 /// configured policy is stricter about segment and provider state.
-fn unbound_scoped_state(tx: &Transaction<'_>, verify_schema: bool) -> Result<()> {
+pub(super) fn unbound_scoped_state(tx: &Transaction<'_>, verify_schema: bool) -> Result<()> {
     if verify_schema {
         super::opencode_configured_local::verify_canonical_schema(tx)?;
     }
@@ -499,6 +508,149 @@ fn validate_replay(
     Ok(())
 }
 
+/// Read-only verdict, not an import receipt or authorization to publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactCodexReplay {
+    VerifiedUnchanged,
+    NeedsLegacy,
+}
+
+fn replay_data_version(owner: &Connection) -> Result<i64> {
+    owner
+        .pragma_query_value(Some(rusqlite::DatabaseName::Main), "data_version", |r| {
+            r.get(0)
+        })
+        .map_err(storage)
+}
+
+fn replay_read_owner(owner: &Connection) -> Result<()> {
+    if !owner.is_autocommit()
+        || !owner
+            .is_readonly(rusqlite::DatabaseName::Main)
+            .map_err(storage)?
+    {
+        return Err(DetachedImportError::OwnerRequired);
+    }
+    Ok(())
+}
+
+fn read_exact_replay(
+    owner: &mut Connection,
+    file_key: &str,
+    fingerprint: &str,
+    records: &[Value],
+    final_donor_witness: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    replay_read_owner(owner)?;
+    let before = replay_data_version(owner)?;
+    let tx = owner
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(storage)?;
+    // Establish a main-database read snapshot before validating the owner.
+    tx.query_row("SELECT count(*) FROM main.sqlite_schema", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(storage)?;
+    crate::validate_live_owner(&tx).map_err(|_| NO)?;
+    // Deliberately only the unbound, canonical local scope. Do not broaden
+    // admission to configured/provider archives, indexed rollouts or aliases.
+    unbound_scoped_state(&tx, true)?;
+    scoped_source_checkpoints(&tx)?;
+    if !tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='import_failures' AND value='[]')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(storage)?
+    {
+        return Err(NO);
+    }
+    let metadata_key = format!("codex-source-conversations:{file_key}");
+    if !known_id(&tx, file_key, &metadata_key, fingerprint)? {
+        return Err(NO);
+    }
+    // Reuse the exact existing replay comparison; this checks committed
+    // conversation identity, all rows and clocks, ranks, order, membership,
+    // competing source claims, and absence of reconciliation obligations.
+    validate_replay(&tx, &metadata_key, records, true)?;
+    final_donor_witness()?;
+
+    // No commit or writer call. data_version inside a pinned snapshot can
+    // remain unchanged even when another connection commits; release first.
+    tx.rollback().map_err(storage)?;
+    if replay_data_version(owner)? != before {
+        return Err(NO);
+    }
+    Ok(())
+}
+
+fn replay_verdict(result: Result<()>) -> Result<ExactCodexReplay> {
+    match result {
+        Ok(()) => Ok(ExactCodexReplay::VerifiedUnchanged),
+        Err(DetachedImportError::RequiresReconciliation | DetachedImportError::UnsupportedState) => {
+            Ok(ExactCodexReplay::NeedsLegacy)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn probe_open_codex_replay(
+    owner: &mut Connection,
+    source: &mut ClosedSource,
+    fingerprint: &str,
+    content_sha256: &str,
+) -> Result<ExactCodexReplay> {
+    let result = (|| -> Result<()> {
+        replay_read_owner(owner)?;
+        let (binding, raw) = snapshot_rollout(source)?;
+        if binding.0 != fingerprint || binding.1 != content_sha256 {
+            return Err(NO);
+        }
+        // Decode only the exact bytes witnessed above, never caller-supplied
+        // normalized records that could describe a different donor.
+        let records = super::codex_rollout_decode::decode(&raw)?;
+        let file_key = format!("codex:local:{}", source.path.to_str().ok_or(NO)?);
+        read_exact_replay(owner, &file_key, fingerprint, &records, || {
+            if source.witness()? != binding {
+                return Err(NO);
+            }
+            Ok(())
+        })
+    })();
+    replay_verdict(result)
+}
+
+/// Probe an explicit closed Codex donor against already committed membership.
+/// The caller must retain the existing archive lease, secure read-only owner
+/// and archive inode/identity fence through consumption of this verdict.
+/// A fresh data_version check on this same owner is needed if consumption is
+/// deferred. It is evidence at the checked snapshot, not a durable receipt.
+/// No writer, ingestion, checkpoint repair, provider, or CLI dispatch here.
+/// NeedsLegacy is safe to route through the ordinary legacy path before any
+/// effects; an operational error is distinct from a supported exact replay.
+pub fn verify_exact_codex_replay(
+    owner: &mut Connection,
+    selected: &Path,
+    fingerprint: &str,
+    content_sha256: &str,
+) -> std::result::Result<ExactCodexReplay, DetachedImportError> {
+    replay_read_owner(owner)?;
+    let source = (|| -> Result<ClosedSource> {
+        private_ancestors(selected.parent().ok_or(NO)?)?;
+        ClosedSource::open(selected.to_path_buf())
+    })();
+    match source {
+        Ok(mut source) => probe_open_codex_replay(owner, &mut source, fingerprint, content_sha256),
+        Err(NO) => Ok(ExactCodexReplay::NeedsLegacy),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+#[path = "codex_exact_replay_tests.rs"]
+mod codex_exact_replay_tests;
+
 fn utc_millis(clock: &str) -> Option<i64> {
     let clock_bytes = clock.as_bytes();
     if clock_bytes.len() != 24 {
@@ -530,7 +682,14 @@ fn append_exact(
     records: &[Value],
     scoped: bool,
 ) -> Result<Value> {
-    if old_fingerprint == new_fingerprint || !known_id(tx, file_key, metadata_key, old_fingerprint)?
+    let valid_fingerprint = |value: &str| {
+        value.len() == 64
+            && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !valid_fingerprint(old_fingerprint)
+        || !valid_fingerprint(new_fingerprint)
+        || old_fingerprint == new_fingerprint
+        || !known_id(tx, file_key, metadata_key, old_fingerprint)?
     {
         return Err(NO);
     }
@@ -550,32 +709,35 @@ fn append_exact(
         .as_array_mut()
         .ok_or(NO)?
         .truncate(count);
-    let old_clock: Option<String> = tx
+    let (old_clock, revision): (Option<String>, i64) = tx
         .query_row(
-            "SELECT updated_at FROM main.conversations WHERE id=?1",
+            "SELECT updated_at,revision FROM main.conversations WHERE id=?1",
             [&c.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(storage)?
         .ok_or(NO)?;
+    let next_revision = revision.checked_add(1).filter(|_| revision >= 1).ok_or(NO)?;
+    // A longer capture with the same maximum clock is still a suffix, but
+    // must not hide a backdated message. Admit canonical UTC clocks only.
+    let old = old_clock.as_deref().and_then(utc_millis).ok_or(NO)?;
+    let new = c.updated_at.and_then(utc_millis).ok_or(NO)?;
+    if new < old {
+        return Err(NO);
+    }
+    let mut latest = old;
+    for (offset, message) in c.messages[count..].iter().enumerate() {
+        let clock = message.timestamp.and_then(utc_millis).ok_or(NO)?;
+        if clock < latest || (new > old && offset == 0 && clock == old) {
+            return Err(NO);
+        }
+        latest = clock;
+    }
+    if latest != new {
+        return Err(NO);
+    }
     if old_clock.as_deref() != c.updated_at {
-        let old = old_clock.as_deref().and_then(utc_millis).ok_or(NO)?;
-        let new = c.updated_at.and_then(utc_millis).ok_or(NO)?;
-        if new <= old {
-            return Err(NO);
-        }
-        let mut latest = old;
-        for (offset, message) in c.messages[count..].iter().enumerate() {
-            let clock = message.timestamp.and_then(utc_millis).ok_or(NO)?;
-            if clock < latest || (offset == 0 && clock == old) {
-                return Err(NO);
-            }
-            latest = clock;
-        }
-        if latest != new {
-            return Err(NO);
-        }
         previous["updated_at"] = json!(old_clock);
     }
     // The original clock reconstructs each old version according to the same
@@ -584,6 +746,20 @@ fn append_exact(
     // At equal clocks the new longer order wins; at canonical newer clocks the
     // new clock sorts above the old one with the exact same full ID prefix.
     validate_replay(tx, metadata_key, &[previous], scoped)?;
+    // Scoped archives may contain unrelated checkpoints. A dangling receipt
+    // for a proposed new message is not ours to overwrite, even if its
+    // value happens to match. The IMMEDIATE transaction pins this admission.
+    let mut exists = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.checkpoints WHERE key=?1)")
+        .map_err(storage)?;
+    for m in &c.messages[count..] {
+        for key in [format!("codex-message-rank:{}", m.id), format!("message-version:{}", m.id)] {
+            if exists.query_row([key], |r| r.get::<_, bool>(0)).map_err(storage)? {
+                return Err(NO);
+            }
+        }
+    }
+    drop(exists);
     let (rank, order) = ranks(&c)?;
     let receipt = |key: &str, value: &str| -> Result<()> {
         tx.execute(
@@ -609,11 +785,14 @@ fn append_exact(
             receipt(&format!("message-version:{}", m.id), clock)?;
         }
     }
-    tx.execute(
-        "UPDATE main.conversations SET updated_at=?2,revision=revision+1 WHERE id=?1",
-        params![c.id, c.updated_at],
+    let changed = tx.execute(
+        "UPDATE main.conversations SET updated_at=?2,revision=?3 WHERE id=?1 AND revision=?4",
+        params![c.id, c.updated_at, next_revision, revision],
     )
     .map_err(storage)?;
+    if changed != 1 {
+        return Err(NO);
+    }
     if scoped {
         tx.execute(
             "UPDATE main.segments SET content_hash='' WHERE state='open' AND id IN (
@@ -635,6 +814,10 @@ fn append_exact(
         "sources_without_visible_messages":0,"failed_files":0,"file_failures":[]}),
     )
 }
+
+#[cfg(test)]
+#[path = "codex_suffix_append_tests.rs"]
+mod suffix_append_tests;
 
 fn collect_first(
     owner: &mut Connection,
@@ -684,9 +867,10 @@ fn collect_first(
         return Err(NO);
     }
 
-    let file_key = format!("codex:local:{}", src.path.to_str().ok_or(NO)?);
+    let file_key = src.receipt_key()?;
     let metadata_key = format!("codex-source-conversations:{file_key}");
     let report;
+    let is_append = packet.append_from.is_some();
     if let Some(old_fingerprint) = packet.append_from {
         if packet.fresh_only || packet.replay_only {
             return Err(NO);
@@ -815,6 +999,12 @@ fn collect_first(
     if packet.scoped_local {
         scoped_source_checkpoints(&tx)?;
     }
+    // An append must still describe the same closed donor after the final
+    // archive/scope guard, not just before it. Refuse and roll back any late
+    // mutation observed here. This is not a lock against a hostile writer.
+    if is_append && src.witness()? != wanted {
+        return Err(NO);
+    }
     tx.commit()
         .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
     Ok(report)
@@ -931,6 +1121,50 @@ fn smoke_codex_first_rollout_helper() {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DirectorySource {
+    root: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl DirectorySource {
+    fn check(&self, source: &Path) -> Result<()> {
+        // The basename fingerprint is exactly the ordinary relative-path
+        // fingerprint only for a direct child. Never accept a caller key.
+        if source.parent() != Some(self.root.as_path())
+            || self.root.canonicalize().ok().as_deref() != Some(self.root.as_path())
+            || self.root.ancestors().any(|p| matches!(
+                p.file_name().and_then(|n| n.to_str()), Some("sessions" | "archived_sessions")
+            ))
+        {
+            return Err(NO);
+        }
+        private_ancestors(&self.root)?;
+        let meta = fs::symlink_metadata(&self.root).map_err(|_| NO)?;
+        if !meta.is_dir() || meta.uid() != geteuid().as_raw()
+            || meta.mode() & 0o7777 != 0o700
+            || (meta.dev(), meta.ino()) != (self.device, self.inode)
+        {
+            return Err(NO);
+        }
+        // Match the portable sidecar candidate range, conservatively refusing
+        // even broken or unsupported candidates. Check again before commit.
+        for n in 1..=128 {
+            match fs::symlink_metadata(self.root.join(format!("state_{n}.sqlite"))) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(NO),
+            }
+        }
+        let after = fs::symlink_metadata(&self.root).map_err(|_| NO)?;
+        if (after.dev(), after.ino()) != (self.device, self.inode) {
+            return Err(NO);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkerRequest {
     version: u8,
     archive: PathBuf,
@@ -949,6 +1183,8 @@ struct WorkerRequest {
     configured_local: Option<String>,
     #[serde(default)]
     scoped_local: bool,
+    #[serde(default)]
+    directory: Option<DirectorySource>,
     normalized: Vec<Value>,
 }
 
@@ -1198,6 +1434,10 @@ pub fn run_private_prepare(fd: &str) -> std::result::Result<Value, &'static str>
 
 fn worker(fd: &str) -> Result<Value> {
     let bytes = sealed_archive_packet(fd, "memory-codex-first-packet")?;
+    // The indexed metadata writer has a disjoint sealed request schema.
+    if let Ok(request) = serde_json::from_slice::<super::indexed_codex_refresh::Request>(&bytes) {
+        return super::indexed_codex_refresh::run(request);
+    }
     let request: WorkerRequest = serde_json::from_slice(&bytes).map_err(|_| NO)?;
     let check_archive = || check_archive_path(&request.archive, (request.device, request.inode));
     if request.version != 1
@@ -1215,6 +1455,15 @@ fn worker(fd: &str) -> Result<Value> {
     check_archive()?;
     private_ancestors(request.source.parent().ok_or(NO)?)?;
     let mut source = ClosedSource::open(request.source.clone())?;
+    if let Some(directory) = &request.directory {
+        if !request.scoped_local || request.configured_local.is_some() || request.replay_only
+            || request.fresh_only == request.append_from.is_some()
+        {
+            return Err(NO);
+        }
+        directory.check(&request.source)?;
+        source.directory_root = Some(directory.root.clone());
+    }
     let mut owner = Connection::open_with_flags(
         &request.archive,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -1245,7 +1494,13 @@ fn worker(fd: &str) -> Result<Value> {
             #[cfg(test)]
             wait_after_commit: false,
         },
-        |_| check_archive(),
+        |_| {
+            check_archive()?;
+            if let Some(directory) = &request.directory {
+                directory.check(&request.source)?;
+            }
+            Ok(())
+        },
         || {},
     )?;
     owner
@@ -1253,6 +1508,222 @@ fn worker(fd: &str) -> Result<Value> {
         .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
     check_archive().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
     Ok(json!({"version":1,"result":result}))
+}
+
+/// Ordinary owner for one closed local rollout: first write, committed
+/// exact replay, or monotonic suffix append. Compatibility is eligible only
+/// before write effects or after a proved rollback.
+pub fn ordinary_cli_codex(
+    archive: &Path,
+    argument: &Path,
+) -> Option<std::result::Result<Vec<u8>, &'static str>> {
+    if geteuid().as_raw() == 0
+        || [
+            "AI_MEMORY_RUST_CODEX_FIRST_BINARY",
+            "AI_MEMORY_RUST_CODEX_FIRST_BINARY_SHA256",
+            "AI_MEMORY_RUST_CODEX_FIRST_SOURCE_SHA256",
+        ]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let identity = fs::symlink_metadata(archive)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))?;
+    check_archive_file(archive, identity).ok()?;
+    let selected = select_explicit_codex_source(argument).ok()?;
+    private_ancestors(selected.parent()?).ok()?;
+    let path = closed_companion(archive, ".sync.lock");
+    let lease = open(
+        &path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .ok()?;
+    let lease_info = rustix::fs::fstat(&lease).ok()?;
+    let verify_path = || {
+        check_archive_file(archive, identity)?;
+        let named = fs::symlink_metadata(&path).map_err(|_| NO)?;
+        if !private_file(&named)
+            || (named.dev(), named.ino()) != (lease_info.st_dev, lease_info.st_ino)
+        {
+            return Err(NO);
+        }
+        Ok(())
+    };
+    verify_path().ok()?;
+    flock(&lease, FlockOperation::NonBlockingLockExclusive).ok()?;
+    verify_path().ok()?;
+    let mut owner = Connection::open_with_flags(
+        archive,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    owner.busy_timeout(Duration::from_millis(250)).ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    owner.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline));
+    owner
+        .execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;",
+        )
+        .ok()?;
+    write_settings(&owner, "wal").ok()?;
+    let snapshot = owner.transaction().ok()?;
+    offline_state(&snapshot).ok()?;
+    let empty = snapshot
+        .query_row(
+            "SELECT NOT (EXISTS(SELECT 1 FROM main.conversations)
+          OR EXISTS(SELECT 1 FROM main.messages)
+          OR EXISTS(SELECT 1 FROM main.checkpoints)
+          OR EXISTS(SELECT 1 FROM main.settings WHERE key='import_failures' AND value<>'[]'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .ok()?;
+    snapshot.rollback().ok()?;
+    if !empty {
+        // A repeated, byte-identical rollout can finish in Rust under the
+        // same lease, but must never use the archive's writable connection.
+        verify_path().ok()?;
+        let mut reader = Connection::open_with_flags(
+            archive,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ).ok()?;
+        reader.busy_timeout(Duration::from_millis(250)).ok()?;
+        reader.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;").ok()?;
+        reader.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline));
+        let mut donor = ClosedSource::open(selected).ok()?;
+        let (fingerprint, sha256) = donor.witness().ok()?;
+        let before = replay_data_version(&reader).ok()?;
+        match probe_open_codex_replay(&mut reader, &mut donor, &fingerprint, &sha256).ok()? {
+            ExactCodexReplay::NeedsLegacy => {
+                reader.close().ok()?;
+                return ordinary_cli_append(
+                    owner, donor, (fingerprint, sha256), &verify_path,
+                );
+            }
+            ExactCodexReplay::VerifiedUnchanged => {}
+        }
+        if donor.witness().ok()? != (fingerprint, sha256)
+            || replay_data_version(&reader).ok()? != before
+        {
+            return None;
+        }
+        verify_path().ok()?;
+        return Some(report_bytes(&json!({
+            "imported_conversations":0,"conversation_ids":[],"unchanged":true,
+            "sources_without_visible_messages":0,"failed_files":0,"file_failures":[]
+        })));
+    }
+    verify_path().ok()?;
+
+    let mut source = ClosedSource::open(selected).ok()?;
+    let ((fingerprint, content_sha256), raw) = snapshot_rollout(&mut source).ok()?;
+    let normalized = super::codex_rollout_decode::decode(&raw).ok()?;
+    ranks(&reviewed(&normalized).ok()?).ok()?;
+
+    const UNCONFIRMED: &str = "codex_commit_unconfirmed";
+    let result = collect_first(
+        &mut owner,
+        &mut source,
+        Packet {
+            fingerprint,
+            content_sha256,
+            normalized: Some(normalized),
+            fresh_only: true,
+            replay_only: false,
+            append_from: None,
+            configured_local: None,
+            scoped_local: false,
+            #[cfg(test)]
+            wait_after_writes: false,
+            #[cfg(test)]
+            wait_after_commit: false,
+        },
+        |_| verify_path(),
+        || {},
+    );
+    Some((|| {
+        let result = result.map_err(|_| UNCONFIRMED)?;
+        owner.close().map_err(|_| UNCONFIRMED)?;
+        verify_path().map_err(|_| UNCONFIRMED)?;
+        // The existing installed worker returns a sorted object, and the
+        // Python frontend preserves that order in its pretty JSON stdout.
+        // Keep it here even though the portable adapter orders keys differently.
+        report_bytes(&result)
+    })())
+}
+
+// The caller retains the same archive lease through the native operation
+// and the fallback decision. Only a proved rollback can turn unsupported native append back
+// into a compatibility-path admission; COMMIT uncertainty is terminal.
+fn ordinary_cli_append(
+    mut owner: Connection,
+    mut donor: ClosedSource,
+    expected: (String, String),
+    verify_path: impl Fn() -> Result<()>,
+) -> Option<std::result::Result<Vec<u8>, &'static str>> {
+    const UNCONFIRMED: &str = "codex_commit_unconfirmed";
+    let (binding, raw) = snapshot_rollout(&mut donor).ok()?;
+    if binding != expected {
+        return None;
+    }
+    let records = super::codex_rollout_decode::decode(&raw).ok()?;
+    let file_key = format!("codex:local:{}", donor.path.to_str()?);
+    let metadata_key = format!("codex-source-conversations:{file_key}");
+    let tx = owner.transaction_with_behavior(TransactionBehavior::Immediate).ok()?;
+    let checked = (|| -> Result<Value> {
+        offline_state(&tx)?;
+        unbound_scoped_state(&tx, true)?;
+        scoped_source_checkpoints(&tx)?;
+        verify_path()?;
+        let previous: Option<String> = tx.query_row(
+            "SELECT value FROM main.checkpoints WHERE key=?1",
+            [&file_key],
+            |row| row.get(0),
+        ).optional().map_err(storage)?;
+        let report = append_exact(
+            &tx, &file_key, &metadata_key, &previous.ok_or(NO)?,
+            &binding.0, &records, true,
+        )?;
+        if donor.witness()? != binding {
+            return Err(NO);
+        }
+        verify_path()?;
+        Ok(report)
+    })();
+    let report = match checked {
+        Ok(report) => report,
+        Err(failure) => {
+            if tx.rollback().is_err() || verify_path().is_err() {
+                return Some(Err(UNCONFIRMED));
+            }
+            return match failure {
+                DetachedImportError::RequiresReconciliation
+                | DetachedImportError::UnsupportedState
+                | DetachedImportError::UnsupportedArchive => None,
+                _ => Some(Err(UNCONFIRMED)),
+            };
+        }
+    };
+    // Serialize before commit so a local representation error cannot
+    // create a successful import with a missing result.
+    let bytes = match report_bytes(&report) {
+        Ok(bytes) => bytes,
+        Err(_) => return Some(Err(UNCONFIRMED)),
+    };
+    if tx.commit().is_err() || owner.close().is_err() || verify_path().is_err() {
+        return Some(Err(UNCONFIRMED));
+    }
+    Some(Ok(bytes))
+}
+
+fn report_bytes(result: &Value) -> std::result::Result<Vec<u8>, &'static str> {
+    let mut report =
+        serde_json::to_vec_pretty(result).map_err(|_| "codex_commit_unconfirmed")?;
+    report.push(b'\n');
+    Ok(report)
 }
 
 /// Private worker binary entrypoint, requiring the caller's inherited lock

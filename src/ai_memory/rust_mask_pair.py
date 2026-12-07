@@ -10,9 +10,6 @@ from . import rust_provider_guard as providers
 from ._native_helpers import bundled_helper
 
 _OFFSET = struct.Struct("<I")
-# Keep the extended default within the document-scale range measured faster
-# end to end. Larger documents keep the established pair plus Python query.
-_MAX_TRIPLE_CHARS = 1536 * 1024
 
 
 def _required_supported_spans(text, cut, pattern, requires_mask):
@@ -137,8 +134,7 @@ def mask_tail_pair(text, provider_hints, provider_pattern, cookie_pattern, requi
 def mask_tail_triple(
     text, provider_hints, provider_pattern, cookie_pattern, query_pattern, requires_mask
 ):
-    if len(text) > _MAX_TRIPLE_CHARS:
-        return None
+    # The existing tail admission and Rust packet bounds still apply.
     return _mask_tail(
         text, provider_hints, provider_pattern, cookie_pattern, requires_mask, query_pattern
     )

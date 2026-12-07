@@ -154,6 +154,14 @@ fn sync_errors(tx: &Transaction<'_>) -> Option<Vec<Value>> {
 }
 
 pub fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Value> {
+    snapshot_with_diagnostics(tx, counts, false)
+}
+
+fn snapshot_with_diagnostics(
+    tx: &Transaction<'_>,
+    counts: CatalogCounts,
+    cli: bool,
+) -> Option<Value> {
     if counts.mapped_sources != 0
         || ["notebook_id", "docs_web_session"]
             .iter()
@@ -177,7 +185,62 @@ pub fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Value> {
     }
     // The Python binding loads this setting even on an unbound archive.
     optional_setting(tx, "notebook_login_profile")?;
-    local_projection(tx, counts, false)
+    local_projection(tx, counts, false, cli)
+}
+
+// Accept only diagnostics emitted by the importer: an opaque source id
+// and finite public categories, never legacy raw paths or exception text.
+// Non-CLI consumers retain their stricter preexisting admission.
+fn import_failures(tx: &Transaction<'_>, cli: bool) -> Option<Vec<Value>> {
+    let Some(value) = optional_setting(tx, "import_failures")? else {
+        return Some(Vec::new());
+    };
+    let rows = value.as_array()?;
+    if !cli && !rows.is_empty() {
+        return None;
+    }
+    let mut ids = std::collections::HashSet::new();
+    for item in rows {
+        let row = item.as_object()?;
+        let id = row.get("source_id")?.as_str()?;
+        if row.len() != 3
+            || id.len() != 16
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || !ids.insert(id)
+        {
+            return None;
+        }
+        let categories = row.get("categories")?.as_array()?;
+        if categories.is_empty() || categories.len() > 4 {
+            return None;
+        }
+        if let Some(count) = row.get("failed_files") {
+            if count.as_u64()? < categories.len() as u64
+                || !categories.iter().all(|c| {
+                    matches!(
+                        c.as_str(),
+                        Some("parse" | "read" | "source_changed" | "timeout")
+                    )
+                })
+                || categories
+                    .windows(2)
+                    .any(|pair| pair[0].as_str() >= pair[1].as_str())
+            {
+                return None;
+            }
+        } else if row.get("scope")?.as_str()? != "source"
+            || categories.len() != 1
+            || !matches!(
+                categories[0].as_str(),
+                Some("source_missing" | "source_permission" | "source_read")
+            )
+        {
+            return None;
+        }
+    }
+    Some(rows.clone())
 }
 
 // Unlike MCP memory_status and CLI check, ordinary CLI status calls
@@ -188,14 +251,9 @@ fn local_projection(
     tx: &Transaction<'_>,
     counts: CatalogCounts,
     notebook_bound: bool,
+    cli: bool,
 ) -> Option<Value> {
-    // Import diagnostics may carry raw fields; do not echo or silently
-    // discard them. Sync preflight diagnostics expose only safe codes.
-    if optional_setting(tx, "import_failures")?
-        .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-    {
-        return None;
-    }
+    let import_failures = import_failures(tx, cli)?;
     let preflight_errors = sync_preflight_errors(tx)?;
     // Store's LOCAL_ONLY_DOT_SQL excludes Dot history from publication work,
     // but overall archive totals still count every local message and chat.
@@ -242,14 +300,15 @@ fn local_projection(
         "pending_jobs":counts.pending_jobs,
         "sync_errors":errors,
         "sync_preflight_errors":preflight_errors,
-        "import_failures":[],
+        "import_failures":import_failures,
         "sync_status":if pending {"pending"} else {"no_sources"},
         "notebook_configured":notebook_bound,
     }))
 }
 
-// Mirror the Python publication policy for a strictly current subset. Do
-// not reconstruct stale snapshots from Markdown or infer receipt ownership.
+// Mirror the Python publication policy for Markdown mappings whose eligible
+// subset is current. Ineligible mappings are observations, not coverage.
+// Do not reconstruct stale snapshots or infer receipt ownership.
 const MARKDOWN_MASKING_POLICY: i64 = 3;
 const MAX_CURRENT_MAPPINGS: i64 = 1024;
 
@@ -271,58 +330,88 @@ fn current_markdown(
         return Err(SCOPE_UNPORTED);
     }
 
+    // publication_status displays every mapping by source_id, even if its
+    // receipt is missing or cannot authorize coverage. allowed_sources, in
+    // contrast, requires exact segment/revision/policy/hash linkage, readiness,
+    // a non-retired segment and no missing job. Keep the two predicates apart.
+    // cli_pretty has already excluded Docs and active cold-archive plans.
     let mut query = tx
         .prepare(
-            "SELECT CASE WHEN length(CAST(m.segment_id AS BLOB)) <= 36 THEN m.segment_id END,
-                    m.revision,r.verified_at
-             FROM main.source_map m
-             JOIN main.segments s ON s.id=m.segment_id AND s.revision=m.revision
-             JOIN main.source_receipts r ON r.source_id=m.source_id
-               AND r.segment_id=m.segment_id AND r.revision=m.revision
-             JOIN main.outbound_revisions o ON o.segment_id=m.segment_id AND o.revision=m.revision
-               AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
-             WHERE s.state!='retired' AND s.content_hash!=''
-               AND r.masking_policy=?1 AND r.remote_state='ready'
-               AND NOT EXISTS(SELECT 1 FROM main.sync_jobs h
-                              WHERE h.segment_id=s.id AND h.stage='missing')
+            "WITH mapped AS (
+                 SELECT m.segment_id,m.revision,m.source_id,
+                        EXISTS(SELECT 1 FROM main.sync_jobs h
+                               WHERE h.segment_id=m.segment_id AND h.stage='missing') AS missing_job
+                 FROM main.source_map m
+             )
+             SELECT CASE WHEN length(CAST(m.segment_id AS BLOB)) <= 36 THEN m.segment_id END,
+                    m.revision,
+                    CASE WHEN m.missing_job THEN 'missing'
+                         WHEN r.source_id IS NULL THEN 'unverified'
+                         WHEN r.remote_state IN ('ready','unready','missing','unverified')
+                         THEN r.remote_state END,
+                    r.verified_at,
+                    EXISTS(SELECT 1 FROM main.outbound_revisions o
+                           WHERE s.state!='retired' AND NOT m.missing_job
+                             AND r.segment_id=m.segment_id AND r.revision=m.revision
+                             AND r.masking_policy=?1 AND r.remote_state='ready'
+                             AND o.segment_id=m.segment_id AND o.revision=m.revision
+                             AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256),
+                    s.revision=m.revision AND typeof(s.content_hash)='text' AND s.content_hash!=''
+             FROM mapped m
+             JOIN main.segments s ON s.id=m.segment_id
+             LEFT JOIN main.source_receipts r ON r.source_id=m.source_id
              ORDER BY m.segment_id",
         )
         .map_err(|_| UNAVAILABLE)?;
     let mut inventory = Vec::new();
+    let mut eligible_segments = Vec::new();
     let mut cursor = query
         .query([MARKDOWN_MASKING_POLICY])
         .map_err(|_| UNAVAILABLE)?;
     while let Some(row) = cursor.next().map_err(|_| UNAVAILABLE)? {
         let segment: String = row.get(0).map_err(|_| UNAVAILABLE)?;
         let revision: i64 = row.get(1).map_err(|_| UNAVAILABLE)?;
-        let verified_at: f64 = row.get(2).map_err(|_| UNAVAILABLE)?;
+        let state: String = row.get(2).map_err(|_| UNAVAILABLE)?;
+        let verified_at: Option<f64> = row.get(3).map_err(|_| UNAVAILABLE)?;
+        let eligible: bool = row.get(4).map_err(|_| UNAVAILABLE)?;
+        let current: bool = row.get(5).map_err(|_| UNAVAILABLE)?;
         if !segment.strip_prefix("SEG-").is_some_and(|digits| {
             (3..=32).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
         }) || revision < 1
-            || !verified_at.is_finite()
-            || verified_at < 0.0
+            || verified_at.is_some_and(|value| !value.is_finite() || value < 0.0)
         {
             return Err(UNAVAILABLE);
         }
+        if eligible {
+            if !current {
+                // published_message_counts compares unchanged historical chat
+                // sections for stale eligible revisions. This bounded proof
+                // cannot certify that comparison; never count or drop it.
+                return Err(SCOPE_UNPORTED);
+            }
+            eligible_segments.push(segment.clone());
+        }
         inventory.push(json!({
-            "segment_id":segment, "revision":revision, "state":"ready", "verified_at":verified_at,
+            "segment_id":segment, "revision":revision, "state":state, "verified_at":verified_at,
         }));
     }
     if inventory.len() as i64 != counts.mapped_sources {
-        // At least one mapper needs the legacy stale, missing, staged, or
-        // unverified inventory behavior. Do not report only the ready rows.
+        // Never project a partial inventory (e.g. broken segment ownership).
         return Err(SCOPE_UNPORTED);
     }
 
-    let mut status = local_projection(tx, counts, notebook_bound).ok_or(UNAVAILABLE)?;
-    // Python unions message identities across all eligible current segments.
-    // A duplicated membership must not inflate a conversation's ready count.
+    let mut status = local_projection(tx, counts, notebook_bound, true).ok_or(UNAVAILABLE)?;
+    // Python unions message identities across all eligible current segments,
+    // not all mappings. No source IDs or private transcript text are needed.
+    // The selected segments were established in this same pinned transaction.
+    let selection = serde_json::to_string(&eligible_segments).map_err(|_| UNAVAILABLE)?;
     let ready: i64 = tx
         .query_row(
             "WITH published AS (
                  SELECT DISTINCT sm.message_id FROM main.segment_messages sm
-                 JOIN main.source_map m ON m.segment_id=sm.segment_id
+                 JOIN json_each(?1) eligible ON eligible.value=sm.segment_id
              )
+
              SELECT count(*) FROM main.conversations c
              WHERE NOT (c.platform='chatgpt' AND substr(c.external_id,1,4)='dot:')
                  AND EXISTS (SELECT 1 FROM main.messages msg WHERE msg.conversation_id=c.id)
@@ -331,7 +420,7 @@ fn current_markdown(
                      WHERE msg.conversation_id=c.id
                      AND NOT EXISTS (SELECT 1 FROM published p WHERE p.message_id=msg.id)
                  )",
-            [],
+            [selection],
             |row| row.get(0),
         )
         .map_err(|_| UNAVAILABLE)?;
@@ -340,14 +429,21 @@ fn current_markdown(
         .and_then(|total| total.checked_sub(ready))
         .filter(|total| *total >= 0)
         .ok_or(UNAVAILABLE)?;
-    let pending_segments = counts
-        .active_segments
-        .checked_sub(counts.mapped_sources)
-        .filter(|total| *total >= 0)
-        .ok_or(UNAVAILABLE)?;
+    // Store._status measures revision/membership work independently of
+    // remote eligibility. A current unready mapping is not a stale segment.
+    let pending_segments: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM main.segments s
+             LEFT JOIN main.source_map sm ON s.id=sm.segment_id
+             WHERE s.state!='retired'
+               AND (sm.source_id IS NULL OR sm.revision!=s.revision OR s.content_hash='')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| UNAVAILABLE)?;
     status["sources"] = json!(counts.mapped_sources);
     status["last_verified_remote"] = json!({
-        "managed_sources": inventory, "eligible_sources": counts.mapped_sources,
+        "managed_sources": inventory, "eligible_sources": eligible_segments.len(),
     });
     status["ready_conversations"] = json!(ready);
     status["pending_conversations"] = json!(pending_conversations);
@@ -357,6 +453,8 @@ fn current_markdown(
         || counts.pending_jobs != 0
     {
         "pending"
+    } else if eligible_segments.is_empty() {
+        "no_sources"
     } else {
         "up_to_date"
     });
@@ -379,7 +477,7 @@ fn unmapped_docs(tx: &Transaction<'_>, counts: CatalogCounts) -> CatalogResult<V
         return Err(SCOPE_UNPORTED);
     }
 
-    let mut status = local_projection(tx, counts, true).ok_or(UNAVAILABLE)?;
+    let mut status = local_projection(tx, counts, true, true).ok_or(UNAVAILABLE)?;
     let (documents, written, indexed, updating, held): (i64, i64, i64, i64, i64) = tx
         .query_row(
             "SELECT count(p.document_id),count(p.written_hash),
@@ -441,6 +539,8 @@ const DOCS_FIELDS: &[&str] = &[
 const REMOTE_FIELDS: &[&str] = &["managed_sources", "eligible_sources"];
 const MANAGED_FIELDS: &[&str] = &["segment_id", "revision", "state", "verified_at"];
 const JOB_FIELDS: &[&str] = &["segment_id", "reason", "attempts", "next_attempt", "stage"];
+const IMPORT_FILE_FIELDS: &[&str] = &["source_id", "failed_files", "categories"];
+const IMPORT_SOURCE_FIELDS: &[&str] = &["source_id", "scope", "categories"];
 const PREFLIGHT_FIELDS: &[&str] = &["reason"];
 
 fn pretty(out: &mut String, value: &Value, order: &[&str], depth: usize) -> CatalogResult<()> {
@@ -454,6 +554,11 @@ fn pretty(out: &mut String, value: &Value, order: &[&str], depth: usize) -> Cata
         out.push('\n');
         indent(out, level);
     };
+    let order = if order == IMPORT_FILE_FIELDS && value.get("scope").is_some() {
+        IMPORT_SOURCE_FIELDS
+    } else {
+        order
+    };
     match value {
         Value::Object(map) if map.len() == order.len() => {
             out.push('{');
@@ -466,6 +571,7 @@ fn pretty(out: &mut String, value: &Value, order: &[&str], depth: usize) -> Cata
                     "managed_sources" => MANAGED_FIELDS,
                     "sync_errors" => JOB_FIELDS,
                     "sync_preflight_errors" => PREFLIGHT_FIELDS,
+                    "import_failures" => IMPORT_FILE_FIELDS,
                     "google_docs" => DOCS_FIELDS,
                     _ => &[],
                 };
@@ -566,9 +672,9 @@ pub fn cli_pretty(tx: &Transaction<'_>, live: bool) -> CatalogResult<Vec<u8>> {
     } else if counts.mapped_sources != 0 {
         current_markdown(tx, counts, notebook_bound)?
     } else if notebook_bound {
-        local_projection(tx, counts, true).ok_or(UNAVAILABLE)?
+        local_projection(tx, counts, true, true).ok_or(UNAVAILABLE)?
     } else {
-        snapshot(tx, counts).ok_or(UNAVAILABLE)?
+        snapshot_with_diagnostics(tx, counts, true).ok_or(UNAVAILABLE)?
     };
     let rows = status["sync_errors"].as_array().ok_or(UNAVAILABLE)?;
     if rows.windows(2).any(|pair| {

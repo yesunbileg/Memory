@@ -17,6 +17,7 @@ cargo build --locked --release --manifest-path rust-core/Cargo.toml --bins
 cargo build --locked --release --manifest-path rust-core/inventory-ffi/Cargo.toml
 bin=$CARGO_TARGET_DIR/release
 AI_MEMORY_BUILD_NATIVE_COMMAND=1 \
+AI_MEMORY_BUILD_NATIVE_CONNECT=1 \
 AI_MEMORY_BUILD_NATIVE_MEM=1 \
 AI_MEMORY_BUILD_SYNC_CLOCK="$bin/memory-rust-sync-clock" \
 AI_MEMORY_BUILD_NATIVE_CODEX_FIRST="$bin/memory-rust-codex-first" \

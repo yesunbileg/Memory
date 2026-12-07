@@ -138,6 +138,13 @@ class Store:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA journal_mode=WAL")
                 revisions.initialize(self, SCHEMA)
+                # Publish the identity with the new archive. Opening an older
+                # archive remains read-only with respect to this setting.
+                with db:
+                    db.execute(
+                        "INSERT INTO settings(key,value) VALUES('archive_instance_id',?)",
+                        (json.dumps(uuid.uuid4().hex),),
+                    )
                 # Close after commit and checkpoint, so the visible file needs
                 # no sidecars from its temporary name to open correctly.
                 if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:

@@ -53,20 +53,35 @@ def outbound_schema(snapshot: str | bytes) -> int:
     return 2 if snapshot.startswith(prefix) else 1
 
 
-def compact_message_heading(row, platform: str) -> str:
-    speaker = "User" if row["role"] == "user" else _PROVIDER_NAMES.get(platform, "Assistant")
-    kind = {"progress": " Progress", "thinking_summary": " Thinking"}.get(row["kind"], "")
+def _compact_wall_time(row):
     stamp = row["timestamp"]
-    time = ""
     if stamp:
         try:
             value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
             if value.tzinfo is not None:
-                time = " | " + value.astimezone(ZoneInfo("Asia/Ulaanbaatar")).strftime(
-                    "%m-%d %H:%M"
-                )
+                return value.astimezone(ZoneInfo("Asia/Ulaanbaatar"))
         except (ValueError, OverflowError):
             pass
+    return None
+
+
+def _compact_heading_facts(row, platform):
+    """Only finite labels and owner-normalized clock values cross the preparation wire."""
+    wall = _compact_wall_time(row)
+    clock = None if wall is None else [wall.month, wall.day, wall.hour, wall.minute]
+    return (
+        row["role"] == "user",
+        platform if platform in _PROVIDER_NAMES else "other",
+        row["kind"] if row["kind"] in ("progress", "thinking_summary") else "other",
+        clock,
+    )
+
+
+def compact_message_heading(row, platform: str) -> str:
+    speaker = "User" if row["role"] == "user" else _PROVIDER_NAMES.get(platform, "Assistant")
+    kind = {"progress": " Progress", "thinking_summary": " Thinking"}.get(row["kind"], "")
+    wall = _compact_wall_time(row)
+    time = "" if wall is None else " | " + wall.strftime("%m-%d %H:%M")
     return f"### {speaker}{kind}{time}"
 
 
@@ -187,7 +202,7 @@ class SegmentBuilder:
                 else self.store.conversation_metadata(conversation_id)
             )
 
-        if outbound and MASKING_POLICY == 3 and len(rows) >= 16:
+        if outbound and MASKING_POLICY == 3 and rows:
             from .rust_outbound_render import native_render
 
             def heading_for(row, platform):
@@ -196,7 +211,14 @@ class SegmentBuilder:
                 )
 
             rendered = native_render(
-                schema, segment_id, receipt, rows, metadata_for, heading_for, mask_for_upload
+                schema,
+                segment_id,
+                receipt,
+                rows,
+                metadata_for,
+                heading_for,
+                mask_for_upload,
+                compact_facts_for=_compact_heading_facts,
             )
             if rendered is not None:
                 return rendered
@@ -382,12 +404,14 @@ class SegmentBuilder:
                     WHERE sm.message_id=m.id AND s.state!='retired') ORDER BY m.rowid"""
             pending_args = (only_message_id, only_message_id)
             pending = db.execute(pending_sql, pending_args).fetchall()
-            if len(pending) >= 16 and not db.in_transaction:
+            incremental = only_message_id is None and type(self) is SegmentBuilder
+            if (incremental or pending) and not db.in_transaction:
                 from .rust_segment_assign import planner_available
 
                 if planner_available():
-                    # Do not dispatch a Rust plan for counts and membership
-                    # read across two independent SQLite snapshots.
+                    # Membership, dirty revisions and the open slot must
+                    # belong to the same owner transaction, even for zero or
+                    # one pending message. Keep the existing commit boundary.
                     db.execute("BEGIN IMMEDIATE")
                     pending = db.execute(pending_sql, pending_args).fetchall()
             # Validate before assigning anything: an oversized message is always retained locally.
@@ -415,6 +439,14 @@ class SegmentBuilder:
                 used = position = 0
             from .rust_segment_assign import apply_native_membership, native_plan
 
+            refresh_rows = (
+                db.execute(
+                    "SELECT id,state,content_hash FROM segments "
+                    "WHERE state!='retired' ORDER BY id"
+                ).fetchall()
+                if incremental and db.in_transaction
+                else None
+            )
             plan = native_plan(
                 db,
                 sizes,
@@ -422,6 +454,7 @@ class SegmentBuilder:
                 self.max_words,
                 self.max_active,
                 used if row is not None else None,
+                refresh_rows=refresh_rows,
             )
             if plan is not None:
                 touched = apply_native_membership(
@@ -462,10 +495,20 @@ class SegmentBuilder:
                     position += 1
                     used += words
                     assigned += 1
+            refresh_ids = None
+            if plan is not None and plan.refresh_slots is not None:
+                # Resolve only validated ordinals to archive IDs. New IDs are
+                # assigned exclusively by _new in this same transaction.
+                previous_ids = {r["id"] for r in refresh_rows}
+                refresh_ids = {refresh_rows[slot]["id"] for slot in plan.refresh_slots}
+                refresh_ids.update(touched - previous_ids)
             for row in db.execute(
                 "SELECT id,content_hash FROM segments WHERE state!='retired' ORDER BY id"
             ).fetchall():
-                if row["id"] not in touched and (
+                if refresh_ids is not None:
+                    if row["id"] not in refresh_ids:
+                        continue
+                elif row["id"] not in touched and (
                     row["content_hash"] or only_message_id is not None
                 ):
                     continue

@@ -20,6 +20,7 @@ class MembershipPlan:
     budget_exhausted: bool
     seal_after_last: bool
     write_chunk: int
+    refresh_slots: tuple[int, ...] | None = None
 
 
 def _matches_words(plan, words, target, active, max_active, open_words):
@@ -98,8 +99,11 @@ def planner_available():
         return False
 
 
-def native_plan(db, words, target_words, max_words, max_active, open_words):
-    if not 16 <= len(words) <= _MAX_ITEMS or not db.in_transaction:
+def native_plan(
+    db, words, target_words, max_words, max_active, open_words, *, refresh_rows=None
+):
+    incremental = refresh_rows is not None
+    if not (0 if incremental else 1) <= len(words) <= _MAX_ITEMS or not db.in_transaction:
         return None
     try:
         binary = bundled_helper("memory-rust-cli")
@@ -118,18 +122,27 @@ def native_plan(db, words, target_words, max_words, max_active, open_words):
         write_chunk = min(db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 3, 512)
         if write_chunk < 1:
             return None
-        raw = json.dumps(
-            {
-                "version": 2,
-                "pending_words": words,
-                "target_words": target_words,
-                "max_words": max_words,
-                "max_active": max_active,
-                "active": active,
-                "open_words": open_words,
-            },
-            separators=(",", ":"),
-        ).encode()
+        payload = {
+            "version": 2,
+            "pending_words": words,
+            "target_words": target_words,
+            "max_words": max_words,
+            "max_active": max_active,
+            "active": active,
+            "open_words": open_words,
+        }
+        if incremental:
+            if len(refresh_rows) != active or active > max_active:
+                return None
+            payload = {
+                "version": 3,
+                "membership": payload,
+                "refresh_rows": [
+                    {"dirty": not row["content_hash"], "open": row["state"] == "open"}
+                    for row in refresh_rows
+                ],
+            }
+        raw = json.dumps(payload, separators=(",", ":")).encode()
         if len(raw) > _MAX_WIRE:
             return None
         result = subprocess.run(
@@ -147,12 +160,14 @@ def native_plan(db, words, target_words, max_words, max_active, open_words):
         )
     except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
         return None
+    fields = {"version", "assigned", "starts", "seal_after_last", "budget_exhausted"}
+    if incremental:
+        fields.add("refresh_slots")
     if (
         type(receipt) is not dict
-        or receipt.keys()
-        != {"version", "assigned", "starts", "seal_after_last", "budget_exhausted"}
+        or receipt.keys() != fields
         or type(receipt["version"]) is not int
-        or receipt["version"] != 2
+        or receipt["version"] != (3 if incremental else 2)
         or type(receipt["assigned"]) is not int
         or type(receipt["starts"]) is not list
         or len(receipt["starts"]) > max_active
@@ -161,12 +176,35 @@ def native_plan(db, words, target_words, max_words, max_active, open_words):
         or type(receipt["budget_exhausted"]) is not bool
     ):
         return None
+    refresh_slots = None
+    if incremental:
+        slots = receipt["refresh_slots"]
+        if (
+            type(slots) is not list
+            or len(slots) > active
+            or any(type(slot) is not int or not 0 <= slot < active for slot in slots)
+            or any(a >= b for a, b in zip(slots, slots[1:], strict=False))
+        ):
+            return None
+        # Check exact coverage against the locked owner snapshot. Neither a
+        # missing dirty revision nor a surplus clean revision may be applied.
+        append = receipt["assigned"] > 0 and (
+            not receipt["starts"] or receipt["starts"][0] != 0
+        )
+        expected = tuple(
+            slot for slot, row in enumerate(refresh_rows)
+            if not row["content_hash"] or (append and row["state"] == "open")
+        )
+        refresh_slots = tuple(slots)
+        if refresh_slots != expected:
+            return None
     plan = MembershipPlan(
         receipt["assigned"],
         tuple(receipt["starts"]),
         receipt["budget_exhausted"],
         receipt["seal_after_last"],
         write_chunk,
+        refresh_slots,
     )
     return (
         plan if _matches_words(plan, words, target_words, active, max_active, open_words) else None

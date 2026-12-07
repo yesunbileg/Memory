@@ -74,6 +74,10 @@ def test_codex_directory_retries_individual_rollouts_after_batch_serialization_o
 
     def fail_first_batch(args, **kwargs):
         nonlocal calls
+        # Installed wheels may also launch a native reader while selecting
+        # files or metadata. Inject overflow into the adapter, not that reader.
+        if len(args) != 3 or not str(args[-1]).endswith("/codex/adapter.ts"):
+            return real_run(args, **kwargs)
         calls += 1
         if calls == 1:
             return subprocess.CompletedProcess(

@@ -91,7 +91,8 @@ class InventoryParity(unittest.TestCase):
             def sources(self):
                 return self
 
-            async def list(self, notebook_id):
+            async def list(self, notebook_id, *, strict):
+                assert strict is True
                 return [SimpleNamespace(id="same", title="fake", is_ready=True)] * 2
 
         async def exercise():

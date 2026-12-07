@@ -55,7 +55,7 @@ fn matches_detached_identity(path: &Path, expected: &str) -> bool {
     inspect_detached_snapshot(path, |tx| identity_matches(tx, expected)).unwrap_or(false)
 }
 
-fn identity_matches(tx: &Transaction<'_>, expected: &str) -> Result<bool, &'static str> {
+fn archive_identity(tx: &Transaction<'_>) -> Result<Option<String>, &'static str> {
     let database_json: Option<Option<String>> = tx
         .query_row(
             "SELECT CASE WHEN typeof(value)='text'
@@ -66,10 +66,17 @@ fn identity_matches(tx: &Transaction<'_>, expected: &str) -> Result<bool, &'stat
         )
         .optional()
         .map_err(|_| ARCHIVE_CHANGED)?;
-    let actual = database_json
-        .flatten()
-        .and_then(|value| serde_json::from_str::<String>(&value).ok());
-    Ok(actual.as_deref() == Some(expected))
+    match database_json {
+        None => Ok(None),
+        Some(Some(value)) => serde_json::from_str::<String>(&value)
+            .map(Some)
+            .map_err(|_| ARCHIVE_CHANGED),
+        Some(None) => Err(ARCHIVE_CHANGED),
+    }
+}
+
+fn identity_matches(tx: &Transaction<'_>, expected: &str) -> Result<bool, &'static str> {
+    Ok(archive_identity(tx)?.as_deref() == Some(expected))
 }
 
 fn browser_identity(path: &Path, expected: &str) -> Result<bool, &'static str> {
@@ -161,6 +168,57 @@ fn main() -> io::Result<()> {
         return output.flush();
     }
     #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--ordinary-connect-fresh-protocol" {
+        return io::stdout()
+            .lock()
+            .write_all(b"memory-rust-ordinary-connect-fresh-v1\n");
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|mode| mode == "--ordinary-connect-fresh")
+    {
+        return writeln!(
+            io::stdout().lock(),
+            "{}",
+            ordinary_install::run_fresh(&args[1..]).unwrap_or_else(str::to_owned)
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--ordinary-repair-one-launcher-protocol" {
+        return io::stdout()
+            .lock()
+            .write_all(b"memory-rust-ordinary-repair-one-launcher-v1\n");
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|mode| mode == "--ordinary-repair-one-launcher")
+    {
+        return writeln!(
+            io::stdout().lock(),
+            "{}",
+            ordinary_install::ordinary_repair::run(&args[1..], false).unwrap_or_else(str::to_owned)
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--ordinary-repair-paired-protocol" {
+        return io::stdout()
+            .lock()
+            .write_all(b"memory-rust-ordinary-repair-paired-v1\n");
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|mode| mode == "--ordinary-repair-paired")
+    {
+        return writeln!(
+            io::stdout().lock(),
+            "{}",
+            ordinary_install::ordinary_repair::run(&args[1..], true).unwrap_or_else(str::to_owned)
+        );
+    }
+    #[cfg(target_os = "linux")]
     if args.len() == 1 && args[0] == "--ordinary-install-protocol" {
         return io::stdout()
             .lock()
@@ -211,6 +269,26 @@ fn main() -> io::Result<()> {
             Some(receipt) => writeln!(io::stdout().lock(), "{receipt}"),
             None => writeln!(io::stdout().lock(), "descriptor_refused"),
         };
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--ordinary-repair-single-protocol" {
+        return writeln!(io::stdout().lock(), "memory-rust-ordinary-repair-single-v1");
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|mode| mode == "--ordinary-repair-single") {
+        return writeln!(
+            io::stdout().lock(),
+            "{}",
+            ordinary_install::repair_single(&args[1..]).unwrap_or_else(|error| error)
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|mode| mode == "--ordinary-repair-pair") {
+        return writeln!(
+            io::stdout().lock(),
+            "{}",
+            ordinary_install::repair_pair(&args[1..]).unwrap_or_else(|error| error)
+        );
     }
     #[cfg(target_os = "linux")]
     if args.len() == 1 && args[0] == "--ordinary-repair-protocol" {

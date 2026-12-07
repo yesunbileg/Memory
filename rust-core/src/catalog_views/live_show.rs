@@ -295,6 +295,28 @@ pub fn inspect_cli_owner<T>(
     reject_intervening_commits: bool,
     project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
 ) -> Option<CatalogResult<T>> {
+    inspect_cli_owner_inner(path, None, reject_intervening_commits, project)
+}
+
+/// Session reader variant: apply the normal cold/active owner guards, but
+/// refuse a different archive inode before opening even the query-only owner.
+/// A caller that has already selected its session must never treat a failure
+/// here as permission to select a different implementation.
+#[allow(dead_code)]
+pub fn inspect_cli_owner_identity<T>(
+    path: &Path,
+    identity: (u64, u64),
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> CatalogResult<T> {
+    inspect_cli_owner_inner(path, Some(identity), true, project).unwrap_or(Err(UNAVAILABLE))
+}
+
+fn inspect_cli_owner_inner<T>(
+    path: &Path,
+    identity: Option<(u64, u64)>,
+    reject_intervening_commits: bool,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
     let uid = unprivileged_uid().ok()?;
     let parent = path.parent()?;
     protected_ancestors(parent, uid).ok()?;
@@ -313,6 +335,9 @@ pub fn inspect_cli_owner<T>(
         return None;
     }
     let db = Identity::from(&owned);
+    if identity.is_some_and(|expected| expected != (db.device, db.inode)) {
+        return Some(Err(CHANGED));
+    }
     let directory = Identity::from(&dir);
     require_wal_header(path, db).ok()?;
     let companion_identity = |tail| {
@@ -418,6 +443,36 @@ pub fn disable_cli_auto<T>(
     path: &Path,
     project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
 ) -> Option<CatalogResult<T>> {
+    disable_cli_auto_checked(path, |_, _| Ok(()), project)
+}
+
+/// The caller's narrower admission is evaluated under the writer reservation
+/// before the new value could replace evidence of a concurrent enable.
+pub fn disable_cli_auto_checked<T>(
+    path: &Path,
+    admit: impl FnOnce(&Transaction<'_>, (u64, u64)) -> CatalogResult<()>,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
+    change_cli_auto(path, false, admit, project)
+}
+
+/// Enabling automatic mode is local only when the post-change clock proves
+/// no worker needs waking. A pending or future deadline keeps the complete
+/// existing wake path; it never follows a native setting commit.
+#[allow(dead_code)]
+pub fn enable_cli_auto_idle<T>(
+    path: &Path,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
+    change_cli_auto(path, true, |_, _| Ok(()), project)
+}
+
+fn change_cli_auto<T>(
+    path: &Path,
+    enable: bool,
+    admit: impl FnOnce(&Transaction<'_>, (u64, u64)) -> CatalogResult<()>,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
     let uid = unprivileged_uid().ok()?;
     let directory = path.parent()?;
     protected_ancestors(directory, uid).ok()?;
@@ -487,17 +542,41 @@ pub fn disable_cli_auto<T>(
     {
         return None;
     }
-    Some((|| {
+    let prepare = (|| -> CatalogResult<bool> {
+        admit(&tx, (observed.db.device, observed.db.inode))?;
+        // Check before the UPDATE, while the same IMMEDIATE reservation
+        // pins the inputs a committed enable would see. A due path can
+        // hand off without dirtying SQLite pages or committing a setting.
+        if enable && memory_rust_catalog::archive_clock::deadline_when_enabled(&tx, 3) != Some(None) {
+            return Ok(false);
+        }
         tx.execute(
-            "INSERT INTO main.settings(key,value) VALUES('tui_auto_sync','false')
+            "INSERT INTO main.settings(key,value) VALUES('tui_auto_sync',?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value
              WHERE settings.value IS NOT excluded.value",
-            [],
+            [if enable { "true" } else { "false" }],
         )
         .map_err(sql_failure)?;
+        Ok(true)
+    })();
+    match prepare {
+        Ok(true) => {}
+        Ok(false) => {
+            if tx.rollback().is_err() || same_archive(path, uid, &observed, true).is_err() {
+                return Some(Err("auto_enable_unconfirmed"));
+            }
+            return None;
+        }
+        Err(error) => return Some(Err(error)),
+    }
+    Some((|| {
         let output = project(&tx)?;
         same_archive(path, uid, &observed, true)?;
-        tx.commit().map_err(|_| "auto_disable_unconfirmed")?;
+        tx.commit().map_err(|_| if enable {
+            "auto_enable_unconfirmed"
+        } else {
+            "auto_disable_unconfirmed"
+        })?;
         same_archive(path, uid, &observed, true)?;
         Ok(output)
     })())

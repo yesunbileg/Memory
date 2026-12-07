@@ -16,6 +16,10 @@ use std::{
 
 const NO: DetachedImportError = DetachedImportError::RequiresReconciliation;
 
+#[path = "opencode_legacy_json.rs"]
+mod legacy_json;
+pub(super) use legacy_json::capture as capture_legacy_json;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Session {
@@ -129,7 +133,7 @@ pub(super) fn no_null(value: &[u8]) -> Result<()> {
     }
     valid(&root).then_some(()).ok_or(NO)
 }
-fn decode(source: &Path, files: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<Value>> {
+pub(super) fn decode(source: &Path, files: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<Value>> {
     let mut graph = files.into_iter();
     let (session_path, session_data) = graph.next().ok_or(NO)?;
     if session_path != source {
@@ -260,6 +264,8 @@ struct Request {
     content_sha256: String,
     #[serde(default)]
     sqlite_donor: bool,
+    #[serde(default)]
+    directory_batch: bool,
 }
 
 #[derive(Deserialize)]
@@ -310,11 +316,14 @@ pub fn run_private_decode(fd: &str) -> std::result::Result<Value, &'static str> 
     let inner = || -> Result<Value> {
         let wire = sealed_archive_packet(fd, "memory-opencode-decode-packet")?;
         let version: DecodeVersion = serde_json::from_slice(&wire).map_err(|_| NO)?;
+        if version.version == 31 {
+            return legacy_json::run(&wire);
+        }
         if version.version == 2 {
             return prepare_configured_donor(&wire);
         }
         let packet: Request = serde_json::from_slice(&wire).map_err(|_| NO)?;
-        if packet.version != 1 {
+        if packet.version != 1 || (packet.directory_batch && !packet.sqlite_donor) {
             return Err(NO);
         }
         if packet.sqlite_donor {
@@ -322,7 +331,8 @@ pub fn run_private_decode(fd: &str) -> std::result::Result<Value, &'static str> 
             if got != (packet.fingerprint, packet.content_sha256) {
                 return Err(NO);
             }
-            let normalized = super::opencode_sqlite_decode::decode_sqlite(&image)?;
+            let normalized =
+                super::opencode_sqlite_decode::decode_sqlite_scope(&image, packet.directory_batch)?;
             return Ok(json!({"version":1,"normalized":normalized}));
         }
         let mut captured = Vec::new();

@@ -1,4 +1,4 @@
-"""Optional, content-free timing of manual sync reconciliation."""
+"""Optional, content-free timing of manual sync reconciliation and dispatch."""
 
 import json
 import os
@@ -10,8 +10,20 @@ from time import monotonic_ns
 _timings = ContextVar("memory_sync_reconcile_timings", default=None)
 
 
-@contextmanager
 def reconcile_timing(*, automatic):
+    return _trace(
+        automatic, "memory_sync_reconcile", "local_and_enqueue_ms", "provider"
+    )
+
+
+def dispatch_timing(*, automatic):
+    return _trace(
+        automatic, "memory_sync_dispatch", "uninstrumented_ms", "spans", omit_empty=True
+    )
+
+
+@contextmanager
+def _trace(automatic, name, residual, breakdown, *, omit_empty=False):
     if automatic or os.environ.get("AI_MEMORY_SYNC_TRACE") != "1":
         yield
         return
@@ -23,18 +35,19 @@ def reconcile_timing(*, automatic):
     finally:
         elapsed = monotonic_ns() - started
         _timings.reset(token)
-        measured = sum(duration for _, duration in providers.values())
-        event = {
-            "event": "memory_sync_reconcile",
-            "total_ms": elapsed / 1e6,
-            "local_and_enqueue_ms": max(0, elapsed - measured) / 1e6,
-            "provider": {
-                name: {"calls": calls, "ms": duration / 1e6}
-                for name, (calls, duration) in providers.items()
-            },
-        }
-        with suppress(OSError, ValueError):
-            print(json.dumps(event), file=sys.stderr, flush=True)
+        if providers or not omit_empty:
+            measured = sum(duration for _, duration in providers.values())
+            event = {
+                "event": name,
+                "total_ms": elapsed / 1e6,
+                residual: max(0, elapsed - measured) / 1e6,
+                breakdown: {
+                    stage: {"calls": calls, "ms": duration / 1e6}
+                    for stage, (calls, duration) in providers.items()
+                },
+            }
+            with suppress(OSError, ValueError):
+                print(json.dumps(event), file=sys.stderr, flush=True)
 
 
 @contextmanager

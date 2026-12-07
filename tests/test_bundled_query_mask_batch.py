@@ -8,6 +8,9 @@ import pytest
 
 from ai_memory import privacy, rust_mask_pair
 
+pytestmark = pytest.mark.usefixtures("isolate_mask_helpers")
+
+
 _PREFIX = "ordinary Markdown lines before a synthetic request.\n" * 22_000
 _KEY = "ghp_AbCdEfGhIjKlMnOpQrSt"
 _COOKIE = "данс-🧪-fixture"

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 from contextlib import suppress
 
+from ._native_helpers import bundled_helper
 from .privacy import MASKING_POLICY, snapshot_sha256
 from .rust_sync_finish_cleanup import _private, _seal_packet, borrow_archive_writer
 
@@ -155,14 +156,22 @@ class AppendWriter:
                 _fill_and_seal(batch, data)
             finally:
                 db.rollback()
-            # Even if writing the byte or waiting fails, never repeat the append
-            # in Python. A dead child can't consume it and a live one might commit.
+            # R is only a readiness receipt: the child cannot mutate SQLite
+            # without C. An already reaped child therefore leaves only the
+            # immutable staged files, which the portable writer can reuse.
+            if process.poll() is not None:
+                return None
+            # Once C is attempted, an absent acknowledgement cannot rule out
+            # a commit. Never repeat this append in Python after that point.
             gate_sent = True
             os.write(sender, b"C")
             process.wait(timeout=0.75)
         except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired):
             if not gate_sent:
                 raise
+        # Resolve the sole writer before observing its durable result. Never
+        # return to the portable path after the commit signal was attempted.
+        self.close()
         try:
             info = _private(path)
             return (info.st_dev, info.st_ino) == identity and _durable(db, expected)
@@ -185,6 +194,10 @@ def _close(process, descriptors):
             process.wait()
         finally:
             process.stdout.close()
+
+
+def _helper_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid, info.st_ctime_ns
 
 
 def prepare_append_writer(store, *, require_inventory=False):
@@ -221,6 +234,22 @@ def prepare_append_writer(store, *, require_inventory=False):
     descriptors = []
     process = None
     try:
+        if bundled_helper("memory-rust-sync-clock") != binary:
+            return None
+        stamp = _helper_stamp(binary.lstat())
+        executable_fd = os.open(
+            binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+        descriptors.append(executable_fd)
+        opened = os.fstat(executable_fd)
+        if (
+            opened.st_nlink != 1
+            or _helper_stamp(opened) != stamp
+            or bundled_helper("memory-rust-sync-clock") != binary
+            or _helper_stamp(binary.lstat()) != stamp
+        ):
+            _close(process, descriptors)
+            return None
         header = _seal_packet(meta, "memory-append-owner")
         descriptors.append(header)
         batch = os.memfd_create("memory-append-batch", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
@@ -228,11 +257,12 @@ def prepare_append_writer(store, *, require_inventory=False):
         gate, sender = os.pipe2(os.O_CLOEXEC)
         descriptors.extend((gate, sender))
         process = subprocess.Popen(
-            [str(binary), "--append-fresh-outbound", str(header), str(gate), str(batch)],
+            [f"/proc/self/fd/{executable_fd}", "--append-fresh-outbound",
+             str(header), str(gate), str(batch)],
             stdin=lock,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            pass_fds=(header, gate, batch),
+            pass_fds=(executable_fd, header, gate, batch),
             start_new_session=True,
             env={"PATH": os.defpath, "LC_ALL": "C"},
         )
@@ -243,7 +273,7 @@ def prepare_append_writer(store, *, require_inventory=False):
 
 
 def append_fresh(store, candidates, prepare, write):
-    """Blocking startup only for direct atomic protocol qualification."""
+    """Ordinary one-shot Rust writer; the I/R capability gates precede any write."""
     worker = prepare_append_writer(store)
     if worker is None:
         return None

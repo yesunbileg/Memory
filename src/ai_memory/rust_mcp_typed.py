@@ -97,6 +97,8 @@ class _Channel:
 
 
 async def serve_typed(server, channel):
+    from importlib.metadata import PackageNotFoundError, version
+
     from mcp import types
     from mcp.types import LATEST_PROTOCOL_VERSION
     from pydantic import TypeAdapter, ValidationError
@@ -123,6 +125,17 @@ async def serve_typed(server, channel):
         result_bytes = TypeAdapter(types.CallToolResult).dump_json
         tools = await list_tools(types.ListToolsRequest(method="tools/list"))
 
+        # An older or unpinned SDK keeps its per-request classifier. Only
+        # certify unsupported controls when no corresponding handler exists.
+        try:
+            pinned_sdk = version("mcp") == "1.30.0"
+        except PackageNotFoundError:
+            pinned_sdk = False
+        native_tasks_list = pinned_sdk and types.ListTasksRequest not in server.request_handlers
+        native_task_id_controls = pinned_sdk and all(
+            request not in server.request_handlers
+            for request in (types.GetTaskRequest, types.GetTaskPayloadRequest, types.CancelTaskRequest)
+        )
         connection.setblocking(False)
         wire = _Channel(connection)
         async with server.lifespan(server):
@@ -130,6 +143,8 @@ async def serve_typed(server, channel):
                 wire.encode(
                     {
                         "version": 2,
+                        "native_tasks_list": native_tasks_list,
+                        "native_task_id_controls": native_task_id_controls,
                         "initialize": init,
                         "tool_list": tools.model_dump(
                             mode="json", by_alias=True, exclude_none=True

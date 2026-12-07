@@ -222,6 +222,13 @@ pub(super) fn witness(home: &Path, session: &str) -> Result<IndexWitness> {
 }
 
 impl IndexWitness {
+    // A nonempty raw indexed value is identical to the existing normalized
+    // witness. Empty/null/missing rows remain on the portable receipt path.
+    pub(super) fn matches_refresh(&self, title: &str, model: &str) -> bool {
+        self.path.is_some() && !title.is_empty() && !model.is_empty()
+            && self.title.as_deref() == Some(title) && self.model.as_deref() == Some(model)
+    }
+
     pub(super) fn enrich(&self, record: &mut Value) -> Result<()> {
         if let Some(title) = self.title.as_ref() {
             record["title"] = Value::String(title.clone());

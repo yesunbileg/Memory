@@ -7,6 +7,9 @@ import pytest
 
 from ai_memory import privacy, rust_provider_guard
 
+pytestmark = pytest.mark.usefixtures("isolate_mask_helpers")
+
+
 _KEY = "ghp_AbCdEfGhIjKlMnOpQrSt"
 _OUTER = "ya29." + _KEY
 _FILL = "unrelated Markdown 🧪 é text\r\n" * 38_000

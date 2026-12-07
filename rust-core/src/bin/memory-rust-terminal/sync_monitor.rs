@@ -159,7 +159,7 @@ fn filter_progress_fields(data: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {
+pub(super) fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {
     let lock = open_regular(&companion(path, ".sync.lock"))?;
     let text = read_small(open_regular(&companion(path, ".sync-progress.json"))?)?;
     let mut data: Value = serde_json::from_str(&text).ok()?;

@@ -9,6 +9,9 @@ import pytest
 from ai_memory import privacy, rust_pem_guard
 from ai_memory.segments import mask_for_upload
 
+pytestmark = pytest.mark.usefixtures("isolate_mask_helpers")
+
+
 _LABELS = [f"TEST {i} PRIVATE KEY" for i in range(28)]
 _BODY = "synthetic κείμενο — key body\r\n" * 23_000
 _RAW = (

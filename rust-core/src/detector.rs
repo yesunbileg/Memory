@@ -10,9 +10,12 @@ use std::ops::Range;
 mod entropy;
 
 pub use entropy::{EntropyPreview, scan_entropy};
+mod authorization_header;
+pub(crate) use authorization_header::policy_ranges as authorization_header_policy_ranges;
 mod contextual_default;
 mod english_prose;
 mod legacy_password;
+pub(crate) use legacy_password::pgpass_policy_ranges;
 mod literal_password;
 mod mongolian_prose;
 pub(crate) mod prose_negative;
@@ -274,6 +277,17 @@ fn webhook_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> 
     Ok(())
 }
 
+/// Exact policy-3 webhook matches, in regex finditer order. All matches
+/// require masking: the fixed URL prefix excludes all placeholder exemptions.
+pub(crate) fn webhook_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut candidates = Vec::new();
+    webhook_spans(text, &mut candidates)?;
+    Ok(candidates.into_iter().map(|item| item.byte_range()).collect())
+}
+
 fn query_key_end(input: &str) -> Option<usize> {
     const KEYS: [&[u8]; 5] = [b"token", b"access_token", b"auth_token", b"api_key", b"sig"];
     for key in KEYS {
@@ -317,6 +331,17 @@ fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), Sc
         }
     }
     Ok(())
+}
+
+/// Complete standalone query lexical candidates, without dropping short
+/// contextual literals or placeholders. The production owner qualifies them.
+pub(crate) fn credential_query_candidate_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut candidates = Vec::new();
+    credential_query_spans(text, &mut candidates)?;
+    Ok(candidates.into_iter().map(|item| item.byte_range()).collect())
 }
 
 /// Exact scoped query-value matches except the policy's short contextual
@@ -536,6 +561,19 @@ fn jwt_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
     Ok(())
 }
 
+/// Whole-input standalone JWT candidates, preserving the original detector's
+/// CPython 3.12 word boundaries and non-overlapping greedy match order.
+/// The owner validates against the running policy and independently rechecks
+/// the redacted result. No negative scan is an upload authorization.
+pub(crate) fn jwt_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(ScanError::InputTooLarge);
+    }
+    let mut candidates = Vec::new();
+    jwt_spans(text, &mut candidates)?;
+    Ok(candidates.into_iter().map(|item| item.byte_range()).collect())
+}
+
 fn database_flag_span(line: &str) -> Option<Range<usize>> {
     let inline_space = |ch| matches!(ch, ' ' | '\t');
     let mut command = line.trim_start_matches(inline_space);
@@ -604,6 +642,61 @@ fn database_flag_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanE
         offset += line.len();
     }
     Ok(())
+}
+
+/// Standalone database-flag lexical ranges plus policy-3 mask decisions.
+/// The legacy oracle owns Unicode contextual exemptions outside the admitted
+/// ASCII context. A refusal discards the complete family, never a partial plan.
+pub(crate) fn database_flag_policy_ranges(text: &str) -> Option<Vec<(Range<usize>, bool)>> {
+    if text.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    database_flag_spans(text, &mut candidates).ok()?;
+    let mut decisions = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let range = candidate.byte_range();
+        let value = text.get(range.clone())?;
+        let mut mask = yaml_guard::value_requires_mask(value);
+        if mask && matches!(value.chars().take(9).count(), 4 | 8) {
+            // Exact policy-3 short-literal context is a Python casefold of
+            // 160 preceding and 100 following Unicode scalar values.
+            // Do not approximate it with byte offsets or Unicode lowercase.
+            if !value.is_ascii() {
+                return None;
+            }
+            if ["password", "changeme", "test"]
+                .iter()
+                .any(|literal| value.eq_ignore_ascii_case(*literal))
+            {
+                let left = text[..range.start]
+                    .char_indices()
+                    .rev()
+                    .nth(159)
+                    .map_or(0, |(at, _)| at);
+                let right = text[range.end..]
+                    .char_indices()
+                    .nth(100)
+                    .map_or(text.len(), |(at, _)| range.end + at);
+                let context = text.get(left..right)?;
+                if !context.is_ascii() {
+                    return None;
+                }
+                let folded = context.to_ascii_lowercase();
+                mask = ![
+                    "template",
+                    "placeholder",
+                    ".env.example",
+                    "fixture",
+                    "your_api_key_here",
+                ]
+                .iter()
+                .any(|marker| folded.contains(*marker));
+            }
+        }
+        decisions.push((range, mask));
+    }
+    Some(decisions)
 }
 
 fn pem_label(text: &str, label_start: usize) -> Option<(&str, usize)> {

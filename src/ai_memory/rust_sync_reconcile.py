@@ -8,7 +8,10 @@ from pathlib import Path
 
 from . import rust_live_sync_clock
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
-from .rust_sync_inventory_inprocess import select_retained_inventory
+from .rust_sync_inventory_inprocess import (
+    resident_reconciliation_planner,
+    select_retained_inventory,
+)
 from .rust_sync_retry import RETRY_BIN_ENV
 
 MAX_CANDIDATES = 50
@@ -19,6 +22,100 @@ class Evidence(IntEnum):
     EXACT_UNCLAIMED = 1
     EXACT_CLAIMED = 2
     UNREADABLE = 3
+
+
+class ReconciliationSession:
+    """Two scalar calls to one resident helper; no process, I/O or remote state.
+
+    The full-inventory ordinal mask and checked symbol are fixed before the
+    first await. This object grants no permission to adopt, send or delete.
+    """
+
+    def __init__(self, call, facts, ordinals):
+        self._call = call
+        self._facts = facts
+        self._ordinals = ordinals
+
+    def select(self, evidence):
+        if len(evidence) != len(self._ordinals):
+            return None
+        inspected = exact = claimed = unreadable = 0
+        for ordinal, record in zip(self._ordinals, evidence, strict=True):
+            if type(record) is not Evidence:
+                return None
+            bit = 1 << ordinal
+            inspected |= bit
+            if record is Evidence.EXACT_UNCLAIMED:
+                exact |= bit
+            elif record is Evidence.EXACT_CLAIMED:
+                claimed |= bit
+            elif record is Evidence.UNREADABLE:
+                unreadable |= bit
+        # Recheck the installed inode after the independent content reads.
+        # A replacement cannot silently bind the session to another helper.
+        if resident_reconciliation_planner() is not self._call:
+            return None
+        selected = self._call(1, *self._facts, inspected, exact, claimed, unreadable)
+        # Independent positive receipt fence; hold/invalid are never retries.
+        if (
+            type(selected) is not int
+            or selected not in self._ordinals
+            or claimed
+            or unreadable
+            or exact != 1 << selected
+        ):
+            return None
+        return self._ordinals.index(selected)
+
+
+def prepare_reconciliation(prior, excluded, sources, title, *, use_inprocess):
+    """Freeze a caller-validated list, then plan content inspection.
+
+    Only ordinal facts cross the ABI. The compatibility route uses the same
+    facts, before any content read, and the original final receipt selector.
+    """
+    previous = set(prior)
+    seen = set()
+    ids = []
+    before = omitted = matches = 0
+    for i, source in enumerate(sources):
+        sid = source.get("id") if isinstance(source, dict) else None
+        if not isinstance(sid, str) or not sid or sid in seen:
+            raise ValueError("Invalid reconciliation inventory")
+        seen.add(sid)
+        ids.append(sid)
+        bit = 1 << i
+        if sid in previous:
+            before |= bit
+        if sid in excluded:
+            omitted |= bit
+        if "title" not in source:
+            # The old short circuit never required a title for a prior/excluded ID.
+            if not (before | omitted) & bit:
+                raise ValueError("Invalid reconciliation inventory")
+        elif source["title"] == title:
+            matches |= bit
+    facts = (len(ids), before, omitted, matches)
+    call = resident_reconciliation_planner() if use_inprocess else None
+    if call is None:
+        # No additional helper, no wait for the speculative library loader.
+        mask = matches & ~(before | omitted)
+    else:
+        mask = call(0, *facts, 0, 0, 0, 0)
+        # Check completeness/disjointness with bitwise witnesses, not a second
+        # per-source classification or second title/ID comparison pass.
+        if (
+            type(mask) is not int
+            or mask < 0
+            or mask & ~matches
+            or mask & (before | omitted)
+            or matches & ~(mask | before | omitted)
+        ):
+            raise ValueError("Invalid reconciliation plan receipt")
+    ordinals = tuple(i for i in range(len(ids)) if mask & (1 << i))
+    candidates = tuple(ids[i] for i in ordinals)
+    session = ReconciliationSession(call, facts, ordinals) if call is not None else None
+    return candidates, session
 
 
 def _receipt(binary, evidence, *, advisory=False):

@@ -1,6 +1,6 @@
 //! Wheel-installed Mem launcher. Dispatch an admitted archive before any Python.
 
-use crate::{chat_session, service_shell};
+use crate::{chat_session, inline_reader, service_shell};
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -8,11 +8,15 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::File,
-    io::Read,
+    io::{Read, Seek, SeekFrom, Write},
+    os::fd::AsRawFd,
     os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
 };
+
+#[path = "enrollment_write.rs"]
+mod enrollment_write;
 
 const RECEIPT_LIMIT: u64 = 512;
 const SERVICE_LIMIT: u64 = 4096;
@@ -262,16 +266,82 @@ fn private_owner_request(args: &[OsString], mode: &str) -> Option<PathBuf> {
     requested_archive(&rest)
 }
 
+fn ordinary_archive(args: &[OsString]) -> Option<PathBuf> {
+    // A repository override changes the backend implementation and config.
+    // Do not substitute the packaged native runtime for that explicit choice.
+    if env::var_os("AI_MEMORY_REPO").is_some() {
+        return None;
+    }
+    let raw = match args {
+        [] => env::var_os("AI_MEMORY_DB")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "data/conversations.sqlite".into()),
+        [flag, value] if flag == "--db" => value.clone(),
+        [equals] => OsStr::from_bytes(equals.as_bytes().strip_prefix(b"--db=")?).to_owned(),
+        _ => return None,
+    };
+    let input = PathBuf::from(raw);
+    if input.as_os_str().is_empty() || input.as_os_str().as_bytes().starts_with(b"~")
+        || input.components().any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
+    let full = if input.is_absolute() { input } else { env::current_dir().ok()?.join(input) };
+    let path: PathBuf = full.components().collect();
+    // Decline symlinks and unknown path spellings before accepting an input.
+    (path.canonicalize().ok()? == path && path.to_str().is_some()).then_some(path)
+}
+
+pub(super) fn finish_handoff(owner: &chat_session::LocalOwner, line: &serde_json::Value) -> Result<(), &'static str> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    use rustix::io::{FdFlags, fcntl_setfd};
+    const ERROR: &str = "compatibility_action_not_started";
+    owner.check().map_err(|_| ERROR)?;
+    let shim = owner.shim.as_deref().filter(|path| trusted_shim(path)).ok_or(ERROR)?;
+    let path = owner.path.to_str().ok_or(ERROR)?;
+    let packet = serde_json::to_vec(&serde_json::json!({
+        "version": 1, "path": path, "dev": owner.identity.0, "ino": owner.identity.1,
+        "instance": owner.instance, "binding": owner.sync_binding, "input": line,
+    })).map_err(|_| ERROR)?;
+    if packet.len() > 32_768 { return Err(ERROR); }
+    let mut file = File::from(memfd_create(
+        "memory-tui-handoff", MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
+    ).map_err(|_| ERROR)?);
+    file.write_all(&packet).map_err(|_| ERROR)?;
+    file.seek(SeekFrom::Start(0)).map_err(|_| ERROR)?;
+    fcntl_add_seals(&file, SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE)
+        .map_err(|_| ERROR)?;
+    fcntl_setfd(&file, FdFlags::empty()).map_err(|_| ERROR)?;
+    // This replaces the now-clean native terminal. No shell, query in argv,
+    // alternate archive, or second replay on return is permitted.
+    let _error = Command::new(shim).arg("--native-command-handoff")
+        .arg(file.as_raw_fd().to_string()).arg("--db").arg(path)
+        .env_remove("PYTHONPATH").env_remove("PYTHONHOME").env("PYTHONSAFEPATH", "1")
+        .exec();
+    Err(ERROR)
+}
+
 pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
     let executable = env::current_exe().ok()?;
     if executable.file_name() != Some(OsStr::new("mem")) {
         return None;
+    }
+    if let Some(code) = enrollment_write::dispatch(args) {
+        return Some(code);
     }
     if let Some(archive) = private_owner_request(args, "--local-browse") {
         return Some(report(if terminal_ok() {
             chat_session::run_owner(archive, installed_shim(&executable))
         } else {
             Err("local_browse_requires_tty")
+        }));
+    }
+    // Explicit only: the limited prompt cannot replace the full command set.
+    if let Some(archive) = private_owner_request(args, "--native-prompt-sync") {
+        return Some(report(if terminal_ok() {
+            chat_session::run_sync_prompt(archive, installed_shim(&executable))
+        } else {
+            Err("native_prompt_sync_requires_tty")
         }));
     }
     if let Some(archive) = private_owner_request(args, "--native-prompt-pilot") {
@@ -320,6 +390,13 @@ pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
         } else {
             Err(SERVICE_TTY)
         }));
+    }
+    if terminal_ok() && inline_reader::size().is_ok_and(|(w, h)| w >= 32 && h >= 12) {
+        if let (Some(archive), Some(shim)) = (ordinary_archive(args), installed_shim(&executable)) {
+            if let Some(result) = chat_session::run_ordinary_prompt(archive, shim) {
+                return Some(report(result));
+            }
+        }
     }
     // Determine the compatibility destination from the installed executable,
     // never PATH, the current directory, the archive, or chosen config.

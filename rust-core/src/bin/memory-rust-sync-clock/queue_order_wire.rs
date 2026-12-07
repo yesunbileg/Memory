@@ -1,7 +1,7 @@
-// Ordinal-only bridge for the installed sync clock; no provider or DB access.
+// Queue and lineage planning for the installed sync clock; no provider or DB access.
 use std::io::{Read, Write};
 
-use memory_rust_catalog::sync_queue::{Job, Stage, order};
+use memory_rust_catalog::sync_queue::{Job, Stage, hold_lineages, order};
 use serde::Deserialize;
 
 const MAX_ROWS: usize = 4096;
@@ -48,6 +48,45 @@ pub(super) fn run(input: impl Read, mut output: impl Write) -> Option<()> {
         });
     }
     let reply = serde_json::json!({"version": 1, "order": order(&jobs, Some(&scope))});
+    writeln!(output, "{reply}").ok()?;
+    output.flush().ok()
+}
+
+const MAX_HOLD_WIRE: usize = 160 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HoldRequest {
+    version: u8,
+    roots: Vec<String>,
+    edges: Vec<(String, String)>,
+}
+
+/// A deny-set only. Reuse the existing bounded lineage closure; the caller
+/// retains the independent root/edge closure check and publication authority.
+pub(super) fn run_holds(input: impl Read, mut output: impl Write) -> Option<()> {
+    let mut bytes = Vec::new();
+    input
+        .take((MAX_HOLD_WIRE + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_HOLD_WIRE
+        || bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{')
+    {
+        return None;
+    }
+    let request: HoldRequest = serde_json::from_slice(&bytes).ok()?;
+    if request.version != 1 {
+        return None;
+    }
+    let roots: Vec<&str> = request.roots.iter().map(String::as_str).collect();
+    let edges: Vec<(&str, &str)> = request
+        .edges
+        .iter()
+        .map(|(parent, child)| (parent.as_str(), child.as_str()))
+        .collect();
+    let held = hold_lineages(&roots, &edges).ok()?;
+    let reply = serde_json::json!({"version": 1, "held": held});
     writeln!(output, "{reply}").ok()?;
     output.flush().ok()
 }

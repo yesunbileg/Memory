@@ -1,26 +1,25 @@
-//! Explicit private writable-prompt pilot. Python only owns the finite store effect.
+//! Explicit private writable-prompt pilot with narrowly scoped local effects.
 
 use crate::{
-    archive_picker::{BracketPaste, Key, paste_first_line, read_key},
+    archive_picker::{BracketPaste, Key, paste_first_line, paste_normal_line, read_key},
     chat_session::{
-        LocalOwner, SnapshotSummary, prompt_archive_key, prompt_provider_counts,
-        prompt_scoped_archive,
+        LocalOwner, SnapshotSummary, prompt_archive_key, prompt_body_chunk, prompt_provider_counts,
+        prompt_reader, prompt_scoped_archive,
     },
+    help_frame::HelpView,
     inline_reader::{Terminal, size},
-    installed_mem::trusted_shim,
+    live_show::disable_cli_auto_checked,
     local_flow::wrap,
+    provider_picker::Mouse, setup_form,
 };
 use memory_rust_catalog::terminal_chat::{
     ArchiveCommand, ChatNavigator, Key as ArchiveKey, Provider,
 };
-use serde::Deserialize;
-use std::{
-    io::{self, Read, Write},
-    process::{Command, Stdio},
-    thread::sleep,
-    time::{Duration, Instant},
-};
+use std::{io::{self, Write}, time::{Duration, Instant}};
 use unicode_width::UnicodeWidthChar;
+
+#[path = "prompt_setup.rs"]
+mod prompt_setup;
 
 const MAX_DRAFT: usize = 512;
 const IO: &str = "native_prompt_pilot_io";
@@ -68,12 +67,13 @@ struct Editor {
     history_index: Option<usize>,
     saved_draft: Vec<char>,
     invalid: bool,
+    regular: bool,
 }
 
 impl Editor {
     fn insert(&mut self, value: impl IntoIterator<Item = char>) {
         for c in value {
-            if self.draft.len() >= MAX_DRAFT {
+            if self.draft.len() >= if self.regular { 4000 } else { MAX_DRAFT } {
                 self.invalid = true;
                 break;
             }
@@ -283,102 +283,62 @@ impl AutoDraft {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ack {
-    version: u8,
-    request: u64,
-    applied: bool,
-}
-
-fn turn_auto_off(owner: &LocalOwner, request: u64) -> Result<(), &'static str> {
+fn turn_auto_off(owner: &LocalOwner) -> Result<(), &'static str> {
     owner.check()?;
-    let shim = owner
-        .shim
-        .as_deref()
-        .filter(|path| trusted_shim(path))
-        .ok_or(HANDOFF_UNCERTAIN)?;
-    let path = owner.path.to_str().ok_or(HANDOFF_UNCERTAIN)?;
-    let payload = serde_json::to_vec(&serde_json::json!({
-        "version": 1, "action": "auto_off", "request": request, "path": path,
-        "dev": owner.identity.0, "ino": owner.identity.1, "instance": owner.instance,
-    }))
-    .map_err(|_| HANDOFF_UNCERTAIN)?;
-    if payload.len() > 4096 {
-        return Err(HANDOFF_UNCERTAIN);
-    }
-    let mut child = Command::new(shim)
-        .arg("--native-prompt-effect")
-        .env_clear()
-        .env("LC_ALL", "C.UTF-8")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| HANDOFF_UNCERTAIN)?;
-    let applied = (|| {
-        child
-            .stdin
-            .take()
-            .ok_or(HANDOFF_UNCERTAIN)?
-            .write_all(&payload)
-            .map_err(|_| HANDOFF_UNCERTAIN)?;
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|_| HANDOFF_UNCERTAIN)? {
-                break status;
-            }
-            if Instant::now() >= deadline {
+    disable_cli_auto_checked(
+        &owner.path,
+        |tx, identity| {
+            if identity != owner.identity {
                 return Err(HANDOFF_UNCERTAIN);
             }
-            sleep(Duration::from_millis(15));
-        };
-        if !status.success() {
-            return Err(HANDOFF_UNCERTAIN);
-        }
-        let mut response = Vec::new();
-        child
-            .stdout
-            .take()
-            .ok_or(HANDOFF_UNCERTAIN)?
-            .take(256)
-            .read_to_end(&mut response)
-            .map_err(|_| HANDOFF_UNCERTAIN)?;
-        let ack: Ack = serde_json::from_slice(&response).map_err(|_| HANDOFF_UNCERTAIN)?;
-        if ack.version != 1 || ack.request != request || !ack.applied {
-            return Err(HANDOFF_UNCERTAIN);
-        }
-        owner.check()
-    })();
-    if applied.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    applied
+            let raw_instance: String = tx
+                .query_row(
+                    "SELECT value FROM main.settings WHERE key='archive_instance_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| HANDOFF_UNCERTAIN)?;
+            if serde_json::from_str::<String>(&raw_instance)
+                .ok()
+                .as_deref()
+                != Some(owner.instance.as_str())
+            {
+                return Err(HANDOFF_UNCERTAIN);
+            }
+            let bound: bool = tx
+                .query_row(
+                    r#"SELECT EXISTS(SELECT 1 FROM main.settings
+                       WHERE key IN ('notebook_id','storage_path','docs_web_session',
+                                     'notebook_identity','tui_auto_sync')
+                       AND value NOT IN ('null','false','""','{}'))"#,
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| HANDOFF_UNCERTAIN)?;
+            if bound {
+                return Err(HANDOFF_UNCERTAIN);
+            }
+            tx.prepare("SELECT id FROM main.conversations LIMIT 0")
+                .map_err(|_| HANDOFF_UNCERTAIN)?;
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .ok_or(HANDOFF_UNCERTAIN)?
+    .map_err(|_| HANDOFF_UNCERTAIN)?;
+    owner.check().map_err(|_| HANDOFF_UNCERTAIN)
 }
 
 // The admitted local owner already rejects configured provider bindings.
 // Read only the two local configuration facts; never read credential values,
 // inspect browser profiles or imply that receiver reachability was checked.
 fn connection_rows(owner: &LocalOwner) -> Result<Vec<String>, &'static str> {
-    owner.read(|tx| {
-        let (notebook, auto): (bool, bool) = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='notebook_id' AND value NOT IN ('null','false','\"\"','{}')),
-                    EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(|_| IO)?;
-        if notebook || auto {
-            return Err(IO);
-        }
-        Ok([
-            "Memory | Холболт (read-only)",
-            "NotebookLM тохируулаагүй · /setup",
-            "Auto sync унтраалттай",
-            "Receiver: not checked in this local session.",
-            "Setup, login, provider checks and sync are unavailable here.",
-        ].into_iter().map(str::to_owned).collect())
-    })
+    if owner.sync_binding.is_some() {
+        owner.check()?;
+        return Ok(vec!["NotebookLM configured (not verified)".into(),
+                       "/sync · /stop · Use ordinary mem for setup".into()]);
+    }
+    owner.read(|tx| crate::chat_session::local_connection_rows(tx, Some(&owner.path)))
 }
 
 // The native prompt owns a non-persistent provider scope. The draft is
@@ -461,40 +421,85 @@ impl ProviderScope {
 }
 
 pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
+    run_inner(owner, None)
+}
+
+pub(super) fn run_normal(
+    owner: &LocalOwner, handoff: &mut Option<serde_json::Value>,
+) -> Result<(), &'static str> {
+    run_inner(owner, Some(handoff))
+}
+
+fn run_inner(
+    owner: &LocalOwner, mut handoff: Option<&mut Option<serde_json::Value>>,
+) -> Result<(), &'static str> {
     let _terminal = Terminal::enter()?;
     let _paste = BracketPaste::enable().map_err(|_| IO)?;
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
-    let mut editor = Editor::default();
-    let mut banner =
-        String::from("Rust owns this limited prompt. No configured provider or automatic sync.");
+    let mut editor = Editor { regular: handoff.is_some(), ..Editor::default() };
+    let mut banner = if handoff.is_some() {
+        String::from("Memory · /chats · /sync · /setup · /help")
+    } else if owner.sync_binding.is_some() {
+        String::from("Native manual sync. Use ordinary mem for other commands.")
+    } else {
+        String::from("Rust owns this limited prompt. No configured provider or automatic sync.")
+    };
+    let mut sync = crate::prompt_sync::PromptSync::new();
+    let mut sync_refresh = Instant::now();
     let mut dashboard: Vec<String> = Vec::new();
     let mut archive: Option<ChatNavigator> = None;
+    let mut help: Option<(HelpView, Mouse)> = None;
+    let mut active_chat: Option<(String, i64)> = None;
+    let mut full_reader = false;
     let mut connection: Option<usize> = None;
+    let mut setup: Option<prompt_setup::Dialog> = None;
     let mut auto_draft: Option<AutoDraft> = None;
     let mut provider_picker: Option<ProviderScope> = None;
     let mut provider_scope: Option<Vec<Provider>> = None;
-    // Offset and selected safe action: false=connection, true=archive.
-    let mut flow: Option<(usize, bool)> = None;
-    let mut counter = 0;
+    // Offset, selected action index, and configured flow with explicit sync.
+    let mut flow: Option<(usize, usize, bool)> = None;
     let mut previous_size = None;
     loop {
+        if let Some(message) = sync.tick() {
+            dashboard.clear();
+            banner = message;
+            previous_size = None;
+        }
+        if sync.visible() && sync_refresh.elapsed() >= Duration::from_millis(250) {
+            previous_size = None;
+            sync_refresh = Instant::now();
+        }
         let dimensions @ (width, height) = size()?;
         if dimensions.0 < 24 {
             return Err(IO);
         }
         if previous_size != Some(dimensions) {
-            if let Some(picker) = provider_picker.as_mut() {
+            if sync.visible() {
+                sync.paint(owner, &mut out, width, height).map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else if let Some(picker) = provider_picker.as_mut() {
                 owner.check()?;
                 picker.paint(&mut out, height).map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else if let Some((view, _)) = help.as_mut() {
+                owner.check()?;
+                view.paint(&mut out, dimensions)?;
+                previous_size = Some(dimensions);
+            } else if let Some(dialog) = setup.as_ref() {
+                owner.check()?;
+                dialog.paint(&mut out, width, height).map_err(|_| IO)?;
                 previous_size = Some(dimensions);
             } else if let Some(draft) = auto_draft.as_ref() {
                 owner.check()?;
                 draft.paint(&mut out, width, height).map_err(|_| IO)?;
                 previous_size = Some(dimensions);
-            } else if let Some((offset, archive_selected)) = flow.as_mut() {
-                let rows = owner.read(SnapshotSummary::new)?.prompt_flow(width);
-                let lines: Vec<_> = rows.iter().flat_map(|row| wrap(row, width)).collect();
+            } else if let Some((offset, selected, configured)) = flow.as_mut() {
+                let lines = owner.read(|tx| {
+                    crate::local_flow::admitted_flow_rows(
+                        tx, width.saturating_sub(1), false, owner.sync_binding.is_none(),
+                    )
+                })?;
                 let page = height.saturating_sub(4).max(1);
                 *offset = (*offset).min(lines.len().saturating_sub(page));
                 out.write_all(b"\x1b[H\x1b[2J\x1b[?25l").map_err(|_| IO)?;
@@ -507,10 +512,12 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 for line in lines.iter().skip(*offset).take(page) {
                     write!(out, "{line}\r\n").map_err(|_| IO)?;
                 }
-                let actions = if *archive_selected {
-                    "Tab: Connect [Archive]"
-                } else {
-                    "Tab: [Connect] Archive"
+                let actions = match (*configured, *selected) {
+                    (true, 0) => "Tab: [Connect] Archive /sync",
+                    (true, 1) => "Tab: Connect [Archive] /sync",
+                    (true, _) => "Tab: Connect Archive [/sync]",
+                    (false, 0) => "Tab: [Connect] Archive",
+                    (false, _) => "Tab: Connect [Archive]",
                 };
                 write!(
                     out,
@@ -522,7 +529,7 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 previous_size = Some(dimensions);
             } else if let Some(offset) = connection.as_mut() {
                 let rows = connection_rows(owner)?;
-                let lines: Vec<_> = rows.iter().flat_map(|row| wrap(row, width)).collect();
+                let lines = crate::local_flow::read_rows(&rows, width.saturating_sub(1));
                 let page = height.saturating_sub(2).max(1);
                 *offset = (*offset).min(lines.len().saturating_sub(page));
                 out.write_all(b"\x1b[H\x1b[2J\x1b[?25l").map_err(|_| IO)?;
@@ -552,11 +559,8 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 out.flush().map_err(|_| IO)?;
                 previous_size = Some(dimensions);
             } else {
-                write!(
-                    out,
-                    "\x1b[H\x1b[2J\x1b[1mMemory | native prompt pilot\x1b[0m\r\n"
-                )
-                .map_err(|_| IO)?;
+                let heading = if handoff.is_some() { "Memory" } else { "Memory | native prompt pilot" };
+                write!(out, "\x1b[H\x1b[2J\x1b[1m{heading}\x1b[0m\r\n").map_err(|_| IO)?;
                 for line in dashboard
                     .iter()
                     .chain(std::iter::once(&banner))
@@ -565,10 +569,16 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 {
                     write!(out, "{line}\r\n").map_err(|_| IO)?;
                 }
-                let hint = if width >= 55 {
-                    "/flow · /archive · /provider · /connect · /auto · /exit"
+                let hint = if handoff.is_some() && width >= 45 {
+                    "/chats · /sync · /setup · /help · /textual"
+                } else if handoff.is_some() {
+                    "/chats · /sync · /help"
+                } else if owner.sync_binding.is_some() {
+                    "/sync · /stop · /archive · /exit"
+                } else if width >= 55 {
+                    "/flow · /archive · /reader · /provider · /auto · /exit"
                 } else if width >= 47 {
-                    "/archive · /provider · /connect · /auto · /exit"
+                    "/archive · /reader · /provider · /auto · /exit"
                 } else if width >= 36 {
                     "/flow · /archive · /provider · /exit"
                 } else {
@@ -585,6 +595,18 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             continue;
         }
         previous_size = None;
+        if event == Key::Stop && sync.active() {
+            banner = sync.stop();
+            continue;
+        }
+        if sync.visible() {
+            match event {
+                Key::Cancel | Key::Eof | Key::Text('q') => sync.hide(),
+                Key::Paste => { let _ = paste_first_line(&mut input).map_err(|_| IO)?; }
+                _ => {}
+            }
+            continue;
+        }
         if let Some(picker) = provider_picker.as_mut() {
             owner.check()?;
             match event {
@@ -615,6 +637,39 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             }
             continue;
         }
+        if let Some((view, _)) = help.as_mut() {
+            owner.check()?;
+            if event == Key::Paste {
+                let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+            } else if view.key(event, height) {
+                help = None;
+            }
+            continue;
+        }
+        if let Some(dialog) = setup.as_mut() {
+            owner.check()?;
+            let pasted = if event == Key::Paste {
+                paste_first_line(&mut input).map_err(|_| IO)?
+            } else {
+                None
+            };
+            if (width >= 32 && height >= 12) || matches!(event, Key::Cancel | Key::Stop) {
+                match dialog.key(event, pasted.as_deref()) {
+                    prompt_setup::Outcome::Open => {}
+                    prompt_setup::Outcome::Cancel => {
+                        setup = None;
+                        banner = "Setup cancelled. No settings changed.".into();
+                    }
+                    prompt_setup::Outcome::Submit(_draft) => {
+                        // Native offline pilot does not own provider authorization.
+                        // Dropping the typed result cannot perform an external effect.
+                        setup = None;
+                        banner = "Setup not submitted. Use the ordinary setup to connect.".into();
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(draft) = auto_draft.as_mut() {
             owner.check()?;
             match event {
@@ -640,24 +695,42 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
             }
             continue;
         }
-        if let Some((offset, archive_selected)) = flow.as_mut() {
+        if let Some((offset, selected, configured)) = flow.as_mut() {
             owner.check()?;
             match event {
                 Key::Cancel | Key::Eof | Key::Text('q') | Key::Left => flow = None,
                 Key::Up | Key::Text('k') => *offset = offset.saturating_sub(1),
                 Key::Down | Key::Text('j') => *offset = offset.saturating_add(1),
+                Key::WheelUp => *offset = offset.saturating_sub(3),
+                Key::WheelDown => *offset = offset.saturating_add(3),
+                Key::Start => *offset = 0,
+                Key::End => *offset = usize::MAX,
                 Key::PageUp => *offset = offset.saturating_sub(height.saturating_sub(4)),
                 Key::PageDown => *offset = offset.saturating_add(height.saturating_sub(4)),
-                Key::Tab | Key::BackTab => *archive_selected = !*archive_selected,
+                Key::Tab | Key::BackTab => {
+                    let count = if *configured { 3 } else { 2 };
+                    *selected = (*selected + if event == Key::Tab { 1 } else { count - 1 }) % count;
+                }
                 Key::Apply => {
-                    if *archive_selected {
-                        archive = Some(prompt_scoped_archive(
-                            owner,
-                            ArchiveCommand::Chats,
-                            provider_scope.as_deref(),
-                        )?);
-                    } else {
-                        connection = Some(0);
+                    match (*configured, *selected) {
+                        (true, 0) => {
+                            if let Some(output) = handoff.as_deref_mut() {
+                                *output = Some(serde_json::json!("/connect"));
+                                return Ok(());
+                            }
+                        }
+                        (true, 2) => {
+                            dashboard.clear();
+                            banner = sync.start(owner);
+                        }
+                        (_, 1) => {
+                            archive = Some(prompt_scoped_archive(
+                                owner,
+                                ArchiveCommand::Chats,
+                                provider_scope.as_deref(),
+                            )?);
+                        }
+                        _ => connection = Some(0),
                     }
                     flow = None;
                 }
@@ -674,6 +747,10 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 Key::Cancel | Key::Eof | Key::Text('q') | Key::Left => connection = None,
                 Key::Up | Key::Text('k') => *offset = offset.saturating_sub(1),
                 Key::Down | Key::Text('j') => *offset = offset.saturating_add(1),
+                Key::WheelUp => *offset = offset.saturating_sub(3),
+                Key::WheelDown => *offset = offset.saturating_add(3),
+                Key::Start => *offset = 0,
+                Key::End => *offset = usize::MAX,
                 Key::PageUp => *offset = offset.saturating_sub(height.saturating_sub(2)),
                 Key::PageDown => *offset = offset.saturating_add(height.saturating_sub(2)),
                 Key::Paste => {
@@ -688,14 +765,58 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                 let _ = paste_first_line(&mut input).map_err(|_| IO)?;
                 continue;
             }
+            if let Key::Text(mark @ ('<' | '>')) = event {
+                prompt_body_chunk(owner, nav, mark == '>')?;
+                continue;
+            }
             if let Some(key) = archive_key(event) {
+                if full_reader && matches!(key, ArchiveKey::Back | ArchiveKey::Quit) {
+                    archive = None;
+                    full_reader = false;
+                    continue;
+                }
                 if prompt_archive_key(owner, nav, key)? {
                     archive = None;
+                } else if key == ArchiveKey::Open {
+                    if let Some((id, revision)) = nav.opened_chat() {
+                        active_chat = Some((id.to_owned(), revision));
+                    }
                 }
             }
             continue;
         }
+        let mut palette_selection = None;
+        let event = if event == Key::CompatPalette && handoff.is_some() {
+            if sync.active() {
+                banner = "Stop or finish the current /sync before switching views.".into();
+                continue;
+            }
+            owner.check()?;
+            palette_selection = crate::archive_picker::prompt_palette(&mut input, &mut out)?;
+            previous_size = None;
+            if palette_selection.is_none() {
+                continue;
+            }
+            Key::Apply
+        } else {
+            event
+        };
         match event {
+            Key::CompatSources if owner.sync_binding.is_none() => {
+                owner.check()?;
+                dashboard.clear();
+                banner = crate::chat_session::NO_CITATIONS.into();
+            }
+            Key::CompatSources if handoff.is_some() => {
+                if sync.active() {
+                    banner = "Stop or finish the current /sync before switching views.".into();
+                } else {
+                    *handoff.as_deref_mut().expect("normal mode") = Some(
+                        serde_json::json!("/sources")
+                    );
+                    return Ok(());
+                }
+            }
             Key::Text(ch) => editor.insert([ch]),
             Key::Left => editor.cursor = editor.cursor.saturating_sub(1),
             Key::Right => editor.cursor = (editor.cursor + 1).min(editor.draft.len()),
@@ -725,21 +846,41 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     return Ok(());
                 }
             }
-            Key::Paste => match paste_first_line(&mut input).map_err(|_| IO)? {
-                Some(line) => editor.insert(line.chars()),
-                None => editor.invalid = true,
+            Key::Paste => {
+                let pasted = if handoff.is_some() {
+                    paste_normal_line(&mut input)
+                } else {
+                    paste_first_line(&mut input)
+                }.map_err(|_| IO)?;
+                match pasted {
+                    Some(line) => editor.insert(line.chars()),
+                    None => editor.invalid = true,
+                }
             },
             Key::Apply => {
-                if editor.invalid {
+                if palette_selection.is_none() && editor.invalid {
                     editor.submit();
                     banner = "Draft too large or invalid; command was not run.".into();
                     continue;
                 }
-                let cmd = editor.submit();
+                let mut cmd = palette_selection.unwrap_or_else(|| editor.submit());
                 if cmd.is_empty() {
                     continue;
                 }
                 owner.check()?;
+                if handoff.is_some() && split_prompt(&cmd).0.eq_ignore_ascii_case("/palette") {
+                    if sync.active() {
+                        banner = "Stop or finish the current /sync before switching views.".into();
+                        continue;
+                    }
+                    let selection = crate::archive_picker::prompt_palette(&mut input, &mut out)?;
+                    previous_size = None;
+                    let Some(selection) = selection else {
+                        continue;
+                    };
+                    owner.check()?;
+                    cmd = selection;
+                }
                 if let Some(
                     command @ (ArchiveCommand::Chats
                     | ArchiveCommand::Search(_)
@@ -763,7 +904,119 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     continue;
                 }
                 let (name, args) = split_prompt(&cmd);
+                // Ordinary /auto without an argument only reports the local
+                // preference. Keep the on/off actions and unsupported owner
+                // states in their existing paths.
+                if handoff.is_some() && name.eq_ignore_ascii_case("/auto") && args.is_empty() {
+                    let enabled = owner.read(|tx| {
+                        use rusqlite::OptionalExtension;
+                        let raw: Option<String> = tx
+                            .query_row(
+                                "SELECT value FROM main.settings WHERE key='tui_auto_sync'",
+                                [],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|_| IO)?;
+                        if let Some(raw) = raw {
+                            let value: serde_json::Value =
+                                serde_json::from_str(&raw).map_err(|_| IO)?;
+                            Ok(value == serde_json::Value::Bool(true))
+                        } else {
+                            Ok(false)
+                        }
+                    })?;
+                    dashboard.clear();
+                    banner = format!(
+                        "Auto sync {} · /auto on | /auto off",
+                        if enabled { "асаалттай" } else { "унтраалттай" }
+                    );
+                    continue;
+                }
+                if handoff.is_some() && owner.sync_binding.is_none() {
+                    if args.is_empty() {
+                        if name.eq_ignore_ascii_case("/flow") {
+                            flow = Some((0, 0, false));
+                            previous_size = None;
+                            continue;
+                        }
+                        if name.eq_ignore_ascii_case("/connect")
+                            || name.eq_ignore_ascii_case("/status")
+                        {
+                            connection = Some(0);
+                            previous_size = None;
+                            continue;
+                        }
+                    }
+                    if name.eq_ignore_ascii_case("/sources") {
+                        owner.check()?;
+                        dashboard.clear();
+                        banner = crate::chat_session::NO_CITATIONS.into();
+                        continue;
+                    }
+                }
+                if handoff.is_some()
+                    && owner.sync_binding.is_some()
+                    && !sync.active()
+                    && args.is_empty()
+                    && name.eq_ignore_ascii_case("/flow")
+                    && owner.read(|tx| Ok(crate::local_flow::configured_flow_available(tx)))?
+                {
+                    flow = Some((0, 0, true));
+                    previous_size = None;
+                    continue;
+                }
+                if let Some(selected_handoff) = handoff.as_deref_mut() {
+                    if name.eq_ignore_ascii_case("/setup") && args.is_empty()
+                        && owner.sync_binding.is_none() && !sync.active()
+                    {
+                        if let Ok(selection) = setup_form::select_archive(&owner.path, Some(owner)) {
+                            match setup_form::run(selection, Some(owner), "", &mut input, &mut out) {
+                                Ok(Some(draft)) => {
+                                    owner.check()?;
+                                    draft.archive.verify(Some(owner))?;
+                                    *selected_handoff = Some(serde_json::json!({"setup":draft.fields,
+                                        "settings":draft.archive.settings_fingerprint()?}));
+                                    return Ok(());
+                                }
+                                Ok(None) => banner = "Тохиргоо цуцлагдлаа.".into(),
+                                Err(_) => banner = "Тохиргоог илгээгээгүй.".into(),
+                            }
+                            previous_size = None;
+                            continue;
+                        }
+                    }
+                    // Commands needing a legacy view use the same existing
+                    // Textual command once. Keep all locally owned UI and
+                    // sync lifecycle in the native process.
+                    let legacy = (!name.starts_with('/')
+                        || matches!(name, "/setup" | "/login" | "/docs-connect" | "/check"
+                            | "/connect" | "/status" | "/dashboard" | "/flow" | "/sources" | "/auto"))
+                        || (name == "/sync" && (owner.sync_binding.is_none() || !args.is_empty()));
+                    if legacy || (name == "/textual" && args.is_empty()) {
+                        if sync.active() {
+                            banner = "Stop or finish the current /sync before switching views.".into();
+                            continue;
+                        }
+                        *selected_handoff = Some(serde_json::json!(if name == "/textual" { String::new() } else { cmd }));
+                        return Ok(());
+                    }
+                }
                 match (name, args) {
+                    (name, "") if name.eq_ignore_ascii_case("/sync") && owner.sync_binding.is_some() => {
+                        dashboard.clear();
+                        banner = sync.start(owner);
+                    }
+                    (name, "") if name.eq_ignore_ascii_case("/stop") && owner.sync_binding.is_some() => {
+                        dashboard.clear();
+                        banner = sync.stop();
+                    }
+                    (name, _) if name.eq_ignore_ascii_case("/sync") && owner.sync_binding.is_some() => {
+                        banner = "Use /sync without arguments; other modes: ordinary mem.".into();
+                    }
+                    ("/auto", _) if owner.sync_binding.is_some() => {
+                        banner = "Automatic settings remain in ordinary mem.".into();
+                    }
                     (name, "")
                         if name.eq_ignore_ascii_case("/provider")
                             || name.eq_ignore_ascii_case("/providers") =>
@@ -787,8 +1040,15 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     {
                         banner = "Use /provider for local archive scope.".into();
                     }
+                    (name, _) if name.eq_ignore_ascii_case("/sources") => {
+                        // The local-only owner has no active answer or citations.
+                        // Match Textual's empty-history output, including aliases
+                        // of the command with ignored arguments.
+                        dashboard.clear();
+                        banner = crate::chat_session::NO_CITATIONS.into();
+                    }
                     (name, "") if name.eq_ignore_ascii_case("/flow") => {
-                        flow = Some((0, false));
+                        flow = Some((0, 0, false));
                     }
                     (name, _) if name.eq_ignore_ascii_case("/flow") => {
                         banner = "Use /flow for read-only archive workflow.".into();
@@ -805,8 +1065,48 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                     {
                         banner = "Use /connect or /status for read-only settings.".into();
                     }
+                    (name, _)
+                        if name.eq_ignore_ascii_case("/setup")
+                            || name.eq_ignore_ascii_case("/sync") =>
+                    {
+                        setup = Some(prompt_setup::Dialog::new());
+                    }
+                    (name, args) if name.eq_ignore_ascii_case("/help") => {
+                        if args.eq_ignore_ascii_case("textual") {
+                            banner = "Open mem --textual for the Textual help view.".into();
+                        } else {
+                            help =
+                                Some((HelpView::local(width)?, Mouse::enable().map_err(|_| IO)?));
+                        }
+                    }
+                    (name, _) if name.eq_ignore_ascii_case("/reader") => {
+                        dashboard.clear();
+                        if let Some((id, revision)) = active_chat
+                            .as_ref()
+                            .map(|(id, revision)| (id.as_str(), *revision))
+                        {
+                            match prompt_reader(owner, id, revision, provider_scope.as_deref()) {
+                                Ok(Some(nav)) => {
+                                    archive = Some(nav);
+                                    full_reader = true;
+                                }
+                                Ok(None) => {
+                                    active_chat = None;
+                                    banner =
+                                        "Archive selection changed. Select the chat again.".into();
+                                }
+                                Err(_) => {
+                                    banner =
+                                        "Archive reader unavailable. Open /archive again.".into();
+                                }
+                            }
+                        } else {
+                            banner = "Архивын чат сонгоод /reader командыг ашиглана уу.".into();
+                        }
+                    }
                     ("/exit" | "/quit", "") => return Ok(()),
                     ("/dashboard", _) => {
+                        active_chat = None;
                         dashboard = owner.read(SnapshotSummary::new)?.dashboard(true);
                         dashboard[0] = "Архивын төлөв".into();
                         dashboard[1] =
@@ -834,8 +1134,7 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
                             );
                         }
                         AutoMode::Off => {
-                            counter += 1;
-                            banner = turn_auto_off(owner, counter)
+                            banner = turn_auto_off(owner)
                                 .map(|_| "Auto sync тохиргоо унтраалттай · NotebookLM-ээ /setup-аар холбоно уу".to_owned())
                                 .unwrap_or_else(|error| error.to_owned());
                         }

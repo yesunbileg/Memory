@@ -7,6 +7,9 @@ import pytest
 
 from ai_memory import privacy, rust_cookie_guard, rust_provider_guard
 
+pytestmark = pytest.mark.usefixtures("isolate_mask_helpers")
+
+
 _PREFIX = "same Markdown paragraph before the secret.\n" * 25_000
 _VALUE = "🧪синтетик-é"
 _TOKEN = "ghp_AbCdEfGhIjKlMnOpQrSt"

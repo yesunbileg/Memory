@@ -93,6 +93,14 @@ def authored(store, state):
         )
         store.connection.execute("INSERT INTO checkpoints VALUES('capture-conflict:test','{}')")
         store.connection.commit()
+    if state == "import-diagnostics":
+        store.set_setting(
+            "import_failures",
+            [
+                {"source_id": "a123456789abcdef", "failed_files": 2, "categories": ["parse", "timeout"]},
+                {"source_id": "b123456789abcdef", "scope": "source", "categories": ["source_permission"]},
+            ],
+        )
     if state == "diagnostics":
         store.set_setting(
             "sync_preflight_errors",
@@ -105,7 +113,7 @@ def authored(store, state):
         )
 
 
-@pytest.mark.parametrize("state", ["empty", "dot", "local", "mixed", "retry", "diagnostics"])
+@pytest.mark.parametrize("state", ["empty", "dot", "local", "mixed", "retry", "diagnostics", "import-diagnostics"])
 @pytest.mark.parametrize("notebook_bound", [False, True])
 def test_detached_status_matches_ordinary_python_bytes(native, tmp_path, state, notebook_bound):
     snapshot = tmp_path / "snapshot.sqlite"
@@ -129,6 +137,22 @@ def test_detached_status_matches_ordinary_python_bytes(native, tmp_path, state, 
     assert not list(tmp_path.glob("snapshot.sqlite-*"))
 
 
+def test_import_diagnostics_keep_more_than_128_current_sources(native, tmp_path):
+    snapshot = tmp_path / "snapshot.sqlite"
+    reference = tmp_path / "reference.sqlite"
+    with Store(tmp_path / "owner.sqlite") as owner:
+        owner.set_setting(
+            "import_failures",
+            [{"source_id": f"{index:016x}", "failed_files": 1,
+              "categories": ["source_changed"]} for index in range(129)],
+        )
+        backup_archive(owner, snapshot)
+    shutil.copyfile(snapshot, reference)
+    actual = candidate(native, snapshot)
+    assert actual.returncode == 0
+    assert result(actual) == result(oracle(reference))
+
+
 def test_missing_status_preserves_stdout_stderr_and_exit(native, tmp_path):
     absent = tmp_path / "absent.sqlite"
     python = oracle(absent)
@@ -147,6 +171,10 @@ def test_missing_status_preserves_stdout_stderr_and_exit(native, tmp_path):
         ("notebook_id", "invalid notebook!", False),
         ("docs_web_session", "SYNTHETIC_PRIVATE_VALUE", False),
         ("import_failures", "SYNTHETIC_PRIVATE_VALUE", False),
+        ("import_failures", [{"source_id": "a123456789abcdef", "failed_files": 1,
+                              "categories": ["parse"], "path": "SYNTHETIC_PRIVATE_PATH"}], False),
+        ("import_failures", [{"source_id": "a123456789abcdef", "failed_files": 1,
+                              "categories": ["SYNTHETIC_PRIVATE_VALUE"]}], False),
     ],
 )
 def test_detached_status_refuses_unproved_fields_without_exposing_content(

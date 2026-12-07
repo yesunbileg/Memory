@@ -889,6 +889,33 @@ async def stdio_main(
         native_inventory=native_inventory,
     )
     with _private_sdk_logging():
+        # Only the ordinary installed configuration selects the configured
+        # native owner. Explicit qualification flags, injected adapters and
+        # custom validators retain their original execution paths.
+        if (
+            adapter is None
+            and not native_stream
+            and not native_typed_transport
+            and not native_body_proof
+            and native_citation_worker
+            and native_local_worker
+            and not native_bound_metadata
+            and native_sync_coverage
+            and native_inventory
+            and not Path(os.environ.get("AI_MEMORY_RUST_MCP_VALIDATOR", "")).is_absolute()
+        ):
+            from mcp.types import LATEST_PROTOCOL_VERSION
+
+            from .rust_mcp_stream import prepare_configured_stream
+            from .rust_mcp_typed import serve_typed
+
+            if LATEST_PROTOCOL_VERSION == "2025-11-25":
+                channel = prepare_configured_stream(db_path)
+                if channel is not None:
+                    # serve_typed releases the gated reader by sending its
+                    # bootstrap. From this point never reopen public stdin or
+                    # replay any request through the compatibility application.
+                    return await serve_typed(server, channel)
         if native_typed_transport:
             from mcp.types import LATEST_PROTOCOL_VERSION
 

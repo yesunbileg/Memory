@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import asyncio
 import math
 import re
@@ -1818,6 +1819,7 @@ class Mem(App):
             )
         )
         self.backend = backend if backend is not None else Backend()
+        self._native_handoff: dict | None = None
         self.display_version = project_version(self.backend.repo)
         self.chats: list[Chat] = []
         self._flow_archive_counts: tuple[list[Chat], dict[str, int]] | None = None
@@ -2184,7 +2186,32 @@ class Mem(App):
 
     async def load_initial_status(self) -> None:
         self.sync_timer_active = await asyncio.to_thread(self.backend.background_sync_timer_active)
-        if await self.refresh_archive(force=True):
+        available = await self.refresh_archive(force=True)
+        ticket, self._native_handoff = self._native_handoff, None
+        if available and ticket is not None:
+            from ai_memory.tui_handoff import guard_handoff
+
+            try:
+                await asyncio.to_thread(guard_handoff, self.backend.db, ticket)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, RecursionError):
+                self.toast("Archive or configuration changed; action not run.", "warning")
+            else:
+                # No startup retry: consume the terminal submission once, only
+                # after both initialization and archive verification succeed.
+                text = ticket["input"]
+                if type(text) is dict:
+                    guard = json.dumps([ticket["dev"], ticket["ino"], text["settings"]], separators=(",", ":"))
+                    self.start_job("setup", dict(text["setup"], native_guard=guard))
+                elif text == "/palette":
+                    self.action_palette()
+                elif text.startswith("/"):
+                    name, _, args = text[1:].partition(" ")
+                    self.run_cmd(name, args.strip())
+                elif text:
+                    self.ask(text)
+        elif ticket is not None:
+            self.toast("Archive unavailable; action not run.", "warning")
+        if available:
             self.poll_notebook()
 
     def on_resize(self, event: events.Resize) -> None:
@@ -3153,8 +3180,8 @@ class Mem(App):
             self.toast("Энэ ишлэл тодорхой нэг мессежтэй холбогдоогүй.", "warning")
 
     def cmd_sources(self, args: str = "") -> None:
-        options = self.source_options()
-        if not options:
+        citations = tuple(self.ask_citations())
+        if not citations:
             self.toast("Нээх боломжтой мессежийн ишлэл алга")
             return
 
@@ -3165,33 +3192,50 @@ class Mem(App):
                 citation = result[1]
                 self.call_after_refresh(lambda: self.open_citation(citation, native=native))
 
-        if native and self._native_citation_context() and len(options) <= 512:
-            from ai_memory.rust_terminal_session import prepare_archive_picker, run_archive_picker
+        if native and self._native_citation_context() and len(citations) <= 512:
+            from ai_memory.rust_terminal_session import (
+                prepare_archive_picker,
+                prepare_citation_picker,
+                run_archive_picker,
+                run_citation_picker,
+            )
 
             stamp = self.archive_signature()
             ownership = self.archive_generation
-            citations = tuple(option.value for option in options)
             if self._archive_identity(stamp) is not None:
-                prepared = prepare_archive_picker(
-                    "",
-                    [
-                        {
-                            "title": option.title,
-                            "description": option.desc,
-                            "category": option.category,
-                            "footer": option.footer,
-                            "glyph": "",
-                        }
-                        for option in options
-                    ],
-                    citations=True,
-                )
+                # The ordinary supported path now sends typed citation labels
+                # and message numbers. Rust owns the list-row projection and
+                # keyboard UI; this owner alone retains the actual identities.
+                prepared = prepare_citation_picker(citations)
+                typed = prepared is not None
+                if not typed:
+                    # Old installed helpers retain the v1 path, with the same
+                    # snapshot and no second interaction after an interruption.
+                    options = self.source_options()
+                    if tuple(option.value for option in options) == citations:
+                        prepared = prepare_archive_picker(
+                            "",
+                            [
+                                {
+                                    "title": option.title,
+                                    "description": option.desc,
+                                    "category": option.category,
+                                    "footer": option.footer,
+                                    "glyph": "",
+                                }
+                                for option in options
+                            ],
+                            citations=True,
+                        )
                 if prepared is not None:
                     selected = None
                     try:
-                        selected = run_archive_picker(
-                            prepared, len(citations), self.suspend, citations=True
-                        )
+                        if typed:
+                            selected = run_citation_picker(prepared, len(citations), self.suspend)
+                        else:
+                            selected = run_archive_picker(
+                                prepared, len(citations), self.suspend, citations=True
+                            )
                     except SuspendNotSupported:
                         pass
                     if selected is not None:
@@ -4338,7 +4382,7 @@ def run_offline_help_view() -> None:
     OfflineHelp().run()
 
 
-def main() -> None:
+def main(*, handoff=None) -> None:
     parser = argparse.ArgumentParser(
         prog="mem",
         description="AI Memory terminal client",
@@ -4400,7 +4444,9 @@ def main() -> None:
         backend = Backend(db=args.db, repo=args.repo, rust_progress_bin=args.rust_progress_bin)
     except BackendError as error:
         parser.exit(1, f"mem: {error}\n")
-    Mem(backend).run()
+    client = Mem(backend)
+    client._native_handoff = handoff
+    client.run()
 
 
 if __name__ == "__main__":

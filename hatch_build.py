@@ -410,6 +410,20 @@ if recover is not None:
     recover.restype = c.c_uint64
     if recover(4, 8, 0, 0) != 3 or recover(4, 8, 4, 0) != 0xfffffffffffffffe:
         sys.exit(1)
+reconcile = getattr(lib, "memory_inventory_reconcile_v1", None)
+if reconcile is not None:
+    reconcile.argtypes = (c.c_uint64,) * 9
+    reconcile.restype = c.c_uint64
+    title = 7 | (1 << 49)
+    mask = 4 | (1 << 49)
+    if reconcile(0, 50, 1, 2, title, 0, 0, 0, 0) != mask:
+        sys.exit(1)
+    if reconcile(1, 50, 1, 2, title, mask, 4, 0, 0) != 2:
+        sys.exit(1)
+    if reconcile(1, 50, 1, 2, title, 4, 4, 0, 0) != 0xffffffffffffffff:
+        sys.exit(1)
+    if reconcile(1, 50, 1, 2, title, mask, 4, 0, 1 << 49) != 0xfffffffffffffffe:
+        sys.exit(1)
 print("memory-rust-inventory-abi-v1")
 """
     try:
@@ -485,16 +499,25 @@ class CustomBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
         standalone_command = os.environ.get("AI_MEMORY_BUILD_NATIVE_COMMAND") == "1"
         standalone_mem = os.environ.get("AI_MEMORY_BUILD_NATIVE_MEM") == "1"
+        # Only explicitly built candidate wheels can opt into the new host
+        # entry. Old package host paths and repair remain supported.
+        native_connect = os.environ.get("AI_MEMORY_BUILD_NATIVE_CONNECT") == "1"
         if self.target_name != "wheel":
             return
         if version != "standard":
-            if standalone_command or standalone_mem:
+            if standalone_command or standalone_mem or native_connect:
                 raise ValueError("A native command wheel requires a non-editable build")
             return
         if standalone_command and not os.environ.get("AI_MEMORY_BUILD_NATIVE_CLI"):
             raise ValueError("A native command wheel requires the verified native CLI binary")
         if standalone_mem and not os.environ.get("AI_MEMORY_BUILD_NATIVE_TERMINAL"):
             raise ValueError("A native mem wheel requires the verified native terminal binary")
+        if native_connect and not (
+            standalone_command and os.environ.get("AI_MEMORY_BUILD_NATIVE_HOST")
+        ):
+            raise ValueError(
+                "A native connect wheel requires the verified native browser host and CLI"
+            )
         configured = os.environ.get("AI_MEMORY_BUILD_SYNC_CLOCK")
         inventory = os.environ.get("AI_MEMORY_BUILD_NATIVE_INVENTORY_LIB")
         siblings = [
@@ -579,6 +602,14 @@ class CustomBuildHook(BuildHookInterface):
                         b"memory-rust-isolated-native-stdio-v1\n",
                         Path(isolated),
                     )
+                    if native_connect:
+                        _probe_sibling(
+                            binary,
+                            "--ordinary-connect-fresh-protocol",
+                            b"memory-rust-ordinary-connect-fresh-v1\n",
+                            Path(isolated),
+                        )
+                        build_data["shared_scripts"][selected] = name
                 build_data["force_include"][selected] = f"ai_memory/{name}"
                 if standalone_command and name == "memory-rust-cli":
                     _probe_sibling(

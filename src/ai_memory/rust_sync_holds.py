@@ -3,8 +3,10 @@
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
+from . import rust_live_sync_clock
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 from .rust_sync_inventory_inprocess import hold_graph_entry
 from .rust_sync_retry import RETRY_BIN_ENV
@@ -57,17 +59,28 @@ def _scalar_holds(roots, edges):
 def upload_holds(roots, edges, *, native=True, use_inprocess=False):
     if not roots:
         return set()
+    if not native:
+        # The explicit portable recheck at the publication boundary must not
+        # depend on either native receipt path.
+        return _python_holds(roots, edges)
     if use_inprocess:
         held = _scalar_holds(roots, edges)
         if held is not None:
             return held
-    configured = os.environ.get(RETRY_BIN_ENV) if native else None
-    if configured and len(roots) <= 1024 and len(edges) <= 2048:
+    # Keep the explicit legacy override, otherwise use the installed worker.
+    # This also covers Docs and batches larger than the scalar graph encoding.
+    configured = os.environ.get(RETRY_BIN_ENV)
+    if len(roots) <= 1024 and len(edges) <= 2048:
         nodes = roots | {node for edge in edges for node in edge}
         if all(type(node) is str and _SEGMENT.fullmatch(node) for node in nodes):
-            binary = Path(configured)
+            binary = Path(configured) if configured else rust_live_sync_clock._binary()
             try:
-                if binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK):
+                if (
+                    binary.is_absolute()
+                    and (configured or stat.S_ISREG(binary.lstat().st_mode))
+                    and binary.is_file()
+                    and os.access(binary, os.X_OK)
+                ):
                     raw = _run_local_rust(
                         [str(binary), "--upload-holds"],
                         child_errors=set(),

@@ -6,12 +6,18 @@ import io
 import os
 import socket
 import subprocess
+import sys
+from pathlib import Path
 from time import monotonic
 
 from ._native_helpers import bundled_helper
+from .diagnostics import PublicInputError
 
 _MAGIC = b"memory-mcp-stream-v1\n"
 _START_TIMEOUT = 0.20
+# The protected native admission has its own 500-ms SQLite read budget.
+_CONFIGURED_START_TIMEOUT = 1.0
+_CONFIGURED_REFUSED = b"memory-mcp-block-v1\n"
 
 
 def _close(child, connection):
@@ -25,7 +31,30 @@ def _close(child, connection):
             child.wait()
 
 
-def prepare_stream(*, typed=False):
+def prepare_configured_stream(db_path):
+    """Select the current installed SDK interpreter and default storage path.
+
+    No Store, SDK client, credential contents or public MCP input are opened
+    here. The Rust child admits the archive before emitting its typed hello.
+    """
+    try:
+        if bundled_helper("memory-rust-mcp") is None:
+            return None
+        from notebooklm.paths import get_storage_path
+
+        archive = Path(db_path).expanduser().resolve(strict=True)
+        default_storage = Path(get_storage_path()).expanduser().absolute()
+        # Do not resolve a virtualenv's interpreter symlink: -I must still
+        # select the same installed Python environment as this gateway.
+        python = Path(sys.executable)
+        if not python.is_absolute() or not python.is_file() or not os.access(python, os.X_OK):
+            return None
+    except (OSError, ValueError, RuntimeError, ImportError):
+        return None
+    return prepare_stream(typed=True, configured=(archive, default_storage, python))
+
+
+def prepare_stream(*, typed=False, configured=None):
     """Return a gated channel. Nothing has authorization to read stdin yet."""
     child = connection = endpoint = None
     trace_fd = None
@@ -36,7 +65,12 @@ def prepare_stream(*, typed=False):
         # Both endpoints are anonymous and noninheritable. Popen duplicates
         # only the selected endpoint into FD 2 of the known package helper.
         connection, endpoint = socket.socketpair()
-        argv = [binary, "--stdio-typed-v2" if typed else "--stdio-stream-v1"]
+        if configured is not None:
+            if not typed:
+                raise ValueError("Configured MCP requires typed transport.")
+            argv = [binary, "--stdio-configured-v1", *configured]
+        else:
+            argv = [binary, "--stdio-typed-v2" if typed else "--stdio-stream-v1"]
         expected = b"memory-mcp-typed-v2\n" if typed else _MAGIC
         descriptors = ()
         if os.environ.get("AI_MEMORY_TYPED_PROFILE" if typed else "AI_MEMORY_TRACE") == "1":
@@ -46,7 +80,9 @@ def prepare_stream(*, typed=False):
         child = subprocess.Popen(argv, stderr=endpoint, pass_fds=descriptors)
         endpoint.close()
         endpoint = None
-        deadline = monotonic() + _START_TIMEOUT
+        deadline = monotonic() + (
+            _CONFIGURED_START_TIMEOUT if configured is not None else _START_TIMEOUT
+        )
         hello = bytearray()
         while len(hello) < len(expected):
             remaining = deadline - monotonic()
@@ -57,11 +93,20 @@ def prepare_stream(*, typed=False):
             if not chunk:
                 raise OSError("MCP relay handshake closed.")
             hello.extend(chunk)
+        if configured is not None and hello == _CONFIGURED_REFUSED:
+            # A selected protected read failed; do not reopen it through a
+            # different owner. Still no public input has been released.
+            raise PublicInputError("Configured MCP archive unavailable. Check the archive and retry.")
         if hello != expected:
             raise OSError("Invalid MCP relay handshake.")
         connection.settimeout(None)
         return child, connection
+    except PublicInputError:
+        _close(child, connection)
+        raise
     except (OSError, ValueError):
+        # No bootstrap was sent. An absent/old helper or an unsupported
+        # archive may use ordinary compatibility without replaying a call.
         _close(child, connection)
         return None
     finally:

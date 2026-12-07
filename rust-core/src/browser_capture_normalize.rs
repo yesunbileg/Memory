@@ -422,7 +422,7 @@ struct DirectChatGptMessage {
     created_at: Option<i64>,
     model: Option<String>,
     metadata: DirectChatGptMessageMetadata,
-    parts: Vec<DirectChatGptTextPart>,
+    parts: Vec<DirectVisiblePart>,
 }
 
 #[derive(serde::Deserialize)]
@@ -432,13 +432,17 @@ struct DirectChatGptMessageMetadata {
     kind: Option<String>,
 }
 
+// For ChatGPT and Claude alike, an explicit UI marker is required
+// on every summary part, and is not permitted on a plain text part.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DirectChatGptTextPart {
-    id: String,
-    #[serde(rename = "type")]
-    kind: String,
-    text: String,
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum DirectVisiblePart {
+    Text { id: String, text: String },
+    Thinking {
+        id: String,
+        text: String,
+        visibility: String,
+    },
 }
 
 fn stable_ascii_id(value: &str) -> bool {
@@ -456,21 +460,70 @@ fn canonical_part_id(value: &str) -> bool {
     })
 }
 
-/// Simple ordinary ChatGPT adapter output: native stable ID, exact /c/ URL,
-/// verified account and plain ordered visible parts only. Reasoning, unknown
-/// visibility metadata, derived IDs and workspace source variants do not
-/// select this direct writer path.
+// Match the existing extension's shortId() exactly. This routing label is
+// never an archive account key: capture_accounts() verifies the complete
+// principal and derives the existing browser-principal-v1 identity.
+fn chatgpt_workspace_source(source: &str, account: &str) -> bool {
+    let suffix: String = account
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .take(8)
+        .map(|byte| char::from(byte.to_ascii_lowercase()))
+        .collect();
+    !suffix.is_empty() && source.strip_prefix("chatgpt-web-") == Some(suffix.as_str())
+}
+
+// extractMessage() emits either plain text/code/progress, or a UI-visible
+// thoughts projection with an empty content string. It never combines the
+// two in a source message. Unknown or richer projections keep compatibility.
+fn canonical_chatgpt_parts(message: &DirectChatGptMessage) -> bool {
+    use DirectVisiblePart::{Text, Thinking};
+    if message.parts.is_empty() || message.parts.len() > MAX_PARTS_PER_MESSAGE {
+        return false;
+    }
+    if matches!(message.parts.first(), Some(Thinking { .. })) {
+        if message.role != "assistant" || !message.content.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        return message.parts.iter().all(|part| match part {
+            Thinking { id, text, visibility } => {
+                visibility == "ui" && !text.is_empty() && canonical_part_id(id)
+                    && seen.insert(id.as_str())
+            }
+            Text { .. } => false,
+        });
+    }
+    !message.content.is_empty()
+        && message.parts.iter().all(|part| match part {
+            Text { id, text } => !text.is_empty() && canonical_part_id(id),
+            Thinking { .. } => false,
+        })
+        && message.content.bytes().eq(message.parts.iter().flat_map(|part| match part {
+            Text { text, .. } | Thinking { text, .. } => text.bytes(),
+        }))
+}
+
+/// Ordinary ChatGPT adapter output: stable ID, exact /c/ URL, verified
+/// principal, plain text/progress or explicit UI summaries. Workspace batches
+/// must carry one full verified principal and its exact existing source label.
+/// Hidden reasoning, unknown visibility metadata and derived IDs stay outside
+/// the native writer.
 pub fn normalize_direct_chatgpt_capture(body: &[u8]) -> Option<Vec<Value>> {
     let shape: DirectChatGptPacket = serde_json::from_slice(body).ok()?;
     if shape.adapter != "chatgpt-web"
-        || shape.source != "chatgpt-web"
         || shape.conversations.is_empty()
         || shape.conversations.len() > MAX_RECORDS
     {
         return None;
     }
+    let workspace = shape.source != "chatgpt-web";
+    let first = &shape.conversations.first()?.metadata;
     for record in &shape.conversations {
-        if record.provider != "openai"
+        if (workspace
+            && (!chatgpt_workspace_source(&shape.source, &record.metadata.account_id)
+                || record.metadata.capture_principal != first.capture_principal))
+            || record.provider != "openai"
             || !stable_ascii_id(&record.external_id)
             || record.metadata.url != format!("https://chatgpt.com/c/{}", record.external_id)
             || record.messages.is_empty()
@@ -484,20 +537,15 @@ pub fn normalize_direct_chatgpt_capture(body: &[u8]) -> Option<Vec<Value>> {
         {
             return None;
         }
+        let mut source_ids = HashSet::new();
         for message in &record.messages {
             if !matches!(message.role.as_str(), "user" | "assistant")
                 || !stable_ascii_id(&message.metadata.id)
+                // A text row and a summary row from the same raw ID would
+                // otherwise produce different normalized IDs and hide a collision.
+                || !source_ids.insert(message.metadata.id.as_str())
                 || !matches!(message.metadata.kind.as_deref(), None | Some("progress"))
-                || message.content.is_empty()
-                || message.parts.is_empty()
-                || message.parts.len() > MAX_PARTS_PER_MESSAGE
-                || message.parts.iter().any(|part| {
-                    part.kind != "text" || part.text.is_empty() || !canonical_part_id(&part.id)
-                })
-                || !message
-                    .content
-                    .bytes()
-                    .eq(message.parts.iter().flat_map(|part| part.text.bytes()))
+                || !canonical_chatgpt_parts(message)
             {
                 return None;
             }
@@ -551,7 +599,7 @@ struct DirectClaudeMessage {
     created_at: Option<i64>,
     model: Option<String>,
     metadata: DirectDotMessageMetadata,
-    parts: Vec<DirectChatGptTextPart>,
+    parts: Vec<DirectVisiblePart>,
 }
 
 fn claude_group_matches(source: &str, org: &str) -> bool {
@@ -573,11 +621,11 @@ fn claude_group_matches(source: &str, org: &str) -> bool {
     !expected.is_empty() && suffix == expected
 }
 
-/// Canonical Claude API plain-text projection. Provider toMs() has already
-/// converted dates to integral wire milliseconds (or null for unknown);
-/// readings from DOM/incomplete, reasoning or noncanonical captures keep compatibility.
-/// Multiple ordinary text parts are admitted only with their original
-/// contiguous adapter counter and exact contents in source order.
+/// Canonical Claude API text and explicitly UI-visible summary projection.
+/// Provider toMs() has already converted dates to integral wire milliseconds
+/// (or null for unknown). Incomplete or noncanonical captures keep compatibility.
+/// The adapter's contiguous counters and plain-text projection must match;
+/// visible summaries retain their original position among text parts.
 pub fn normalize_direct_claude_capture(body: &[u8]) -> Option<Vec<Value>> {
     let shape: DirectClaudePacket = serde_json::from_slice(body).ok()?;
     if shape.adapter != "claude-web"
@@ -596,33 +644,42 @@ pub fn normalize_direct_claude_capture(body: &[u8]) -> Option<Vec<Value>> {
         {
             return None;
         }
+        use DirectVisiblePart::{Text, Thinking};
         let mut seen_parts = HashSet::new();
+        let mut source_ids = HashSet::new();
         for message in &record.messages {
             if !matches!(message.role.as_str(), "user" | "assistant")
                 || !stable_ascii_id(&message.metadata.id)
-                || message.content.is_empty()
+                || !source_ids.insert(message.metadata.id.as_str())
                 || message.parts.is_empty()
                 || message.parts.len() > MAX_PARTS_PER_MESSAGE
-                || !message
-                    .content
-                    .bytes()
-                    .eq(message.parts.iter().flat_map(|part| part.text.bytes()))
+                || !message.content.bytes().eq(message.parts.iter().filter_map(|part| {
+                    match part {
+                        Text { text, .. } => Some(text.as_str()),
+                        Thinking { .. } => None,
+                    }
+                }).flat_map(str::bytes))
             {
                 return None;
             }
             let mut previous_part = None::<u128>;
             for part in &message.parts {
-                if part.kind != "text"
-                    || part.text.is_empty()
-                    || !canonical_part_id(&part.id)
-                    || !seen_parts.insert(part.id.as_str())
+                let (id, text) = match part {
+                    Text { id, text } => (id, text),
+                    Thinking { id, text, visibility }
+                        if visibility == "ui" && message.role == "assistant" => (id, text),
+                    Thinking { .. } => return None,
+                };
+                if text.is_empty()
+                    || !canonical_part_id(id)
+                    || !seen_parts.insert(id.as_str())
                 {
                     return None;
                 }
-                // textPart() assigns p-N synchronously within a message.
-                // Refuse any unexplained gap or reordering in this visible
-                // projection; early provider privacy filtering is unchanged.
-                let current = part.id.strip_prefix("p-")?.parse::<u128>().ok()?;
+                // Both adapter part constructors assign p-N synchronously.
+                // Refuse gaps or reordering; provider privacy filtering stays
+                // unchanged, and the general normalizer groups visible parts.
+                let current = id.strip_prefix("p-")?.parse::<u128>().ok()?;
                 if previous_part.is_some_and(|last| last.checked_add(1) != Some(current)) {
                     return None;
                 }
@@ -834,6 +891,43 @@ mod tests {
         let result = admit(&base).unwrap();
         assert_eq!(result[0]["messages"][0]["native_id"], "stable-1");
         assert_eq!(result[0]["messages"][0]["text"], "Hey!");
+        // Same canonical account and same visible rows: the source label
+        // is routing metadata only, not a different archive identity.
+        let mut workspace = base.clone();
+        workspace["source"] = json!("chatgpt-web-account");
+        assert_eq!(admit(&workspace), Some(result));
+        let mut second = workspace["conversations"][0].clone();
+        second["externalId"] = json!("second-chat");
+        second["metadata"]["url"] = json!("https://chatgpt.com/c/second-chat");
+        workspace["conversations"].as_array_mut().unwrap().push(second);
+        assert_eq!(admit(&workspace).unwrap().len(), 2);
+        // A different user in the same workspace is not the same principal.
+        let mut wrong_user = workspace.clone();
+        wrong_user["conversations"][1]["metadata"]["capturePrincipal"][0] = json!("other-user");
+        assert!(admit(&wrong_user).is_none());
+        // A colliding eight-character label cannot merge separate accounts.
+        let mut collision = workspace.clone();
+        collision["source"] = json!("chatgpt-web-abcdefgh");
+        for (i, account) in ["AB_CD-EFgh-1", "abcdefgh-2"].into_iter().enumerate() {
+            collision["conversations"][i]["metadata"]["accountId"] = json!(account);
+            collision["conversations"][i]["metadata"]["capturePrincipal"][1] = json!(account);
+        }
+        let mut single = collision.clone();
+        single["conversations"].as_array_mut().unwrap().pop();
+        assert!(admit(&single).is_some());
+        assert!(admit(&collision).is_none());
+        single["source"] = json!("chatgpt-web-ABCDEFGH");
+        assert!(admit(&single).is_none());
+        single["source"] = json!("chatgpt-web-abcdefgh");
+        single["conversations"][0]["metadata"]["capturePrincipal"][1] = json!("wrong");
+        assert!(admit(&single).is_none());
+        let encoded = serde_json::to_string(&workspace).unwrap();
+        let duplicate = encoded.replacen(
+            r#""source":"chatgpt-web-account""#,
+            r#""source":"chatgpt-web-account","source":"chatgpt-web-account""#,
+            1,
+        );
+        assert!(normalize_direct_chatgpt_capture(duplicate.as_bytes()).is_none());
         for (path, value) in [
             ("/source", json!("chatgpt-web-workspace")),
             (
@@ -864,6 +958,85 @@ mod tests {
             .push(first);
         assert!(admit(&duplicates).is_none());
     }
+    #[test]
+    fn direct_chatgpt_ui_summary_preserves_legacy_identity_and_declines_ambiguous_shapes() {
+        let base = json!({
+            "adapter":"chatgpt-web","source":"chatgpt-web","archive_instance_id":"a".repeat(32),
+            "conversations":[{
+                "externalId":"chat-id","provider":"openai","model":"shown-model",
+                "metadata":{"url":"https://chatgpt.com/c/chat-id","accountId":"account",
+                    "capturePrincipal":["user","account"]},
+                "messages":[
+                    {"role":"assistant","content":"Working","model":"shown-model","createdAt":0,
+                        "metadata":{"id":"progress-1","kind":"progress"},
+                        "parts":[{"type":"text","text":"Working","id":"p-1"}]},
+                    {"role":"assistant","content":"","model":"shown-model","createdAt":12,
+                        "metadata":{"id":"summary-1","kind":"progress"},
+                        "parts":[{"type":"thinking","text":"Visible ","visibility":"ui","id":"p-2"},
+                                 {"type":"thinking","text":"summary Монгол","visibility":"ui","id":"p-3"}]},
+                    {"role":"assistant","content":"Done","model":"shown-model","createdAt":13,
+                        "metadata":{"id":"answer-1"},
+                        "parts":[{"type":"text","text":"Done","id":"p-4"}]}
+                ]
+            }]
+        });
+        let admit = |p: &Value| normalize_direct_chatgpt_capture(&serde_json::to_vec(p).unwrap());
+        let normalized = admit(&base).unwrap();
+        let rows = normalized[0]["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["kind"], "progress");
+        assert_eq!(rows[0]["native_id"], "progress-1");
+        assert_eq!(rows[1], json!({"native_id":"summary-1:thinking_summary:0",
+            "sequence":2,"role":"assistant","kind":"thinking_summary","text":"Visible summary Монгол",
+            "timestamp":"1970-01-01T00:00:00.012Z","model":"shown-model"}));
+        assert_eq!(rows[2]["kind"], "text");
+        assert_eq!(rows[2]["native_id"], "answer-1");
+        let mut workspace = base.clone();
+        workspace["source"] = json!("chatgpt-web-account");
+        assert_eq!(admit(&workspace), Some(normalized.clone()));
+        let mut final_summary = base.clone();
+        final_summary["conversations"][0]["messages"][1]["metadata"] = json!({"id":"summary-1"});
+        assert_eq!(admit(&final_summary), Some(normalized.clone()));
+        for (path, value) in [
+            ("/conversations/0/messages/1/parts/0/visibility", json!("hidden")),
+            ("/conversations/0/messages/1/parts/0/visibility", Value::Null),
+            ("/conversations/0/messages/1/parts/0/text", json!("")),
+            ("/conversations/0/messages/1/parts/1/id", json!("p-2")),
+            ("/conversations/0/messages/1/content", json!("unprojected")),
+            ("/conversations/0/messages/1/role", json!("user")),
+            ("/conversations/0/messages/1/metadata/id", json!("record:2")),
+            ("/conversations/0/messages/1/metadata/id", json!("derived:fake:0")),
+            ("/conversations/0/messages/1/metadata/id", json!("progress-1")),
+            ("/conversations/0/messages/1/parts/1", json!({"id":"p-3","type":"text","text":"mixed"})),
+            ("/conversations/0/metadata/capturePrincipal/1", json!("wrong")),
+        ] {
+            let mut altered = base.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(admit(&altered).is_none(), "unexpected admission: {path}");
+        }
+        for (key, value) in [("synthetic", json!(true)), ("ignored", json!(true))] {
+            let mut altered = base.clone();
+            altered["conversations"][0]["messages"][1]["parts"][0][key] = value;
+            assert!(admit(&altered).is_none());
+        }
+        let mut absent = base.clone();
+        absent["conversations"][0]["messages"][1]["parts"][0]
+            .as_object_mut().unwrap().remove("visibility");
+        assert!(admit(&absent).is_none());
+        let mut hidden = base.clone();
+        hidden["conversations"][0]["messages"][1]["metadata"]["visibility"] = json!("hidden");
+        assert!(admit(&hidden).is_none());
+        let mut internal = base.clone();
+        internal["conversations"][0]["messages"][1]["metadata"]["channel"] = json!("analysis");
+        assert!(admit(&internal).is_none());
+        let mut raw = serde_json::to_string(&base).unwrap();
+        raw = raw.replacen(r#""visibility":"ui""#, r#""visibility":"hidden","visibility":"ui""#, 1);
+        assert!(normalize_direct_chatgpt_capture(raw.as_bytes()).is_none());
+        let mut raw = serde_json::to_string(&base).unwrap();
+        raw = raw.replacen(r#""type":"thinking""#, r#""type":"text","type":"thinking""#, 1);
+        assert!(normalize_direct_chatgpt_capture(raw.as_bytes()).is_none());
+    }
+
     #[test]
     fn direct_claude_preserves_org_clock_and_rejects_incomplete_or_richer_projection() {
         let base = json!({
@@ -944,6 +1117,71 @@ mod tests {
         unknown_clock["conversations"][0]["messages"][0]["createdAt"] = Value::Null;
         assert!(admit(&unknown_clock).unwrap()[0]["messages"][0]["timestamp"].is_null());
     }
+    #[test]
+    fn direct_claude_ui_summaries_keep_interleaved_legacy_groups() {
+        let base = json!({
+            "adapter":"claude-web","source":"claude-web-orgverif","archive_instance_id":"a".repeat(32),
+            "conversations":[{"externalId":"claude-thread","provider":"anthropic",
+                "metadata":{"url":"https://claude.ai/chat/claude-thread","orgId":"org-verified",
+                    "capturePrincipal":["user","org-verified"]},
+                "messages":[{"role":"assistant","content":"ABC","createdAt":12,
+                    "metadata":{"id":"native-1"},"parts":[
+                        {"type":"text","id":"p-1","text":"A"},
+                        {"type":"thinking","id":"p-2","text":"One ","visibility":"ui"},
+                        {"type":"thinking","id":"p-3","text":"summary","visibility":"ui"},
+                        {"type":"text","id":"p-4","text":"B"},
+                        {"type":"thinking","id":"p-5","text":"Second","visibility":"ui"},
+                        {"type":"text","id":"p-6","text":"C"}
+                    ]}]}]
+        });
+        let admit = |p: &Value| normalize_direct_claude_capture(&serde_json::to_vec(p).unwrap());
+        let records = admit(&base).unwrap();
+        let rows = records[0]["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for (i, (id, kind, text)) in [
+            ("native-1", "text", "A"),
+            ("native-1:thinking_summary:0", "thinking_summary", "One summary"),
+            ("native-1:text:1", "text", "B"),
+            ("native-1:thinking_summary:1", "thinking_summary", "Second"),
+            ("native-1:text:2", "text", "C"),
+        ].into_iter().enumerate() {
+            assert_eq!(rows[i], json!({"native_id":id,"sequence":i+1,"role":"assistant",
+                "kind":kind,"text":text,"timestamp":"1970-01-01T00:00:00.012Z"}));
+        }
+        let mut pure = base.clone();
+        pure["conversations"][0]["messages"][0]["content"] = json!("");
+        pure["conversations"][0]["messages"][0]["parts"] = json!([
+            {"type":"thinking","id":"p-1","text":"Only summary","visibility":"ui"}
+        ]);
+        let pure_rows = admit(&pure).unwrap();
+        assert_eq!(pure_rows[0]["messages"][0]["native_id"], "native-1:thinking_summary:0");
+        assert_eq!(pure_rows[0]["messages"][0]["text"], "Only summary");
+        for (path, value) in [
+            ("/conversations/0/messages/0/parts/1/visibility", json!("hidden")),
+            ("/conversations/0/messages/0/parts/1/visibility", Value::Null),
+            ("/conversations/0/messages/0/parts/1/id", json!("p-3")),
+            ("/conversations/0/messages/0/parts/1/text", json!("")),
+            ("/conversations/0/messages/0/content", json!("AOne summaryBSecondC")),
+            ("/conversations/0/messages/0/role", json!("user")),
+            ("/conversations/0/messages/0/metadata/id", json!("record:1")),
+            ("/conversations/0/metadata/capturePrincipal/1", json!("another-org")),
+        ] {
+            let mut altered = base.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(admit(&altered).is_none(), "unexpected admission: {path}");
+        }
+        let mut absent = base.clone();
+        absent["conversations"][0]["messages"][0]["parts"][1]
+            .as_object_mut().unwrap().remove("visibility");
+        assert!(admit(&absent).is_none());
+        let mut duplicate = base.clone();
+        duplicate["conversations"][0]["messages"].as_array_mut().unwrap().push(json!({
+            "role":"assistant","content":"Another","metadata":{"id":"native-1"},
+            "parts":[{"type":"text","id":"p-7","text":"Another"}]
+        }));
+        assert!(admit(&duplicate).is_none());
+    }
+
     #[test]
     fn gemini_native_and_positional_fallback_ids_remain_compatibility_only() {
         let mut packet = json!({

@@ -236,10 +236,54 @@ def _job_hold(row, secret):
     return None
 
 
+def _native_snapshot_plan(binary: Path, path: Path) -> MaskingV4Plan:
+    from .rust_catalog import _run_local_rust, _unique_keys
+
+    raw = _run_local_rust(
+        [str(binary), "--owner-mask-migration-preview-v1", str(path)],
+        child_errors=set(),
+        response_limit=4096,
+    )
+    record = json.loads(raw, object_pairs_hook=_unique_keys)
+    allowed = {
+        "archive_unavailable", "not_memory_archive", "snapshot_required",
+        "snapshot_not_private", "snapshot_changed", "snapshot_busy", "preview_limit",
+        "invalid_snapshot", "unsupported_schema", "read_snapshot_required",
+        "unsafe_owner_settings", "restored_history_requires_review",
+        "docs_or_cold_archive_review", "mapped_sources_require_review",
+        "remote_registration_requires_review", "missing_v3_provenance",
+        "unknown_job_stage", "not_proven_never_entered_upload",
+        "merged_lineage_requires_review", *_STAGE_HOLDS.values(),
+    }
+    if (
+        type(record) is not dict
+        or record.keys() != {
+            "scope", "applied", "remote_verified", "candidate_jobs", "blocked"
+        }
+        or record["scope"] != "local_snapshot_only"
+        or record["applied"] is not False
+        or record["remote_verified"] is not False
+        or type(record["candidate_jobs"]) is not int
+        or not 0 <= record["candidate_jobs"] <= _MAX_JOBS
+        or type(record["blocked"]) is not list
+        or any(type(reason) is not str or reason not in allowed for reason in record["blocked"])
+        or record["blocked"] != sorted(set(record["blocked"]))
+    ):
+        raise _BridgeError("invalid_snapshot")
+    return MaskingV4Plan(record["candidate_jobs"], tuple(record["blocked"]))
+
+
 def snapshot_plan(snapshot: Path) -> dict:
     """Project only the explicitly selected private, closed backup."""
     try:
-        plan = _read_snapshot(Path(snapshot).expanduser().absolute())
+        from ._native_helpers import bundled_helper
+
+        path = Path(snapshot).expanduser().absolute()
+        native = bundled_helper("memory-rust-cli")
+        # The installed helper is the sole snapshot/lock owner for this path.
+        # A failed native classification is a hold, not permission to retry
+        # against a potentially changed file through a second reader.
+        plan = _read_snapshot(path) if native is None else _native_snapshot_plan(native, path)
     except _BridgeError as error:
         code = str(error)
         plan = MaskingV4Plan(

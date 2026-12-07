@@ -42,6 +42,26 @@ pub fn request(args: &[OsString]) -> Option<Request<'_>> {
 }
 
 pub fn page(db: &Connection, request: Request<'_>) -> CatalogResult<Value> {
+    page_with_prefix(db, request, None)
+}
+
+/// Only used inside the admitted local terminal. External message pages keep
+/// the previous all-or-nothing body protocol.
+#[allow(dead_code)] // This source is also included by the standalone catalog.
+pub(crate) fn prefix_page(
+    db: &Connection,
+    request: Request<'_>,
+    chars: usize,
+    max_body_bytes: usize,
+) -> CatalogResult<Value> {
+    page_with_prefix(db, request, Some((chars as i64, max_body_bytes as i64)))
+}
+
+fn page_with_prefix(
+    db: &Connection,
+    request: Request<'_>,
+    prefix: Option<(i64, i64)>,
+) -> CatalogResult<Value> {
     let invalid = |_| "not_memory_archive";
     let exists: bool = db
         .query_row(
@@ -61,8 +81,13 @@ pub fn page(db: &Connection, request: Request<'_>) -> CatalogResult<Value> {
                     CASE WHEN role IN ('user','assistant') THEN role END,
                     CASE WHEN kind IN ('text','progress','thinking_summary') THEN kind END,
                     CASE WHEN ?4 THEN
-                       CASE WHEN length(CAST(text AS BLOB))<=?5 THEN text END
-                    END
+                       CASE WHEN ?6 IS NOT NULL THEN
+                                  CASE WHEN typeof(text)='text' AND instr(text,char(0))=0
+                                         AND length(CAST(text AS BLOB))<=?7
+                                    THEN substr(text, 1, ?6) END
+                            WHEN length(CAST(text AS BLOB))<=?5 THEN text END
+                    END,
+                    CASE WHEN ?6 IS NOT NULL THEN length(text) END
               FROM main.messages WHERE conversation_id=?1 AND sequence>?2
               ORDER BY sequence LIMIT ?3",
         )
@@ -74,6 +99,8 @@ pub fn page(db: &Connection, request: Request<'_>) -> CatalogResult<Value> {
             request.limit as u32 + 1,
             request.include_body,
             MAX_BYTES,
+            prefix.map(|(chars, _)| chars),
+            prefix.map(|(_, bytes)| bytes),
         ])
         .map_err(invalid)?;
     let (mut items, mut last, mut next) = (Vec::with_capacity(request.limit), None, None);
@@ -105,6 +132,9 @@ pub fn page(db: &Connection, request: Request<'_>) -> CatalogResult<Value> {
                 break;
             };
             item["text"] = Value::String(body);
+            if prefix.is_some() {
+                item["body_chars"] = Value::from(row.get::<_, i64>(5).map_err(invalid)?);
+            }
         }
         bytes += item.to_string().len() + 1;
         if bytes > MAX_BYTES {

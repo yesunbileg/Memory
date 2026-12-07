@@ -309,6 +309,7 @@ def _run_inline(
                     "--local-flow-v1",
                     "--local-connect-v1",
                     "--citation-picker-v1",
+                    "--citation-picker-v2",
                     "--citation-passage-v1",
                 }:
                     # Drop any queued input before opening a form or returning to
@@ -694,6 +695,64 @@ def run_archive_picker(
     """Return only the selected row index; never replay a started interaction."""
     kind = "citation-picker" if citations else "command-palette" if commands else "archive-search"
     return _run_index_picker(prepared, count, suspend, f"--{kind}-v1")
+
+
+def prepare_citation_picker(citations) -> tuple[Path, bytes] | None:
+    """Native current-answer list, not an archive/source inventory or query."""
+    import unicodedata
+
+    from .rust_catalog import _BridgeError, _run_local_rust
+
+    if (
+        sys.platform != "linux"
+        or unicodedata.unidata_version != "15.0.0"
+        or not hasattr(os, "memfd_create")
+        or not os.isatty(0)
+        or not os.isatty(1)
+        or os.environ.get("TERM") in (None, "", "dumb")
+        or not 1 <= len(citations) <= 512
+    ):
+        return None
+    try:
+        size = os.get_terminal_size()
+        if size.columns < 30 or size.lines < 9:
+            return None
+        rows = []
+        for citation in citations:
+            label = citation.label
+            if (
+                type(label) is not str
+                or len(label.encode("utf-8")) > 1024
+                or _TRANSCRIPT_CONTROL.search(label)
+                or "\n" in label
+                or "\t" in label
+                or not (citation.message_id or citation.passage)
+            ):
+                return None
+            number = citation.number if citation.message_id else None
+            if citation.message_id and (type(number) is not int or not 0 <= number < 2**64):
+                return None
+            rows.append({"label": label, "message_number": number, "stale": bool(citation.stale)})
+        binary = bundled_helper("memory-rust-terminal")
+        if binary is None or _run_local_rust(
+            [str(binary), "--citation-picker-v2-protocol"],
+            child_errors=set(),
+            timeout=0.2,
+            response_limit=64,
+        ) != b"memory-rust-citation-picker 2\n":
+            return None
+        packet = json.dumps(
+            {"version": 2, "citations": rows},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return (binary, packet) if len(packet) <= 2 * 1024 * 1024 else None
+    except (OSError, ValueError, _BridgeError):
+        return None
+
+
+def run_citation_picker(prepared, count, suspend) -> tuple[str, int | None] | None:
+    return _run_index_picker(prepared, count, suspend, "--citation-picker-v2")
 
 
 def prepare_citation_passage(passage: str, stale: bool) -> tuple[Path, bytes] | None:

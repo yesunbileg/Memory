@@ -19,6 +19,8 @@ use rustix::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 
+use super::mapped_failure_wire::{Observed, read as exact_ready_witness};
+
 const MAX_PACKET: usize = 48 * 1024;
 
 #[derive(Deserialize)]
@@ -40,6 +42,12 @@ struct Request {
     error: Option<String>,
     failure_phase: Option<String>,
     prior_sources: Option<String>,
+    #[serde(default)]
+    observed: Option<Observed>,
+    #[serde(default)]
+    maps: Vec<(String, String, i64)>,
+    #[serde(default)]
+    archive_instance: Option<String>,
 }
 
 fn suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -122,7 +130,11 @@ fn fence(path: &Path) -> Option<()> {
 
 fn finish(input: &Request) -> Option<&'static str> {
     let retry_deadline = f64::from_bits(input.retry_bits);
-    if input.version != 1
+    if !matches!(input.version, 1..=3)
+        || (input.version == 1 && (input.observed.is_some() || !input.maps.is_empty()))
+        || (input.version >= 2 && (input.observed.is_none() || input.maps.is_empty()))
+        || (input.version == 3) != input.archive_instance.as_ref().is_some_and(|v| !v.is_empty())
+        || input.maps.len() > 64
         || input.job_id < 1
         || input.revision < 1
         || input.masking_policy < 1
@@ -138,6 +150,39 @@ fn finish(input: &Request) -> Option<&'static str> {
         return None;
     }
     owner_transaction(&input.archive, input.device, input.inode, |tx| {
+        if let Some(instance) = &input.archive_instance {
+            let matching: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='archive_instance_id' AND value=?1)",
+                [instance],
+                |row| row.get(0),
+            ).ok()?;
+            if !matching {
+                return Some(false);
+            }
+        }
+        if let Some(observed) = &input.observed {
+            if !observed.supports_cleanup_detach(&input.source, input.masking_policy)
+                || exact_ready_witness(tx, input.job_id, &input.source).ok()?.as_ref()
+                    != Some(observed)
+            {
+                return Some(false);
+            }
+            for (old, segment, revision) in &input.maps {
+                let removed = tx.execute(
+                    "DELETE FROM main.source_map WHERE source_id=?1 AND segment_id=?2 AND revision=?3
+                     AND source_id!=?4 AND segment_id!=?5
+                     AND EXISTS(SELECT 1 FROM json_each(?6) WHERE type='text' AND value=?1)
+                     AND NOT EXISTS(SELECT 1 FROM main.checkpoints WHERE key IN
+                         ('source-adoption:'||?1,'docs-link-ownership:'||?1))
+                     AND (EXISTS(SELECT 1 FROM main.registered_sources WHERE source_id=?1)
+                          OR EXISTS(SELECT 1 FROM main.source_receipts WHERE source_id=?1))",
+                    params![old, segment, revision, input.source, input.segment, input.old_sources],
+                ).ok()?;
+                if removed != 1 {
+                    return Some(false);
+                }
+            }
+        }
         let changed = tx.execute(
         "UPDATE main.sync_jobs AS j
          SET stage='done',error=NULL,failure_phase=NULL,next_attempt=0
@@ -178,12 +223,17 @@ pub(super) fn owner_transaction(
     inode: u64,
     mutate: impl FnOnce(&Transaction<'_>) -> Option<bool>,
 ) -> Option<&'static str> {
+    let mut database = open_scoped_owner(archive, device, inode)?;
+    scoped_owner_transaction(&mut database, archive, device, inode, mutate)
+}
+
+pub(super) fn open_scoped_owner(archive: &Path, device: u64, inode: u64) -> Option<Connection> {
     if !archive.is_absolute() || fs::canonicalize(archive).ok()? != archive {
         return None;
     }
     same(archive, device, inode)?;
     fence(archive)?;
-    let mut database = Connection::open_with_flags(
+    let database = Connection::open_with_flags(
         archive,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
@@ -197,6 +247,21 @@ pub(super) fn owner_transaction(
             "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
         )
         .ok()?;
+    same(archive, device, inode)?;
+    Some(database)
+}
+
+/// A reused connection never carries its earlier transaction or authority
+/// forward. Every dispatch checks the live path and inherited owner again.
+pub(super) fn scoped_owner_transaction(
+    database: &mut Connection,
+    archive: &Path,
+    device: u64,
+    inode: u64,
+    mutate: impl FnOnce(&Transaction<'_>) -> Option<bool>,
+) -> Option<&'static str> {
+    same(archive, device, inode)?;
+    fence(archive)?;
     let tx = database
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .ok()?;

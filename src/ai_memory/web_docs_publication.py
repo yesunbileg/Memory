@@ -12,6 +12,7 @@ from .privacy import MASKING_POLICY, reject_unmasked_yaml_default, snapshot_sha2
 from .rust_docs_claim_endpoint import claim_docs_endpoint
 from .rust_docs_finish_create import finish_docs_create
 from .rust_docs_finish_link import finish_docs_link
+from .rust_docs_mirror_plan import classify_committed_journal, classify_source
 from .sync_timing import provider_timing
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_document
@@ -21,7 +22,7 @@ DOCS_SETTING = "docs_web_session"
 _LINK_OWNERSHIP = "docs-link-ownership:"
 
 
-def enable_web_docs(store, session):
+def enable_web_docs(store, session, *, expected_binding=None):
     """Stage the cutover while the existing NotebookLM sources remain available."""
     if session != BACKGROUND_SESSION and (type(session) is not int or session < 1):
         raise ValueError("Invalid legacy Docs setting")
@@ -29,8 +30,23 @@ def enable_web_docs(store, session):
     db = store.connection
     if not store.get_setting("notebook_id"):
         raise PublicInputError("Bind the existing NotebookLM notebook before enabling Google Docs")
+    if expected_binding is not None:
+        from .rust_docs_enable import check_binding, commit_docs_enable
+
+        native = commit_docs_enable(store, expected_binding)
+        if native == "committed":
+            return
+        if native == "uncertain":
+            raise PublicInputError(
+                "Reconcile the uncertain Markdown upload in the existing sync route "
+                "before enabling Google Docs. The original attempt is retained."
+            )
+        if native == "in-progress":
+            raise PublicInputError("Finish in-progress Markdown jobs before switching publication")
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if expected_binding is not None:
+            check_binding(db, expected_binding)
         configured = store.get_setting(DOCS_SETTING)
         if configured == session:
             return
@@ -312,7 +328,7 @@ class DocsPublisher:
                 try:
                     requests = [
                         (journal.document_id, snapshot_sha256(text))
-                        for _, _, journal, text in batch
+                        for _, _, journal, text, _ in batch
                     ]
                     with provider_timing("docs_batch_export"):
                         proofs = await inspect_many(requests)
@@ -325,7 +341,7 @@ class DocsPublisher:
                         and all(type(proof) is bool for proof in proofs)
                     ):
                         matches = proofs
-            for (row, mapping, journal, text), matched in zip(batch, matches, strict=True):
+            for (row, mapping, journal, text, prefix), matched in zip(batch, matches, strict=True):
                 if matched is True:
                     continue
                 try:
@@ -338,7 +354,7 @@ class DocsPublisher:
                         {"reason": failure_code(error), "document_segment": row["segment_id"]}
                     )
                     continue
-                drift[row["segment_id"], row["part"]] = row, mapping, snapshot_sha256(text)
+                drift[row["segment_id"], row["part"]] = row, mapping, journal, text, prefix
 
         if drift:
             # Provider reads await outside SQLite. Recheck the exact local
@@ -346,26 +362,30 @@ class DocsPublisher:
             # from changing it between the recheck and the state transition.
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                current = [
-                    row
+                current = {
+                    (row["segment_id"], row["part"]): row
                     for row in self._stable_mirror_parts()
                     if (row["segment_id"], row["part"]) in drift
-                ]
-                rechecked = {
-                    (row["segment_id"], row["part"]): (row, mapping, snapshot_sha256(text))
-                    for row, mapping, _, text in self._reconciliation_candidates(
-                        current, allowed_sources(self.store), inventory, []
-                    )
                 }
+                current_allowed = allowed_sources(self.store)
                 revisions = {}
-                for key, evidence in drift.items():
+                for key, (row, mapping, journal, text, prefix) in drift.items():
                     segment_id, _ = key
-                    if rechecked.get(key) != evidence:
+                    # The classifier already admitted these exact values. Do
+                    # not restart it under the write lock or reclassify newer
+                    # evidence using an old provider observation.
+                    if (
+                        current.get(key) != row
+                        or current_allowed.get(row["source_id"]) != mapping
+                        or inventory.get(row["source_id"], {}).get("drive_document_id")
+                        != row["document_id"]
+                        or self._reconciliation_prefix(row) != prefix
+                        or journal._load() != {"text": text}
+                    ):
                         blocked.append(
                             {"reason": "docs_web_uncertain", "document_segment": segment_id}
                         )
                         continue
-                    row, mapping, _ = evidence
                     self._mark_repair(row)
                     revisions[segment_id] = mapping["revision"]
                 self.db.executemany(
@@ -374,32 +394,53 @@ class DocsPublisher:
                 )
         return blocked
 
+    def _reconciliation_prefix(self, row):
+        receipt = self._receipt(row["document_id"], row["written_hash"])
+        return f"{INDEX_RECEIPT_PREFIX}{receipt}\n"
+
     def _reconciliation_candidates(self, rows, allowed, inventory, blocked):
         for row in rows:
             source_id, document_id = row["source_id"], row["document_id"]
             mapping = allowed.get(source_id)
-            if (
-                not mapping
-                or mapping["segment_id"] != row["segment_id"]
-                or not mapping["content_hash"]
-                or mapping["source_revision"] != mapping["revision"]
-                or inventory.get(source_id, {}).get("drive_document_id") != document_id
-            ):
-                continue
-            journal = DocumentJournal(self.store, self.client, document_id)
-            prefix = f"{INDEX_RECEIPT_PREFIX}{self._receipt(document_id, row['written_hash'])}\n"
-            recorded = journal._load()
-            text = recorded["text"]
-            if (
-                recorded.keys() != {"text"}
-                or not text.startswith(prefix)
-                or snapshot_sha256(text[len(prefix) :]) != row["written_hash"]
-            ):
+            decision = classify_source(row, mapping, inventory)
+            if decision == "blocked":
                 blocked.append(
                     {"reason": "docs_web_uncertain", "document_segment": row["segment_id"]}
                 )
                 continue
-            yield row, mapping, journal, text
+            if decision == "skip" or (
+                decision is None
+                and (
+                    not mapping
+                    or mapping["segment_id"] != row["segment_id"]
+                    or not mapping["content_hash"]
+                    or mapping["source_revision"] != mapping["revision"]
+                    or inventory.get(source_id, {}).get("drive_document_id") != document_id
+                )
+            ):
+                continue
+            journal = DocumentJournal(self.store, self.client, document_id)
+            prefix = self._reconciliation_prefix(row)
+            recorded = journal._load()
+            text = recorded["text"]
+            # Pending and repair journals are ownership of the retained
+            # write, not committed evidence. Never give them to the helper.
+            proof = "blocked"
+            if recorded.keys() == {"text"}:
+                proof = classify_committed_journal(text, prefix, row["written_hash"])
+                if proof is None:
+                    proof = (
+                        "candidate"
+                        if text.startswith(prefix)
+                        and snapshot_sha256(text[len(prefix) :]) == row["written_hash"]
+                        else "blocked"
+                    )
+            if proof != "candidate":
+                blocked.append(
+                    {"reason": "docs_web_uncertain", "document_segment": row["segment_id"]}
+                )
+                continue
+            yield row, mapping, journal, text, prefix
 
     async def _document(self, segment_id, number, title):
         row = self._part(segment_id, number)

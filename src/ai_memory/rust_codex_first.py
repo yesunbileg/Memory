@@ -91,7 +91,7 @@ def _pinned_read(path, limit, pin, *, executable=False, installed=False):
         return data, _stamp(before)
 
 
-def _reply(payload, platform_prefix="CX"):
+def _reply(payload, platform_prefix="CX", *, max_conversations=1):
     document = json.loads(
         payload,
         object_pairs_hook=_unique_keys,
@@ -117,13 +117,14 @@ def _reply(payload, platform_prefix="CX"):
     count, ids = result["imported_conversations"], result["conversation_ids"]
     if (
         type(count) is not int
-        or count not in (0, 1)
+        or not 0 <= count <= max_conversations
         or not isinstance(ids, list)
         or len(ids) != count
         or any(
             not isinstance(i, str) or not re.fullmatch(rf"{platform_prefix}-[0-9A-F]{{16}}", i)
             for i in ids
         )
+        or len(set(ids)) != count
         or type(result["unchanged"]) is not bool
         or result["unchanged"] is not (count == 0)
         or any(
@@ -243,10 +244,10 @@ def _scoped_local_hint(connection, *, configured=False):
     ).fetchone()[0]
 
 
-def _scoped_wheel_scope(connection, selected, stamp, record, *, configured=False):
+def _scoped_wheel_scope(connection, selected, stamp, record, *, configured=False, file_key=None):
     if not _scoped_local_hint(connection, configured=configured):
         return None, None
-    key = f"codex:local:{selected}"
+    key = file_key if file_key is not None else f"codex:local:{selected}"
     metadata_key = f"codex-source-conversations:{key}"
     source_id = record["external_id"]
     n_messages, exists, saved, ids, competing, indexed = connection.execute(
@@ -361,7 +362,7 @@ def _wheel_append_scope(connection, record, n_messages, saved):
     return "append", saved
 
 
-def _canonical_scalar(records, platform="codex"):
+def _canonical_scalar(records, platform="codex", *, allow_empty=False):
     if len(records) != 1:
         return False
     conversation = records[0]
@@ -370,7 +371,7 @@ def _canonical_scalar(records, platform="codex"):
         or conversation["account"] != "local"
         or not conversation["external_id"].strip()
         or len(set(conversation["models"])) != len(conversation["models"])
-        or not conversation["messages"]
+        or (not allow_empty and not conversation["messages"])
     ):
         return False
     identities = set()
@@ -521,10 +522,37 @@ def _native_codex_records(executable, selected, fingerprint, content_sha256):
     return None
 
 
-def collect_reviewed_codex(store, source, account):
-    """Return None only before dispatch, when default routing is ineligible."""
+def _directory_witness(root, selected):
+    # A private flat export has no Codex state sidecar. Even an unreadable or
+    # broken-symlink candidate is outside this scope, not proof of no metadata.
+    if selected.parent != root or any(
+        p.name in {"sessions", "archived_sessions"} for p in (root, *root.parents)
+    ):
+        raise ValueError
+    _private_dir(root)
+    before = root.lstat()
+    for n in range(1, 129):
+        try:
+            (root / f"state_{n}.sqlite").lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError
+    after = root.lstat()
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+        raise ValueError
+    return {"root": str(root), "device": before.st_dev, "inode": before.st_ino}
+
+
+def collect_reviewed_codex(store, source, account, *, directory=None):
+    """Return None only before dispatch, when default routing is ineligible.
+
+    Directory context is supplied only by the ordinary incremental importer:
+    selected root, current stat fingerprint, previous fingerprint and IDs.
+    """
     choices = tuple(os.environ.get(key) for key in _ENV)
     automatic = all(choice is None for choice in choices)
+    if directory is not None and not automatic:
+        return None
     from .collectors import collect, selected_source
     from .importer import _fingerprint
     from .rust_sync_finish_cleanup import _seal_packet
@@ -604,7 +632,26 @@ def collect_reviewed_codex(store, source, account):
                     # Older helpers and out-of-scope paths use the existing
                     # compatibility selection; both witnesses still apply.
                     selected = legacy_selection()
+            directory_proof = None
+            directory_key = None
+            if directory is not None:
+                root, expected_stamp, previous_stamp, previous_ids = directory
+                # Keep configured/provider state and publication behaviour on
+                # the ordinary path. Only scoped, unbound local writes here.
+                if configured_local is not None or not _scoped_local_hint(store.connection):
+                    return None
+                directory_proof = _directory_witness(root, selected)
+                directory_key = f"codex:local:{root}:{selected.name}"
+                current = store.connection.execute(
+                    """SELECT (SELECT value FROM main.checkpoints WHERE key=?),
+                              (SELECT value FROM main.checkpoints WHERE key=?)""",
+                    (directory_key, f"codex-source-conversations:{directory_key}"),
+                ).fetchone()
+                if tuple(current) != (previous_stamp, previous_ids):
+                    return None
             prepared = _native_codex_prepare(executable, selected) if automatic else None
+            if directory is not None and (prepared is None or prepared[0] != expected_stamp):
+                return None
             if prepared is not None:
                 stamp, source_pin, before = prepared
             else:
@@ -619,6 +666,10 @@ def collect_reviewed_codex(store, source, account):
                 else None
             )
             if records is None:
+                # The directory caller owns the compatibility parse, including
+                # its original metadata and failure accounting.
+                if directory is not None:
+                    return None
                 records = collect("codex", selected, account="local", _index={})
             if prepared is not None:
                 # Reuse the same sealed, pinned executable for the final
@@ -636,7 +687,7 @@ def collect_reviewed_codex(store, source, account):
                 raise ValueError
             wheel_scope, append_from = (None, None)
             if automatic:
-                if offline or configured_local is not None:
+                if directory is None and (offline or configured_local is not None):
                     wheel_scope, append_from = _wheel_scope(
                         store.connection, selected, stamp, records[0]
                     )
@@ -646,10 +697,19 @@ def collect_reviewed_codex(store, source, account):
                         selected,
                         stamp,
                         records[0],
-                        configured=configured_local is not None,
+                        configured=configured_local is not None, file_key=directory_key,
                     )
                     scoped_local = wheel_scope is not None
                 if wheel_scope is None:
+                    return None
+            if directory is not None:
+                if wheel_scope not in {"fresh", "append"}:
+                    return None
+                if wheel_scope == "fresh" and (previous_stamp is not None or previous_ids is not None):
+                    return None
+                if wheel_scope == "append" and append_from != previous_stamp:
+                    return None
+                if _directory_witness(root, selected) != directory_proof:
                     return None
             if (configured_local is not None or scoped_local) and wheel_scope == "replay":
                 # Preserve legacy handling if a prior exporter omitted the
@@ -673,6 +733,7 @@ def collect_reviewed_codex(store, source, account):
                     **({"append_from": append_from} if wheel_scope == "append" else {}),
                     **({"configured_local": configured_local} if configured_local else {}),
                     **({"scoped_local": True} if scoped_local else {}),
+                    **({"directory": directory_proof} if directory_proof is not None else {}),
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -707,7 +768,7 @@ def collect_reviewed_codex(store, source, account):
             actual = archive.lstat()
             if original_identity != (actual.st_dev, actual.st_ino):
                 raise ValueError
-            if configured_local is not None or scoped_local:
+            if directory is None and (configured_local is not None or scoped_local):
                 store._local_collect_no_publish = True
             return result
     except PublicInputError:

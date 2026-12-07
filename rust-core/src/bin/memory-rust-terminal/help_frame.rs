@@ -151,9 +151,22 @@ fn help_lines(request: &Request, terminal_width: usize) -> Result<Vec<String>, &
 }
 
 #[cfg(target_os = "linux")]
-fn paint(lines: &[String], height: usize, top: usize) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    write!(out, "\x1b[H\x1b[2J\x1b[1mТусламж\x1b[0m  [Esc/q]\r\n")?;
+fn paint(
+    out: &mut impl Write,
+    lines: &[String],
+    height: usize,
+    top: usize,
+    local_pilot: bool,
+) -> io::Result<()> {
+    let context = if local_pilot {
+        " · Local pilot · reference"
+    } else {
+        ""
+    };
+    write!(
+        out,
+        "\x1b[H\x1b[2J\x1b[?25l\x1b[1mТусламж\x1b[0m  [Esc/q]{context}\r\n"
+    )?;
     let page = height - 2;
     for line in lines.iter().skip(top).take(page) {
         write!(out, "{line}\r\n")?;
@@ -169,41 +182,92 @@ fn paint(lines: &[String], height: usize, top: usize) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) struct HelpView {
+    request: Request,
+    lines: Vec<String>,
+    width: usize,
+    top: usize,
+    local_pilot: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl HelpView {
+    fn new(request: Request, width: usize, local_pilot: bool) -> Result<Self, &'static str> {
+        let lines = help_lines(&request, width)?;
+        Ok(Self {
+            request,
+            lines,
+            width,
+            top: 0,
+            local_pilot,
+        })
+    }
+
+    pub(super) fn local(width: usize) -> Result<Self, &'static str> {
+        // The independent Textual parity test compares the compiled catalog
+        // to the actual stock command list and shortcut schema.
+        let request: Request = serde_json::from_str(include_str!("prompt_help_catalog.json"))
+            .map_err(|_| "invalid_help_frame")?;
+        Self::new(request, width, true)
+    }
+
+    pub(super) fn key(&mut self, key: Key, height: usize) -> bool {
+        let page = height.saturating_sub(2);
+        let last = self.lines.len().saturating_sub(page);
+        match key {
+            Key::Cancel | Key::Apply | Key::Text('q') => return true,
+            Key::Click(x, 1) if (10..=16).contains(&x) => return true,
+            Key::Up => self.top = self.top.saturating_sub(1),
+            Key::Down => self.top = self.top.saturating_add(1),
+            Key::WheelUp => self.top = self.top.saturating_sub(3),
+            Key::WheelDown => self.top = self.top.saturating_add(3),
+            Key::PageUp => self.top = self.top.saturating_sub(page),
+            Key::PageDown => self.top = self.top.saturating_add(page),
+            Key::Start => self.top = 0,
+            Key::End => self.top = last,
+            _ => {}
+        }
+        self.top = self.top.min(last);
+        false
+    }
+
+    pub(super) fn paint(
+        &mut self,
+        out: &mut impl Write,
+        dims: (usize, usize),
+    ) -> Result<(), &'static str> {
+        let (width, height) = dims;
+        if self.width != width {
+            self.lines = help_lines(&self.request, width)?;
+            self.width = width;
+        }
+        self.top = self
+            .top
+            .min(self.lines.len().saturating_sub(height.saturating_sub(2)));
+        paint(out, &self.lines, height, self.top, self.local_pilot)
+            .map_err(|_| "help_terminal_unavailable")
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn interactive(fd: &str) -> Result<(), &'static str> {
     let request: Request =
         serde_json::from_slice(&packet_bytes(fd, MAX_PACKET)?).map_err(|_| "invalid_help_frame")?;
     let mut dims = size()?;
-    let mut lines = help_lines(&request, dims.0)?;
+    let mut view = HelpView::new(request, dims.0, false)?;
     let _terminal = Terminal::enter()?;
     let _mouse = Mouse::enable().map_err(|_| "help_terminal_unavailable")?;
     let mut stdin = io::stdin().lock();
-    let mut top = 0usize;
     let mut dirty = true;
     loop {
-        let page = dims.1 - 2;
-        let last = lines.len().saturating_sub(page);
-        top = top.min(last);
         if dirty {
-            paint(&lines, dims.1, top).map_err(|_| "help_terminal_unavailable")?;
+            view.paint(&mut io::stdout().lock(), dims)?;
         }
         let pressed = read_key(&mut stdin).map_err(|_| "help_terminal_unavailable")?;
-        match pressed {
-            Key::Cancel | Key::Apply | Key::Text('q') => return Ok(()),
-            Key::Click(x, 1) if (10..=16).contains(&x) => return Ok(()),
-            Key::Up => top = top.saturating_sub(1),
-            Key::Down => top = top.saturating_add(1),
-            Key::WheelUp => top = top.saturating_sub(3),
-            Key::WheelDown => top = top.saturating_add(3),
-            Key::PageUp => top = top.saturating_sub(page),
-            Key::PageDown => top = top.saturating_add(page),
-            Key::Start => top = 0,
-            Key::End => top = last,
-            _ => {}
+        if view.key(pressed, dims.1) {
+            return Ok(());
         }
         let next = size()?;
-        if next.0 != dims.0 {
-            lines = help_lines(&request, next.0)?;
-        }
         dirty = next != dims || pressed != Key::Skip;
         dims = next;
     }

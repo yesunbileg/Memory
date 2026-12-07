@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -27,7 +28,8 @@ def test_masked_segment_ordinary_render_uses_rust(tmp_path, monkeypatch, schema)
         assert output.returncode == 0
         assert output.stderr == b""
         assert prefix.encode() not in output.stdout
-        observed.append(output.stdout)
+        if json.loads(kwargs["input"])["version"] != 6:
+            observed.append(output.stdout)
         return output
 
     monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: None)
@@ -94,7 +96,9 @@ def test_normal_render_batches_unicode_negative_authority(tmp_path, monkeypatch)
         def run(args, **kwargs):
             assert args == [binary, "--render-masked-outbound"]
             assert b"synthetic-sensitive-value" not in kwargs["input"]
-            seen_packets.append(json.loads(kwargs["input"]))
+            packet = json.loads(kwargs["input"])
+            if packet["version"] != 6:
+                seen_packets.append(packet)
             return old_run(args, **kwargs)
 
     def mask(text):

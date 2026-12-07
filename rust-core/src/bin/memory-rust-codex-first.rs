@@ -75,6 +75,12 @@ fn run() -> Result<(), &'static str> {
         Some("--private-opencode-decode") => {
             memory_rust_catalog::import_writer::opencode_json_decode::run_private_decode(&fd)?
         }
+        Some("--private-opencode-directory-select") => {
+            memory_rust_catalog::import_writer::opencode_directory_select::run_private_directory_select(&fd)?
+        }
+        Some("--private-opencode-mixed-write") => {
+            memory_rust_catalog::import_writer::opencode_mixed_write::run_private_mixed_write(&fd)?
+        }
         Some("--private-opencode-json") => {
             memory_rust_catalog::import_writer::opencode_json_rollout::run_private_worker(&fd)?
         }

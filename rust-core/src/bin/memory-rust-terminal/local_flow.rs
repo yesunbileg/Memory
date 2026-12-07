@@ -112,8 +112,6 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 fn map(counts: &Counts, width: usize, read_only: bool) -> Vec<Row> {
-    let mut rows = Vec::new();
-    let archive = format!("{} чат", grouped(counts.total));
     let sync = if read_only {
         "NotebookLM: sync unavailable in this read-only session.".to_owned()
     } else {
@@ -123,6 +121,13 @@ fn map(counts: &Counts, width: usize, read_only: bool) -> Vec<Row> {
             grouped(counts.syncable)
         )
     };
+    map_with_sync(counts, width, read_only, &sync)
+}
+
+// Read-only flow never inherits the effectful packet view’s action buttons.
+fn map_with_sync(counts: &Counts, width: usize, read_only: bool, sync: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let archive = format!("{} чат", grouped(counts.total));
     for (card, (title, desc, status, action)) in [
         (
             "Веб чатууд",
@@ -145,7 +150,7 @@ fn map(counts: &Counts, width: usize, read_only: bool) -> Vec<Row> {
         (
             "NotebookLM sync",
             "/sync өөрчлөгдсөн Markdown хэсгүүдийг NotebookLM-д бүтнээр нь байршуулна.",
-            &sync,
+            sync,
             Some(2),
         ),
         (
@@ -189,52 +194,125 @@ fn map(counts: &Counts, width: usize, read_only: bool) -> Vec<Row> {
     rows
 }
 
-/// Read-only workflow rows for the main enrolled archive. No action can open
-/// an account or write from this snapshot context.
-pub(super) fn snapshot_flow(total: u64, syncable: u64, width: usize) -> Vec<String> {
-    let counts = Counts {
-        version: 1,
-        total,
-        syncable,
-        done: 0,
+/// Admit configured Markdown flow only when its zero published coverage
+/// follows from the committed archive without inspecting provider state.
+pub(super) fn configured_flow_available(tx: &rusqlite::Transaction<'_>) -> bool {
+    use memory_rust_catalog::archive_status::optional_setting;
+    use serde_json::Value;
+
+    let inactive = |key| match optional_setting(tx, key) {
+        Some(None | Some(Value::Null | Value::Bool(false))) => true,
+        Some(Some(Value::String(value))) => value.is_empty(),
+        Some(Some(Value::Object(value))) => value.is_empty(),
+        _ => false,
     };
-    let mut rows = vec!["Memory | local archive flow".to_owned()];
-    rows.extend(
-        map(&counts, width.max(24), true)
-            .into_iter()
-            .map(|row| row.text),
+    let configured = matches!(
+        optional_setting(tx, "notebook_id"),
+        Some(Some(Value::String(value))) if !value.trim().is_empty()
     );
-    rows.extend([
-        format!("{} chats have messages", grouped(syncable)),
-        "Read-only snapshot. Provider operations are unavailable.".to_owned(),
-        "Enter: browse  /dashboard: status  /archive: chats".to_owned(),
-    ]);
-    rows
+    configured && inactive("cold_archive_plan") && inactive("docs_web_session")
+        && tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM main.source_map)
+                 AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
+                     WHERE name IN ('google_docs_parts','google_docs_publications'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap_or(false)
 }
 
-/// The local prompt owns only the archive and connection actions. Reuse the
-/// read-only workflow map without offering remote operations or progress claims.
-pub(super) fn prompt_flow(total: u64, populated: u64, width: usize) -> Vec<String> {
-    let counts = Counts {
-        version: 1,
-        total,
-        syncable: populated,
-        done: 0,
+/// Project only from the caller’s admitted local read transaction. Configuration
+/// comes from that owner’s existing admission; do not load auth or provider state.
+pub(super) fn admitted_flow_rows(
+    tx: &rusqlite::Transaction<'_>,
+    width: usize,
+    offline: bool,
+    unbound: bool,
+) -> Result<Vec<String>, &'static str> {
+    use memory_rust_catalog::archive_status::optional_setting;
+    use serde_json::Value;
+
+    let (total, populated, unmapped): (u64, u64, bool) = tx
+        .query_row(
+            "SELECT (SELECT count(*) FROM main.conversations),
+                    (SELECT count(*) FROM main.conversations c WHERE EXISTS
+                        (SELECT 1 FROM main.messages m WHERE m.conversation_id=c.id)),
+                    NOT EXISTS(SELECT 1 FROM main.source_map)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| "local_flow_read_unavailable")?;
+    let no_cold_plan = match optional_setting(tx, "cold_archive_plan") {
+        Some(None | Some(Value::Null | Value::Bool(false))) => true,
+        Some(Some(Value::Object(plan))) => plan.is_empty(),
+        _ => false,
     };
-    let mut rows = vec![
-        format!(
-            "{} чат · {} chats have messages",
-            grouped(total),
-            grouped(populated)
-        ),
-        "Read-only local flow. Provider operations are unavailable.".to_owned(),
-    ];
+    let configured_zero = !offline && !unbound && configured_flow_available(tx);
+    let sync = if configured_zero {
+        "NotebookLM тохируулсан · /check"
+    } else if !unbound {
+        "NotebookLM холболтын төлөв баталгаажаагүй"
+    } else if offline {
+        "NotebookLM тохируулаагүй"
+    } else {
+        "NotebookLM тохируулаагүй · /setup"
+    };
+    // With no source_map row, no managed source (including Docs) is
+    // attributable to the archive. Do not infer coverage from orphan rows.
+    let coverage = if (unbound && unmapped && no_cold_plan) || configured_zero {
+        format!("0/{} чат нийтлэгдсэн", grouped(populated))
+    } else {
+        "Нийтлэгдсэн чатын тоо баталгаажаагүй".into()
+    };
+    let sync = format!("{sync}\n{coverage}");
+    let counts = Counts { version: 1, total, syncable: populated, done: 0 };
+    let mut rows = Vec::new();
+    if offline {
+        rows.push("Memory | local archive flow".into());
+    }
+    rows.extend([
+        format!("{} чат · {} chats have messages", grouped(total), grouped(populated)),
+        if offline {
+            "Read-only snapshot. Provider operations are unavailable."
+        } else if !unbound {
+            "Read-only local flow. Provider checks are not run here."
+        } else {
+            "Read-only local flow. Provider operations are unavailable here."
+        }
+        .into(),
+    ]);
     rows.extend(
-        map(&counts, width.max(24), true)
+        map_with_sync(&counts, width.max(24), true, &sync)
             .into_iter()
             .map(|row| row.text),
     );
-    rows
+    if offline {
+        rows.push("Enter: browse  /dashboard: status  /archive: chats".into());
+    }
+    Ok(read_rows(&rows, width))
+}
+
+/// Wrap locally projected rows without changing literal whitespace in paths.
+pub(super) fn read_rows(rows: &[String], width: usize) -> Vec<String> {
+    let width = width.max(2);
+    let mut result = Vec::new();
+    for row in rows {
+        for paragraph in row.split('\n') {
+            let mut line = String::new();
+            let mut cells = 0;
+            for ch in paragraph.chars() {
+                let ch = if ch.is_control() { '�' } else { ch };
+                let n = ch.width().unwrap_or(0);
+                if cells + n > width {
+                    result.push(std::mem::take(&mut line));
+                    cells = 0;
+                }
+                line.push(ch);
+                cells += n;
+            }
+            result.push(line);
+        }
+    }
+    result
 }
 
 fn visible_top(rows: &[Row], selection: usize, top: usize, page: usize) -> usize {
@@ -371,6 +449,37 @@ pub fn run(request_fd: &str, result_fd: &str, connect: bool) -> Result<(), &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_flow_only_projects_zero_coverage_from_unmapped_markdown_archive() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE source_map(source_id TEXT);
+             CREATE TABLE conversations(id TEXT PRIMARY KEY);
+             CREATE TABLE messages(conversation_id TEXT);
+             INSERT INTO settings VALUES ('notebook_id', json_quote('fixture'));
+             INSERT INTO conversations VALUES ('populated'), ('empty');
+             INSERT INTO messages VALUES ('populated');",
+        ).unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(configured_flow_available(&tx));
+        let rows = admitted_flow_rows(&tx, 53, false, false).unwrap();
+        assert!(rows.iter().any(|row| row.contains("0/1 чат нийтлэгдсэн")));
+        assert!(rows.iter().any(|row| row.contains("NotebookLM тохируулсан · /check")));
+
+        tx.execute("INSERT INTO source_map VALUES ('old')", []).unwrap();
+        assert!(!configured_flow_available(&tx));
+        let rows = admitted_flow_rows(&tx, 53, false, false).unwrap();
+        assert!(!rows.iter().any(|row| row.contains("0/1 чат нийтлэгдсэн")));
+        tx.execute("DELETE FROM source_map", []).unwrap();
+        tx.execute("CREATE TABLE google_docs_publications(id TEXT)", []).unwrap();
+        assert!(!configured_flow_available(&tx));
+        tx.execute("DROP TABLE google_docs_publications", []).unwrap();
+        tx.execute(r#"INSERT INTO settings VALUES ('cold_archive_plan', '{"active":true}')"#, [])
+            .unwrap();
+        assert!(!configured_flow_available(&tx));
+    }
 
     #[test]
     fn map_keeps_complete_local_counts_and_stable_action_indexes() {

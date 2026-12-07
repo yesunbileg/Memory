@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -17,6 +18,23 @@ def compat_main() -> int | None:
 
 def _main(*, portable_launcher: bool) -> int | None:
     args = sys.argv[1:]
+    handoff = None
+    if not portable_launcher and args[:1] == ["--native-command-handoff"]:
+        from .tui_handoff import read_handoff
+
+        try:
+            if len(args) != 4 or args[2] != "--db":
+                raise ValueError("Invalid installed TUI handoff")
+            handoff = read_handoff(args[1], args[3])
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, RecursionError):
+            print("mem: archive changed or compatibility action unavailable; action not run.", file=sys.stderr)
+            return 2
+        args = args[2:]
+        sys.argv[1:] = args
+    if not portable_launcher and args == ["--native-prompt-sync-worker"]:
+        from .rust_prompt_sync import worker_main
+
+        return worker_main()
     if not portable_launcher and args == ["--native-prompt-effect"]:
         from .rust_prompt_effect import worker_main
 
@@ -141,6 +159,9 @@ def _main(*, portable_launcher: bool) -> int | None:
         # Hatch's editable install points to src/ without mapping the wheel's
         # private UI modules. Use the existing checkout launcher code, never
         # an arbitrary module name searched from the working directory.
+        if handoff is not None:
+            print("mem: installed compatibility UI unavailable; action not run.", file=sys.stderr)
+            return 2
         module = Path(__file__).resolve()
         checkout = module.parents[2]
         script = checkout / "mem.py"
@@ -148,4 +169,4 @@ def _main(*, portable_launcher: bool) -> int | None:
             raise
         os.execv(sys.executable, [sys.executable, str(script), *sys.argv[1:]])
         return None
-    return run()
+    return run(handoff=handoff) if handoff is not None else run()

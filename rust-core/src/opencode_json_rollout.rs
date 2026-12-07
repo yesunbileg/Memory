@@ -4,17 +4,17 @@
 //! and makes the checkpoint atomic with the rows.
 
 use super::codex_first_rollout::{
-    check_archive_path, identity, private_ancestors, private_file, python_json,
-    sealed_archive_packet, sha256,
+    check_archive_file, check_archive_path, closed_companion, identity, private_ancestors,
+    private_file, python_json, sealed_archive_packet, sha256,
 };
 use super::{
-    DetachedImportError, Result, insert_conversation, matched_conversation, matched_prefix,
-    model_bytes, offline_state, prepare_packet, require_no_alternate, storage, version,
-    write_settings,
+    DetachedImportError, Result, insert_conversation, insert_message_suffix, matched_conversation,
+    matched_prefix, model_bytes, offline_state, prepare_packet, require_no_alternate, storage,
+    version, write_settings,
 };
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use rustix::{
-    fs::{Mode, OFlags, open},
+    fs::{FlockOperation, Mode, OFlags, flock, fstat, open},
     process::geteuid,
 };
 use serde::Deserialize;
@@ -25,12 +25,21 @@ use std::{
     io::{ErrorKind, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const NO: DetachedImportError = DetachedImportError::RequiresReconciliation;
 const MAX_FILES: usize = 512;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[path = "opencode_legacy_graph.rs"]
+mod legacy_graph;
+pub(super) use legacy_graph::legacy_graph_image;
+#[path = "opencode_legacy_write.rs"]
+mod legacy_write;
+
+#[path = "opencode_existing_local.rs"]
+mod existing_local;
 
 fn strict_dir(path: &Path) -> Result<()> {
     private_ancestors(path)?;
@@ -404,6 +413,10 @@ struct Request {
     device: u64,
     inode: u64,
     source: PathBuf,
+    #[serde(default)]
+    directory_id: Option<(u64, u64)>,
+    #[serde(default)]
+    directory_batch: bool,
     fingerprint: String,
     content_sha256: String,
     previous: Option<String>,
@@ -417,8 +430,38 @@ struct Request {
     normalized: Vec<Value>,
 }
 
+fn source_scope(request: &Request) -> Result<&Path> {
+    let Some(identity) = request.directory_id else {
+        return Ok(&request.source);
+    };
+    if !request.sqlite_donor
+        || request
+            .source
+            .file_name()
+            .is_none_or(|v| v != "opencode.db")
+    {
+        return Err(NO);
+    }
+    let root = request.source.parent().ok_or(NO)?;
+    strict_dir(root)?;
+    let meta = fs::symlink_metadata(root).map_err(|_| NO)?;
+    if (meta.dev(), meta.ino()) != identity
+        || ["storage", "project"].iter().any(|entry| {
+            !matches!(fs::symlink_metadata(root.join(entry)), Err(error) if error.kind() == ErrorKind::NotFound)
+        })
+    {
+        return Err(NO);
+    }
+    Ok(root)
+}
+
 fn worker(fd: &str) -> Result<Value> {
     let raw = sealed_archive_packet(fd, "memory-opencode-json-packet")?;
+    #[derive(Deserialize)]
+    struct WireVersion { version: u8 }
+    if serde_json::from_slice::<WireVersion>(&raw).map_err(|_| NO)?.version == 32 {
+        return legacy_write::worker(&raw);
+    }
     let request: Request = serde_json::from_slice(&raw).map_err(|_| NO)?;
     let check = || check_archive_path(&request.archive, (request.device, request.inode));
     check()?;
@@ -443,11 +486,248 @@ fn worker(fd: &str) -> Result<Value> {
     Ok(result)
 }
 
+/// Native ordinary `collect opencode SOURCE` for one private JSON session
+/// or explicit closed SQLite donor, into a canonical local archive. Existing
+/// sources require exact replay or a validated monotonic suffix.
+pub fn ordinary_cli_opencode(
+    archive: &Path,
+    argument: &Path,
+) -> Option<std::result::Result<Vec<u8>, &'static str>> {
+    if geteuid().as_raw() == 0 {
+        return None;
+    }
+    let spelling = argument.as_os_str().as_encoded_bytes();
+    if spelling.starts_with(b"//") && !spelling.starts_with(b"///") {
+        return None;
+    }
+    let (source, sqlite_donor, directory_id) = if fs::symlink_metadata(argument)
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        let (source, sqlite_donor) =
+            select_explicit_opencode_source(&argument.join("opencode.db"))?;
+        if !sqlite_donor || !fs::symlink_metadata(&source).ok()?.is_file() {
+            return None;
+        }
+        let root = source.parent()?;
+        strict_dir(root).ok()?;
+        let metadata = fs::symlink_metadata(root).ok()?;
+        if ["storage", "project"].iter().any(|item| {
+            !matches!(fs::symlink_metadata(root.join(item)), Err(error) if error.kind() == ErrorKind::NotFound)
+        }) {
+            return None;
+        }
+        (source, true, Some((metadata.dev(), metadata.ino())))
+    } else {
+        let (source, sqlite_donor) = select_explicit_opencode_source(argument)?;
+        (source, sqlite_donor, None)
+    };
+    let directory_batch = directory_id.is_some();
+    let metadata = fs::symlink_metadata(archive).ok()?;
+    let expected = (metadata.dev(), metadata.ino());
+    // The installed command owns its lock directly. Only the private helper
+    // admission above expects an inherited lock descriptor on stdin.
+    check_archive_file(archive, expected).ok()?;
+    let lock = closed_companion(archive, ".sync.lock");
+    let lease = open(
+        &lock,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ).ok()?;
+    let locked = fstat(&lease).ok()?;
+    let guard = || {
+        check_archive_file(archive, expected)?;
+        let named = fs::symlink_metadata(&lock).map_err(|_| NO)?;
+        if !private_file(&named) || (named.dev(), named.ino()) != (locked.st_dev, locked.st_ino) {
+            return Err(NO);
+        }
+        Ok(())
+    };
+    guard().ok()?;
+    flock(&lease, FlockOperation::NonBlockingLockExclusive).ok()?;
+    guard().ok()?;
+    let mut owner = Connection::open_with_flags(
+        archive, OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_READ_WRITE,
+    ).ok()?;
+    owner.busy_timeout(Duration::from_millis(250)).ok()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    owner.progress_handler(1_000, Some(move || Instant::now() >= deadline));
+    owner.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;",
+    ).ok()?;
+    write_settings(&owner, "wal").ok()?;
+    let snapshot = owner.transaction().ok()?;
+    super::opencode_configured_local::verify_canonical_schema(&snapshot).ok()?;
+    let (empty, archive_id, unsupported): (bool, Option<String>, bool) = snapshot.query_row(
+        "SELECT NOT (EXISTS(SELECT 1 FROM main.conversations)
+            OR EXISTS(SELECT 1 FROM main.messages)
+            OR EXISTS(SELECT 1 FROM main.checkpoints)),
+           (SELECT value FROM main.settings WHERE key='archive_instance_id'),
+           EXISTS(SELECT 1 FROM main.settings
+                WHERE key='restored_from' OR (key='import_failures' AND value<>'[]'))",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).ok()?;
+    let receipt_path = if directory_batch { source.parent()? } else { &source };
+    let key = format!("opencode:local:{}", receipt_path.to_str()?);
+    let previous: Option<String> = snapshot.query_row(
+        "SELECT value FROM main.checkpoints WHERE key=?1 COLLATE BINARY",
+        [&key], |row| row.get(0),
+    ).optional().ok()?;
+    // A directory checkpoint names the entire batch. The final transaction
+    // proves exclusive ownership and every row; the old receipt alone does not.
+    let directory_receipt = directory_batch && previous.is_some()
+        && exclusive_directory_ledger(&snapshot, &key).ok()?;
+    if previous.is_some() && !directory_receipt {
+        existing_local::admit_scope(&snapshot, true).ok()?;
+    } else {
+        offline_state(&snapshot).ok()?;
+    }
+    snapshot.rollback().ok()?;
+    if unsupported || (directory_batch && !empty && !directory_receipt) || previous.as_deref().is_some_and(|saved| {
+        saved.len() != 64 || !saved.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return None;
+    }
+    guard().ok()?;
+    let ((fingerprint, content_sha256), normalized) = if sqlite_donor {
+        let (binding, image) = sqlite_image(&source).ok()?;
+        let items = super::opencode_sqlite_decode::decode_sqlite_scope(&image, directory_batch).ok()?;
+        (binding, items)
+    } else {
+        let mut captures = Vec::new();
+        let binding = graph_image(&source, |path, bytes| {
+            captures.push((path.to_owned(), bytes));
+            Ok(())
+        }).ok()?;
+        let items = super::opencode_json_decode::decode(&source, captures).ok()?;
+        (binding, items)
+    };
+    let prepared = prepare_packet(&normalized).ok()?;
+    if prepared.is_empty()
+        || (!directory_batch && prepared.len() != 1)
+        || prepared.iter().any(|c| c.platform != "opencode"
+            || c.account != "local" || (!directory_batch && c.messages.is_empty()))
+    {
+        return None;
+    }
+    let replay_only = previous.as_ref() == Some(&fingerprint);
+    if directory_receipt && !replay_only {
+        return None;
+    }
+    let request = Request {
+        version: 1,
+        archive: archive.to_owned(),
+        device: expected.0,
+        inode: expected.1,
+        source,
+        directory_id,
+        directory_batch: directory_batch && !replay_only,
+        fingerprint,
+        content_sha256,
+        previous,
+        archive_id,
+        configured_local: None,
+        sqlite_donor,
+        replay_only,
+        normalized: if directory_receipt { Vec::new() } else { normalized },
+    };
+    guard().ok()?;
+    const UNCONFIRMED: &str = "opencode_commit_unconfirmed";
+    let result = if directory_receipt {
+        match apply_with_membership(&mut owner, &request, guard, || {}, false) {
+            Ok(report) => report,
+            Err(DetachedImportError::RequiresReconciliation) if guard().is_ok() => {
+                return Some(Err("opencode_scope_refused"));
+            }
+            Err(_) => return Some(Err(UNCONFIRMED)),
+        }
+    } else if !empty {
+        match apply_ordinary_existing(&mut owner, &request, guard, || {}) {
+            Ok(report) => report,
+            // The existing-source writer explicitly rolls back before returning
+            // a reconciliation refusal. An uncertain commit/rollback is terminal.
+            Err(DetachedImportError::RequiresReconciliation
+                | DetachedImportError::UnsupportedState
+                | DetachedImportError::UnsupportedArchive) if guard().is_ok() => return None,
+            Err(_) => return Some(Err(UNCONFIRMED)),
+        }
+    } else {
+        // First-import uncertainty may not silently re-run the fallback writer.
+        match apply_with_membership(&mut owner, &request, guard, || {}, !directory_batch) {
+            Ok(report) => report,
+            Err(_) => return Some(Err(UNCONFIRMED)),
+        }
+    };
+    Some((|| {
+        owner.close().map_err(|_| UNCONFIRMED)?;
+        guard().map_err(|_| UNCONFIRMED)?;
+        let mut bytes = serde_json::to_vec_pretty(result.get("result").ok_or(UNCONFIRMED)?)
+            .map_err(|_| UNCONFIRMED)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    })())
+}
+
+fn apply_ordinary_existing(
+    owner: &mut Connection,
+    request: &Request,
+    guard: impl Fn() -> Result<()>,
+    after_sql: impl FnOnce(),
+) -> Result<Value> {
+    let tx = owner.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
+    let admit = (|| -> Result<()> {
+        if request.configured_local.is_some() || request.directory_id.is_some()
+            || request.directory_batch
+        {
+            return Err(NO);
+        }
+        if request.previous.is_none() {
+            offline_state(&tx)?;
+        }
+        let (actual, restored): (Option<String>, bool) = tx.query_row(
+            "SELECT (SELECT value FROM main.settings WHERE key='archive_instance_id'),
+             EXISTS(SELECT 1 FROM main.settings WHERE key='restored_from')",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(storage)?;
+        if restored || actual != request.archive_id {
+            return Err(NO);
+        }
+        guard()
+    })();
+    if let Err(error) = admit {
+        tx.rollback().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        return Err(error);
+    }
+    let witness = if request.sqlite_donor { sqlite_witness } else { witness };
+    let expected = (request.fingerprint.clone(), request.content_sha256.clone());
+    existing_local::apply_existing(tx, request, &expected, guard, witness, after_sql)
+}
+
 fn apply(
     owner: &mut Connection,
     request: &Request,
     guard: impl Fn() -> Result<()>,
     after_sql: impl FnOnce(),
+) -> Result<Value> {
+    apply_with_membership(owner, request, guard, after_sql, false)
+}
+
+fn exclusive_directory_ledger(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<bool> {
+    tx.query_row(
+        "SELECT (SELECT count(*) FROM main.conversations) BETWEEN 1 AND 16
+          AND NOT EXISTS(SELECT 1 FROM main.conversations
+                         WHERE platform<>'opencode' OR account<>'local')
+          AND NOT EXISTS(SELECT 1 FROM main.checkpoints p WHERE p.key<>?1
+                         AND p.key NOT GLOB 'message-version:*')",
+        [key], |r| r.get(0),
+    ).map_err(storage)
+}
+
+fn apply_with_membership(
+    owner: &mut Connection,
+    request: &Request,
+    guard: impl Fn() -> Result<()>,
+    after_sql: impl FnOnce(),
+    bind_first: bool,
 ) -> Result<Value> {
     let hash = |text: &str| {
         text.len() == 64
@@ -456,6 +736,8 @@ fn apply(
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
     if request.version != 1
+        || (bind_first && (request.previous.is_some() || request.configured_local.is_some()
+            || request.directory_id.is_some() || request.directory_batch || request.replay_only))
         || !hash(&request.fingerprint)
         || !hash(&request.content_sha256)
         || request
@@ -466,6 +748,12 @@ fn apply(
         || request.previous.as_deref().is_some_and(|p| !hash(p))
         || request.replay_only != (request.previous.as_ref() == Some(&request.fingerprint))
         || (request.replay_only && (!request.sqlite_donor || !request.normalized.is_empty()))
+        || (request.directory_batch
+            && (request.directory_id.is_none()
+                || !request.sqlite_donor
+                || request.configured_local.is_some()
+                || request.previous.is_some()
+                || request.replay_only))
     {
         return Err(NO);
     }
@@ -509,10 +797,17 @@ fn apply(
     }
     guard()?;
     let expected = (request.fingerprint.clone(), request.content_sha256.clone());
-    if witness(&request.source)? != expected {
+    let scope = source_scope(request)?;
+    let read_witness = || {
+        source_scope(request)?;
+        let receipt = witness(&request.source)?;
+        source_scope(request)?;
+        Ok(receipt)
+    };
+    if read_witness()? != expected {
         return Err(NO);
     }
-    let key = format!("opencode:local:{}", request.source.to_str().ok_or(NO)?);
+    let key = format!("opencode:local:{}", scope.to_str().ok_or(NO)?);
     let (n_conversations, n_messages, n_checkpoints, old, failures): (
         usize,
         usize,
@@ -531,6 +826,58 @@ fn apply(
     if old != request.previous || failures {
         return Err(NO);
     }
+    if request.replay_only && request.directory_id.is_some() {
+        super::opencode_configured_local::verify_canonical_schema(&tx)?;
+        if !exclusive_directory_ledger(&tx, &key)? {
+            return Err(NO);
+        }
+        let (measured, image) = sqlite_image(&request.source)?;
+        if measured != expected {
+            return Err(NO);
+        }
+        let packet = super::opencode_sqlite_decode::decode_sqlite_scope(&image, true)?;
+        let records = prepare_packet(&packet)?;
+        let mut ids = records.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        if ids.is_empty() || ids.len() != n_conversations
+            || ids.windows(2).any(|pair| pair[0] == pair[1])
+            || records.iter().map(|c| c.messages.len()).sum::<usize>() != n_messages
+        {
+            return Err(NO);
+        }
+        let owned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='import_failures' AND value='[]')
+             AND NOT EXISTS(SELECT 1 FROM main.checkpoints p WHERE p.key<>?1 AND
+                 (p.key NOT GLOB 'message-version:*' OR NOT EXISTS(
+                     SELECT 1 FROM main.messages m WHERE m.id=substr(p.key,17))))",
+            [&key], |r| r.get(0),
+        ).map_err(storage)?;
+        if !owned {
+            return Err(NO);
+        }
+        for c in &records {
+            // Directory writers keep metadata-only sessions. Their zero-row
+            // projection still has to match exactly; scalar donors stay strict.
+            if c.platform != "opencode" || c.account != "local" {
+                return Err(NO);
+            }
+            let prior = matched_conversation(&tx, c, &model_bytes(&c.models))?.ok_or(NO)?;
+            let prefix = matched_prefix(&tx, c, false, None)?;
+            if prior.clock_advanced || prefix.length != c.messages.len()
+                || !prefix.restore_versions.is_empty() || !prefix.advance_versions.is_empty()
+            {
+                return Err(NO);
+            }
+        }
+        guard()?;
+        if read_witness()? != expected {
+            return Err(NO);
+        }
+        tx.rollback().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        return Ok(json!({"version":1,"result":{"imported_conversations":0,
+            "conversation_ids":[],"unchanged":true,"sources_without_visible_messages":0,
+            "failed_files":0,"file_failures":[]}}));
+    }
     if request.replay_only {
         let owned: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.conversations WHERE platform='opencode' AND account='local')
@@ -541,11 +888,7 @@ fn apply(
             [&key],
             |r| r.get(0),
         ).map_err(storage)?;
-        if !owned
-            || n_conversations != 1
-            || n_messages == 0
-            || witness(&request.source)? != expected
-        {
+        if !owned || n_conversations != 1 || n_messages == 0 || read_witness()? != expected {
             return Err(NO);
         }
         guard()?;
@@ -556,6 +899,50 @@ fn apply(
         );
     }
     let records = prepare_packet(&request.normalized)?;
+    if request.directory_batch {
+        if (n_conversations, n_messages, n_checkpoints) != (0, 0, 0)
+            || records.is_empty()
+            || records.len() > super::opencode_sqlite_decode::MAX_DIRECTORY_SESSIONS
+        {
+            return Err(NO);
+        }
+        let mut ids = Vec::with_capacity(records.len());
+        let mut message_ids = std::collections::HashSet::new();
+        for c in &records {
+            if c.platform != "opencode"
+                || c.account != "local"
+                || ids.contains(&c.id)
+                || c.messages.iter().any(|m| !message_ids.insert(&m.native_id))
+            {
+                return Err(NO);
+            }
+            insert_conversation(&tx, c, &model_bytes(&c.models))?;
+            insert_message_suffix(&tx, c, 0)?;
+            ids.push(c.id.clone());
+        }
+        tx.execute(
+            "INSERT INTO main.checkpoints VALUES (?1,?2)",
+            params![key, request.fingerprint],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO main.settings VALUES ('import_failures','[]') ON CONFLICT(key) DO NOTHING",
+            [],
+        )
+        .map_err(storage)?;
+        after_sql();
+        guard()?;
+        if read_witness()? != expected {
+            return Err(NO);
+        }
+        tx.commit()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        return Ok(
+            json!({"version":1,"result":{"imported_conversations":ids.len(),
+           "conversation_ids":ids,"unchanged":false,"sources_without_visible_messages":0,
+           "failed_files":0,"file_failures":[]}}),
+        );
+    }
     let [c] = records.as_slice() else {
         return Err(NO);
     };
@@ -677,12 +1064,15 @@ fn apply(
         [],
     )
     .map_err(storage)?;
+    if bind_first {
+        existing_local::bind_first(&tx, &key, &c.id)?;
+    }
     after_sql();
     guard()?;
     if let Some(scope) = request.configured_local.as_deref() {
         super::opencode_configured_local::witness(&tx, scope, false)?;
     }
-    if witness(&request.source)? != expected {
+    if read_witness()? != expected {
         return Err(NO);
     }
     tx.commit()

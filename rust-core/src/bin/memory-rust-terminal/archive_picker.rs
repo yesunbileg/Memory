@@ -31,6 +31,52 @@ struct Request {
     rows: Vec<Row>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CitationRequest {
+    version: u8,
+    citations: Vec<CitationRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CitationRow {
+    label: String,
+    message_number: Option<u64>,
+    stale: bool,
+}
+
+impl CitationRequest {
+    fn into_picker(self) -> Result<Request, &'static str> {
+        if self.version != 2 || !(1..=512).contains(&self.citations.len()) {
+            return Err("invalid_archive_picker");
+        }
+        // The owner supplies its ordered/deduplicated current answer list and
+        // retains every citation identity. Preserve that order and return only
+        // its original index. No chat, source ID or passage enters the picker.
+        let rows = self
+            .citations
+            .into_iter()
+            .map(|citation| Row {
+                title: citation.label,
+                description: String::new(),
+                category: String::new(),
+                footer: match citation.message_number {
+                    Some(number) => format!("#{number:04}"),
+                    None if citation.stale => "хуучин ишлэл".into(),
+                    None => "ишилсэн хэсэг".into(),
+                },
+                glyph: String::new(),
+            })
+            .collect();
+        Ok(Request {
+            version: 1,
+            query: String::new(),
+            rows,
+        })
+    }
+}
+
 #[derive(Serialize)]
 struct Response {
     version: u8,
@@ -44,6 +90,8 @@ pub(super) enum Key {
     Tab,
     BackTab,
     Stop,
+    CompatPalette,
+    CompatSources,
     Up,
     Down,
     Left,
@@ -113,6 +161,8 @@ pub(super) fn read_key(input: &mut impl Read) -> io::Result<Key> {
         3 => Key::Cancel,
         4 => Key::Eof,
         24 => Key::Stop,
+        16 => Key::CompatPalette,
+        15 => Key::CompatSources,
         8 | 127 => Key::Backspace,
         21 => Key::ClearLeft,
         23 => Key::DeleteWord,
@@ -181,14 +231,18 @@ impl Drop for BracketPaste {
 
 /// Treat a paste as text, not as a sequence of select/cancel key presses.
 pub(super) fn paste(input: &mut impl Read) -> io::Result<String> {
-    Ok(paste_fragment(input, false)?.unwrap_or_default())
+    Ok(paste_fragment(input, false, MAX_QUERY)?.unwrap_or_default())
 }
 
 pub(super) fn paste_first_line(input: &mut impl Read) -> io::Result<Option<String>> {
-    paste_fragment(input, true)
+    paste_fragment(input, true, MAX_QUERY)
 }
 
-fn paste_fragment(input: &mut impl Read, first_only: bool) -> io::Result<Option<String>> {
+pub(super) fn paste_normal_line(input: &mut impl Read) -> io::Result<Option<String>> {
+    paste_fragment(input, true, 16_000)
+}
+
+fn paste_fragment(input: &mut impl Read, first_only: bool, limit: usize) -> io::Result<Option<String>> {
     const END: &[u8] = b"\x1b[201~";
     let mut bytes = Vec::new();
     let mut matched = 0;
@@ -204,13 +258,13 @@ fn paste_fragment(input: &mut impl Read, first_only: bool) -> io::Result<Option<
         }
         idle = 0;
         let ch = octet[0];
-        if bytes.len() <= MAX_QUERY + END.len() {
+        if bytes.len() <= limit + END.len() {
             bytes.push(ch);
         }
         if ch == END[matched] {
             matched += 1;
             if matched == END.len() {
-                if bytes.len() > MAX_QUERY + END.len() {
+                if bytes.len() > limit + END.len() {
                     return Ok(None);
                 }
                 bytes.truncate(bytes.len() - END.len());
@@ -473,6 +527,7 @@ pub enum Mode {
     Archive,
     Commands,
     Sources,
+    SourcesTyped,
 }
 
 impl Mode {
@@ -480,7 +535,7 @@ impl Mode {
         match self {
             Self::Archive => ("Чатууд", "Чат хайх: ", "Enter: нээх", 100),
             Self::Commands => ("Командууд", "Команд хайх: ", "Enter: ажиллуулах", 64),
-            Self::Sources => (
+            Self::Sources | Self::SourcesTyped => (
                 "Мессежийн ишлэлүүд",
                 "Ишлэл хайх: ",
                 "Enter: ишлэл нээх",
@@ -490,8 +545,7 @@ impl Mode {
     }
 }
 
-fn paint(input: &Request, search: &Search, geo: Geometry, mode: Mode) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn paint(mut out: &mut impl Write, input: &Request, search: &Search, geo: Geometry, mode: Mode) -> io::Result<()> {
     let edge = "-".repeat(geo.width - 2);
     write!(
         out,
@@ -564,7 +618,12 @@ fn safe(value: &str, limit: usize) -> bool {
 
 pub fn run(request_fd: &str, choice_fd: &str, mode: Mode) -> Result<(), &'static str> {
     let bytes = packet_bytes(request_fd, MAX_INPUT).map_err(|_| "invalid_archive_picker")?;
-    let input: Request = serde_json::from_slice(&bytes).map_err(|_| "invalid_archive_picker")?;
+    let input: Request = match mode {
+        Mode::SourcesTyped => serde_json::from_slice::<CitationRequest>(&bytes)
+            .map_err(|_| "invalid_archive_picker")?
+            .into_picker()?,
+        _ => serde_json::from_slice(&bytes).map_err(|_| "invalid_archive_picker")?,
+    };
     if input.version != 1
         || !safe(&input.query, MAX_QUERY)
         || input.rows.len() > MAX_ROWS
@@ -579,75 +638,10 @@ pub fn run(request_fd: &str, choice_fd: &str, mode: Mode) -> Result<(), &'static
         return Err("invalid_archive_picker");
     }
     let mut output = pipe(choice_fd)?;
-    let keys: Vec<_> = input
-        .rows
-        .iter()
-        .map(|r| {
-            casefold(&format!(
-                "{} {} {} {}",
-                r.title, r.description, r.category, r.footer
-            ))
-        })
-        .collect();
-    let mut search = Search::new(&input, &keys);
-    let (_, _, _, max_width) = mode.labels();
-    let mut geo = Geometry::fit(size()?, search.visible.len(), max_width);
     let _screen = Terminal::enter()?;
     let _mouse = Mouse::enable().map_err(|_| "archive_picker_output_unavailable")?;
     let _paste = BracketPaste::enable().map_err(|_| "archive_picker_output_unavailable")?;
-    let mut stdin = io::stdin().lock();
-    let mut dirty = true;
-    let selected = loop {
-        search.scroll(geo.count);
-        if dirty {
-            paint(&input, &search, geo, mode).map_err(|_| "archive_picker_output_unavailable")?;
-        }
-        let key = read_key(&mut stdin).map_err(|_| "archive_picker_input_unavailable")?;
-        match key {
-            Key::Cancel => break None,
-            Key::Paste => {
-                let text = paste(&mut stdin).map_err(|_| "archive_picker_input_unavailable")?;
-                if !text.is_empty() && search.query.len() + text.len() <= MAX_QUERY {
-                    search.query.insert_str(search.cursor, &text);
-                    search.cursor += text.len();
-                    search.rebuild(&input.rows, &keys);
-                }
-            }
-            Key::Apply => {
-                if let Some(index) = search.selected() {
-                    break Some(index);
-                }
-            }
-            Key::Click(x, y) | Key::Hover(x, y) if (geo.x..geo.x + geo.width).contains(&x) => {
-                if matches!(key, Key::Click(..)) && y == geo.y + 1 && x >= geo.x + geo.width - 5 {
-                    break None;
-                }
-                if matches!(key, Key::Click(..)) && y == geo.y + geo.count + 3 {
-                    if let Some(index) = search.selected() {
-                        break Some(index);
-                    }
-                }
-                if (geo.y + 3..geo.y + 3 + geo.count).contains(&y) {
-                    let row = search.start + y - geo.y - 3;
-                    if let Some(active) = search.matches.iter().position(|&pos| pos == row) {
-                        search.active = active;
-                        if matches!(key, Key::Click(..)) {
-                            break search.selected();
-                        }
-                    }
-                }
-            }
-            key => {
-                if search.edit(key) {
-                    search.rebuild(&input.rows, &keys);
-                }
-                search.move_result(key);
-            }
-        }
-        let fixed = Geometry::fit(size()?, search.visible.len(), max_width);
-        dirty = key != Key::Skip || fixed != geo;
-        geo = fixed;
-    };
+    let selected = select(&input, mode, &mut io::stdin().lock(), &mut io::stdout().lock())?;
     let reply = serde_json::to_vec(&Response {
         version: 1,
         selected,
@@ -698,4 +692,105 @@ mod tests {
         state.rebuild(&input.rows, &keys);
         assert_eq!(state.selected(), Some(1));
     }
+}
+
+fn select(
+    input: &Request,
+    mode: Mode,
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<Option<usize>, &'static str> {
+    let keys: Vec<_> = input
+        .rows
+        .iter()
+        .map(|r| {
+            casefold(&format!(
+                "{} {} {} {}",
+                r.title, r.description, r.category, r.footer
+            ))
+        })
+        .collect();
+    let mut search = Search::new(input, &keys);
+    let (_, _, _, max_width) = mode.labels();
+    let mut geo = Geometry::fit(size()?, search.visible.len(), max_width);
+    let mut dirty = true;
+    let selected = loop {
+        search.scroll(geo.count);
+        if dirty {
+            paint(out, input, &search, geo, mode).map_err(|_| "archive_picker_output_unavailable")?;
+        }
+        let key = read_key(stdin).map_err(|_| "archive_picker_input_unavailable")?;
+        match key {
+            Key::Cancel => break None,
+            Key::Paste => {
+                let text = paste(stdin).map_err(|_| "archive_picker_input_unavailable")?;
+                if !text.is_empty() && search.query.len() + text.len() <= MAX_QUERY {
+                    search.query.insert_str(search.cursor, &text);
+                    search.cursor += text.len();
+                    search.rebuild(&input.rows, &keys);
+                }
+            }
+            Key::Apply => {
+                if let Some(index) = search.selected() {
+                    break Some(index);
+                }
+            }
+            Key::Click(x, y) | Key::Hover(x, y) if (geo.x..geo.x + geo.width).contains(&x) => {
+                if matches!(key, Key::Click(..)) && y == geo.y + 1 && x >= geo.x + geo.width - 5 {
+                    break None;
+                }
+                if matches!(key, Key::Click(..)) && y == geo.y + geo.count + 3 {
+                    if let Some(index) = search.selected() {
+                        break Some(index);
+                    }
+                }
+                if (geo.y + 3..geo.y + 3 + geo.count).contains(&y) {
+                    let row = search.start + y - geo.y - 3;
+                    if let Some(active) = search.matches.iter().position(|&pos| pos == row) {
+                        search.active = active;
+                        if matches!(key, Key::Click(..)) {
+                            break search.selected();
+                        }
+                    }
+                }
+            }
+            key => {
+                if search.edit(key) {
+                    search.rebuild(&input.rows, &keys);
+                }
+                search.move_result(key);
+            }
+        }
+        let fixed = Geometry::fit(size()?, search.visible.len(), max_width);
+        dirty = key != Key::Skip || fixed != geo;
+        geo = fixed;
+    };
+    Ok(selected)
+}
+
+/// Run the ordinary command picker inside the prompt's existing terminal.
+/// Output is an allowlisted command from the compiled catalog, never query text.
+pub(super) fn prompt_palette(
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<Option<String>, &'static str> {
+    let catalog: Vec<(String, String, String, String)> =
+        serde_json::from_str(include_str!("prompt_palette_catalog.json"))
+            .map_err(|_| "invalid_archive_picker")?;
+    let input = Request {
+        version: 1,
+        query: String::new(),
+        rows: catalog
+            .into_iter()
+            .map(|(name, title, description, category)| Row {
+                title,
+                description,
+                category,
+                footer: format!("/{name}"),
+                glyph: String::new(),
+            })
+            .collect(),
+    };
+    let _mouse = Mouse::enable().map_err(|_| "archive_picker_output_unavailable")?;
+    Ok(select(&input, Mode::Commands, stdin, out)?.map(|index| input.rows[index].footer.clone()))
 }

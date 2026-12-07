@@ -2,8 +2,8 @@
 
 import json
 import os
-import subprocess
 import re
+import subprocess
 import time
 
 from .cold_archive import PLAN
@@ -12,7 +12,12 @@ from .notebook import validate_source_inventory
 from .privacy import MASKING_POLICY, snapshot_sha256
 from .rust_sync_inventory import classify_inventory
 from .rust_sync_inventory_inprocess import _planner as _plain_inventory_planner
-from .rust_sync_inventory_inprocess import plan_plain_inventory, ready_gate_entry, unready_entry
+from .rust_sync_inventory_inprocess import (
+    classify_resident_observations,
+    plan_plain_inventory,
+    ready_gate_entry,
+    unready_entry,
+)
 from .rust_sync_inventory_journal import inventory_journal_binary, plan_inventory_journal
 from .source_names import matches_source_title
 from .web_docs_publication import DOCS_SETTING
@@ -717,19 +722,38 @@ def ordinary_unready_cleanup(db, mappings):
     return True
 
 
-def observe_inventory(store, sources, *, ready_batch_min=None, use_inprocess=False):
+def observe_inventory(
+    store, sources, *, ready_batch_min=None, use_inprocess=False, use_grouped_resident=False,
+    resident_preflight=False, reconcile_batch=False, expected_binding=None,
+):
     """Record provider-confirmed observations and return segments that need a readiness check."""
     db = store.connection
     now = time.time()
-    sources = validate_source_inventory(sources)
+    if resident_preflight and not store.get_setting(DOCS_SETTING):
+        sources = validate_source_inventory(sources, resident_preflight=True)
+    else:
+        sources = validate_source_inventory(sources)
     inventory = {s["id"]: s for s in sources}
     mapped = "SELECT sm.* FROM source_map sm JOIN segments s ON s.id=sm.segment_id WHERE s.state!='retired'"
     unready = set()
+    # The installed direct writer owns eligible ordinary mapped receipts.
+    # A refusal here is only safe before dispatch; an uncertain reply raises.
+    if reconcile_batch and use_inprocess and not db.in_transaction:
+        from .rust_sync_direct_reconciliation import commit_existing_inventory
+
+        if commit_existing_inventory(store, inventory, now, expected_binding=expected_binding):
+            # The direct Rust transaction included unready queue transitions.
+            return unready
     with db:
         # Pin all local mapping/Drive evidence through receipt validation and
         # journal application; no provider requests or waits in this scope.
-        if not db.in_transaction:
+        owns_generation = not db.in_transaction
+        if owns_generation:
             db.execute("BEGIN IMMEDIATE")
+        if expected_binding is not None:
+            from .rust_sync_direct_reconciliation import verify_inventory_binding
+
+            verify_inventory_binding(db, expected_binding)
         expected = {}
         docs_enabled = bool(store.get_setting(DOCS_SETTING))
         if docs_enabled:
@@ -749,6 +773,19 @@ def observe_inventory(store, sources, *, ready_batch_min=None, use_inprocess=Fal
             """SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger')
                        OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger')"""
         ).fetchone()[0]
+        if (
+            reconcile_batch and owns_generation and use_inprocess
+            and not docs_enabled and not custom_triggers
+        ):
+            from .rust_sync_existing_reconciliation import reconcile_existing
+
+            if reconcile_existing(
+                store, inventory, now, capture=_capture_omission, missing=_mark_missing,
+                recover=_apply_omission_recovery, refresh=_refresh_ready_receipts,
+            ):
+                # Unready queue transitions were part of this same locked
+                # generation. Do not queue them again against another snapshot.
+                return unready
         if use_inprocess and not docs_enabled and not custom_triggers and len(inventory) <= 50:
             planner = _plain_inventory_planner()
             if planner is not None:
@@ -798,7 +835,14 @@ def observe_inventory(store, sources, *, ready_batch_min=None, use_inprocess=Fal
             groups.setdefault((row["segment_id"], row["revision"]), []).append(i)
         threshold = _READY_BATCH_MIN if ready_batch_min is None else ready_batch_min
         try_batch = not docs_enabled and threshold <= len(mappings) <= 50
-        receipt = classify_inventory(facts, list(groups.values()), ready_batch=try_batch)
+        group_ordinals = list(groups.values())
+        receipt = (
+            classify_resident_observations(facts, group_ordinals)
+            if use_grouped_resident and docs_enabled and not custom_triggers
+            else None
+        )
+        if receipt is None:
+            receipt = classify_inventory(facts, group_ordinals, ready_batch=try_batch)
         if receipt is None:
             states = [
                 0 if ready is None or link == 2 else 2 if ready else 1 for ready, link in facts

@@ -134,6 +134,22 @@ def _call_slot(index):
             if cleanup is not None:
                 cleanup.argtypes = (ctypes.c_uint64,) * 3
                 cleanup.restype = ctypes.c_uint64
+            observations = getattr(library, "memory_inventory_observations_v1", None)
+            if observations is not None:
+                observations.argtypes = (ctypes.c_uint64,) * 7
+                observations.restype = ctypes.c_uint64
+            reconciliation = getattr(library, "memory_inventory_reconcile_v1", None)
+            if reconciliation is not None:
+                reconciliation.argtypes = (ctypes.c_uint64,) * 9
+                reconciliation.restype = ctypes.c_uint64
+            preflight = getattr(library, "memory_inventory_preflight_v1", None)
+            if preflight is not None:
+                preflight.argtypes = (ctypes.c_uint64,) * 6
+                preflight.restype = ctypes.c_uint64
+            reconcile = getattr(library, "memory_inventory_established_plan_v1", None)
+            if reconcile is not None:
+                reconcile.argtypes = (ctypes.c_uint64,) * 11
+                reconcile.restype = ctypes.c_uint64
             # Pin the unique fd number for the loader's entire process
             # lifetime. Reloading a swapped package is not supported.
             _PACKAGE = (
@@ -150,6 +166,10 @@ def _call_slot(index):
                 ready_gate,
                 unready,
                 cleanup,
+                observations,
+                reconciliation,
+                preflight,
+                reconcile,
             )
             fd = None
             return _PACKAGE[index]
@@ -252,3 +272,134 @@ def unready_entry():
 def resident_cleanup_planner():
     """Use only a previously loaded package; never delay the cleanup path."""
     return _call_slot(12) if inventory_planner_loaded() else None
+
+
+def resident_observation_entry():
+    """Never block on first load in the SQLite write transaction."""
+    return _call_slot(13) if inventory_planner_loaded() else None
+
+
+def classify_resident_observations(facts, groups):
+    """Ready/unready/absent and exact group receipts, with no provider data transfer."""
+    call = resident_observation_entry()
+    count = len(facts)
+    if call is None or not 1 <= count <= 50:
+        return None
+    from .rust_sync_inventory import _failure
+
+    present = ready = undisclosed = mismatch = 0
+    for i, (value, link) in enumerate(facts):
+        if (
+            (value is not None and type(value) is not bool)
+            or type(link) is not int
+            or not 0 <= link <= 2
+            or (value is None and link != 0)
+        ):
+            raise _failure()
+        bit = 1 << i
+        if value is not None:
+            present |= bit
+        if value is True:
+            ready |= bit
+        if link == 1:
+            undisclosed |= bit
+        elif link == 2:
+            mismatch |= bit
+    args = (count, present, ready, undisclosed, mismatch)
+    all_rows = (1 << count) - 1
+    expected = (
+        (all_rows & ~present) | mismatch,
+        present & ~ready & ~mismatch,
+        ready & ~mismatch,
+        ready & ~(undisclosed | mismatch),
+    )
+    masks = tuple(call(op, *args, 0) for op in range(4))
+    if masks != expected:
+        raise _failure()
+    seen = 0
+    recovered = []
+    for group in groups:
+        scope = 0
+        for row in group:
+            if type(row) is not int or not 0 <= row < count or seen & (1 << row):
+                raise _failure()
+            bit = 1 << row
+            seen |= bit
+            scope |= bit
+        reply = call(4, *args, scope)
+        if not scope or reply != int(scope & masks[3] == scope):
+            raise _failure()
+        recovered.append(bool(reply))
+    if seen != all_rows:
+        raise _failure()
+    states = [0 if masks[0] & (1 << i) else 1 if masks[1] & (1 << i) else 2 for i in range(count)]
+    return states, recovered
+
+
+def resident_reconciliation_planner():
+    """Both reconciliation phases share the same checked, resident ABI symbol."""
+    return _call_slot(14) if inventory_planner_loaded() else None
+
+
+def resident_inventory_preflight(sources):
+    """One bounded equality-class receipt, or None for the established validator."""
+    if type(sources) is not list or len(sources) > 50 or not inventory_planner_loaded():
+        return None
+    call = _call_slot(15)
+    if call is None:
+        return None
+    ordinals = {}
+    words = [0] * 5
+    for i, source in enumerate(sources):
+        # Keep custom containers/IDs, large IDs and all Drive observations on
+        # the exact existing validator. Never project a title or source bytes.
+        if type(source) is not dict or "drive_document_id" in source:
+            return None
+        sid = source.get("id")
+        if sid is None:
+            ordinal = 0
+        elif type(sid) is not str or len(sid) > 1024:
+            return None
+        elif not sid:
+            ordinal = 0
+        else:
+            ordinal = ordinals.setdefault(sid, len(ordinals) + 1)
+        words[i // 10] |= ordinal << (6 * (i % 10))
+    result = call(len(sources), *words)
+    # Exact Python string equivalence (including surrogate strings) is the
+    # boundary witness. The dictionary is already needed to assign ordinals;
+    # no second row scan or cross-generation certificate is used.
+    expected = int(len(ordinals) == len(sources))
+    if result != expected:
+        return None
+    return b"valid\n" if result == 1 else b"invalid-ids\n"
+
+
+def resident_reconciliation(facts):
+    """Return the complete native opcode vector; never cache any generation."""
+    if not inventory_planner_loaded() or len(facts) > 50:
+        return None
+    call = _call_slot(16)
+    if call is None:
+        return None
+    words = [0] * 9
+    for index, fact in enumerate(facts):
+        if type(fact) is not int or not 0 <= fact < 1024:
+            return None
+        words[index // 6] |= fact << (10 * (index % 6))
+    actions = []
+    for selector in range(4):
+        word = call(selector, len(facts), *words)
+        if type(word) is not int or not 0 <= word < 1 << 60:
+            return None
+        for slot in range(15):
+            opcode = (word >> (4 * slot)) & 15
+            index = selector * 15 + slot
+            if index >= len(facts):
+                if opcode:
+                    return None
+            elif opcode > 11:
+                return None
+            else:
+                actions.append(opcode)
+    return actions

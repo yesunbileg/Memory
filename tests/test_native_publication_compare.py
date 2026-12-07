@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_store import conversation
@@ -141,7 +142,11 @@ def test_real_publication_decision_and_stale_revision(binary, tmp_path, monkeypa
             return result
 
         monkeypatch.setattr(_native_helpers, "bundled_helper", lambda _: binary)
-        monkeypatch.setattr(publication.subprocess, "run", run)
+        monkeypatch.setattr(
+            publication,
+            "subprocess",
+            SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
+        )
         # A native success may not silently fall back to the Python scanner.
         def forbidden(_):
             pytest.fail("portable scanner ran despite native success")

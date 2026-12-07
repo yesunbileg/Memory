@@ -189,9 +189,19 @@ def _native_inventory_decision(sources) -> bytes | None:
     return result.stdout
 
 
-def validate_source_inventory(sources):
+def validate_source_inventory(sources, *, resident_preflight=False):
     """Treat malformed or ambiguous observations as unknown, never absence."""
-    decision = _native_inventory_decision(sources)
+    decision = None
+    if resident_preflight:
+        from .rust_sync_inventory_inprocess import resident_inventory_preflight
+
+        decision = resident_inventory_preflight(sources)
+        if decision is not None:
+            # Preserve the existing installed provider-helper trust refusal.
+            # The resident receipt replaces its execution, not that boundary.
+            _inventory_binary()
+    if decision is None:
+        decision = _native_inventory_decision(sources)
     if decision == b"valid\n":
         return sources
     if decision == b"not-list\n":
@@ -684,7 +694,8 @@ def _unconfirmed_create() -> NotebookLMError:
 
 
 def setup_notebook_from_brave(
-    db_path: Path, mode: str, value: str, profile: str = "", account: str = ""
+    db_path: Path, mode: str, value: str, profile: str = "", account: str = "",
+    native_guard: str = "",
 ) -> dict:
     """Bind a verified notebook to an unbound archive using an archive-specific session."""
     from .archive_lock import archive_lock
@@ -700,8 +711,29 @@ def setup_notebook_from_brave(
         notebook_id = None
 
     path = Path(db_path).expanduser()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with archive_lock(path), Store(path, existing=path.exists() or path.is_symlink()) as store:
+    if native_guard:
+        from .tui_handoff import setup_settings_fingerprint
+        from .rust_prompt_sync import _identity
+        try:
+            expected = json.loads(native_guard)
+            if (type(expected) is not list or len(expected) != 3
+                or any(type(n) is not int or not 0 < n < 2**64 for n in expected[:2])
+                or type(expected[2]) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected[2])):
+                raise ValueError("Invalid native setup guard")
+            identity = {"dev": expected[0], "ino": expected[1]}
+            _identity(path, identity)
+        except (OSError, ValueError, TypeError):
+            raise NotebookLMError("Архив солигдсон тул тохиргоог эхлүүлээгүй.", "archive_changed") from None
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with archive_lock(path), Store(path, existing=bool(native_guard) or path.exists() or path.is_symlink()) as store:
+        if native_guard:
+            try:
+                _identity(path, identity)
+                if setup_settings_fingerprint(store.connection) != expected[2]:
+                    raise ValueError("Native setup configuration changed")
+            except (OSError, ValueError):
+                raise NotebookLMError("Архив солигдсон тул тохиргоог эхлүүлээгүй.", "archive_changed") from None
         if store.get_setting("notebook_id"):
             raise NotebookLMError(
                 "Энэ архив NotebookLM-д холбогдсон байна. /login ашиглана уу.", "already_configured"
@@ -877,6 +909,15 @@ class NotebookLMAdapter:
     def connected(self):
         return self._client is not None
 
+    def authenticated_claim_session(self):
+        """Pinned notebooklm-py 0.8.6 exposes no verified stable subject.
+
+        Do not derive one from email, authuser, notebook role, cached settings,
+        or browser data. A future authenticated owner must supply a scoped
+        capability; this adapter cannot manufacture one.
+        """
+        return None
+
     async def configure_memory_prompt(self):
         """Preserve the existing persona, write once, then verify exact readback."""
         from notebooklm.types import ChatGoal, ChatResponseLength
@@ -933,7 +974,10 @@ class NotebookLMAdapter:
         client = await self._connect()
         try:
             with _private_sdk_logging():
-                sources = await client.sources.list(self.notebook_id)
+                # Without strict mode the pinned SDK silently drops malformed
+                # rows and can collapse conflicting source IDs. Those partial
+                # results are not authoritative absence or quota evidence.
+                sources = await client.sources.list(self.notebook_id, strict=True)
             inventory = []
             for source in sources:
                 item = {"id": source.id, "title": source.title, "ready": source.is_ready}

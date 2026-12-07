@@ -12,6 +12,9 @@ from ai_memory import privacy, rust_assignment_mask, rust_provider_guard, segmen
 from ai_memory.segments import SegmentBuilder, mask_for_upload
 from ai_memory.store import Store
 
+pytestmark = pytest.mark.usefixtures("isolate_mask_helpers")
+
+
 _PREFIX = "ordinary Markdown paragraph before local credential fixture.\n" * 18_000
 _KEY = "ghp_AbCdEfGhIjKlMnOpQrSt"
 _BEARER = "Aa-Z9_synthetic~+/=..."

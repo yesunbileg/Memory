@@ -1,5 +1,7 @@
 """Render owner-masked fields or independently prove plain bodies in the same Rust batch."""
 
+import hashlib
+import json
 import os
 import re
 import subprocess
@@ -69,9 +71,55 @@ def _route_plain_body(body):
     return not any(hint in folded for hint in _PLAIN_FOLDED_HINTS)
 
 
-def native_render(schema, segment_id, receipt, rows, metadata_for, heading_for, mask):
+_MAX_PREPARE_ROWS = 65_536
+_COMPACT_HEADING = re.compile(
+    r"### (?:User|ChatGPT|Claude|Gemini|Codex|OpenCode|Assistant)"
+    r"(?: Progress| Thinking)?(?: \| [0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})?\Z"
+)
+
+
+def _prepare_compact_headings(binary, facts):
+    """Rust formats structural facts only; the caller must mask each result."""
+    if not 1 <= len(facts) <= _MAX_PREPARE_ROWS:
+        return None
+    raw = json.dumps(
+        {"version": 6, "operation": "prepare_compact_outbound_headings",
+         "masking_policy": 3, "facts": facts},
+        separators=(",", ":"),
+    ).encode()
+    if len(raw) > _MAX_BYTES:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "--render-masked-outbound"],
+            input=raw,
+            capture_output=True,
+            check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            timeout=3,
+        )
+        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_BYTES:
+            return None
+        reply = json.loads(result.stdout)
+        if (
+            type(reply) is not list or len(reply) != 3
+            or type(reply[0]) is not int or reply[0] != 6
+            or reply[1] != hashlib.sha256(raw).hexdigest()
+            or type(reply[2]) is not list or len(reply[2]) != len(facts)
+            or any(type(h) is not str or not _COMPACT_HEADING.fullmatch(h) for h in reply[2])
+        ):
+            return None
+        return reply[2]
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
+        return None
+
+
+def native_render(
+    schema, segment_id, receipt, rows, metadata_for, heading_for, mask, *, compact_facts_for=None
+):
+    small_batch = len(rows) < _MIN_MESSAGES
     if (
-        len(rows) < _MIN_MESSAGES
+        not rows
         or len(rows) > 500_000
         or schema not in (1, 2)
         or not _SEGMENT.fullmatch(segment_id)
@@ -87,8 +135,13 @@ def native_render(schema, segment_id, receipt, rows, metadata_for, heading_for, 
 
     from . import privacy, rust_residual_proof
 
+    # The existing Rust renderer is policy 3 only. Never use its output
+    # to represent a different masking policy, even when called directly.
+    if privacy.MASKING_POLICY != 3:
+        return None
     proof_allowed = (
-        privacy.MASKING_POLICY == rust_residual_proof.MASKING_POLICY
+        not small_batch
+        and privacy.MASKING_POLICY == rust_residual_proof.MASKING_POLICY
         and privacy._residual_proof_grammar() == rust_residual_proof.POLICY_GRAMMAR
     )
     metadata = {}
@@ -125,8 +178,16 @@ def native_render(schema, segment_id, receipt, rows, metadata_for, heading_for, 
                 },
                 stored["platform"],
             )
+    headings = None
+    if schema == 2 and compact_facts_for is not None and len(rows) <= _MAX_PREPARE_ROWS:
+        facts = [compact_facts_for(row, metadata[row["conversation_id"]][1]) for row in rows]
+        headings = _prepare_compact_headings(binary, facts)
+    for index, row in enumerate(rows):
+        key = row["conversation_id"]
         _, platform = metadata[key]
-        heading = mask(heading_for(row, platform))
+        # Native preparation is formatting, never masking authority. Even a
+        # structurally valid reply goes through the unchanged production oracle.
+        heading = mask(headings[index] if headings is not None else heading_for(row, platform))
         body = row["text"]
         wants_proof = bool(proof_allowed and _route_plain_body(body))
         if not wants_proof:
@@ -151,8 +212,6 @@ def native_render(schema, segment_id, receipt, rows, metadata_for, heading_for, 
         packet["proof_policy"] = rust_residual_proof.POLICY_GRAMMAR.hex()
         for message, wants_proof in zip(messages, proven_rows, strict=True):
             message["body_admission"] = "prove_plain" if wants_proof else "owner_masked"
-    import json
-
     encoded = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode()
     if len(encoded) > _MAX_BYTES:
         return None

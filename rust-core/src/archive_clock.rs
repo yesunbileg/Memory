@@ -34,7 +34,16 @@ fn truth(value: &Value) -> bool {
 /// None means the local rules cannot certify a decision.
 /// Some(None) is idle; Some(Some(t)) is the first runnable instant.
 pub fn deadline(db: &Transaction<'_>, policy: i64) -> Option<Option<f64>> {
-    if setting(db, "tui_auto_sync")? != Value::Bool(true) || !truth(&setting(db, "notebook_id")?) {
+    if setting(db, "tui_auto_sync")? != Value::Bool(true) {
+        return Some(None);
+    }
+    deadline_when_enabled(db, policy)
+}
+
+/// Evaluate the same clock with the automatic-mode setting assumed enabled.
+/// The caller must pin the snapshot through the subsequent configuration write.
+pub fn deadline_when_enabled(db: &Transaction<'_>, policy: i64) -> Option<Option<f64>> {
+    if !truth(&setting(db, "notebook_id")?) {
         return Some(None);
     }
     let hybrid =

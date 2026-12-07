@@ -160,8 +160,9 @@ def test_discovery_host_is_read_only_and_rejects_denied_origins_and_stale_archiv
     discovery = _manifest(tmp_path, "org.ai_memory.connect_" + extension)
     assert discovery["name"] == "org.ai_memory.connect_" + extension
     assert discovery["allowed_origins"] == ["chrome-extension://" + extension + "/"]
-    assert "--discover" in Path(discovery["path"]).read_text()
-    assert str(db.resolve()) in Path(discovery["path"]).read_text()
+    launcher = Path(discovery["path"]).read_text()
+    assert "--discover" in launcher or "--ordinary-native-stdio discover" in launcher
+    assert str(db.resolve()) in launcher
     expected = {
         "status": "ok",
         "service": "ai-memory",
@@ -264,3 +265,37 @@ def test_second_archive_keeps_first_discovery_alias_and_manual_file(tmp_path):
     assert again_second["auto_connect"] is False
     assert discovery_path.read_bytes() == original
     assert _request(first_discovery, {"op": "discover"})["archive_instance_id"] == first_archive
+
+
+def test_repeat_pairing_keeps_same_binary_sibling_only_if_exact(tmp_path):
+    from ai_memory import native
+
+    wheel = tmp_path / "bin"
+    wheel.mkdir(mode=0o700)
+    binary = wheel / "memory-rust-native-discovery"
+    binary.write_bytes(b"synthetic helper bytes")
+    binary.chmod(0o700)
+    pin = native._native_executable_digest(binary)
+    legacy = [
+        str(wheel / "python"),
+        "-m",
+        "ai_memory.native",
+        str(tmp_path / "archive"),
+        "1" * 32,
+        "chrome-extension://" + "a" * 32 + "/",
+    ]
+    packaged = native._ordinary_launcher_bytes(
+        native._ordinary_launcher(legacy, (str(tmp_path / "package" / binary.name), pin))
+    )
+    native_wheel = native._ordinary_launcher_bytes(
+        native._ordinary_launcher(legacy, (str(binary), pin))
+    )
+    host = tmp_path / "host"
+    host.write_bytes(native_wheel)
+    host.chmod(0o700)
+    assert (
+        native._ordinary_new_launcher(host, legacy, packaged, expected_digest=pin) == native_wheel
+    )
+    assert host.read_bytes() == native_wheel
+    binary.write_bytes(b"replaced helper bytes")
+    assert native._ordinary_new_launcher(host, legacy, packaged, expected_digest=pin) == packaged

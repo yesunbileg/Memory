@@ -13,12 +13,16 @@ from .privacy import MASKING_POLICY, snapshot_sha256
 from .rust_catalog import _BridgeError
 from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borrow_archive_writer
 from .rust_sync_register_upload import _SOURCE_ID
+from .rust_sync_attempt_binding import AttemptBinding
+
+_LEGACY_CLAIM = object()
 
 
 class MarkdownLease:
-    def __init__(self, register, finish_body):
+    def __init__(self, register, finish_body, registration_authorized=lambda: True):
         self._register = register
         self.finish_body = finish_body
+        self.registration_authorized = registration_authorized
 
     def __call__(self, packet):
         return self._register(packet)
@@ -144,8 +148,37 @@ class MarkdownWriterPool:
 
 
 @contextmanager
-def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
-    """Yield None only before handoff, False unconfirmed, or one SDK callback transport."""
+def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None, *,
+                   attempt_binding=_LEGACY_CLAIM):
+    """Bound claim is fail-closed; explicit None never permits legacy fallback."""
+    bound = attempt_binding is not _LEGACY_CLAIM
+    binding_packet = None
+    # A retained marker is never reusable as a new pending claim, including
+    # when no native binary is installed. A02 owns explicit attempt retirement.
+    try:
+        retained = store.connection.execute(
+            "SELECT 1 FROM main.checkpoints WHERE key='markdown-attempt-binding:'||?",
+            (job["id"],),
+        ).fetchone() is not None
+    except sqlite3.Error:
+        retained = True
+    if retained:
+        yield False
+        return
+    if bound:
+        if not isinstance(attempt_binding, AttemptBinding) or old:
+            yield False
+            return
+        try:
+            binding_packet = attempt_binding.packet(store, job, raw, sha, notebook_id, prior)
+        except Exception:
+            binding_packet = None
+        if binding_packet is None:
+            yield False
+            return
+    def binding_valid():
+        return not bound or attempt_binding.valid(committed=True)
+
     if (
         MASKING_POLICY != 3
         or job["stage"] != "pending"
@@ -162,7 +195,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
         or len(set(old)) != len(old)
         or len(set(prior)) != len(prior)
     ):
-        yield None
+        yield False if bound else None
         return
     db = store.connection
     if (
@@ -177,7 +210,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
         ).fetchone()[0]
         or (owner := borrow_archive_writer(store)) is None
     ):
-        yield None
+        yield False if bound else None
         return
 
     def binding():
@@ -189,7 +222,8 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
     old_json, prior_json = json.dumps(old), json.dumps(prior)
     request = json.dumps(
         dict(
-            version=1,
+            version=2 if bound else 1,
+            **({"attempt_binding": binding_packet} if bound else {}),
             archive=str(path),
             device=identity[0],
             inode=identity[1],
@@ -206,13 +240,16 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
         separators=(",", ":"),
     ).encode("ascii")
     if len(request) > _MAX_PACKET:
-        yield None
+        yield False if bound else None
         return
 
-    scope = pool if pool is not None else MarkdownWriterPool(pair=False)
+    # Bound sessions may not share a prewarmed legacy slot or cross accounts.
+    if bound and pool is not None:
+        pool.close()
+    scope = pool if pool is not None and not bound else MarkdownWriterPool(pair=False)
     with scope.reserve(owner, notebook, request) as slot:
         if slot is None or slot is False:
-            yield slot
+            yield False if bound else slot
             return
         process, sender, callback_fd = slot.process, slot.sender, slot.callback
         try:
@@ -227,7 +264,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
         try:
             info = _private(path)
             valid = (info.st_dev, info.st_ino) == identity and binding() == notebook
-            valid = valid and bool(
+            valid = valid and binding_valid() and bool(
                 db.execute(
                     """SELECT 1 FROM main.sync_jobs j
                    JOIN main.segments s ON s.id=j.segment_id AND s.revision=j.revision
@@ -261,14 +298,25 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
         finished = False
         callback_source = None
 
+        active = True
+
+        def registration_authorized():
+            return active and not finished and binding_valid() if bound else True
+
         def followup(packet):
             nonlocal used, callback_source
+            if bound and (used or not registration_authorized()):
+                return b'{"version":1,"status":"conflict"}\n'
             if used:
                 raise _BridgeError("rust_claim_callback_reused")
             used = True
             callback_source = json.loads(packet)["source"]
             try:
-                if binding() != notebook:
+                if binding() != notebook or not binding_valid():
+                    # Explicit conflict, not a lost ACK that might allow a body
+                    # on a previously registered ID under a changed session.
+                    if bound:
+                        return b'{"version":1,"status":"conflict"}\n'
                     raise _BridgeError("rust_claim_binding_changed")
                 _fill_packet(callback_fd, packet)
                 os.write(sender, b"C")
@@ -287,8 +335,10 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
 
         def finish_body(source, *, failure=None):
             nonlocal finished
+            if bound and (not active or not used or not binding_valid()):
+                return False
             if vote == b"A":  # An older bundled clock has no third transition.
-                return None
+                return False if bound else None
             if finished or source != callback_source:
                 return False
             command = {None: b"F", "timeout": b"T", "network_error": b"N"}.get(failure)
@@ -307,6 +357,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
                 durable = (
                     (info.st_dev, info.st_ino) == identity
                     and binding() == notebook
+                    and binding_valid()
                     and db.execute(
                         """SELECT 1 FROM main.sync_jobs j
                            JOIN main.registered_sources r ON r.source_id=j.new_source_id
@@ -337,9 +388,12 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None):
                     is not None
                 )
                 # Reuse never relies on a guessed/lost process acknowledgment.
-                slot.reusable = durable and settle_vote == b"F" and vote == b"B"
-                return durable
+                slot.reusable = not bound and durable and settle_vote == b"F" and vote == b"B"
+                return durable and binding_valid()
             except (OSError, sqlite3.Error, ValueError):
                 return False
 
-        yield MarkdownLease(followup, finish_body)
+        try:
+            yield MarkdownLease(followup, finish_body, registration_authorized)
+        finally:
+            active = False

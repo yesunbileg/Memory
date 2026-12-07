@@ -37,6 +37,8 @@ asyncio_default_fixture_loop_scope = "function"
 include = [
     "/src/ai_memory/*.py",
     "/src/ai_memory/sync_schedule.sql",
+    "/src/ai_memory/docs-ready-inventory.sql",
+    "/src/ai_memory/mapped-failure-witness.sql",
     "/src/ai_memory/archive-schema-v1.sql",
     "/src/ai_memory/archive-schema-revisions.sql",
     "/hatch_build.py",

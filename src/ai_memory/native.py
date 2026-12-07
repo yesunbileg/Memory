@@ -214,13 +214,25 @@ def _ordinary_launcher_bytes(args):
     return generated.replace(b"#!/bin/sh\n", b"#!/bin/sh\n" + preflight, 1)
 
 
-def _ordinary_new_launcher(path, legacy, selected):
-    # Re-running connect must not silently replace an existing legacy launcher.
-    # Switching an existing path, or repinning after a binary update, is repair.
+def _ordinary_new_launcher(path, legacy, selected, *, expected_digest=None):
+    # Do not replace a previous launcher during connect. Repair is required
+    # to rewrite the path or pin after any binary change.
     try:
-        if path.exists() and _owned_bytes(path, 0o700) == _launcher(legacy):
-            return _launcher(legacy)
-    except PublicInputError:
+        if path.exists():
+            stored = _owned_bytes(path, 0o700)
+            original = _launcher(legacy)
+            if stored == original or stored == selected:
+                return stored
+            if expected_digest is not None:
+                sibling = Path(legacy[0]).with_name("memory-rust-native-discovery")
+                if sibling.is_absolute() and os.access(sibling, os.X_OK):
+                    if _native_executable_digest(sibling) == expected_digest:
+                        alternate = _ordinary_launcher_bytes(
+                            _ordinary_launcher(legacy, (str(sibling), expected_digest))
+                        )
+                        if stored == alternate:
+                            return stored
+    except (OSError, ValueError, PublicInputError):
         pass  # _install still rejects unrelated content or metadata.
     return selected
 
@@ -444,6 +456,103 @@ def _ordinary_publish_fresh(helper, python, db, directory, extension, archive, p
     raise PublicInputError("Native registration refused conflicting or unverified profile files.")
 
 
+_PAIR_JOURNAL = ".memory-native-pair-v1"
+
+
+@contextmanager
+def _pair_setup_guard(directory):
+    """Serialize legacy setup/single repair with the Rust directory owner."""
+    import fcntl
+
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    error = "Native launcher pair repair is pending or another setup owns the directory."
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise PublicInputError(error) from None
+    try:
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise OSError
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = directory.lstat()
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise OSError
+            if os.path.lexists(directory / _PAIR_JOURNAL):
+                raise OSError
+        except OSError:
+            raise PublicInputError(error) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _ordinary_repair_pair(helper, python, db, directory, extension, archive, profile):
+    """The Rust journal owner is exclusive; never retry with portable repair."""
+    from .rust_catalog import _BridgeError, _run_local_rust
+
+    if helper is None or not profile.is_absolute():
+        raise PublicInputError("Native launcher pair repair requires the bundled journal owner.")
+    binary, pin = helper
+    try:
+        reply = _run_local_rust(
+            [binary, "--ordinary-repair-pair", binary, pin, python, str(db),
+             str(directory), extension, archive, str(profile)],
+            child_errors=set(), response_limit=64, timeout=15.0,
+        )
+    except _BridgeError:
+        reply = None
+    if reply != b"pair_repaired\n":
+        raise PublicInputError(
+            "Native launcher pair repair refused or unconfirmed; retry setup with the same "
+            "registration and helper. Existing journal evidence was not discarded."
+        )
+
+
+def _ordinary_repair_single(helper, python, db, directory, extension, archive, profile):
+    """One stale launcher, both manifests owned: use the same durable journal."""
+    from .rust_catalog import _BridgeError, _run_local_rust
+
+    if helper is None or not profile.is_absolute():
+        return False
+    binary, pin = helper
+    try:
+        protocol = _run_local_rust(
+            [binary, "--ordinary-repair-single-protocol"],
+            child_errors=set(), response_limit=64, timeout=2.0,
+        )
+    except _BridgeError:
+        protocol = None
+    if protocol != b"memory-rust-ordinary-repair-single-v1\n":
+        # A pinned older helper can retain the compatibility path. A changed
+        # executable cannot select a weaker owner by failing the probe.
+        try:
+            if _native_executable_digest(binary) != pin:
+                raise ValueError
+        except (OSError, ValueError):
+            raise PublicInputError("The bundled native registration executable changed.") from None
+        return False
+    try:
+        reply = _run_local_rust(
+            [binary, "--ordinary-repair-single", binary, pin, python, str(db),
+             str(directory), extension, archive, str(profile)],
+            child_errors=set(), response_limit=64, timeout=15.0,
+        )
+    except _BridgeError:
+        reply = None
+    if reply == b"pair_repaired\n":
+        return True
+    if reply == b"legacy_layout\n":
+        # Rust declined before staging any journal. The portable guard still
+        # rejects a pending intent or competing owner before any mutation.
+        return False
+    raise PublicInputError(
+        "Native launcher repair refused or unconfirmed; retry setup with the same "
+        "registration and helper. Existing journal evidence was not discarded."
+    )
+
+
 def register(
     db_path: Path,
     extension_id: str,
@@ -465,6 +574,10 @@ def register(
     if directory.resolve() != directory:
         raise PublicInputError("Use a private archive directory, not a symbolic link.")
     descriptor = directory / "extension-connection.json"
+    pending_pair = os.path.lexists(directory / _PAIR_JOURNAL)
+    # Recover an already admitted repair on ordinary setup too. Never open
+    # Store or create launchers before the stored descriptor is verified.
+    repair = repair or pending_pair
     if repair:
         helper = (
             _native_launcher_for("ordinary", require_protocol=False)
@@ -544,53 +657,86 @@ def register(
             or _owned_bytes(descriptor, 0o600) != stored_descriptor
         ):
             raise PublicInputError("Native repair cannot change the registered archive or origin.")
-        candidates = [
-            _repair_candidate(
-                executable, selected_args, ordinary=args, rendered=artifacts["host_launcher"]
-            )
-        ]
         discovery_bytes = artifacts["discovery_manifest"]
         try:
             auto_connect = _owned_bytes(discovery_manifest_file, 0o600) == discovery_bytes
         except PublicInputError:
             auto_connect = False
-        # Another archive can own the discovery alias; leave it untouched.
-        if auto_connect:
-            candidates.append(
-                _repair_candidate(
-                    discovery_executable,
-                    selected_discovery_args,
-                    ordinary=discovery_args,
-                    rendered=artifacts["discovery_launcher"],
-                )
+        if pending_pair:
+            # A journal can legitimately have a missing live launcher. Its
+            # owner must inspect the durable intent before the legacy parser.
+            if not auto_connect:
+                raise PublicInputError("Pending native pair repair requires its original discovery alias.")
+            _ordinary_repair_pair(
+                helper, sys.executable, db_path, directory, extension_id, archive_id, root
             )
-        if not _verified_repair_archive(db_path, archive_id, helper):
-            raise PublicInputError("Native repair cannot verify the current archive identity.")
-        if (
-            _owned_bytes(descriptor, 0o600) != stored_descriptor
-            or _owned_bytes(manifest_file, 0o600) != manifest_bytes
-            or (auto_connect and _owned_bytes(discovery_manifest_file, 0o600) != discovery_bytes)
-        ):
-            raise PublicInputError("Native registration changed while it was being repaired.")
-        _repair_launchers(candidates)
+        else:
+            candidates = [
+                _repair_candidate(
+                    executable, selected_args, ordinary=args, rendered=artifacts["host_launcher"]
+                )
+            ]
+            # Another archive can own the discovery alias; leave it untouched.
+            if auto_connect:
+                candidates.append(
+                    _repair_candidate(
+                        discovery_executable,
+                        selected_discovery_args,
+                        ordinary=discovery_args,
+                        rendered=artifacts["discovery_launcher"],
+                    )
+                )
+            changed = sum(previous != replacement for _, previous, replacement in candidates)
+            if changed == 2:
+                _ordinary_repair_pair(
+                    helper, sys.executable, db_path, directory, extension_id, archive_id, root
+                )
+            elif auto_connect and changed == 1 and _ordinary_repair_single(
+                helper, sys.executable, db_path, directory, extension_id, archive_id, root
+            ):
+                # Native success is the journal owner's durable receipt.
+                # Never replace either launcher again through Python.
+                pass
+            else:
+                with _pair_setup_guard(directory):
+                    if not _verified_repair_archive(db_path, archive_id, helper):
+                        raise PublicInputError("Native repair cannot verify the current archive identity.")
+                    if (
+                        _owned_bytes(descriptor, 0o600) != stored_descriptor
+                        or _owned_bytes(manifest_file, 0o600) != manifest_bytes
+                        or (auto_connect and _owned_bytes(discovery_manifest_file, 0o600) != discovery_bytes)
+                    ):
+                        raise PublicInputError("Native registration changed while it was being repaired.")
+                    _repair_launchers(candidates)
     elif _ordinary_publish_fresh(
         helper, sys.executable, db_path, directory, extension_id, archive_id, root, artifacts
     ):
         auto_connect = True
     else:
-        _install(
-            executable, _ordinary_new_launcher(executable, args, artifacts["host_launcher"]), 0o700
-        )
-        _install(manifest_file, manifest_bytes, 0o600)
-        _install(descriptor, artifacts["descriptor"], 0o600)
-        auto_connect = _install_discovery(
-            discovery_executable,
-            _ordinary_new_launcher(
-                discovery_executable, discovery_args, artifacts["discovery_launcher"]
-            ),
-            discovery_manifest_file,
-            artifacts["discovery_manifest"],
-        )
+        with _pair_setup_guard(directory):
+            _install(
+                executable,
+                _ordinary_new_launcher(
+                    executable,
+                    args,
+                    artifacts["host_launcher"],
+                    expected_digest=helper[1] if helper else None,
+                ),
+                0o700,
+            )
+            _install(manifest_file, manifest_bytes, 0o600)
+            _install(descriptor, artifacts["descriptor"], 0o600)
+            auto_connect = _install_discovery(
+                discovery_executable,
+                _ordinary_new_launcher(
+                    discovery_executable,
+                    discovery_args,
+                    artifacts["discovery_launcher"],
+                    expected_digest=helper[1] if helper else None,
+                ),
+                discovery_manifest_file,
+                artifacts["discovery_manifest"],
+            )
     return {
         "connection_file": str(descriptor),
         "transport": "native",

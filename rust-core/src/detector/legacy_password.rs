@@ -108,6 +108,68 @@ fn pgpass_span(line: &str) -> Option<Range<usize>> {
     Some(line.len() - password.len()..line.len())
 }
 
+/// Whole-source pgpass decisions for the ordinary policy-3 batch. Unlike
+/// advisory scans, return every lexical match, including exempt values.
+/// Unsupported contextual casefold or size refuses the entire family.
+pub(crate) fn pgpass_policy_ranges(text: &str) -> Option<Vec<(Range<usize>, bool)>> {
+    if text.len() > super::MAX_INPUT_BYTES {
+        return None;
+    }
+    let mut decisions = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some(local) = pgpass_span(line) {
+            if decisions.len() >= super::MAX_CANDIDATES {
+                return None;
+            }
+            let range = offset + local.start..offset + local.end;
+            let value = text.get(range.clone())?;
+            let mut mask = super::yaml_guard::value_requires_mask(value);
+            if mask && matches!(value.chars().take(9).count(), 4 | 8) {
+                // Python's contextual short-literal exception uses casefold,
+                // not lowercase. Do not assume that a non-ASCII short value
+                // cannot fold to password/changeme/test.
+                if !value.is_ascii() {
+                    return None;
+                }
+                if ["password", "changeme", "test"]
+                    .iter()
+                    .any(|literal| value.eq_ignore_ascii_case(*literal))
+                {
+                    // Same original-source 160/100 code-point window as
+                    // _requires_mask. No byte-based approximation.
+                    let left = text[..range.start]
+                        .char_indices()
+                        .rev()
+                        .nth(159)
+                        .map_or(0, |(at, _)| at);
+                    let right = text[range.end..]
+                        .char_indices()
+                        .nth(100)
+                        .map_or(text.len(), |(at, _)| range.end + at);
+                    let context = text.get(left..right)?;
+                    if !context.is_ascii() {
+                        return None;
+                    }
+                    let folded = context.to_ascii_lowercase();
+                    mask = ![
+                        "template",
+                        "placeholder",
+                        ".env.example",
+                        "fixture",
+                        "your_api_key_here",
+                    ]
+                    .iter()
+                    .any(|marker| folded.contains(*marker));
+                }
+            }
+            decisions.push((range, mask));
+        }
+        offset += line.len();
+    }
+    Some(decisions)
+}
+
 pub(super) fn spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), ScanError> {
     // Case-sensitive raw gates are part of the production Python oracle,
     // even though its subsequent command regex is case-insensitive.

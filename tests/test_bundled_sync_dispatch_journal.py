@@ -90,6 +90,12 @@ async def test_native_retry_persists_lost_upload_but_never_replays_it(tmp_path, 
         assert result["status"]["sync_status"] == "up_to_date"
 
     assert [action for action, _ in provider.operations] == ["upload", "ready"]
+    assert [req["phase"] for req, _ in native_policy] == [
+        "predispatch",
+        "failure",
+        "predispatch",
+        "predispatch",
+    ]
     assert [reply["action"] for _, reply in native_policy] == [
         "run",
         "retry_continue",
@@ -137,6 +143,13 @@ async def test_manual_review_journal_does_not_consume_retry_or_run_automatically
             "other_revision",
         )
         assert not provider.operations
+    assert [req["phase"] for req, _ in native_policy] == [
+        "predispatch",
+        "failure",
+        "predispatch",
+        "predispatch",
+        "failure",
+    ]
     assert [reply["action"] for _, reply in native_policy] == [
         "run",
         "review",
@@ -404,7 +417,9 @@ def test_native_drain_continuation_parity_and_refusal(native_policy, monkeypatch
     assert len(native_policy) == 20
     assert all(request["phase"] == "drain_continuation" for request, _ in native_policy)
     monkeypatch.setattr(
-        policy, "_run_local_rust", lambda *_args, **_kwargs: b'{"version":1,"action":"rebuild_changed"}'
+        policy,
+        "_run_local_rust",
+        lambda *_args, **_kwargs: b'{"version":1,"action":"rebuild_changed"}',
     )
     assert (
         policy.native_drain_continuation("retry_stop", changed=True, outbound_conflict=False)
@@ -487,8 +502,7 @@ async def test_stale_snapshot_revisit_respects_batch_stop(
             assert not provider.operations
             assert not any(req["phase"] == "drain_continuation" for req, _ in native_policy)
             assert (
-                store.connection.execute("SELECT SUM(attempts) FROM sync_jobs").fetchone()[0]
-                == 0
+                store.connection.execute("SELECT SUM(attempts) FROM sync_jobs").fetchone()[0] == 0
             )
             return
 
@@ -500,15 +514,21 @@ async def test_stale_snapshot_revisit_respects_batch_stop(
             assert decisions == ["rebuild_changed"]
             assert attempted == [attempted[0], attempted[1], attempted[0]]
             assert result["completed"] == 1
-            assert store.connection.execute(
-                "SELECT attempts FROM sync_jobs WHERE id=?", (attempted[1],)
-            ).fetchone()[0] == 0
+            assert (
+                store.connection.execute(
+                    "SELECT attempts FROM sync_jobs WHERE id=?", (attempted[1],)
+                ).fetchone()[0]
+                == 0
+            )
             assert [op for op, _ in provider.operations] == ["upload", "ready"]
         else:
             assert len(attempted) == 2
-            assert store.connection.execute(
-                "SELECT attempts FROM sync_jobs WHERE id=?", (attempted[0],)
-            ).fetchone()[0] == 0
+            assert (
+                store.connection.execute(
+                    "SELECT attempts FROM sync_jobs WHERE id=?", (attempted[0],)
+                ).fetchone()[0]
+                == 0
+            )
             assert decisions == ["finish" if ambiguous else "defer_changed"]
             if ambiguous:
                 assert result["blocked"][-1]["reason"] == "native_failure_receipt_hold"
@@ -526,3 +546,61 @@ async def test_stale_snapshot_revisit_respects_batch_stop(
                 assert result["deferred"] >= 1
                 assert not provider.operations
                 assert not receipts
+
+
+def _predispatch_facts(**updates):
+    return dict.fromkeys(policy._PREDISPATCH_FLAGS, False) | updates
+
+
+@pytest.mark.parametrize(
+    ("job", "facts", "expected"),
+    [
+        ({"stage": "pending"}, {"local_only": True}, "report_local_only"),
+        (
+            {"stage": "pending"},
+            {"local_only": True, "lineage_held": True, "report_cutover": True},
+            "report_local_only",
+        ),
+        ({"stage": "blocked"}, {"lineage_held": True, "report_cutover": True}, "report_cutover"),
+        ({"stage": "blocked"}, {"lineage_held": True}, "defer"),
+        ({"stage": "pending"}, {"snapshot_changed": True}, "run"),
+        ({"stage": "pending"}, {"snapshot_changed": True, "registered": True}, "defer"),
+        ({"stage": "uncertain"}, {"snapshot_changed": True}, "defer"),
+        ({"stage": "uncertain"}, {"uncertain_doc": True}, "defer"),
+        ({"stage": "uncertain"}, {"uncertain_doc": True, "recoverable_doc": True}, "run"),
+        (
+            {"stage": "uncertain"},
+            {"uncertain_doc": True, "recoverable_doc": True, "automatic": True},
+            "defer",
+        ),
+        ({"stage": "registered", "next_attempt": NOW}, {"lineage_held": True}, "run"),
+        ({"stage": "registered"}, {"review_required": True}, "run"),
+        (
+            {"stage": "registered"},
+            {"review_required": True, "automatic": True, "automatic_review": True},
+            "defer",
+        ),
+    ],
+)
+def test_bundled_predispatch_complete_local_gate(native_policy, job, facts, expected):
+    selected = {"next_attempt": NOW + 30, "segment_id": "private-selection"} | job
+    assert policy.native_predispatch(selected, NOW, **_predispatch_facts(**facts)) == expected
+    request, response = native_policy[-1]
+    assert request["phase"] == "predispatch"
+    assert "private-selection" not in repr(request)
+    assert response == {"version": 1, "action": expected}
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        {"local_only": True},
+        {"lineage_held": True},
+        {"automatic": True, "automatic_review": True},
+        {"registered": True, "snapshot_changed": True},
+    ],
+)
+def test_predispatch_run_receipt_cannot_bypass_a_local_fence(monkeypatch, facts):
+    monkeypatch.setattr(policy, "_receipt", lambda *_, **__: {"version": 1, "action": "run"})
+    selected = {"stage": "pending", "next_attempt": NOW + 30}
+    assert policy.native_predispatch(selected, NOW, **_predispatch_facts(**facts)) is None

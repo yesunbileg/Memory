@@ -94,3 +94,46 @@ def test_native_wheel_rejects_a_fixed_response_clock(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="did not follow its protocol"):
         hook.initialize("standard", data)
     assert data == {"force_include": {}}
+
+
+def test_native_connect_is_not_paired_without_verifiable_host(monkeypatch):
+    hook = load_hook(monkeypatch)()
+    hook.target_name = "wheel"
+    hook.root = str(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("AI_MEMORY_BUILD_NATIVE_COMMAND", "1")
+    monkeypatch.setenv("AI_MEMORY_BUILD_NATIVE_CONNECT", "1")
+    monkeypatch.setenv("AI_MEMORY_BUILD_NATIVE_CLI", "/synthetic/bin/ai-memory")
+    monkeypatch.delenv("AI_MEMORY_BUILD_NATIVE_HOST", raising=False)
+    with pytest.raises(ValueError, match="verified native browser host"):
+        hook.initialize("standard", {"force_include": {}, "shared_scripts": {}})
+
+
+@native_wheel
+def test_native_connect_packages_same_verified_host_in_both_locations(monkeypatch):
+    hook_type = load_hook(monkeypatch)
+    globals_ = hook_type.initialize.__globals__
+    hook = hook_type()
+    hook.target_name = "wheel"
+    hook.root = str(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("AI_MEMORY_BUILD_NATIVE_COMMAND", "1")
+    monkeypatch.setenv("AI_MEMORY_BUILD_NATIVE_CONNECT", "1")
+    cli = "/synthetic/bin/ai-memory"
+    host = "/synthetic/bin/memory-rust-native-discovery"
+    monkeypatch.setenv("AI_MEMORY_BUILD_NATIVE_CLI", cli)
+    monkeypatch.setenv("AI_MEMORY_BUILD_NATIVE_HOST", host)
+    monkeypatch.setitem(globals_, "_executable", Path)
+    probes = []
+    monkeypatch.setitem(globals_, "_probe_sibling", lambda file, *a: probes.append((file, *a)))
+    data = {"force_include": {}, "shared_scripts": {}}
+    hook.initialize("standard", data)
+    assert data["force_include"][host] == "ai_memory/memory-rust-native-discovery"
+    assert data["shared_scripts"][host] == "memory-rust-native-discovery"
+    assert any(
+        row[:3]
+        == (
+            Path(host),
+            "--ordinary-connect-fresh-protocol",
+            b"memory-rust-ordinary-connect-fresh-v1\n",
+        )
+        for row in probes
+    )

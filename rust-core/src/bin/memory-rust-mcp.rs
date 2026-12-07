@@ -49,8 +49,40 @@ mod citation_worker;
 mod stdio_relay;
 
 #[cfg(target_os = "linux")]
+#[path = "../mcp_local_scheduler.rs"]
+mod mcp_local_scheduler;
+
+#[cfg(target_os = "linux")]
+#[path = "../mcp_ordinary_local.rs"]
+mod ordinary_local;
+#[cfg(target_os = "linux")]
 #[path = "../mcp_typed_transport.rs"]
 mod typed_transport;
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../mcp_configured_provider.rs"]
+mod configured_provider;
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../mcp_configured_archive_owner.rs"]
+mod configured_archive_owner;
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../mcp_configured_policy3_services.rs"]
+mod configured_policy3_services;
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../mcp_configured_services.rs"]
+mod configured_services;
+
+#[cfg(target_os = "linux")]
+#[path = "../mcp_configured_once.rs"]
+mod configured_once;
+
 
 struct Snapshot {
     counts: CatalogCounts,
@@ -592,9 +624,122 @@ fn validate_request(mut input: impl Read) -> Option<Value> {
     Some(json!({"version":1,"decision":decision}))
 }
 
+// This is admission only, not an account authorization or a provider call.
+// The configured handler rechecks the current archive and generation before
+// every effect. The protected inspector does not migrate or write app data.
+#[cfg(target_os = "linux")]
+fn configured_mcp_scope(path: &Path) -> Option<CatalogResult<bool>> {
+    use rusqlite::OptionalExtension;
+
+    live_show::inspect_cli_owner(path, true, |tx| {
+        let setting = |key: &str| -> CatalogResult<Value> {
+            let raw: Option<String> = tx.query_row(
+                "SELECT CASE WHEN typeof(value)='text' AND length(value)<=65536
+                    THEN value ELSE 'invalid' END FROM main.settings WHERE key=?1",
+                [key], |row| row.get(0),
+            ).optional().map_err(|_| "archive_unavailable")?;
+            raw.map_or(Ok(Value::Null), |raw| {
+                serde_json::from_str(&raw).map_err(|_| "archive_unavailable")
+            })
+        };
+        let notebook = setting("notebook_id")?;
+        let Some(id) = notebook.as_str() else { return Ok(false) };
+        if id.is_empty() || id.len() > 128
+            || !id.as_bytes()[0].is_ascii_alphanumeric()
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Ok(false);
+        }
+        // Python publication observes Docs only for a truthy setting. Keep
+        // that entire unsupported family with its established owner.
+        let docs = setting("docs_web_session")?;
+        let docs_enabled = match docs {
+            Value::Null | Value::Bool(false) => false,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            Value::Bool(true) => true,
+        };
+        if docs_enabled { return Ok(false) }
+        // The configured inventory owner explicitly refuses custom triggers;
+        // compatibility retains the ordinary trigger-aware journal path.
+        let triggers: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger')",
+            [], |row| row.get(0),
+        ).map_err(|_| "archive_unavailable")?;
+        Ok(!triggers)
+    })
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mode = args.next();
+    #[cfg(target_os = "linux")]
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--configured-once-v1")) {
+        let (Some(archive), Some(storage), Some(python), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else { return ExitCode::from(2); };
+        return configured_once::run(archive.into(), storage.into(), python.into());
+    }
+    #[cfg(target_os = "linux")]
+    if mode.as_deref().is_some_and(|mode| mode == "--stdio-configured-v1") {
+        let (Some(archive), Some(default_storage), Some(trusted_python)) =
+            (args.next(), args.next(), args.next())
+        else { return ExitCode::from(2) };
+        let trace_fd = match (args.next(), args.next()) {
+            (None, None) => None,
+            (Some(value), None) => match value.to_str().and_then(|value| value.parse::<i32>().ok()) {
+                Some(fd) if fd >= 3 => Some(fd),
+                _ => return ExitCode::from(2),
+            },
+            _ => return ExitCode::from(2),
+        };
+        let archive = PathBuf::from(archive);
+        let default_storage = PathBuf::from(default_storage);
+        let trusted_python = PathBuf::from(trusted_python);
+        if !archive.is_absolute() || !default_storage.is_absolute()
+            || !trusted_python.is_absolute() || !trusted_python.is_file()
+        {
+            return ExitCode::from(2);
+        }
+        match configured_mcp_scope(&archive) {
+            Some(Ok(true)) => {},
+            None | Some(Ok(false)) => return ExitCode::from(2),
+            Some(Err(_)) => {
+                // Same length as the typed hello, on the inherited private
+                // peer only. No bootstrap or public stdin has been read.
+                let _ = io::stderr().lock().write_all(b"memory-mcp-block-v1\n");
+                return ExitCode::FAILURE;
+            }
+        }
+        if !configured_services::admits(&archive, &default_storage, &trusted_python) {
+            // Unsupported shape, still before private bootstrap/public input.
+            return ExitCode::from(2);
+        }
+        // The leader's existing services constructor only supplies a handler;
+        // all actual tool execution remains behind the typed bootstrap gate.
+        let handler = configured_services::handler(archive, default_storage, trusted_python);
+        return typed_transport::serve_configured(trace_fd, handler);
+    }
+    #[cfg(target_os = "linux")]
+    if mode.as_deref().is_some_and(|mode| {
+        mode == "--ordinary-local-v1" || mode == "--ordinary-local-check-v1"
+    }) {
+        let probe = mode.as_deref() == Some(std::ffi::OsStr::new("--ordinary-local-check-v1"));
+        let (Some(path), None) = (args.next(), args.next()) else {
+            eprintln!("invalid_arguments");
+            return ExitCode::from(2);
+        };
+        return match ordinary_local::Session::open(path.into()) {
+            Ok(_) if probe => ExitCode::SUCCESS,
+            Ok(session) => ordinary_local::serve(session),
+            Err(refusal) => {
+                if !probe { eprintln!("{}", refusal.diagnostic()); }
+                ExitCode::from(78)
+            }
+        };
+    }
     #[cfg(target_os = "linux")]
     if mode
         .as_deref()

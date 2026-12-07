@@ -25,6 +25,10 @@ from . import (
     rust_provider_guard,
     rust_provider_url,
     rust_residual_proof,
+    rust_policy_batch,
+    rust_query_rule,
+    rust_jwt_rule,
+    rust_webhook_rule,
     rust_yaml_guard,
     rust_yaml_profile,
 )
@@ -814,6 +818,12 @@ def find_sensitive(text: str) -> list[str]:
         if label == "api_key" and rust_provider_guard.has_unmasked_token(text, _TOKEN_HINTS[label]):
             findings.append(label)
             continue
+        if label == "webhook":
+            native_spans = rust_webhook_rule.mask_ranges(text, pattern, MASKING_POLICY)
+            if native_spans:
+                findings.append(label)
+                continue
+            # Keep the canonical negative/residual check independent.
         for match in pattern.finditer(text):
             span = _token_span(match)
             if _requires_mask(text, span):
@@ -1003,9 +1013,25 @@ def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
     return "".join(parts)
 
 
-def _redaction_assignment_spans(text: str, pattern: re.Pattern[str], start: int = 0):
+def _redaction_assignment_spans(
+    text: str, pattern: re.Pattern[str], start: int = 0, *, authorization_plan=None
+):
     for assignment in pattern.finditer(text, start):
         name = _assignment_name(assignment, pattern)
+        if (
+            authorization_plan is not None
+            and pattern is _ASSIGNMENT
+            and name in {"authorization", "proxyauthorization"}
+            and assignment.group("sep") == ":"
+            and assignment.group("scheme")
+            and assignment.span() in authorization_plan
+        ):
+            # The exact colon+scheme branch precedes annotation/expression
+            # handling. Never skip a different canonical assignment match.
+            native_span = authorization_plan[assignment.span()]
+            if native_span is not None:
+                yield native_span
+            continue
         found = _assignment_value_spans(text, assignment, name) if name else None
         if found:
             yield from (span for span in found if _requires_mask(text, span))
@@ -1200,6 +1226,20 @@ def redact_sensitive(text: str) -> str:
         else:
             # A token-only receipt does not get a new standalone spawn.
             assignment_plan = None
+    batch_patterns = patterns
+    if (
+        _ASSIGNMENT in assignment_patterns
+        and not covered_assignments
+        and (assignment_plan is None or not assignment_plan.assignments)
+        and _AUTH_VALUE.pattern == r"[A-Za-z0-9_~+/.=*-]+"
+        and _AUTH_VALUE.flags == re.UNICODE
+    ):
+        # Synthetic family key is local to v10, not a new credential pattern.
+        # Keep the existing mixed-tail assignment owner and legacy scans intact.
+        batch_patterns = {**patterns, "authorization_header": _ASSIGNMENT}
+    native_batch = rust_policy_batch.plan(
+        text, batch_patterns, native_labels, MASKING_POLICY, _requires_mask
+    )
     for label, pattern in patterns.items():
         if label in native_labels:
             continue
@@ -1212,6 +1252,29 @@ def redact_sensitive(text: str) -> str:
             )
             if masked is not None:
                 rendering_source = masked
+                continue
+        if label in native_batch:
+            native_spans = native_batch[label]
+            if native_spans is not None:
+                spans.extend(native_spans)
+                continue
+            # A failed batch family goes straight to its legacy regex below.
+        elif label == "credential_query":
+            native_spans = rust_query_rule.mask_ranges(
+                text, pattern, MASKING_POLICY, _requires_mask
+            )
+            if native_spans is not None:
+                spans.extend(native_spans)
+                continue
+        elif label == "jwt":
+            native_spans = rust_jwt_rule.mask_ranges(text, pattern, MASKING_POLICY)
+            if native_spans is not None:
+                spans.extend(native_spans)
+                continue
+        elif label == "webhook":
+            native_spans = rust_webhook_rule.mask_ranges(text, pattern, MASKING_POLICY)
+            if native_spans is not None:
+                spans.extend(native_spans)
                 continue
         spans.extend(
             span
@@ -1257,7 +1320,13 @@ def redact_sensitive(text: str) -> str:
             or (pattern is _PROSE_ASSIGNMENT and covered_english_prose)
         ):
             continue
-        spans.extend(_redaction_assignment_spans(text, pattern))
+        authorization_plan = native_batch.get("authorization_header")
+        if pattern is _ASSIGNMENT and authorization_plan is not None:
+            spans.extend(_redaction_assignment_spans(
+                text, pattern, authorization_plan=authorization_plan
+            ))
+        else:
+            spans.extend(_redaction_assignment_spans(text, pattern))
 
     pem = rust_pem_guard.mask_pem_tail(text, rendering_source, _private_key_payload_union)
     if pem is None:

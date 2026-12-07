@@ -14,6 +14,7 @@ use std::{
 };
 
 const NO: DetachedImportError = DetachedImportError::RequiresReconciliation;
+pub(super) const MAX_DIRECTORY_SESSIONS: usize = 16;
 const MAX_MESSAGES: usize = 2048;
 const MAX_PARTS: usize = 4096;
 const MAX_SQL_TEXT_CELL: usize = 256 * 1024;
@@ -244,13 +245,19 @@ struct Session {
     model: Option<String>,
 }
 
-fn session(connection: &Connection, v2: bool, budget: &mut TextBudget) -> Result<Session> {
+fn sessions(
+    connection: &Connection,
+    v2: bool,
+    budget: &mut TextBudget,
+    batch: bool,
+) -> Result<Vec<Session>> {
     let sql = if v2 {
-        "SELECT id,project_id,parent_id,directory,title,time_created,time_updated,model FROM main.session_v2 LIMIT 2"
+        "SELECT id,project_id,parent_id,directory,title,time_created,time_updated,model FROM main.session_v2 ORDER BY time_created DESC,id LIMIT ?"
     } else {
-        "SELECT id,project_id,parent_id,directory,title,time_created,time_updated,NULL FROM main.session LIMIT 2"
+        "SELECT id,project_id,parent_id,directory,title,time_created,time_updated,NULL FROM main.session ORDER BY time_created DESC,id LIMIT ?"
     };
-    let mut rows = rows(connection, sql, [], 2, |r| {
+    let cap = if batch { MAX_DIRECTORY_SESSIONS } else { 1 };
+    let result = rows(connection, sql, [cap as i64 + 1], cap, |r| {
         Ok(Session {
             id: budget.required(r, 0)?,
             project_id: budget.optional(r, 1)?,
@@ -262,14 +269,15 @@ fn session(connection: &Connection, v2: bool, budget: &mut TextBudget) -> Result
             model: budget.optional(r, 7)?,
         })
     })?;
-    if rows.len() != 1 {
+    let mut unique = HashSet::new();
+    if result.is_empty()
+        || result
+            .iter()
+            .any(|row| !id_ok(&row.id) || row.parent.is_some() || !unique.insert(&row.id))
+    {
         return Err(NO);
     }
-    let session = rows.pop().ok_or(NO)?;
-    if !id_ok(&session.id) || session.parent.is_some() {
-        return Err(NO);
-    }
-    Ok(session)
+    Ok(result)
 }
 
 fn workspace(
@@ -514,6 +522,10 @@ fn v2(
 }
 
 pub(super) fn decode_sqlite(image: &[u8]) -> Result<Vec<Value>> {
+    decode_sqlite_scope(image, false)
+}
+
+pub(super) fn decode_sqlite_scope(image: &[u8], batch: bool) -> Result<Vec<Value>> {
     let mut connection = db(Connection::open_in_memory())?;
     db(connection.deserialize_read_exact(
         DatabaseName::Main,
@@ -560,36 +572,56 @@ pub(super) fn decode_sqlite(image: &[u8]) -> Result<Vec<Value>> {
         connection.prepare("SELECT id,worktree FROM main.project WHERE 0")
     )?);
     let mut budget = TextBudget(MAX_SOURCE_TEXT);
-    let session = session(&connection, v2, &mut budget)?;
-    let mut messages = Vec::new();
-    let mut models = Vec::new();
-    if v2 {
-        self::v2(
-            &connection,
-            &session,
-            &mut messages,
-            &mut models,
-            &mut budget,
-        )?;
-    } else {
-        self::v1(
-            &connection,
-            &session,
-            &mut messages,
-            &mut models,
-            &mut budget,
-        )?;
+    let session_rows = sessions(&connection, v2, &mut budget, batch)?;
+    let mut known_ids = HashSet::new();
+    let mut normalized = Vec::new();
+    for session in session_rows {
+        let mut messages = Vec::new();
+        let mut models = Vec::new();
+        if v2 {
+            self::v2(
+                &connection,
+                &session,
+                &mut messages,
+                &mut models,
+                &mut budget,
+            )?;
+        } else {
+            self::v1(
+                &connection,
+                &session,
+                &mut messages,
+                &mut models,
+                &mut budget,
+            )?;
+        }
+        if messages.is_empty() {
+            if !batch {
+                return Err(NO);
+            }
+            // Portable v1 keeps metadata-only sessions; v2 drops them.
+            if v2 {
+                continue;
+            }
+        }
+        for m in &messages {
+            if !known_ids.insert(m["native_id"].as_str().ok_or(NO)?.to_owned())
+                || known_ids.len() > MAX_MESSAGES
+            {
+                return Err(NO);
+            }
+        }
+        let project = workspace(&connection, &session, v2, &mut budget)?;
+        normalized.push(json!({
+            "platform":"opencode","account":"local","external_id":session.id,
+            "title":scalar(session.title),"project":project,"models":models,
+            "created_at":iso(session.created)?,"updated_at":timestamp(session.updated)?,
+            "source_url":null,"messages":messages
+        }));
     }
-    if messages.is_empty() {
+    if normalized.is_empty() {
         return Err(NO);
     }
-    let project = workspace(&connection, &session, v2, &mut budget)?;
-    let normalized = vec![
-        json!({"platform":"opencode","account":"local","external_id":session.id,
-        "title":scalar(session.title),"project":project,"models":models,
-        "created_at":iso(session.created)?,"updated_at":timestamp(session.updated)?,
-        "source_url":null,"messages":messages}),
-    ];
     serde_json::to_writer(&mut SerializedLimit::default(), &normalized).map_err(|_| NO)?;
     Ok(normalized)
 }

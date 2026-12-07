@@ -50,7 +50,7 @@ async def test_actual_sdk_ready_checkpoint_and_link_dont_repeat_provider_upload(
     async def indexed(_request, _bytes):
         from test_upload_registration import TITLE
 
-        sources.append([[SOURCE_ID], TITLE, None, [None, 2]])
+        sources.append([[SOURCE_ID], TITLE, [None, None, None, None, 0], [None, 2]])
 
     def observe():
         visible = [] if hide else sources
@@ -186,7 +186,7 @@ async def test_native_and_legacy_ready_checkpoint_match_full_journal_and_sdk_wir
         async def indexed(_request, _body):
             from test_upload_registration import TITLE
 
-            readings.append([[SOURCE_ID], TITLE, None, [None, 2]])
+            readings.append([[SOURCE_ID], TITLE, [None, None, None, None, 0], [None, 2]])
 
         def observe():
             polls.append(tuple(row[0][0] for row in readings))

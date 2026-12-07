@@ -2,7 +2,7 @@
 
 import asyncio
 import shutil
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -21,6 +21,7 @@ class BackgroundDocsTransport(WebDocsTransport):
         self.storage = Path(storage).expanduser()
         self._process = None
         self._lock = asyncio.Lock()
+        self._warm_failure = None
 
     async def _start_worker(self):
         if not self.storage.is_file():
@@ -54,8 +55,46 @@ class BackgroundDocsTransport(WebDocsTransport):
             )
             raise DocsWebError(code, definitely_not_sent=True, diagnostic="worker_unavailable")
 
+    @asynccontextmanager
+    async def overlap_reconciliation_start(self):
+        """Boot the local driver during the existing independent inventory read."""
+
+        async def warm():
+            async with self._lock:
+                if self._process is not None and self._process.returncode is None:
+                    return
+                try:
+                    await self._start_worker()
+                except DocsWebError as exc:
+                    # Report the original error on the first actual Docs read,
+                    # not during the independent NotebookLM request.
+                    self._warm_failure = exc
+                except asyncio.CancelledError:
+                    await self._close_worker()
+                    raise
+                except Exception:
+                    await self._close_worker()
+                    self._warm_failure = DocsWebError(
+                        "docs_web_unavailable",
+                        definitely_not_sent=True,
+                        diagnostic="worker_unavailable",
+                    )
+
+        task = asyncio.create_task(warm())
+        try:
+            yield
+        finally:
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            self._warm_failure = None
+
     async def _run_script(self, file):
         async with self._lock:
+            if self._warm_failure is not None:
+                failure, self._warm_failure = self._warm_failure, None
+                raise failure
             try:
                 if self._process is None or self._process.returncode is not None:
                     await self._start_worker()

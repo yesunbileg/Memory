@@ -47,7 +47,8 @@ class SimulatedSDK:
     async def __aexit__(self, *args):
         self.closed += 1
 
-    async def list(self, notebook_id):
+    async def list(self, notebook_id, *, strict):
+        assert strict is True
         assert notebook_id == "notebook-1"
         return [self.ready, Source("pending", "pending.md", status=SourceStatus.PROCESSING)]
 
@@ -324,6 +325,8 @@ def test_terminal_brave_login_saves_only_a_verified_session(tmp_path, monkeypatc
             get_account_email=account,
         )
 
+    # This fixture substitutes the login child, not the packaged policy helper.
+    monkeypatch.setattr(notebook, "_inventory_binary", lambda: None)
     monkeypatch.setattr("subprocess.run", run)
     monkeypatch.setattr(notebook, "_stored_client", verified)
     if access:
@@ -489,6 +492,8 @@ def test_brave_notebook_setup_attaches_to_validated_id_and_initializes_archive(
             get_account_email=account,
         )
 
+    # This fixture substitutes the login child, not the packaged policy helper.
+    monkeypatch.setattr(notebook, "_inventory_binary", lambda: None)
     monkeypatch.setattr(
         notebook,
         "subprocess",
@@ -618,6 +623,8 @@ def test_brave_notebook_create_refuses_second_attempt_after_lost_response(tmp_pa
     async def verified(storage_path):
         yield SimpleNamespace(notebooks=SimpleNamespace(create=create), get_account_email=account)
 
+    # This fixture substitutes the login child, not the packaged policy helper.
+    monkeypatch.setattr(notebook, "_inventory_binary", lambda: None)
     monkeypatch.setattr("subprocess.run", run)
     monkeypatch.setattr(notebook, "_stored_client", verified)
     for _ in range(2):
@@ -834,7 +841,9 @@ async def test_real_sdk_file_upload_query_and_delete_with_simulated_http(tmp_pat
             )
         if request.headers.get("x-goog-upload-command") == "upload, finalize":
             cloud["upload"] = body
-            cloud["sources"] = [[[source_id], "SEG-001-r1.md", None, [None, 2]]]
+            cloud["sources"] = [
+                [[source_id], "SEG-001-r1.md", [None, None, None, None, 0], [None, 2]]
+            ]
             return httpx.Response(200, content=b"OK")
         method = request.url.params.get("rpcids")
         if method == RPCMethod.GET_NOTEBOOK.value:
@@ -842,7 +851,9 @@ async def test_real_sdk_file_upload_query_and_delete_with_simulated_http(tmp_pat
         elif method == RPCMethod.ADD_SOURCE_FILE.value:
             params = json.loads(json.loads(parse_qs(body.decode())["f.req"][0])[0][0][1])
             assert params[0] == [["SEG-001-r1.md"]]
-            cloud["sources"] = [[[source_id], "SEG-001-r1.md", None, [None, 1]]]
+            cloud["sources"] = [
+                [[source_id], "SEG-001-r1.md", [None, None, None, None, 0], [None, 1]]
+            ]
             data = [[[[source_id], "SEG-001-r1.md", [None, None, None, None, 0]]]]
         elif method == RPCMethod.GET_LAST_CONVERSATION_ID.value:
             data = [[["chat-1"]]]

@@ -179,6 +179,17 @@ def _stable_replay_scope(connection, key):
     ).fetchone()[0]
 
 
+def _exclusive_directory_ledger(connection, key):
+    return connection.execute(
+        """SELECT (SELECT count(*) FROM main.conversations) BETWEEN 1 AND 16
+            AND NOT EXISTS(SELECT 1 FROM main.conversations
+                           WHERE platform<>'opencode' OR account<>'local')
+            AND NOT EXISTS(SELECT 1 FROM main.checkpoints p WHERE p.key<>?
+                           AND p.key NOT GLOB 'message-version:*')""",
+        (key,),
+    ).fetchone()[0]
+
+
 def _configured_source_counts(connection, key, external_id):
     # OpenCode's legacy checkpoint records a fingerprint, not conversation
     # membership. Never infer which source owns one of many local sessions.
@@ -349,7 +360,7 @@ def _native_witness(executable, selected, *, sqlite_donor):
     return None
 
 
-def _native_records(executable, selected, measured, *, sqlite_donor):
+def _native_records(executable, selected, measured, *, sqlite_donor, directory_batch=False):
     request = json.dumps(
         {
             "version": 1,
@@ -357,6 +368,7 @@ def _native_records(executable, selected, measured, *, sqlite_donor):
             "fingerprint": measured[0],
             "content_sha256": measured[1],
             "sqlite_donor": sqlite_donor,
+            **({"directory_batch": True} if directory_batch else {}),
         },
         ensure_ascii=False,
         allow_nan=False,
@@ -440,14 +452,12 @@ def _native_configured_donor(executable, selected, previous):
 
 
 def collect_wheel_opencode(store, source, account):
-    # Directory / DB / legacy-json selection remain the existing adapter's
-    # responsibility. No Codex owner pins can authorize this writer.
+    # No Codex owner pins can authorize this writer.
     if (
         sys.platform != "linux"
         or os.geteuid() == 0
         or not hasattr(os, "memfd_create")
         or account != "local"
-        or (Path(source).suffix != ".json" and Path(source).name != "opencode.db")
         or store.connection.in_transaction
     ):
         return None
@@ -456,6 +466,22 @@ def collect_wheel_opencode(store, source, account):
 
     started = False
     try:
+        source = Path(source)
+        directory_id = None
+        if source.expanduser().is_dir():
+            root = selected_source(source)
+            _private_dir(root)
+            # Refuse ambiguous directory layouts even though the old adapter
+            # currently prefers SQLite. Broken symlinks count as entries too.
+            if any(os.path.lexists(root / name) for name in ("storage", "project")):
+                return None
+            info = root.lstat()
+            directory_id = [info.st_dev, info.st_ino]
+            source = root / "opencode.db"
+            if not source.is_file():
+                return None
+        elif source.suffix != ".json" and source.name != "opencode.db":
+            return None
         archive = store.path
         if archive != Path.cwd().resolve() / "data/conversations.sqlite":
             return None
@@ -488,6 +514,8 @@ def collect_wheel_opencode(store, source, account):
                 sid = None if sqlite_donor else _layout(selected)[1]
             else:
                 selected, sqlite_donor, sid = selection
+            if directory_id is not None and (selection is None or not sqlite_donor):
+                return None
             witness = _closed_sqlite_witness if sqlite_donor else _graph_witness
             configured_local = None
             owner_version = store.connection.execute("PRAGMA main.data_version").fetchone()[0]
@@ -505,13 +533,19 @@ def collect_wheel_opencode(store, source, account):
                 archive_id is not None and not re.fullmatch(r'"[0-9a-f]{32}"', archive_id)
             ):
                 return None
-            key = f"opencode:local:{selected}"
+            key = f"opencode:local:{selected.parent if directory_id is not None else selected}"
             previous = store.connection.execute(
                 "SELECT value FROM main.checkpoints WHERE key=?", (key,)
             ).fetchone()
             previous = previous[0] if previous else None
             if previous is not None and not _SHA.fullmatch(previous):
                 return None
+            directory_batch = (
+                directory_id is not None
+                and previous is None
+                and sqlite_donor
+                and configured_local is None
+            )
             prepared = (
                 _native_configured_donor(executable, selected, previous)
                 if configured_local is not None and sqlite_donor and selection is not None
@@ -536,11 +570,17 @@ def collect_wheel_opencode(store, source, account):
                 if replay and (
                     not sqlite_donor
                     or configured_local is not None
-                    or not _stable_replay_scope(store.connection, key)
+                    or not (
+                        _exclusive_directory_ledger(store.connection, key)
+                        if directory_id is not None
+                        else _stable_replay_scope(store.connection, key)
+                    )
                 ):
                     # Preserve legacy no-Node replay outside the native donor scope.
                     return None
                 native = _native_witness(executable, selected, sqlite_donor=sqlite_donor)
+                if replay and directory_id is not None and native is None:
+                    raise PublicInputError(_REFUSED)
                 measured = native if native is not None else witness(selected)
                 if measured[0] != fingerprint:
                     return None
@@ -548,10 +588,14 @@ def collect_wheel_opencode(store, source, account):
                     records = []
                 else:
                     records = _native_records(
-                        executable, selected, measured, sqlite_donor=sqlite_donor
+                        executable,
+                        selected,
+                        measured,
+                        sqlite_donor=sqlite_donor,
+                        directory_batch=directory_batch,
                     )
                     if records is None:
-                        if configured_local is not None:
+                        if configured_local is not None or directory_id is not None:
                             return None
                         records = collect("opencode", selected, account="local")
             # Do not downgrade an unavailable or changed final native receipt.
@@ -563,7 +607,16 @@ def collect_wheel_opencode(store, source, account):
             if measured != final or (
                 not replay
                 and (
-                    not _canonical_scalar(records, "opencode")
+                    not (
+                        1 <= len(records) <= 16
+                        and all(
+                            _canonical_scalar([row], "opencode", allow_empty=True)
+                            for row in records
+                        )
+                        and len({row["external_id"] for row in records}) == len(records)
+                        if directory_batch
+                        else _canonical_scalar(records, "opencode")
+                    )
                     or (sid is not None and records[0]["external_id"] != sid)
                     or not _stable_scope(
                         store.connection,
@@ -581,6 +634,8 @@ def collect_wheel_opencode(store, source, account):
                     device=identity[0],
                     inode=identity[1],
                     source=str(selected),
+                    **({"directory_id": directory_id} if directory_id is not None else {}),
+                    **({"directory_batch": True} if directory_batch else {}),
                     fingerprint=fingerprint,
                     content_sha256=measured[1],
                     previous=previous,
@@ -615,7 +670,9 @@ def collect_wheel_opencode(store, source, account):
                 response_limit=8192,
                 timeout=20,
             )
-            result = _reply(response, "OC")
+            result = _reply(response, "OC", max_conversations=16 if directory_batch else 1)
+            if directory_batch and result["imported_conversations"] != len(records):
+                raise ValueError
             current = archive.lstat()
             if result["unchanged"] != replay or identity != (current.st_dev, current.st_ino):
                 raise ValueError

@@ -245,7 +245,8 @@ async def _run_automatic_sync(engine):
 
 
 async def sync_archive(
-    store, *, progress=None, automatic=False, archive_cold=False, docs_client=None
+    store, *, progress=None, automatic=False, archive_cold=False, docs_client=None,
+    expected_prompt_archive=None,
 ):
     from .archive_lock import archive_lock
     from .auto_publish import archive_is_current
@@ -256,6 +257,10 @@ async def sync_archive(
 
     # Hold the same lock as notebook rebinding before reading its settings.
     with archive_lock(store.path):
+        if expected_prompt_archive is not None:
+            from .rust_prompt_sync import guard_store
+
+            guard_store(store, expected_prompt_archive)
         if automatic:
             if not archive_is_current(store):
                 return {"automatic": "stopped"}
@@ -371,7 +376,7 @@ def _preflight_errors(result):
     return [{"reason": reason} for reason in sorted(reasons)]
 
 
-def execute(args, *, progress=None):
+def execute(args, *, progress=None, expected_prompt_archive=None):
     if args.command == "show" and (
         any(
             getattr(args, key, None) is not None
@@ -580,6 +585,11 @@ def execute(args, *, progress=None):
     if args.command in {"ask", "check"}:
         tool = "memory_ask" if args.command == "ask" else "memory_status"
         arguments = {"question": args.question} if args.command == "ask" else {}
+        from .rust_configured_once import configured_tool_once
+
+        native = configured_tool_once(args.db, tool, arguments)
+        if native is not None:
+            return native
         return asyncio.run(_gateway_call(args.db, tool, arguments))
     if args.command == "google-login":
         from .notebook import login_from_brave
@@ -598,16 +608,19 @@ def execute(args, *, progress=None):
             return docs_recovery(store, args.segment_id)
         if args.command == "docs-web-enable":
             from .archive_lock import archive_lock
+            from .rust_sync_direct_reconciliation import capture_inventory_binding
             from .web_docs_background import BACKGROUND_SESSION, require_docs_ready
             from .web_docs_publication import enable_web_docs
 
             with archive_lock(store.path):
+                binding = capture_inventory_binding(store.connection)
                 if not store.get_setting("notebook_id"):
                     raise PublicInputError(
                         "Bind the existing NotebookLM notebook before enabling Google Docs"
                     )
-                asyncio.run(require_docs_ready(store.get_setting("storage_path")))
-                enable_web_docs(store, BACKGROUND_SESSION)
+                storage = json.loads(binding[2][3]) if binding[2][3] is not None else None
+                asyncio.run(require_docs_ready(storage))
+                enable_web_docs(store, BACKGROUND_SESSION, expected_binding=binding)
             return {"docs_web_enabled": True, "status": store.status()}
         if args.command == "init":
             if args.notebook_id:
@@ -666,6 +679,8 @@ def execute(args, *, progress=None):
                         progress=progress,
                         automatic=args.automatic,
                         archive_cold=args.archive_cold,
+                        **({"expected_prompt_archive": expected_prompt_archive}
+                           if expected_prompt_archive is not None else {}),
                     )
                 )
             except ArchiveBusyError:
@@ -692,7 +707,7 @@ def execute(args, *, progress=None):
         return store.status()
 
 
-def main(argv=None, *, progress=None):
+def main(argv=None, *, progress=None, expected_prompt_archive=None):
     args = parser().parse_args(argv)
     if args.command == "mcp":
         from .entrypoint import isolated_mcp_requested, refuse_compatibility_mcp
@@ -700,7 +715,10 @@ def main(argv=None, *, progress=None):
         if isolated_mcp_requested():
             return refuse_compatibility_mcp()
     try:
-        result = execute(args, progress=progress) if progress else execute(args)
+        if expected_prompt_archive is not None:
+            result = execute(args, progress=progress, expected_prompt_archive=expected_prompt_archive)
+        else:
+            result = execute(args, progress=progress) if progress else execute(args)
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
