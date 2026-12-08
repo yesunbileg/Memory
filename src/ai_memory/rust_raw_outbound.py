@@ -1,17 +1,24 @@
 """Frame an already selected raw outbound document with the installed Rust CLI."""
 
 import json
-import os
-import subprocess
 
 from ._native_helpers import bundled_helper
+from .diagnostics import PublicInputError
+from .rust_catalog import _BridgeError, _run_local_rust
 
 _MAX_BYTES = 16 * 1024 * 1024
 _METADATA = ("platform", "title", "created_at", "updated_at")
 
 
+class RawOutboundRenderError(PublicInputError):
+    """A selected Rust renderer did not return an admissible raw snapshot."""
+
+    def __init__(self):
+        super().__init__("Rust could not prepare the outbound snapshot; nothing was sent for it.")
+
+
 def native_render_raw(schema, segment_id, receipt, rows, metadata_for, heading_for):
-    """Pure serialization: no archive writes, provider effects, or send claims."""
+    """None only before dispatch; a selected native failure stops publication."""
     if len(rows) > 500_000:
         return None
     try:
@@ -54,16 +61,23 @@ def native_render_raw(schema, segment_id, receipt, rows, metadata_for, heading_f
         ).encode()
         if len(raw) > _MAX_BYTES:
             return None
-        result = subprocess.run(
-            [binary, "--render-raw-outbound"], input=raw, capture_output=True, check=False,
-            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"}, timeout=3,
+    except (KeyError, OSError, ValueError, RecursionError):
+        return None
+    try:
+        result = _run_local_rust(
+            [str(binary), "--render-raw-outbound"],
+            request=raw,
+            child_errors=set(),
+            request_limit=_MAX_BYTES,
+            response_limit=_MAX_BYTES,
+            timeout=3.0,
         )
         prefix = (
             f"---\nschema: {schema}\nsegment_id: {segment_id}\nmasking_policy: 4\n"
             f"archive_receipt: {receipt}\ntimezone: Asia/Ulaanbaatar\n---\n\n# {segment_id}\n"
         ).encode()
-        if result.returncode or result.stderr or len(result.stdout) > _MAX_BYTES:
-            return None
-        return result.stdout.decode() if result.stdout.startswith(prefix) else None
-    except (KeyError, OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
-        return None
+        if not result.startswith(prefix):
+            raise ValueError
+        return result.decode("utf-8")
+    except (OSError, ValueError, _BridgeError):
+        raise RawOutboundRenderError() from None

@@ -85,3 +85,36 @@ def test_separate_policy_wires_never_relabel_legacy_payload(binary):
     assert call("--render-masked-outbound").returncode != 0
     packet["proof_policy"] = "not a policy 4 field"
     assert call("--render-raw-outbound").returncode != 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rust_timeout", "rust_output_too_large", b"wrong"])
+async def test_failed_raw_render_blocks_sync_without_portable_retry(tmp_path, monkeypatch, failure):
+    from ai_memory.sync import SyncEngine
+
+    class NoProvider:
+        def __getattr__(self, name):
+            pytest.fail(f"provider callback after failed local render: {name}")
+
+    calls = []
+
+    def fail(argv, **kwargs):
+        assert argv[1:] == ["--render-raw-outbound"]
+        assert kwargs["response_limit"] == rust_raw_outbound._MAX_BYTES
+        calls.append(argv[1])
+        if isinstance(failure, str):
+            raise rust_raw_outbound._BridgeError(failure)
+        return failure
+
+    monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: "/installed/native")
+    monkeypatch.setattr(rust_raw_outbound, "_run_local_rust", fail)
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.ingest(conversation())
+        out = tmp_path / "snapshots"
+        result = await SyncEngine(store, SegmentBuilder(store), NoProvider(), out).run_once()
+        assert result["blocked"] == [{"reason": "SnapshotError"}]
+        assert result["completed"] == 0
+        assert calls == ["--render-raw-outbound"]
+        assert not list(out.glob("*.md"))
+        assert store.connection.execute("SELECT COUNT(*) FROM sync_jobs").fetchone()[0] == 0
+        assert store.connection.execute("SELECT COUNT(*) FROM outbound_revisions").fetchone()[0] == 0

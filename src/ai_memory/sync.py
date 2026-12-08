@@ -24,6 +24,7 @@ from .private_io import sync_directory, write_private_text
 from .publication import forget_inventory_omission, observe_inventory, ordinary_unready_cleanup
 from .revisions import OutboundSnapshotConflict
 from .rust_live_sync_clock import needs_local_preparation
+from .rust_raw_outbound import RawOutboundRenderError
 from .rust_sync_adopt_retained import adopt_retained
 from .rust_sync_append_fresh import append_fresh
 from .rust_sync_archive_queue import ArchiveQueue, NativeArchiveQueueError, select_archive_queue
@@ -3353,13 +3354,13 @@ class SyncEngine:
 
         # Capture can continue throughout the sync. Rebuild once and leave
         # further edits pending so a busy conversation cannot stall the run.
-        self._build_segments(result)
         try:
+            self._build_segments(result)
             self._enqueue()
         except OutboundSnapshotConflict as exc:
             _record_outbound_conflict(result, exc)
             return "blocked"
-        except SnapshotError:
+        except (SnapshotError, RawOutboundRenderError):
             result["blocked"].append({"reason": "SnapshotError"})
             return "blocked"
         still_changed: set[str] = set()
@@ -3527,7 +3528,11 @@ class SyncEngine:
                 outcome = CycleOutcome.OK
                 flags = 0
                 if action == CycleAction.PREPARE_BUILD:
-                    self._build_segments(result)
+                    try:
+                        self._build_segments(result)
+                    except RawOutboundRenderError:
+                        result["blocked"].append({"reason": "SnapshotError"})
+                        break
                 elif action == CycleAction.PREPARE_REPORT:
                     self._emit_progress("prepare")
                 elif action == CycleAction.RECONCILE_ENQUEUE:
@@ -3536,7 +3541,7 @@ class SyncEngine:
                     except OutboundSnapshotConflict as exc:
                         _record_outbound_conflict(result, exc)
                         break
-                    except SnapshotError:
+                    except (SnapshotError, RawOutboundRenderError):
                         result["blocked"].append({"reason": "SnapshotError"})
                         break
                     except (NotebookLMError, ConnectionError, TimeoutError) as exc:
@@ -3641,20 +3646,20 @@ class SyncEngine:
             cycle = open_native_cycle()
             if cycle is not None:
                 return await self._run_native_cycle(cycle, result)
-        hybrid = self.docs_client is not None and self.store.get_setting(cold_archive.ENABLED)
-        if needs_local_preparation(self.store):
-            if hybrid:
-                cold_archive.stage_unassigned(self.builder)
-            self._build_segments(result)
-        else:
-            self._emit_progress("prepare")
         try:
+            hybrid = self.docs_client is not None and self.store.get_setting(cold_archive.ENABLED)
+            if needs_local_preparation(self.store):
+                if hybrid:
+                    cold_archive.stage_unassigned(self.builder)
+                self._build_segments(result)
+            else:
+                self._emit_progress("prepare")
             await self._reconcile_and_enqueue(result)
         except OutboundSnapshotConflict as exc:
             _record_outbound_conflict(result, exc)
             result["status"] = self.store.status()
             return result
-        except SnapshotError:
+        except (SnapshotError, RawOutboundRenderError):
             result["blocked"].append({"reason": "SnapshotError"})
             result["status"] = self.store.status()
             return result
