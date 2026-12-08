@@ -91,10 +91,6 @@ def test_default_python_route(monkeypatch):
 
 def test_native_rejects_wrong_text(monkeypatch):
     monkeypatch.setenv("MEMORY_RUST_DOCS_SPLIT_BIN", "/synthetic/native-docs")
-    monkeypatch.setattr(
-        journal.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, b'["wrong"]'),
-    )
+    monkeypatch.setattr(journal, "_run_local_rust", lambda *args, **kwargs: b'["wrong"]')
     with pytest.raises(DocsWebError):
         journal.split_document("original")

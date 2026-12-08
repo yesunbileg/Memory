@@ -748,12 +748,26 @@ def _native_notebook_link_id(value: str) -> str | None:
                 timeout=3.0,
             )
         )
-    except (OSError, ValueError, _BridgeError):
-        return None
+    except _BridgeError as error:
+        if str(error) == "invalid_notebook":
+            raise _invalid_notebook_link() from None
+        raise _notebook_parser_unavailable() from None
+    except (OSError, ValueError, RecursionError):
+        raise _notebook_parser_unavailable() from None
     if type(reply) is not dict or reply.keys() != {"notebook_id"}:
-        return None
+        raise _notebook_parser_unavailable()
     result = reply["notebook_id"]
-    return result if type(result) is str and _NOTEBOOK_ID.fullmatch(result) else None
+    if type(result) is not str or not _NOTEBOOK_ID.fullmatch(result):
+        raise _notebook_parser_unavailable()
+    return result
+
+
+def _notebook_parser_unavailable() -> NotebookLMError:
+    return NotebookLMError("NotebookLM холбоос шалгах Rust хэрэгсэл ажилласангүй.", "notebook_parser_unavailable")
+
+
+def _invalid_notebook_link() -> NotebookLMError:
+    return NotebookLMError("NotebookLM-ийн бүтэн холбоос эсвэл ID-г оруулна уу.", "invalid_notebook")
 
 
 def _notebook_id(value: str) -> str:
@@ -770,7 +784,7 @@ def _notebook_id(value: str) -> str:
             identifier = url.path.removeprefix("/notebook/").removesuffix("/")
             if url.path.startswith("/notebook/") and _NOTEBOOK_ID.fullmatch(identifier):
                 return identifier
-    raise NotebookLMError("NotebookLM-ийн бүтэн холбоос эсвэл ID-г оруулна уу.", "invalid_notebook")
+    raise _invalid_notebook_link()
 
 
 @contextmanager

@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import subprocess
 import time
 from contextlib import suppress
 from uuid import uuid4
@@ -35,20 +34,25 @@ def docs_text(text):
 
 
 def split_document(text):
-    # Explicit local qualification only; never discover a binary on PATH.
+    # The synthetic qualification override and the packaged helper use
+    # exactly the same bounded Rust adapter. Never discover a binary on PATH.
     binary = os.environ.get("MEMORY_RUST_DOCS_SPLIT_BIN")
-    if binary is not None:
-        return _native_split_document(binary, text)
-    # Package-owned pure planner only; no untrusted executable discovery.
-    if DOCS_LIMIT == 1_000_000 and type(text) is str and len(text) <= _SPLIT_REQUEST_LIMIT:
-        try:
+    try:
+        if binary is not None:
+            if not os.path.isabs(binary):
+                raise ValueError
+            payload = text.encode("utf-8")
+            if len(payload) > _SPLIT_REQUEST_LIMIT:
+                raise ValueError
+            return _run_split_document(binary, text, payload)
+        if DOCS_LIMIT == 1_000_000 and type(text) is str and len(text) <= _SPLIT_REQUEST_LIMIT:
             helper = bundled_helper("memory-rust-docs")
             if helper is not None:
                 payload = text.encode("utf-8")
                 if len(payload) <= _SPLIT_REQUEST_LIMIT:
-                    return _bundled_split_document(helper, text, payload)
-        except ValueError:
-            raise DocsWebError("docs_web_split_failed") from None
+                    return _run_split_document(helper, text, payload)
+    except ValueError:
+        raise DocsWebError("docs_web_split_failed") from None
     return _python_split_document(text)
 
 
@@ -69,7 +73,7 @@ def _checked_parts(parts, text):
     return parts
 
 
-def _bundled_split_document(binary, text, payload):
+def _run_split_document(binary, text, payload):
     try:
         raw = _run_local_rust(
             [str(binary), "--split-document"], request=payload,
@@ -78,29 +82,6 @@ def _bundled_split_document(binary, text, payload):
         )
         return _checked_parts(json.loads(raw, parse_constant=_invalid_constant), text)
     except (ValueError, RecursionError, _BridgeError):
-        raise DocsWebError("docs_web_split_failed") from None
-
-
-def _native_split_document(binary, text):
-    try:
-        if not os.path.isabs(binary):
-            raise ValueError
-        payload = text.encode("utf-8")
-        if len(payload) > 8 * 1024 * 1024:
-            raise ValueError
-        result = subprocess.run(
-            [binary, "--split-document"],
-            input=payload,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-            check=True,
-        )
-        if len(result.stdout) > 64 * 1024 * 1024:
-            raise ValueError
-        return _checked_parts(json.loads(result.stdout), text)
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
-        # Never retry through the other planner after an explicitly opted-in failure.
         raise DocsWebError("docs_web_split_failed") from None
 
 
