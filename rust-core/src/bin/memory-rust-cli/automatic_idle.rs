@@ -1,6 +1,6 @@
 //! Ordinary automatic invocation exits in Rust only if no action is due.
 
-use memory_rust_catalog::archive_clock;
+use memory_rust_catalog::{archive_clock, outbound_receipts::RAW_POLICY};
 use rustix::{
     fs::{self as rx, AtFlags, FlockOperation, Mode, OFlags},
     io::Errno,
@@ -18,8 +18,6 @@ use super::{
     live_show, output,
     protected_backup::{directory, same_directory, suffix},
 };
-
-const CURRENT_POLICY: i64 = 3;
 
 enum Decision {
     Compat,
@@ -93,7 +91,7 @@ pub(super) fn run(path: &Path) -> Option<ExitCode> {
         }
         // Ask the same clock and SQL policy used by the worker. Invalid types,
         // active hybrid preparation or work due now retain the full coordinator.
-        let decision = match archive_clock::deadline(tx, CURRENT_POLICY) {
+        let decision = match archive_clock::deadline(tx, RAW_POLICY) {
             Some(None) => Decision::Idle(lock),
             Some(Some(due))
                 if SystemTime::now()

@@ -475,7 +475,15 @@ pub fn enable_cli_auto_idle<T>(
     path: &Path,
     project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
 ) -> Option<CatalogResult<T>> {
-    change_cli_auto(path, true, |_, _| Ok(()), project)
+    enable_cli_auto_idle_checked(path, |_, _| Ok(()), project)
+}
+
+pub fn enable_cli_auto_idle_checked<T>(
+    path: &Path,
+    admit: impl FnOnce(&Transaction<'_>, (u64, u64)) -> CatalogResult<()>,
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
+    change_cli_auto(path, true, admit, project)
 }
 
 fn change_cli_auto<T>(
@@ -558,7 +566,7 @@ fn change_cli_auto<T>(
         // Check before the UPDATE, while the same IMMEDIATE reservation
         // pins the inputs a committed enable would see. A due path can
         // hand off without dirtying SQLite pages or committing a setting.
-        if enable && memory_rust_catalog::archive_clock::deadline_when_enabled(&tx, 3) != Some(None) {
+        if enable && memory_rust_catalog::archive_clock::deadline_when_enabled(&tx, memory_rust_catalog::outbound_receipts::RAW_POLICY) != Some(None) {
             return Ok(false);
         }
         tx.execute(

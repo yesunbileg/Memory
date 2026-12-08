@@ -837,8 +837,8 @@ fn apply_ordinary_browser_rows(
             fence().map_err(|_| Browser::ArchiveChanged)?;
             // A very narrow configured-but-unused NotebookLM archive is
             // also local-only for ordinary stable ChatGPT, one verified Dot
-            // room, a single verified Claude account, or one stable-ID Gemini
-            // conversation under the selected account projection. The direct
+            // room, a single verified Claude account, or a stable-ID Gemini
+            // batch under one selected account projection. The direct
             // parsers check the exact URLs and existing account namespaces;
             // positional and session-fallback Gemini scopes stay unchanged.
             // All branches retain the same exact-schema, disabled-publication,
@@ -857,7 +857,9 @@ fn apply_ordinary_browser_rows(
                     gemini_account == Some(first.account)
                         && mode == GeminiCaptureMode::Stable
                         && first.account.starts_with("gemini-account-")
-                        && conversations.len() == 1
+                        && conversations.iter().all(|record| {
+                            record.platform == "gemini" && record.account == first.account
+                        })
                 }
                 _ => false,
             });

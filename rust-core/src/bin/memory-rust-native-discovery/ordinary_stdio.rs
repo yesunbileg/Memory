@@ -815,6 +815,8 @@ pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'
     }
     let mut body = vec![0; size as usize];
     input.read_exact(&mut body).map_err(|_| INVALID)?;
+    // The legacy decoder also rejects invalid UTF-8 before JSON or archive access.
+    std::str::from_utf8(&body).map_err(|_| INVALID)?;
     let discover = mode == "discover";
     let path = Path::new(path);
     let python = Path::new(interpreter);

@@ -80,7 +80,8 @@ def read_handoff(raw_fd: str, path: str):
         )
     if (
         type(data) is not dict or data.keys() != _EXPECTED
-        or type(data["version"]) is not int or data["version"] != 1
+        or type(data["version"]) is not int or data["version"] not in (1, 2)
+        or (data["version"] == 2 and data["binding"] is not None)
         or type(data["path"]) is not str or data["path"] != path
         or any(type(data[key]) is not int or not 0 < data[key] < 2**64 for key in ("dev", "ino"))
         or type(data["instance"]) is not str or not re.fullmatch(r"[0-9a-f]{32}", data["instance"])
@@ -119,9 +120,15 @@ def guard_handoff(path: Path, ticket: dict) -> None:
             if instance is None or json.loads(instance[0]) != ticket["instance"]:
                 raise ValueError("Native prompt archive changed")
             args = ",".join("?" for _ in _UNBOUND)
+            version2 = ticket.get("version") == 2
+            if version2 and db.execute(
+                "SELECT value FROM main.settings WHERE key='tui_auto_sync'"
+            ).fetchone() != ("true",):
+                raise ValueError("Native prompt configuration changed")
             if db.execute(
                 f"SELECT 1 FROM main.settings WHERE key IN ({args}) "
-                "AND value NOT IN ('null','false','\"\"','{}') LIMIT 1", _UNBOUND
+                "AND NOT (? AND key='tui_auto_sync' AND value='true') "
+                "AND value NOT IN ('null','false','\"\"','{}') LIMIT 1", (*_UNBOUND, version2)
             ).fetchone():
                 raise ValueError("Native prompt configuration changed")
     _identity(path, ticket)

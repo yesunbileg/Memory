@@ -68,7 +68,7 @@ def test_registered_host_uses_bundled_checks_and_capture_preflight(tmp_path):
     (trap / "native.py").write_text("raise SystemExit(72)\n")
 
     def request(host, payload, origin=None, *, require_rust=False):
-        data = json.dumps(payload).encode()
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         output = subprocess.run(
             [host["path"], origin or host["allowed_origins"][0]],
             cwd=tmp_path,
@@ -91,6 +91,8 @@ def test_registered_host_uses_bundled_checks_and_capture_preflight(tmp_path):
         assert "--ordinary-native-stdio" in Path(manifest["path"]).read_text()
     assert request(discover, discovery_packet, require_rust=True) == reply
     assert request(write, check_packet, require_rust=True) == reply
+    for host in (discover, write):
+        assert request(host, bytes([255]), require_rust=True) == {"error": "invalid_payload"}
     if node := shutil.which("node"):
         scenario = SRC.parents[1] / "scripts/check_browser_native_states.mjs"
         startup = subprocess.run(
@@ -675,6 +677,43 @@ def test_ordinary_real_launcher_direct_capture_crash_replay_and_bound_fence(tmp_
     assert binding_state() == configured
     assert not Path(str(db) + ".publish-request.lock").exists()
     assert not Path(str(db) + ".publish-worker.lock").exists()
+    def gemini_record(name, account="gemini-account-" + "2" * 64):
+        return {
+            "externalId": name,
+            "title": "Synthetic Gemini",
+            "createdAt": None,
+            "updatedAt": 1700000000000,
+            "model": None,
+            "provider": "google",
+            "metadata": {
+                "url": "https://gemini.google.com/app/" + name,
+                "accountId": account,
+            },
+            "messages": [{
+                "role": "user",
+                "content": "Synthetic Gemini question",
+                "createdAt": None,
+                "model": None,
+                "parts": [{"id": "p-1", "type": "text", "text": "Synthetic Gemini question"}],
+                "metadata": {"id": "r_initial:user"},
+            }],
+        }
+
+    gemini_batch = {
+        "archive_instance_id": archive_id,
+        "adapter": "gemini",
+        "source": "gemini-web",
+        "conversations": [gemini_record("synthetic-a"), gemini_record("synthetic-b")],
+    }
+    with Store(expected) as oracle:
+        for created, unchanged in ((2, 0), (0, 2)):
+            receipt = {"conversations": 2, "created": created, "updated": 0, "unchanged": unchanged}
+            output = capture(gemini_batch)
+            assert (output.returncode, output.stderr) == (0, b""), output.stdout
+            assert json.loads(output.stdout[4:]) == save_packet(oracle, gemini_batch) == receipt
+            assert rows(db) == rows(expected)
+    assert binding_state() == configured
+
     baseline = rows(db)
     original = configured_claude["conversations"][0]
     other = {
@@ -711,7 +750,7 @@ def test_ordinary_real_launcher_direct_capture_crash_replay_and_bound_fence(tmp_
     next_packet = {**packet, "conversations": [renamed("synthetic-provider-fenced")]}
     with Store(db) as owner:
         owner.set_setting("tui_auto_sync", True)
-    for active_packet in (next_packet, configured_claude, dot):
+    for active_packet in (next_packet, configured_claude, dot, gemini_batch):
         active = capture(active_packet)
         assert (active.returncode, active.stdout, active.stderr) == (75, b"", b"")
     assert rows(db) == baseline
@@ -721,7 +760,7 @@ def test_ordinary_real_launcher_direct_capture_crash_replay_and_bound_fence(tmp_
             owner.connection.execute("INSERT INTO registered_sources VALUES ('synthetic-history')")
     existing_state = binding_state()
     assert existing_state[1] == (0, 1, 0, 0)
-    for with_history in (next_packet, configured_claude, dot):
+    for with_history in (next_packet, configured_claude, dot, gemini_batch):
         denied = capture(with_history)
         assert (denied.returncode, denied.stdout, denied.stderr) == (75, b"", b"")
     assert binding_state() == existing_state

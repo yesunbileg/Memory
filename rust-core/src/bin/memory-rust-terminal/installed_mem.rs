@@ -299,8 +299,13 @@ pub(super) fn finish_handoff(owner: &chat_session::LocalOwner, line: &serde_json
     owner.check().map_err(|_| ERROR)?;
     let shim = owner.shim.as_deref().filter(|path| trusted_shim(path)).ok_or(ERROR)?;
     let path = owner.path.to_str().ok_or(ERROR)?;
+    let version = if owner.allow_idle_auto && owner.read(chat_session::idle_auto_enabled).map_err(|_| ERROR)? {
+        2
+    } else {
+        1
+    };
     let packet = serde_json::to_vec(&serde_json::json!({
-        "version": 1, "path": path, "dev": owner.identity.0, "ino": owner.identity.1,
+        "version": version, "path": path, "dev": owner.identity.0, "ino": owner.identity.1,
         "instance": owner.instance, "binding": owner.sync_binding, "input": line,
     })).map_err(|_| ERROR)?;
     if packet.len() > 32_768 { return Err(ERROR); }

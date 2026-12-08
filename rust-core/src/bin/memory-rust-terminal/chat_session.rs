@@ -87,7 +87,7 @@ fn enrolled_identity(path: &Path, expected: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn provider_unbound(tx: &Transaction<'_>) -> Result<(), &'static str> {
+pub(super) fn provider_unbound(tx: &Transaction<'_>, allow_idle_auto: bool) -> Result<(), &'static str> {
     // Keep the automatic native path strictly local: an archive with an
     // existing account binding or auto sync request belongs in Textual.
     let provider_bound: bool = tx
@@ -96,20 +96,35 @@ fn provider_unbound(tx: &Transaction<'_>) -> Result<(), &'static str> {
                 SELECT 1 FROM main.settings
                 WHERE key IN ('notebook_id','storage_path','docs_web_session',
                               'notebook_identity','tui_auto_sync')
+                  AND NOT (?1 AND key='tui_auto_sync' AND value='true')
                   AND value NOT IN ('null','false','""','{}')
             )"#,
-            [],
+            [allow_idle_auto],
             |row| row.get(0),
         )
         .map_err(|_| ENROLLMENT_REJECTED)?;
     if provider_bound {
         return Err(ENROLLMENT_REJECTED);
     }
+    if allow_idle_auto && idle_auto_enabled(tx)?
+        && memory_rust_catalog::archive_clock::deadline_when_enabled(
+            tx, memory_rust_catalog::outbound_receipts::RAW_POLICY,
+        ) != Some(None)
+    {
+        return Err(ENROLLMENT_REJECTED);
+    }
     Ok(())
 }
 
+pub(super) fn idle_auto_enabled(tx: &Transaction<'_>) -> Result<bool, &'static str> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')",
+        [], |row| row.get(0),
+    ).map_err(|_| ENROLLMENT_REJECTED)
+}
+
 fn enrolled_scope(tx: &Transaction<'_>, chats: &ChronologicalPage) -> Result<(), &'static str> {
-    provider_unbound(tx)?;
+    provider_unbound(tx, false)?;
     terminal_scope(tx, chats, false)
 }
 
@@ -195,6 +210,7 @@ pub(super) struct LocalOwner {
     pub(super) shim: Option<PathBuf>,
     pub(super) sync_binding: Option<String>,
     stream: bool,
+    pub(super) allow_idle_auto: bool,
 }
 
 fn file_identity(path: &Path) -> Result<(u64, u64), &'static str> {
@@ -240,7 +256,7 @@ impl LocalOwner {
             if let Some(expected) = &self.sync_binding {
                 if manual_binding(tx)? != *expected { return Err(OWNER_CHANGED); }
             } else {
-                provider_unbound(tx)?;
+                provider_unbound(tx, self.allow_idle_auto)?;
             }
             project(tx)
         })
@@ -283,17 +299,17 @@ impl LocalOwner {
 }
 
 pub fn run_owner(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, summary) = admit_owner(path, shim, false, false)?;
+    let (owner, summary) = admit_owner(path, shim, false, false, false)?;
     browse(Archive::Owner(&owner), MAX_ITEMS, None, Some(summary))
 }
 
 pub fn run_prompt_pilot(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, _) = admit_owner(path, shim, true, false)?;
+    let (owner, _) = admit_owner(path, shim, true, false, false)?;
     crate::prompt_pilot::run(&owner)
 }
 
 pub fn run_sync_prompt(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, _) = admit_owner(path, shim, true, true)?;
+    let (owner, _) = admit_owner(path, shim, true, true, false)?;
     crate::prompt_pilot::run(&owner)
 }
 
@@ -302,8 +318,8 @@ pub fn run_sync_prompt(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'sta
 pub(super) fn run_ordinary_prompt(
     path: PathBuf, shim: PathBuf,
 ) -> Option<Result<(), &'static str>> {
-    let owner = admit_owner(path.clone(), Some(shim.clone()), true, true)
-        .or_else(|_| admit_owner(path, Some(shim), true, false)).ok()?.0;
+    let owner = admit_owner(path.clone(), Some(shim.clone()), true, true, false)
+        .or_else(|_| admit_owner(path, Some(shim), true, false, true)).ok()?.0;
     if owner.sync_binding.is_none() && owner.read(|tx| {
         tx.query_row(
             r#"SELECT EXISTS(SELECT 1 FROM main.settings
@@ -328,6 +344,7 @@ fn admit_owner(
     shim: Option<PathBuf>,
     stream: bool,
     configured: bool,
+    allow_idle_auto: bool,
 ) -> Result<(LocalOwner, SnapshotSummary), &'static str> {
     if !interactive() {
         return Err("local_browse_requires_tty");
@@ -340,7 +357,7 @@ fn admit_owner(
         let binding = if configured {
             Some(manual_binding(tx)?)
         } else {
-            provider_unbound(tx)?;
+            provider_unbound(tx, allow_idle_auto)?;
             None
         };
         terminal_scope(tx, &chronological_first_page(tx, MAX_ITEMS)?, stream)?;
@@ -354,6 +371,7 @@ fn admit_owner(
         shim,
         sync_binding,
         stream,
+        allow_idle_auto,
     };
     owner.check()?;
     Ok((owner, summary))
@@ -679,14 +697,14 @@ pub(super) fn local_connection_rows(
     path: Option<&Path>,
 ) -> Result<Vec<String>, &'static str> {
     use memory_rust_catalog::archive_status::{optional_setting, truthy};
-    provider_unbound(tx)?;
+    provider_unbound(tx, true)?;
     let notebook = optional_setting(tx, "notebook_id")
         .ok_or(ENROLLMENT_REJECTED)?
         .is_some_and(|value| truthy(&value));
     let auto = optional_setting(tx, "tui_auto_sync")
         .ok_or(ENROLLMENT_REJECTED)?
         .is_some_and(|value| value == Value::Bool(true));
-    if notebook || auto {
+    if notebook {
         return Err(ENROLLMENT_REJECTED);
     }
     let mut rows = vec![
@@ -694,7 +712,7 @@ pub(super) fn local_connection_rows(
         "NotebookLM".into(),
         "NotebookLM тохируулаагүй · /setup".into(),
         "Шинэ notebook үүсгэх эсвэл бэлэн notebook-ийн линкийг оруулна.".into(),
-        "Auto sync унтраалттай".into(),
+        if auto { "Auto sync асаалттай · NotebookLM тохируулаагүй".into() } else { "Auto sync унтраалттай".into() },
         "Вебээс локал архивт".into(),
         "Receiver: not checked".into(),
     ];

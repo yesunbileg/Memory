@@ -920,6 +920,14 @@ fn run_inner(
                 }
                 if handoff.is_some() && name.eq_ignore_ascii_case("/auto") {
                     match auto_mode(args) {
+                        AutoMode::On if owner.allow_idle_auto && !sync.active() => {
+                            dashboard.clear();
+                            banner = prompt_auto::turn_on(owner)
+                                .map(|()| "Auto sync асаалттай · NotebookLM тохируулаагүй")
+                                .unwrap_or_else(|error| error)
+                                .into();
+                            continue;
+                        }
                         AutoMode::Off if owner.sync_binding.is_none() && !sync.active() => {
                             dashboard.clear();
                             banner = prompt_auto::turn_off(owner)

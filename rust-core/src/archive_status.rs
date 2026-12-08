@@ -397,7 +397,7 @@ fn current_markdown(
                     EXISTS(SELECT 1 FROM main.outbound_revisions o
                            WHERE s.state!='retired' AND NOT m.missing_job
                              AND r.segment_id=m.segment_id AND r.revision=m.revision
-                             AND r.masking_policy=?1 AND r.remote_state='ready'
+                             AND r.masking_policy IN (?1,?2) AND r.remote_state='ready'
                              AND o.segment_id=m.segment_id AND o.revision=m.revision
                              AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256),
                     s.revision=m.revision AND typeof(s.content_hash)='text' AND s.content_hash!=''
@@ -410,7 +410,7 @@ fn current_markdown(
     let mut inventory = Vec::new();
     let mut eligible_segments = Vec::new();
     let mut cursor = query
-        .query([MARKDOWN_MASKING_POLICY])
+        .query([MARKDOWN_MASKING_POLICY, crate::outbound_receipts::RAW_POLICY])
         .map_err(|_| UNAVAILABLE)?;
     while let Some(row) = cursor.next().map_err(|_| UNAVAILABLE)? {
         let segment: String = row.get(0).map_err(|_| UNAVAILABLE)?;
