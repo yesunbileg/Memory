@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+data/
+.superpowers/
+node_modules/
+storage_state.json
+ingest.token
+extension-connection.json
+.env
+.env.*
+!.env.example
+.axiomcode/
+*.sqlite
+*.files/
+*.sqlite-shm
+*.sqlite-wal
+*.sync.lock
+dist/
+build/
+
+# Locally installed Rust sync clock for an editable checkout.
+/src/ai_memory/memory-rust-sync-clock

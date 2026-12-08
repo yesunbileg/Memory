@@ -1,0 +1,458 @@
+{
+  "segment_id": "SEG-001",
+  "receipt": "1909c39ac453c6b9593c97f7421a531515dc6636942a74a7224b072cf3007b9f",
+  "metadata": [
+    {
+      "id": "CG-02A92AA8BC447942",
+      "platform": "chatgpt",
+      "title": {
+        "input": "Нэр 1 \"🙂\"\t\b\f\u0000 password=\"fixture-title-1\"",
+        "spans": [
+          [
+            24,
+            39
+          ]
+        ],
+        "checks": [
+          [
+            "7e823576f842206b0971ecf28bf0c3f297d23e05c2ecc3533197214ddef5f958",
+            false
+          ]
+        ],
+        "masked": "Нэр 1 \"🙂\"\t\b\f\u0000 password=\"***************\""
+      },
+      "models": [
+        {
+          "input": "fixture",
+          "spans": [],
+          "checks": [
+            [
+              "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+              false
+            ]
+          ],
+          "masked": "fixture"
+        },
+        {
+          "input": "password = 'fixture-model-утга'",
+          "spans": [
+            [
+              12,
+              30
+            ]
+          ],
+          "checks": [
+            [
+              "e7d96ad5f7c5a28e566a6791ad88e7426cf3fa540b22132511db523fca3f7df5",
+              false
+            ]
+          ],
+          "masked": "password = '******************'"
+        }
+      ],
+      "created_at": null,
+      "updated_at": null
+    },
+    {
+      "id": "CL-F7CDA46C62F78712",
+      "platform": "claude",
+      "title": {
+        "input": "Нэр 2 \"🙂\"\t\b\f\u0000 password=\"fixture-title-2\"",
+        "spans": [
+          [
+            24,
+            39
+          ]
+        ],
+        "checks": [
+          [
+            "61e7969f66af5b3f575186a72db35dd0972f72d6d225651ddfcecf1c8ea70a06",
+            false
+          ]
+        ],
+        "masked": "Нэр 2 \"🙂\"\t\b\f\u0000 password=\"***************\""
+      },
+      "models": [
+        {
+          "input": "fixture",
+          "spans": [],
+          "checks": [
+            [
+              "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+              false
+            ]
+          ],
+          "masked": "fixture"
+        },
+        {
+          "input": "password = 'fixture-model-утга'",
+          "spans": [
+            [
+              12,
+              30
+            ]
+          ],
+          "checks": [
+            [
+              "e7d96ad5f7c5a28e566a6791ad88e7426cf3fa540b22132511db523fca3f7df5",
+              false
+            ]
+          ],
+          "masked": "password = '******************'"
+        }
+      ],
+      "created_at": null,
+      "updated_at": null
+    },
+    {
+      "id": "GM-1648DBFEA02A3DAE",
+      "platform": "gemini",
+      "title": {
+        "input": "Нэр 3 \"🙂\"\t\b\f\u0000 password=\"fixture-title-3\"",
+        "spans": [
+          [
+            24,
+            39
+          ]
+        ],
+        "checks": [
+          [
+            "dcf061e9160b89378ed8fef4dcfdff1bc52dc36f87b129da068edfcce635d67b",
+            false
+          ]
+        ],
+        "masked": "Нэр 3 \"🙂\"\t\b\f\u0000 password=\"***************\""
+      },
+      "models": [
+        {
+          "input": "fixture",
+          "spans": [],
+          "checks": [
+            [
+              "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+              false
+            ]
+          ],
+          "masked": "fixture"
+        },
+        {
+          "input": "password = 'fixture-model-утга'",
+          "spans": [
+            [
+              12,
+              30
+            ]
+          ],
+          "checks": [
+            [
+              "e7d96ad5f7c5a28e566a6791ad88e7426cf3fa540b22132511db523fca3f7df5",
+              false
+            ]
+          ],
+          "masked": "password = '******************'"
+        }
+      ],
+      "created_at": null,
+      "updated_at": null
+    },
+    {
+      "id": "CX-8D08F83640A7339E",
+      "platform": "codex",
+      "title": {
+        "input": "Нэр 4 \"🙂\"\t\b\f\u0000 password=\"fixture-title-4\"",
+        "spans": [
+          [
+            24,
+            39
+          ]
+        ],
+        "checks": [
+          [
+            "cb88d0a042acb994e6b7974144a1024c1343e6c2d1a4bed86f402d78cd969c67",
+            false
+          ]
+        ],
+        "masked": "Нэр 4 \"🙂\"\t\b\f\u0000 password=\"***************\""
+      },
+      "models": [
+        {
+          "input": "fixture",
+          "spans": [],
+          "checks": [
+            [
+              "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+              false
+            ]
+          ],
+          "masked": "fixture"
+        },
+        {
+          "input": "password = 'fixture-model-утга'",
+          "spans": [
+            [
+              12,
+              30
+            ]
+          ],
+          "checks": [
+            [
+              "e7d96ad5f7c5a28e566a6791ad88e7426cf3fa540b22132511db523fca3f7df5",
+              false
+            ]
+          ],
+          "masked": "password = '******************'"
+        }
+      ],
+      "created_at": null,
+      "updated_at": null
+    },
+    {
+      "id": "OC-1E793682E3E8D2E6",
+      "platform": "opencode",
+      "title": {
+        "input": "Нэр 5 \"🙂\"\t\b\f\u0000 password=\"fixture-title-5\"",
+        "spans": [
+          [
+            24,
+            39
+          ]
+        ],
+        "checks": [
+          [
+            "cfc2dc8b414ee3885c31ce24233df225087dd7ee538a151b77b5143aaf24fbc3",
+            false
+          ]
+        ],
+        "masked": "Нэр 5 \"🙂\"\t\b\f\u0000 password=\"***************\""
+      },
+      "models": [
+        {
+          "input": "fixture",
+          "spans": [],
+          "checks": [
+            [
+              "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+              false
+            ]
+          ],
+          "masked": "fixture"
+        },
+        {
+          "input": "password = 'fixture-model-утга'",
+          "spans": [
+            [
+              12,
+              30
+            ]
+          ],
+          "checks": [
+            [
+              "e7d96ad5f7c5a28e566a6791ad88e7426cf3fa540b22132511db523fca3f7df5",
+              false
+            ]
+          ],
+          "masked": "password = '******************'"
+        }
+      ],
+      "created_at": null,
+      "updated_at": null
+    },
+    {
+      "id": "CV-AF040098AFCE2BE3",
+      "platform": "fixture",
+      "title": {
+        "input": "Нэр 6 \"🙂\"\t\b\f\u0000 password=\"fixture-title-6\"",
+        "spans": [
+          [
+            24,
+            39
+          ]
+        ],
+        "checks": [
+          [
+            "6cfb19db3b1b2f05556e9088259ff0b79e3e77b952db469a4c34c1aee7627cae",
+            false
+          ]
+        ],
+        "masked": "Нэр 6 \"🙂\"\t\b\f\u0000 password=\"***************\""
+      },
+      "models": [
+        {
+          "input": "fixture",
+          "spans": [],
+          "checks": [
+            [
+              "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
+              false
+            ]
+          ],
+          "masked": "fixture"
+        },
+        {
+          "input": "password = 'fixture-model-утга'",
+          "spans": [
+            [
+              12,
+              30
+            ]
+          ],
+          "checks": [
+            [
+              "e7d96ad5f7c5a28e566a6791ad88e7426cf3fa540b22132511db523fca3f7df5",
+              false
+            ]
+          ],
+          "masked": "password = '******************'"
+        }
+      ],
+      "created_at": null,
+      "updated_at": null
+    }
+  ],
+  "messages": [
+    {
+      "conversation_id": "CG-02A92AA8BC447942",
+      "role": "user",
+      "kind": "text",
+      "sequence": 1,
+      "clock": [
+        2,
+        1,
+        1,
+        59
+      ],
+      "legacy_heading": "### CG-02A92AA8BC447942 · 0001 · User · 2026-01-31T17:59:00Z",
+      "body": {
+        "input": "Сайн байна уу? 🙂\r\nHello",
+        "spans": [],
+        "checks": [
+          [
+            "0041f72bc8fbd35999100af5b8b502ea4ba09d94281af3b6021cd538fb976a43",
+            false
+          ]
+        ],
+        "masked": "Сайн байна уу? 🙂\r\nHello"
+      }
+    },
+    {
+      "conversation_id": "CL-F7CDA46C62F78712",
+      "role": "assistant",
+      "kind": "progress",
+      "sequence": 1,
+      "clock": [
+        2,
+        1,
+        3,
+        3
+      ],
+      "legacy_heading": "### CL-F7CDA46C62F78712 · 0001 · Assistant · Progress · 2026-02-01T00:33:30+05:30",
+      "body": {
+        "input": "Progress 🙂\r\npassword = 'fixture-only-далд'\r\nnotes",
+        "spans": [
+          [
+            24,
+            41
+          ]
+        ],
+        "checks": [
+          [
+            "00870dd4a7f55ebb346fe0bb3b2a639ba8a4f79ff5fa17600c15ce0bfb030832",
+            false
+          ]
+        ],
+        "masked": "Progress 🙂\r\npassword = '*****************'\r\nnotes"
+      }
+    },
+    {
+      "conversation_id": "GM-1648DBFEA02A3DAE",
+      "role": "assistant",
+      "kind": "thinking_summary",
+      "sequence": 1,
+      "clock": [
+        7,
+        2,
+        0,
+        0
+      ],
+      "legacy_heading": "### GM-1648DBFEA02A3DAE · 0001 · Assistant · Thinking Summary · 2015-07-01T15:00:00Z",
+      "body": {
+        "input": "Historical timezone",
+        "spans": [],
+        "checks": [
+          [
+            "11fd53aff9dfbb40610d1d8caf503596c1504e4cec0aee945559af1db35c58be",
+            false
+          ]
+        ],
+        "masked": "Historical timezone"
+      }
+    },
+    {
+      "conversation_id": "CX-8D08F83640A7339E",
+      "role": "assistant",
+      "kind": "text",
+      "sequence": 1,
+      "clock": null,
+      "legacy_heading": "### CX-8D08F83640A7339E · 0001 · Assistant · Unknown",
+      "body": {
+        "input": "No timestamp available",
+        "spans": [],
+        "checks": [
+          [
+            "3327cc5392618e5116f92e19ec0aef29020d2eeb7f6ddf2d4e8fe1f0add4ceef",
+            false
+          ]
+        ],
+        "masked": "No timestamp available"
+      }
+    },
+    {
+      "conversation_id": "OC-1E793682E3E8D2E6",
+      "role": "assistant",
+      "kind": "text",
+      "sequence": 1,
+      "clock": null,
+      "legacy_heading": "### OC-1E793682E3E8D2E6 · 0001 · Assistant · 2026-02-01T03:04:00",
+      "body": {
+        "input": "Local time without an offset",
+        "spans": [],
+        "checks": [
+          [
+            "59d15b1f456618596929b3926f6f82f00075ac4be7f651a70f7bdde4a2da9289",
+            false
+          ]
+        ],
+        "masked": "Local time without an offset"
+      }
+    },
+    {
+      "conversation_id": "CV-AF040098AFCE2BE3",
+      "role": "assistant",
+      "kind": "text",
+      "sequence": 1,
+      "clock": null,
+      "legacy_heading": "### CV-AF040098AFCE2BE3 · 0001 · Assistant · Unknown",
+      "body": {
+        "input": "Tabs\t CRLF\r\n NEL LS  ZWSP​ 🙂",
+        "spans": [],
+        "checks": [
+          [
+            "8f6b4957d225115f6e5b690eaa9ad704a53946b3463b4c4b1852023bd8c1d9a4",
+            false
+          ]
+        ],
+        "masked": "Tabs\t CRLF\r\n NEL LS  ZWSP​ 🙂"
+      }
+    }
+  ],
+  "snapshots": {
+    "1": {
+      "markdown": "---\nschema: 1\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: 1909c39ac453c6b9593c97f7421a531515dc6636942a74a7224b072cf3007b9f\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\n## CG-02A92AA8BC447942\n\n```yaml\nconversation_id: \"CG-02A92AA8BC447942\"\nplatform: \"chatgpt\"\ntitle: \"Нэр 1 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CG-02A92AA8BC447942 · 0001 · User · 2026-01-31T17:59:00Z\n\nСайн байна уу? 🙂\r\nHello\n\n---\n\n## CL-F7CDA46C62F78712\n\n```yaml\nconversation_id: \"CL-F7CDA46C62F78712\"\nplatform: \"claude\"\ntitle: \"Нэр 2 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CL-F7CDA46C62F78712 · 0001 · Assistant · Progress · 2026-02-01T00:33:30+05:30\n\nProgress 🙂\r\npassword = '*****************'\r\nnotes\n\n---\n\n## GM-1648DBFEA02A3DAE\n\n```yaml\nconversation_id: \"GM-1648DBFEA02A3DAE\"\nplatform: \"gemini\"\ntitle: \"Нэр 3 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### GM-1648DBFEA02A3DAE · 0001 · Assistant · Thinking Summary · 2015-07-01T15:00:00Z\n\nHistorical timezone\n\n---\n\n## CX-8D08F83640A7339E\n\n```yaml\nconversation_id: \"CX-8D08F83640A7339E\"\nplatform: \"codex\"\ntitle: \"Нэр 4 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CX-8D08F83640A7339E · 0001 · Assistant · Unknown\n\nNo timestamp available\n\n---\n\n## OC-1E793682E3E8D2E6\n\n```yaml\nconversation_id: \"OC-1E793682E3E8D2E6\"\nplatform: \"opencode\"\ntitle: \"Нэр 5 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### OC-1E793682E3E8D2E6 · 0001 · Assistant · 2026-02-01T03:04:00\n\nLocal time without an offset\n\n---\n\n## CV-AF040098AFCE2BE3\n\n```yaml\nconversation_id: \"CV-AF040098AFCE2BE3\"\nplatform: \"fixture\"\ntitle: \"Нэр 6 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### CV-AF040098AFCE2BE3 · 0001 · Assistant · Unknown\n\nTabs\t CRLF\r\n NEL LS  ZWSP​ 🙂\n\n---\n",
+      "sha256": "9cc93707fe20ac65b6e6f0ae6df6bbbf6c9a06f7ba2dec9c9e8cb4e908026985"
+    },
+    "2": {
+      "markdown": "---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: 1909c39ac453c6b9593c97f7421a531515dc6636942a74a7224b072cf3007b9f\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\n## CG-02A92AA8BC447942\n\n```yaml\nconversation_id: \"CG-02A92AA8BC447942\"\nplatform: \"chatgpt\"\ntitle: \"Нэр 1 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### User | 02-01 01:59\n\nСайн байна уу? 🙂\r\nHello\n\n## CL-F7CDA46C62F78712\n\n```yaml\nconversation_id: \"CL-F7CDA46C62F78712\"\nplatform: \"claude\"\ntitle: \"Нэр 2 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Claude Progress | 02-01 03:03\n\nProgress 🙂\r\npassword = '*****************'\r\nnotes\n\n## GM-1648DBFEA02A3DAE\n\n```yaml\nconversation_id: \"GM-1648DBFEA02A3DAE\"\nplatform: \"gemini\"\ntitle: \"Нэр 3 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Gemini Thinking | 07-02 00:00\n\nHistorical timezone\n\n## CX-8D08F83640A7339E\n\n```yaml\nconversation_id: \"CX-8D08F83640A7339E\"\nplatform: \"codex\"\ntitle: \"Нэр 4 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Codex\n\nNo timestamp available\n\n## OC-1E793682E3E8D2E6\n\n```yaml\nconversation_id: \"OC-1E793682E3E8D2E6\"\nplatform: \"opencode\"\ntitle: \"Нэр 5 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### OpenCode\n\nLocal time without an offset\n\n## CV-AF040098AFCE2BE3\n\n```yaml\nconversation_id: \"CV-AF040098AFCE2BE3\"\nplatform: \"fixture\"\ntitle: \"Нэр 6 \\\"🙂\\\"\\t\\b\\f\\u0000 password=\\\"***************\\\"\"\nmodels: [\"fixture\", \"password = '******************'\"]\ncreated_at: null\nupdated_at: null\n```\n\n### Assistant\n\nTabs\t CRLF\r\n NEL LS  ZWSP​ 🙂\n",
+      "sha256": "67c01622feade75f828c4104bcf0715e94c5e8b4e9cc2d74e60813633f415c99"
+    }
+  }
+}

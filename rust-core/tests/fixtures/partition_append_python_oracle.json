@@ -1,0 +1,411 @@
+[
+  {
+    "name": "backfill_keeps_old_slots_and_creates_fresh_part",
+    "limits": [
+      8,
+      10,
+      3
+    ],
+    "active": 1,
+    "existing": [
+      [
+        1,
+        1,
+        3,
+        2,
+        "fixture-0\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ],
+      [
+        2,
+        2,
+        1,
+        1,
+        "fixture-1\u200b"
+      ],
+      [
+        3,
+        1,
+        2,
+        2,
+        "fixture-2\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "pending": [
+      [
+        4,
+        1,
+        1,
+        1,
+        "fixture-3\u200b"
+      ],
+      [
+        5,
+        2,
+        2,
+        2,
+        "fixture-4\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ],
+      [
+        6,
+        3,
+        1,
+        2,
+        "fixture-5\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "result": {
+      "continued": {
+        "words": 8,
+        "sealed": true,
+        "append": [
+          0,
+          1
+        ],
+        "render_order": [
+          [
+            "pending",
+            0
+          ],
+          [
+            "existing",
+            1
+          ],
+          [
+            "existing",
+            2
+          ],
+          [
+            "existing",
+            0
+          ],
+          [
+            "pending",
+            1
+          ]
+        ]
+      },
+      "fresh": [
+        {
+          "words": 2,
+          "sealed": false,
+          "membership": [
+            2
+          ],
+          "render_order": [
+            2
+          ]
+        }
+      ],
+      "deferred": [],
+      "budget_exhausted": false,
+      "budget_error_after_zero_assignments": false
+    }
+  },
+  {
+    "name": "budget_exhausted_seals_existing_without_an_assignment",
+    "limits": [
+      3,
+      5,
+      2
+    ],
+    "active": 2,
+    "existing": [
+      [
+        2,
+        2,
+        1,
+        3,
+        "fixture-1\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "pending": [
+      [
+        3,
+        3,
+        1,
+        2,
+        "fixture-2\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "result": {
+      "continued": {
+        "words": 3,
+        "sealed": true,
+        "append": [],
+        "render_order": [
+          [
+            "existing",
+            0
+          ]
+        ]
+      },
+      "fresh": [],
+      "deferred": [
+        0
+      ],
+      "budget_exhausted": true,
+      "budget_error_after_zero_assignments": true
+    }
+  },
+  {
+    "name": "capacity_defers_only_the_tail_after_an_existing_append",
+    "limits": [
+      6,
+      8,
+      2
+    ],
+    "active": 2,
+    "existing": [
+      [
+        2,
+        2,
+        3,
+        4,
+        "fixture-1\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "pending": [
+      [
+        3,
+        2,
+        2,
+        2,
+        "fixture-2\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ],
+      [
+        4,
+        2,
+        1,
+        1,
+        "fixture-3\u200b"
+      ]
+    ],
+    "result": {
+      "continued": {
+        "words": 6,
+        "sealed": true,
+        "append": [
+          0
+        ],
+        "render_order": [
+          [
+            "pending",
+            0
+          ],
+          [
+            "existing",
+            0
+          ]
+        ]
+      },
+      "fresh": [],
+      "deferred": [
+        1
+      ],
+      "budget_exhausted": true,
+      "budget_error_after_zero_assignments": false
+    }
+  },
+  {
+    "name": "zero_word_open_accepts_one_over_target_body",
+    "limits": [
+      3,
+      6,
+      3
+    ],
+    "active": 1,
+    "existing": [
+      [
+        1,
+        1,
+        2,
+        0,
+        "\r\n\t\u2003\u001c"
+      ]
+    ],
+    "pending": [
+      [
+        2,
+        1,
+        1,
+        4,
+        "fixture-1\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ],
+      [
+        3,
+        2,
+        1,
+        1,
+        "fixture-2\u200b"
+      ],
+      [
+        4,
+        3,
+        1,
+        3,
+        "fixture-3\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "result": {
+      "continued": {
+        "words": 4,
+        "sealed": true,
+        "append": [
+          0
+        ],
+        "render_order": [
+          [
+            "pending",
+            0
+          ],
+          [
+            "existing",
+            0
+          ]
+        ]
+      },
+      "fresh": [
+        {
+          "words": 1,
+          "sealed": true,
+          "membership": [
+            1
+          ],
+          "render_order": [
+            1
+          ]
+        },
+        {
+          "words": 3,
+          "sealed": false,
+          "membership": [
+            2
+          ],
+          "render_order": [
+            2
+          ]
+        }
+      ],
+      "deferred": [],
+      "budget_exhausted": false,
+      "budget_error_after_zero_assignments": false
+    }
+  },
+  {
+    "name": "zero_pending_keeps_the_existing_open",
+    "limits": [
+      4,
+      6,
+      3
+    ],
+    "active": 2,
+    "existing": [
+      [
+        2,
+        2,
+        1,
+        2,
+        "fixture-1\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "pending": [],
+    "result": {
+      "continued": {
+        "words": 2,
+        "sealed": false,
+        "append": [],
+        "render_order": [
+          [
+            "existing",
+            0
+          ]
+        ]
+      },
+      "fresh": [],
+      "deferred": [],
+      "budget_exhausted": false,
+      "budget_error_after_zero_assignments": false
+    }
+  },
+  {
+    "name": "fresh_slot_after_old_seal_can_be_sealed_on_exhaustion",
+    "limits": [
+      3,
+      6,
+      3
+    ],
+    "active": 1,
+    "existing": [
+      [
+        1,
+        1,
+        1,
+        3,
+        "fixture-0\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "pending": [
+      [
+        2,
+        2,
+        1,
+        3,
+        "fixture-1\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ],
+      [
+        3,
+        2,
+        2,
+        3,
+        "fixture-2\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ],
+      [
+        4,
+        1,
+        2,
+        2,
+        "fixture-3\u200b\r\n\u2003\u001c\u0085\u000b\u041c\u043e\u043d\u0433\u043e\u043b"
+      ]
+    ],
+    "result": {
+      "continued": {
+        "words": 3,
+        "sealed": true,
+        "append": [],
+        "render_order": [
+          [
+            "existing",
+            0
+          ]
+        ]
+      },
+      "fresh": [
+        {
+          "words": 3,
+          "sealed": true,
+          "membership": [
+            0
+          ],
+          "render_order": [
+            0
+          ]
+        },
+        {
+          "words": 3,
+          "sealed": true,
+          "membership": [
+            1
+          ],
+          "render_order": [
+            1
+          ]
+        }
+      ],
+      "deferred": [
+        2
+      ],
+      "budget_exhausted": true,
+      "budget_error_after_zero_assignments": false
+    }
+  }
+]

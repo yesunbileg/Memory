@@ -1,0 +1,329 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the verified Rust toolchain
+        run: |
+          version="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$version"
+          rustup toolchain install "$version" --profile minimal --component rustfmt --no-self-update
+          cargo --version
+      - name: Check and test the Rust archive core
+        run: |
+          cargo fmt --manifest-path rust-core/Cargo.toml --check
+          cargo test --locked --manifest-path rust-core/Cargo.toml
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify opt-in Rust CLI, MCP SDK and terminal PTY
+        run: |
+          cargo build --locked --release --manifest-path rust-core/Cargo.toml
+          cargo test --locked --manifest-path rust-core/inventory-ffi/Cargo.toml
+          cargo build --locked --release --manifest-path rust-core/inventory-ffi/Cargo.toml
+          uv sync --frozen --python 3.12
+          AI_MEMORY_PYTHON_ORACLE_BIN="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test browser_randomized_normalization
+          export AI_MEMORY_RUST_TEST_BIN="$PWD/rust-core/target/release/memory-rust-catalog"
+          export AI_MEMORY_RUST_NATIVE_TEST_BIN="$PWD/rust-core/target/release/memory-rust-cli"
+          export AI_MEMORY_RUST_MCP_TEST_BIN="$PWD/rust-core/target/release/memory-rust-mcp"
+          export AI_MEMORY_RUST_TERMINAL_TEST_BIN="$PWD/rust-core/target/release/memory-rust-terminal"
+          export AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN="$PWD/rust-core/target/release/memory-rust-sync-clock"
+          export AI_MEMORY_RUST_SYNC_TEST_BIN="$PWD/rust-core/target/release/memory-rust-sync-advisory"
+          export AI_MEMORY_RUST_IMPORT_TEST_BIN="$PWD/rust-core/target/release/memory-rust-detached-import"
+          export AI_MEMORY_RUST_PROGRESS_TEST_BIN="$PWD/rust-core/target/release/memory-rust-progress"
+          export AI_MEMORY_RUST_NATIVE_DISCOVERY_TEST_BIN="$PWD/rust-core/target/release/memory-rust-native-discovery"
+          export AI_MEMORY_RUST_CODEX_FIRST_TEST_BIN="$PWD/rust-core/target/release/memory-rust-codex-first"
+          export MEMORY_RUST_MASK_SHAPE_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_YAML_GUARD_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_PEM_GUARD_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_PROVIDER_GUARD_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_GOOGLE_COOKIE_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_QUERY_BATCH_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_ENV_PROFILE_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_JSON_PROFILE_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_YAML_PROFILE_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_MIXED_PROFILES_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_PROVIDER_URL_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_ASSIGNMENT_MASK_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_ENTROPY_PROOF_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_PEM_TEST_BINARY="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN"
+          export MEMORY_RUST_INVENTORY_FFI_TEST_LIB="$PWD/rust-core/inventory-ffi/target/release/libmemory_rust_inventory.so"
+          .venv/bin/python -m pytest -q \
+            tests/test_rust_catalog_cli_e2e.py tests/test_rust_mcp_snapshot_sdk.py \
+            tests/test_rust_mcp_status_sdk.py tests/test_rust_mcp_protocol_replay.py \
+            tests/test_rust_mcp_list_cursor.py \
+            tests/test_rust_terminal_preview.py tests/test_rust_sync_plan_e2e.py \
+            tests/test_rust_import_copy_e2e.py tests/test_rust_message_page_e2e.py \
+            tests/test_archive_cli_writer_handoff.py tests/test_archive_writer_admission.py \
+            tests/test_rust_sync_retry_live.py tests/test_rust_mcp_gateway.py \
+            tests/test_tui_rust_progress.py tests/test_rust_native_default.py \
+            tests/test_rust_sync_holds.py tests/test_rust_live_sync_clock.py \
+            tests/test_native_wheel_build_helper.py tests/test_rust_status_cli_parity.py \
+            tests/test_managed_rust_status_route.py tests/test_bundled_sync_cleanup.py \
+            tests/test_bundled_sync_reconcile.py tests/test_bundled_inventory_readiness.py \
+            tests/test_rust_mcp_protected_live_status.py \
+            tests/test_rust_mcp_protected_offline_replay.py tests/test_rust_terminal_archive_commands.py \
+            tests/test_bundled_archive_commands.py tests/test_bundled_mcp_local.py \
+            tests/test_bundled_mask_shape.py tests/test_bundled_sync_queue_order.py \
+            tests/test_rust_browser_native_host.py tests/test_rust_terminal_live_archive.py \
+            tests/test_bundled_tui_transcript.py tests/test_bundled_outbound_render.py \
+            tests/test_bundled_mcp_headings.py tests/test_bundled_yaml_guard.py \
+            tests/test_bundled_sync_dispatch_journal.py tests/test_isolated_browser_writer.py \
+            tests/test_bundled_inventory_journal.py tests/test_bundled_pem_guard.py \
+            tests/test_rust_mcp_stdio_relay.py tests/test_bundled_tui_provider_view.py \
+            tests/test_bundled_provider_guard.py tests/test_bundled_segment_assign.py \
+            tests/test_bundled_provider_mask.py \
+            tests/test_enrolled_browser_writer.py tests/test_bundled_sync_finish_cleanup.py \
+            tests/test_bundled_sync_register_upload.py tests/test_bundled_sync_link_ready.py \
+            tests/test_bundled_google_cookie_guard.py tests/test_bundled_google_cookie_mask.py \
+            tests/test_tui_help_frame.py tests/test_tui_inline_reader.py tests/test_tui_provider_picker.py \
+            tests/test_bundled_docs_confirm_write.py tests/test_bundled_docs_claim_pending.py \
+            tests/test_bundled_docs_claim_endpoint.py \
+            tests/test_bundled_docs_finish_link.py \
+            tests/test_bundled_docs_finish_create.py \
+            tests/test_bundled_sync_supersede_unsent.py tests/test_mcp_no_isolated_compatibility.py \
+            tests/test_bundled_provider_cookie_batch.py \
+            tests/test_outbound_mask_replay.py tests/test_tui_sync_frame.py \
+            tests/test_tui_archive_picker.py tests/test_rust_mcp_citation_worker.py \
+            tests/test_mcp_local_read_worker.py tests/test_bundled_inventory_warm.py \
+            tests/test_inventory_inprocess.py tests/test_bundled_query_mask_batch.py \
+            tests/test_bundled_env_profile.py tests/test_bundled_json_profile.py \
+            tests/test_bundled_yaml_profile.py \
+            tests/test_bundled_mixed_profiles.py \
+            tests/test_bundled_provider_url_batch.py tests/test_bundled_sync_append_fresh.py \
+            tests/test_bundled_assignment_mask.py tests/test_bundled_markdown_claim_lifecycle.py \
+            tests/test_bundled_markdown_claim_batch.py tests/test_inventory_inprocess_retained.py \
+            tests/test_inventory_inprocess_dispatch.py tests/test_inventory_inprocess_holds.py \
+            tests/test_bundled_pem_mask.py tests/test_bundled_entropy_proof.py
+          AI_MEMORY_BUILD_NATIVE_COMMAND=1 \
+            AI_MEMORY_BUILD_NATIVE_MEM=1 \
+            AI_MEMORY_BUILD_NATIVE_CODEX_FIRST="$AI_MEMORY_RUST_CODEX_FIRST_TEST_BIN" \
+            AI_MEMORY_BUILD_SYNC_CLOCK="$AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN" \
+            AI_MEMORY_BUILD_NATIVE_CLI="$AI_MEMORY_RUST_NATIVE_TEST_BIN" \
+            AI_MEMORY_BUILD_NATIVE_MCP="$AI_MEMORY_RUST_MCP_TEST_BIN" \
+            AI_MEMORY_BUILD_NATIVE_HOST="$AI_MEMORY_RUST_NATIVE_DISCOVERY_TEST_BIN" \
+            AI_MEMORY_BUILD_NATIVE_TERMINAL="$AI_MEMORY_RUST_TERMINAL_TEST_BIN" \
+            AI_MEMORY_BUILD_NATIVE_INVENTORY_LIB="$MEMORY_RUST_INVENTORY_FFI_TEST_LIB" \
+            uv build --wheel --out-dir "$RUNNER_TEMP/native-sync"
+          uv venv --python 3.12 "$RUNNER_TEMP/native-sync/testenv"
+          uv export --frozen --extra tui --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/native-sync/requirements.txt"
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/native-sync/base-requirements.txt"
+          uv pip sync --python "$RUNNER_TEMP/native-sync/testenv/bin/python" --require-hashes "$RUNNER_TEMP/native-sync/requirements.txt"
+          uv pip install --link-mode copy --python "$RUNNER_TEMP/native-sync/testenv/bin/python" --no-deps "$RUNNER_TEMP"/native-sync/*.whl
+          uv venv --python 3.12 "$RUNNER_TEMP/native-sync/baseenv"
+          uv pip sync --python "$RUNNER_TEMP/native-sync/baseenv/bin/python" --require-hashes "$RUNNER_TEMP/native-sync/base-requirements.txt"
+          uv pip install --python "$RUNNER_TEMP/native-sync/baseenv/bin/python" --no-deps "$RUNNER_TEMP"/native-sync/*.whl
+          cd "$RUNNER_TEMP/native-sync"
+          AI_MEMORY_REQUIRE_BUNDLED_SYNC=1 testenv/bin/python -m pytest \
+            "$GITHUB_WORKSPACE/tests/test_rust_live_sync_clock.py" -k installed_on_default_path
+          AI_MEMORY_REQUIRE_BUNDLED_SYNC=1 testenv/bin/python -m pytest -q \
+            "$GITHUB_WORKSPACE/tests/test_bundled_inventory_readiness.py" \
+            "$GITHUB_WORKSPACE/tests/test_bundled_sync_reconcile.py"
+          testenv/bin/python -c 'from ai_memory.rust_sync_inventory_inprocess import _planner; assert _planner() is not None'
+          AI_MEMORY_REQUIRE_BUNDLED_RUNTIME=1 testenv/bin/python -m pytest -q \
+            "$GITHUB_WORKSPACE/tests/test_bundled_archive_commands.py" -k installed_wheel
+          AI_MEMORY_INSTALLED_MEM_BIN="$RUNNER_TEMP/native-sync/testenv/bin/mem" \
+            AI_MEMORY_BASE_ONLY_MEM_BIN="$RUNNER_TEMP/native-sync/baseenv/bin/mem" \
+            AI_MEMORY_NATIVE_ONLY_MEM_BIN="$RUNNER_TEMP/native-sync/baseenv/bin/mem" \
+            AI_MEMORY_RUST_MCP_WHEEL_PYTHON="$RUNNER_TEMP/native-sync/testenv/bin/python" \
+            testenv/bin/python -m pytest -q "$GITHUB_WORKSPACE/tests/test_installed_mem_wheel.py" \
+            "$GITHUB_WORKSPACE/tests/test_rust_mcp_stdio_relay.py" \
+            "$GITHUB_WORKSPACE/tests/test_mem_launcher.py"
+          AI_MEMORY_REQUIRE_NATIVE_COMMAND=1 AI_MEMORY_REQUIRE_BUNDLED_RUNTIME=1 testenv/bin/python -m pytest -q \
+            "$GITHUB_WORKSPACE/tests/test_installed_native_command.py"
+          cd "$GITHUB_WORKSPACE"
+          install -d -m 700 "$RUNNER_TEMP/private-memory-fixtures"
+          export TMPDIR="$RUNNER_TEMP/private-memory-fixtures"
+          uv build --wheel --out-dir "$RUNNER_TEMP/portable-codex"
+          uv venv --python 3.12 "$RUNNER_TEMP/portable-codex/venv"
+          uv pip sync --python "$RUNNER_TEMP/portable-codex/venv/bin/python" --require-hashes "$RUNNER_TEMP/native-sync/base-requirements.txt"
+          uv pip install --link-mode copy --python "$RUNNER_TEMP/portable-codex/venv/bin/python" --no-deps "$RUNNER_TEMP"/portable-codex/*.whl
+          .venv/bin/python scripts/check_wheel_codex_first_collect.py \
+            "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+            "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" \
+            --work-parent "$TMPDIR"
+          PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_collect.py \
+            "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+            "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR"
+          PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_codex_scoped_local.py \
+            "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+            "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR"
+          PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_codex_scoped_local.py \
+            "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+            "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --configured --work-parent "$TMPDIR"
+          for platform in opencode codex; do
+            PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_configured_local.py \
+              "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+              "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
+              --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR" \
+              --platform "$platform"
+          done
+          for version in 1 2; do
+            PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_configured_local.py \
+              "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+              "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
+              --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR" \
+              --multi-profile --sqlite-version "$version"
+          done
+          PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_opencode_large_donor.py \
+            "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+            "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory" \
+            --audit-command "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory-python" --work-parent "$TMPDIR"
+          PYTHONPATH="$PWD/src" .venv/bin/python scripts/check_wheel_local_lifecycle_hook.py \
+            "$RUNNER_TEMP/native-sync/testenv/bin/ai-memory" \
+            "$RUNNER_TEMP/portable-codex/venv/bin/ai-memory"
+          AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --lib \
+            ordinary_opencode_cli_reuses_rust_receipt_without_reparse -- --ignored
+          AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test import_resume \
+            sqlite_database_stamps_match_python_and_drive_pinned_checkpoint_decisions -- --ignored --exact
+          AI_MEMORY_IMPORT_RESUME_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test detached_browser_receipt \
+            browser_receipts_and_rows_match_python_save_packet -- --ignored --exact
+          AI_MEMORY_MCP_CITATION_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test mcp_citation_candidate \
+            rust_projection_matches_citations_and_refusals_from_real_stdio_sdk -- --ignored --exact
+          AI_MEMORY_DOCS_PLAN_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test docs_reconcile_plan \
+            docs_candidate_plan_matches_pinned_python_oracle -- --ignored --exact
+          AI_MEMORY_SYNC_CLEANUP_TEST_PYTHON="$PWD/.venv/bin/python" \
+            cargo test --locked --manifest-path rust-core/Cargo.toml --test sync_cleanup_replay \
+            replay_production_cleanup_with_fake_provider -- --ignored --exact
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: ai-memory-native-wheel-linux-x86_64
+          path: ${{ runner.temp }}/native-sync/*.whl
+          if-no-files-found: error
+      - name: Stage verified Linux Rust executables
+        run: |
+          .venv/bin/python scripts/stage_rust_runtime.py \
+            --bin-dir rust-core/target/release \
+            --output "$RUNNER_TEMP/ai-memory-rust-runtime.tar" \
+            --commit "$(git rev-parse HEAD)" --rust-version "$(rustc --version)"
+          bundle="$RUNNER_TEMP/ai-memory-rust-runtime.tar"
+          pin="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
+          .venv/bin/python scripts/smoke_rust_runtime_install.py \
+            --bundle "$bundle" --sha256 "$pin" --commit "$(git rev-parse HEAD)"
+          printf 'Verified Rust runtime tar SHA-256: `%s`\n' "$pin" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: ai-memory-rust-runtime-linux-x86_64
+          path: ${{ runner.temp }}/ai-memory-rust-runtime.tar
+          if-no-files-found: error
+
+      - name: Stage and verify the managed native CLI runtime
+        run: |
+          commit="$(git rev-parse HEAD)"
+          bundle="$RUNNER_TEMP/ai-memory-rust-runtime-v2.tar"
+          .venv/bin/python scripts/stage_rust_runtime.py --format-version 2 \
+            --bin-dir rust-core/target/release --output "$bundle" \
+            --commit "$commit" --rust-version "$(rustc --version)"
+          pin="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
+          .venv/bin/python scripts/smoke_rust_runtime_install.py \
+            --bundle "$bundle" --sha256 "$pin" --commit "$commit"
+          printf 'Verified managed runtime commit: `%s`; tar SHA-256: `%s`\n' "$commit" "$pin" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: ai-memory-rust-runtime-v2-linux-x86_64
+          path: ${{ runner.temp }}/ai-memory-rust-runtime-v2.tar
+          if-no-files-found: error
+
+  rust-msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the minimum Rust version (1.85.0)
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal --no-self-update
+          cargo +1.85.0 check --locked --all-targets --manifest-path rust-core/Cargo.toml
+          cargo +1.85.0 check --locked --all-targets --manifest-path rust-core/inventory-ffi/Cargo.toml
+
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: uv sync --frozen --python 3.12 --extra login
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run format:check
+      - name: Ruff, pytest and Node offline tests
+        run: uv run --frozen --extra login python scripts/check.py
+      - name: Install locked Playwright Chromium
+        run: |
+          .venv/bin/python -m playwright install --with-deps chromium
+          .venv/bin/python - <<'PY' >> "$GITHUB_ENV"
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print(f"CHROMIUM={p.chromium.executable_path}")
+          PY
+      - name: Chromium pages with a synthetic Chrome API bridge
+        run: .venv/bin/python scripts/extension_ui_check.py --browser-executable "$CHROMIUM"
+      - name: Installed MV3 extension toolbar in Chromium
+        run: xvfb-run -a .venv/bin/python scripts/extension_toolbar_check.py --browser-executable "$CHROMIUM"
+      - name: Build the normal Linux native wheel, portable source and unpacked-extension ZIP
+        run: |
+          version="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$version"
+          rustup toolchain install "$version" --profile minimal --component rustfmt --no-self-update
+          bash scripts/build_linux_wheel.sh "$PWD/dist"
+          uv build --sdist
+          .venv/bin/python scripts/package_extension.py
+      - name: Install wheel into a fresh environment and call real stdio MCP outside checkout
+        run: |
+          uv export --frozen --no-dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/runtime.txt"
+          uv venv --python 3.12 "$RUNNER_TEMP/wheel"
+          uv pip sync --python "$RUNNER_TEMP/wheel/bin/python" --require-hashes "$RUNNER_TEMP/runtime.txt"
+          uv pip install --link-mode copy --python "$RUNNER_TEMP/wheel/bin/python" --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          test "$(wheel/bin/ai-memory --native-launcher-protocol)" = ai-memory-native-launcher-v3
+          test "$(wheel/bin/mem --mem-native-launcher-protocol)" = memory-rust-mem-launcher-v1
+          wheel/bin/python -c 'from ai_memory.rust_sync_inventory_inprocess import _planner; assert _planner() is not None'
+          wheel/bin/ai-memory demo --output wheel-demo
+          wheel/bin/python "$GITHUB_WORKSPACE/scripts/mcp_smoke.py" --db wheel-demo/conversations.sqlite
+      - name: Enforce new ZIP version and record same-run artifact provenance
+        env:
+          PREVIOUS: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          args=()
+          if [[ -n "$PREVIOUS" && "$PREVIOUS" != 0000000000000000000000000000000000000000 ]]; then
+            git worktree add --detach "$RUNNER_TEMP/previous" "$PREVIOUS"
+            .venv/bin/python "$RUNNER_TEMP/previous/scripts/package_extension.py" --output "$RUNNER_TEMP/previous.zip"
+            args+=(--previous-extension "$RUNNER_TEMP/previous.zip")
+          fi
+          .venv/bin/python scripts/release_record.py "${args[@]}" > dist/verification.json
+          cat dist/verification.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-memory-build
+          path: dist/*

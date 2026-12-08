@@ -1,0 +1,23 @@
+[
+  ["dashboard", "Хяналтын самбар", "Receiver, NotebookLM, pipeline, үйл явдал", "Санах ой"],
+  ["chats", "Чатуудын архив", "Архивын чат хайж унших", "Санах ой"],
+  ["reader", "Бүтэн дэлгэцийн уншигч", "Сонгосон архивын чатыг бүтэн дэлгэцээр унших", "Санах ой"],
+  ["sources", "Ишлэлүүд", "Хариултын эх мессежийг нээх", "Санах ой"],
+  ["chatgpt", "ChatGPT чатууд", "ChatGPT-ийн чатуудын tab", "Provider"],
+  ["claude", "Claude чатууд", "Claude-ийн чатуудын tab", "Provider"],
+  ["gemini", "Gemini чатууд", "Gemini-ийн чатуудын tab", "Provider"],
+  ["codex", "Codex чатууд", "Codex-ийн чатуудын tab", "Provider"],
+  ["opencode", "OpenCode чатууд", "OpenCode-ийн чатуудын tab", "Provider"],
+  ["provider", "Provider сонгох", "Архивын шүүлтүүр", "Provider"],
+  ["connect", "Холболт", "Extension, Google Docs, NotebookLM", "Холболт"],
+  ["setup", "NotebookLM тохируулах", "Notebook үүсгэх эсвэл бэлэн notebook холбох", "Холболт"],
+  ["login", "Google-д нэвтрэх", "NotebookLM ба Docs-д нэг Brave нэвтрэлт ашиглах", "Холболт"],
+  ["docs-connect", "Google Docs холбох", "Brave-ийн Docs нэвтрэлтийг ашиглах", "Холболт"],
+  ["check", "Холболт шалгах", "Алхам алхмаар шалгана", "Холболт"],
+  ["flow", "Ажлын урсгал", "Архиваас NotebookLM хүрэх урсгал", "Санах ой"],
+  ["sync", "Архив sync хийх", "Архивын өөрчлөлтийг NotebookLM рүү илгээнэ", "Sync"],
+  ["auto", "Автомат sync", "Архивын өөрчлөлтийг илгээнэ · /auto on|off", "Sync"],
+  ["stop", "Ажил зогсоох", "Идэвхтэй sync, шалгалт эсвэл асуултыг зогсоох", "Sync"],
+  ["help", "Тусламж", "Товчлуур, командууд", "Систем"],
+  ["exit", "Гарах", "mem-ээс гарна", "Систем"]
+]

@@ -1,0 +1,268 @@
+{
+  "input": [
+    {
+      "platform": "chatgpt",
+      "account": "fixture/account",
+      "external_id": "one",
+      "title": "\u041c\u043e\u043d\u0433\u043e\u043b \u043d\u044d\u0440 \ud83e\uddea",
+      "project": "file:///tmp/fixture",
+      "models": [
+        "model-\u03b2",
+        "model-\u03be"
+      ],
+      "created_at": "2025-01-01T00:00:00.000Z",
+      "updated_at": "2025-01-01T00:00:09.000Z",
+      "source_url": "https://example.invalid/a",
+      "messages": [
+        {
+          "native_id": "native/\u03b1",
+          "sequence": 1,
+          "role": "user",
+          "kind": "text",
+          "text": " \u0423\u0442\u0433\u0430\r\n\ud83d\ude42\u0000\u001f ",
+          "timestamp": "2025-01-01T00:00:00.123Z",
+          "model": "model-\u03b2"
+        },
+        {
+          "native_id": "native/\u03b2",
+          "sequence": 2,
+          "role": "assistant",
+          "kind": "text",
+          "text": "No clock for this row unless conversation supplies one",
+          "timestamp": null
+        },
+        {
+          "native_id": "native/g:thinking_summary:0",
+          "sequence": 3,
+          "role": "assistant",
+          "kind": "thinking_summary",
+          "text": "\u0418\u043b \u0442\u043e\u0439\u043c",
+          "timestamp": null,
+          "updated_at": "2025-01-01T00:00:03.456Z",
+          "model": "model-\u03be"
+        },
+        {
+          "native_id": "native/g",
+          "sequence": 4,
+          "role": "assistant",
+          "kind": "text",
+          "text": "\n  Reply",
+          "timestamp": null,
+          "updated_at": "2025-01-01T00:00:03.456Z",
+          "model": "model-\u03be"
+        }
+      ]
+    },
+    {
+      "platform": "chatgpt",
+      "account": "fixture/account",
+      "external_id": "two",
+      "title": "\u041c\u043e\u043d\u0433\u043e\u043b \u043d\u044d\u0440 \ud83e\uddea",
+      "project": "file:///tmp/fixture",
+      "models": [
+        "model-\u03b2",
+        "model-\u03be"
+      ],
+      "created_at": "2025-01-01T00:00:00.000Z",
+      "updated_at": null,
+      "source_url": "https://example.invalid/a",
+      "messages": [
+        {
+          "native_id": "native/\u03b1",
+          "sequence": 1,
+          "role": "user",
+          "kind": "text",
+          "text": " \u0423\u0442\u0433\u0430\r\n\ud83d\ude42\u0000\u001f ",
+          "timestamp": "2025-01-01T00:00:00.123Z",
+          "model": "model-\u03b2"
+        },
+        {
+          "native_id": "native/\u03b2",
+          "sequence": 2,
+          "role": "assistant",
+          "kind": "text",
+          "text": "No clock for this row unless conversation supplies one",
+          "timestamp": null
+        },
+        {
+          "native_id": "native/g:thinking_summary:0",
+          "sequence": 3,
+          "role": "assistant",
+          "kind": "thinking_summary",
+          "text": "\u0418\u043b \u0442\u043e\u0439\u043c",
+          "timestamp": null,
+          "updated_at": "2025-01-01T00:00:03.456Z",
+          "model": "model-\u03be"
+        },
+        {
+          "native_id": "native/g",
+          "sequence": 4,
+          "role": "assistant",
+          "kind": "text",
+          "text": "\n  Reply",
+          "timestamp": null,
+          "updated_at": "2025-01-01T00:00:03.456Z",
+          "model": "model-\u03be"
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "conversations": [
+      [
+        "CG-2B70C9584C36E6C3",
+        "two",
+        "chatgpt",
+        "fixture/account",
+        "\u041c\u043e\u043d\u0433\u043e\u043b \u043d\u044d\u0440 \ud83e\uddea",
+        "file:///tmp/fixture",
+        "[\"model-\u03b2\", \"model-\u03be\"]",
+        "2025-01-01T00:00:00.000Z",
+        null,
+        "https://example.invalid/a",
+        1
+      ],
+      [
+        "CG-FDEA22553E27A059",
+        "one",
+        "chatgpt",
+        "fixture/account",
+        "\u041c\u043e\u043d\u0433\u043e\u043b \u043d\u044d\u0440 \ud83e\uddea",
+        "file:///tmp/fixture",
+        "[\"model-\u03b2\", \"model-\u03be\"]",
+        "2025-01-01T00:00:00.000Z",
+        "2025-01-01T00:00:09.000Z",
+        "https://example.invalid/a",
+        1
+      ]
+    ],
+    "messages": [
+      [
+        "18acac319a07c314d4298a0957eeea9cc5f20e0f5a72c60269e1a5c25d4940bf",
+        "CG-2B70C9584C36E6C3",
+        "native/\u03b1",
+        1,
+        "user",
+        "text",
+        " \u0423\u0442\u0433\u0430\r\n\ud83d\ude42\u0000\u001f ",
+        "2025-01-01T00:00:00.123Z",
+        "model-\u03b2",
+        "18aa3e58285d6157f63d7ccbc0c937f9cb468d27854e688dbda07539d6bbde34"
+      ],
+      [
+        "d762882489ae98d3a250bddd9247eafba6bb1b8b8d02087f7a9dba4fec15316d",
+        "CG-2B70C9584C36E6C3",
+        "native/\u03b2",
+        2,
+        "assistant",
+        "text",
+        "No clock for this row unless conversation supplies one",
+        null,
+        null,
+        "346a8a021e12085afcb38cbbce9272b1ebf1c93611c9a2b8d42752c4bae6687b"
+      ],
+      [
+        "470a7b5508c8d56117268ef65254ef3869486b97a8df7ae811d90c257074c012",
+        "CG-2B70C9584C36E6C3",
+        "native/g:thinking_summary:0",
+        3,
+        "assistant",
+        "thinking_summary",
+        "\u0418\u043b \u0442\u043e\u0439\u043c",
+        null,
+        "model-\u03be",
+        "a1f591086a51f37ad34b9364c65d31389755dda424a3afb0f1631cdcb50f3c1b"
+      ],
+      [
+        "cc81c897bf22a42b296c990add26536cc4bb4b32deff6927a22258d7a6dec758",
+        "CG-2B70C9584C36E6C3",
+        "native/g",
+        4,
+        "assistant",
+        "text",
+        "\n  Reply",
+        null,
+        "model-\u03be",
+        "ef60b0fccb7d858d51c2d50b0c50dc251fc586363b123ad314c4226043a04306"
+      ],
+      [
+        "0cfad429467a24d0294a4031f131ecfa5116a6891c7648fdac0fa969de87e222",
+        "CG-FDEA22553E27A059",
+        "native/\u03b1",
+        1,
+        "user",
+        "text",
+        " \u0423\u0442\u0433\u0430\r\n\ud83d\ude42\u0000\u001f ",
+        "2025-01-01T00:00:00.123Z",
+        "model-\u03b2",
+        "18aa3e58285d6157f63d7ccbc0c937f9cb468d27854e688dbda07539d6bbde34"
+      ],
+      [
+        "527b95d3d777a15d7ecdfb1060a2c732fcab9c966aed00a8af24e2ccb0012612",
+        "CG-FDEA22553E27A059",
+        "native/\u03b2",
+        2,
+        "assistant",
+        "text",
+        "No clock for this row unless conversation supplies one",
+        null,
+        null,
+        "346a8a021e12085afcb38cbbce9272b1ebf1c93611c9a2b8d42752c4bae6687b"
+      ],
+      [
+        "857531282773a1cc71d57c65cad1448a06a057390b0306052b2655ddd612972f",
+        "CG-FDEA22553E27A059",
+        "native/g:thinking_summary:0",
+        3,
+        "assistant",
+        "thinking_summary",
+        "\u0418\u043b \u0442\u043e\u0439\u043c",
+        null,
+        "model-\u03be",
+        "a1f591086a51f37ad34b9364c65d31389755dda424a3afb0f1631cdcb50f3c1b"
+      ],
+      [
+        "e7673631cefcc6347eb451f2d6a5e41c1431ad610cdc9be50f1d70527f0e4a0d",
+        "CG-FDEA22553E27A059",
+        "native/g",
+        4,
+        "assistant",
+        "text",
+        "\n  Reply",
+        null,
+        "model-\u03be",
+        "ef60b0fccb7d858d51c2d50b0c50dc251fc586363b123ad314c4226043a04306"
+      ]
+    ],
+    "checkpoints": [
+      [
+        "message-version:0cfad429467a24d0294a4031f131ecfa5116a6891c7648fdac0fa969de87e222",
+        "2025-01-01T00:00:09.000Z"
+      ],
+      [
+        "message-version:18acac319a07c314d4298a0957eeea9cc5f20e0f5a72c60269e1a5c25d4940bf",
+        "2025-01-01T00:00:00.123Z"
+      ],
+      [
+        "message-version:470a7b5508c8d56117268ef65254ef3869486b97a8df7ae811d90c257074c012",
+        "2025-01-01T00:00:03.456Z"
+      ],
+      [
+        "message-version:527b95d3d777a15d7ecdfb1060a2c732fcab9c966aed00a8af24e2ccb0012612",
+        "2025-01-01T00:00:09.000Z"
+      ],
+      [
+        "message-version:857531282773a1cc71d57c65cad1448a06a057390b0306052b2655ddd612972f",
+        "2025-01-01T00:00:03.456Z"
+      ],
+      [
+        "message-version:cc81c897bf22a42b296c990add26536cc4bb4b32deff6927a22258d7a6dec758",
+        "2025-01-01T00:00:03.456Z"
+      ],
+      [
+        "message-version:e7673631cefcc6347eb451f2d6a5e41c1431ad610cdc9be50f1d70527f0e4a0d",
+        "2025-01-01T00:00:03.456Z"
+      ]
+    ]
+  }
+}

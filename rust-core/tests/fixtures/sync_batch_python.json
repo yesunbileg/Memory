@@ -1,0 +1,80 @@
+[
+  {
+    "name": "reconcile_matching_registration",
+    "stage": "uncertain",
+    "registration": "none",
+    "checkpoint": "unmapped",
+    "remote": "unchecked",
+    "prior_inventory": true,
+    "snapshot_verified": true,
+    "revision_current": true,
+    "python_stage_after": "done",
+    "python_operations": [
+      "ready"
+    ]
+  },
+  {
+    "name": "reconcile_without_exact_match",
+    "stage": "uncertain",
+    "registration": "none",
+    "checkpoint": "unmapped",
+    "remote": "unchecked",
+    "prior_inventory": true,
+    "snapshot_verified": true,
+    "revision_current": true,
+    "python_stage_after": "uncertain",
+    "python_operations": []
+  },
+  {
+    "name": "poll_known_registration",
+    "stage": "processing",
+    "registration": "verified",
+    "checkpoint": "unmapped",
+    "remote": "processing",
+    "prior_inventory": true,
+    "snapshot_verified": true,
+    "revision_current": true,
+    "python_stage_after": "done",
+    "python_operations": [
+      "ready"
+    ]
+  },
+  {
+    "name": "record_after_ready_checkpoint_failure",
+    "stage": "ready",
+    "registration": "verified",
+    "checkpoint": "unmapped",
+    "remote": "ready",
+    "prior_inventory": true,
+    "snapshot_verified": true,
+    "revision_current": true,
+    "python_stage_after": "done",
+    "python_operations": []
+  },
+  {
+    "name": "resume_cleanup_with_ready_replacement",
+    "stage": "cleanup",
+    "registration": "verified",
+    "checkpoint": "mapped",
+    "remote": "ready",
+    "prior_inventory": true,
+    "snapshot_verified": true,
+    "revision_current": true,
+    "python_stage_after": "done",
+    "python_operations": [
+      "delete"
+    ]
+  },
+  {
+    "name": "preserve_missing_hold",
+    "stage": "missing",
+    "registration": "verified",
+    "checkpoint": "mapped",
+    "remote": "absent",
+    "prior_inventory": true,
+    "snapshot_verified": true,
+    "revision_current": true,
+    "python_stage_after": "missing",
+    "python_operations": []
+  }
+]

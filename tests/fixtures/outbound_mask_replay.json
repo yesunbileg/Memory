@@ -1,0 +1,104 @@
+[
+  {
+    "id": "unicode_provider_cookie_overlap",
+    "text": "START 🧪é́__Secure-3PSID=ghp_AbCdEfGhIjKlMnOpQrSt; SID=<fixture>\r\nEND ж",
+    "masked": "START 🧪é́__Secure-3PSID=************************; SID=<fixture>\r\nEND ж",
+    "sha256": "5e188e94665a0bcac93d1e3621d04287eec4fe6aad5d77a62a2ac5e975b089e4",
+    "findings": [
+      "api_key",
+      "google_cookie"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "slack_and_discord_webhooks",
+    "text": "BEGIN\nhttps://hooks.slack.com/services/TESTTEAM/TESTCHAN/not-a-real-token\nhttps://discord.com/api/webhooks/123456789012345678/example_fake_token\nEND.",
+    "masked": "BEGIN\n*******************************************************************\n**********************************************************************\nEND.",
+    "sha256": "a435e3ac2050302dbf017a1915b95a60c4799e80da525106070dd295d3f88ceb",
+    "findings": [
+      "webhook"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "canonical_and_mongolian_assignments",
+    "text": "Start\nPASSWD = 'synthetic-value'\r\nнууц үг = \"зохиомол-үг\"\nPassword = get_password()\nFinish",
+    "masked": "Start\nPASSWD = '***************'\r\nнууц үг = \"***********\"\nPassword = get_password()\nFinish",
+    "sha256": "9b5c9b8a4cc6d941566dedc8bee78fcc1d94794dab6031d8ea8adad96604ab35",
+    "findings": [
+      "credential_assignment"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "preserve_contextual_fixture_literals",
+    "text": "# template .env.example\nauth_password=test\npassword=your_password_here\nCookie: theme=dark; lang=en-US\nDONE",
+    "masked": "# template .env.example\nauth_password=test\npassword=your_password_here\nCookie: **********; lang=en-US\nDONE",
+    "sha256": "80ffa48393c2df980e69cbed61629554698615528d081d6d3f28ae8a20150b5f",
+    "findings": [
+      "credential_assignment"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "database_query_and_basic_auth",
+    "text": "BEGIN\nmysql -u example -pSyntheticFixture!\r\npostgres://user:synthetic-password@example.invalid/db?access_token=mock-value\nEND",
+    "masked": "BEGIN\nmysql -u example -p*****************\r\npostgres://user:******************@example.invalid/db?access_token=**********\nEND",
+    "sha256": "05c4d0560c1a41dfa64bacce11ea9d9ad22a59e557f522ff1c2bbad3427cd062",
+    "findings": [
+      "url_password",
+      "database_password_flag",
+      "credential_query",
+      "credential_assignment"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "pem_closed_mixed_crlf",
+    "text": "BEGIN\n-----BEGIN SYNTHETIC PRIVATE KEY-----\r\nöäфейк\n-----END SYNTHETIC PRIVATE KEY-----\r\nEND",
+    "masked": "BEGIN\n-----BEGIN SYNTHETIC PRIVATE KEY-----\r\n******\n-----END SYNTHETIC PRIVATE KEY-----\r\nEND",
+    "sha256": "7a0b5c80c0dacc6290520bc39a36591815b66ac07c9fc596cc8164da4e4d4649",
+    "findings": [
+      "private_key"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "pem_unterminated_never_leaks",
+    "text": "BEGIN\n-----BEGIN SYNTHETIC PRIVATE KEY-----\r\nfake-key-material\nlater unrelated text",
+    "masked": "BEGIN\n*************************************\r\n*****************\n********************",
+    "sha256": "fd1b256494401ecf0f6fecdae5d013bb624021bcd97374d7c5a96df5d74aa9a1",
+    "findings": [
+      "private_key"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "overlapping_query_and_provider",
+    "text": "BEGIN\nhttps://example.invalid/?api_key=ghp_AbCdEfGhIjKlMnOpQrSt&keep=yes\nEND",
+    "masked": "BEGIN\nhttps://example.invalid/?api_key=************************&keep=yes\nEND",
+    "sha256": "865d7e16d9bcac70ceb01fd5d3493ba8d664e0a72b0d4c12ac31d9d2871015bd",
+    "findings": [
+      "api_key",
+      "credential_query",
+      "credential_assignment"
+    ],
+    "publication_blocked": false
+  },
+  {
+    "id": "benign_static_markup",
+    "text": "BEGIN\npassword = get_password()\nPublic instructions and 🧪. Unicode é.\r\nEND",
+    "masked": "BEGIN\npassword = get_password()\nPublic instructions and 🧪. Unicode é.\r\nEND",
+    "sha256": "35e1a84773758c2512cba574bc5fc304809d139ba0b8fb9e977f54e7c367d596",
+    "findings": [],
+    "publication_blocked": false
+  },
+  {
+    "id": "yaml_publication_refusal",
+    "text": "BEGIN\n'api_key':\n  example: \"synthetic 'nested' literal\"\nEND",
+    "masked": "BEGIN\n'api_key':\n  example: \"synthetic 'nested' literal\"\nEND",
+    "sha256": "ec30b8c1c4d8b3cc453ec5b69bd9105cef1eb74ec6a2b519885ba183867b4115",
+    "findings": [],
+    "publication_blocked": true
+  }
+]

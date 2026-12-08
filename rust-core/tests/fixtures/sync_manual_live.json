@@ -1,0 +1,581 @@
+{
+  "schema": [
+    "CREATE TABLE checkpoints (key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+    "CREATE TABLE conversations (\n id TEXT PRIMARY KEY, external_id TEXT NOT NULL, platform TEXT NOT NULL,\n account TEXT NOT NULL, title TEXT, project TEXT, models TEXT NOT NULL,\n created_at TEXT, updated_at TEXT, source_url TEXT,\n revision INTEGER NOT NULL DEFAULT 1, UNIQUE(platform,account,external_id)\n);",
+    "CREATE TABLE legacy_job_snapshots(job_id INTEGER PRIMARY KEY REFERENCES sync_jobs(id),title TEXT NOT NULL,snapshot BLOB NOT NULL);",
+    "CREATE TABLE messages (\n id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id),\n native_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>0),\n role TEXT NOT NULL CHECK(role IN ('user','assistant')),\n kind TEXT NOT NULL CHECK(kind IN ('text','progress','thinking_summary')),\n text TEXT NOT NULL, timestamp TEXT, model TEXT, content_hash TEXT NOT NULL,\n UNIQUE(conversation_id,native_id), UNIQUE(conversation_id,sequence)\n);",
+    "CREATE TABLE outbound_revisions(segment_id TEXT NOT NULL REFERENCES segments(id),\n revision INTEGER NOT NULL, masking_policy INTEGER NOT NULL, sha256 TEXT NOT NULL,\n snapshot BLOB NOT NULL, PRIMARY KEY(segment_id,revision));",
+    "CREATE TABLE registered_sources(source_id TEXT PRIMARY KEY);",
+    "CREATE TABLE segment_messages (\n segment_id TEXT NOT NULL REFERENCES segments(id), message_id TEXT NOT NULL REFERENCES messages(id),\n position INTEGER NOT NULL, PRIMARY KEY(segment_id,message_id), UNIQUE(segment_id,position)\n);",
+    "CREATE TABLE segment_metadata (\n segment_id TEXT NOT NULL REFERENCES segments(id), conversation_id TEXT NOT NULL REFERENCES conversations(id),\n metadata TEXT NOT NULL, PRIMARY KEY(segment_id,conversation_id)\n);",
+    "CREATE TABLE segment_parents (\n segment_id TEXT NOT NULL REFERENCES segments(id), parent_id TEXT NOT NULL REFERENCES segments(id),\n PRIMARY KEY(segment_id,parent_id)\n);",
+    "CREATE TABLE segments (\n id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('open','sealed','retired')),\n revision INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,\n content_hash TEXT NOT NULL DEFAULT '', word_count INTEGER NOT NULL DEFAULT 0\n);",
+    "CREATE TABLE settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+    "CREATE TABLE source_map (\n segment_id TEXT PRIMARY KEY REFERENCES segments(id), source_id TEXT NOT NULL UNIQUE,\n revision INTEGER NOT NULL\n);",
+    "CREATE TABLE source_receipts(source_id TEXT PRIMARY KEY,segment_id TEXT NOT NULL,revision INTEGER NOT NULL,\n masking_policy INTEGER NOT NULL,sha256 TEXT NOT NULL,verified_at REAL NOT NULL,\n remote_state TEXT NOT NULL DEFAULT 'ready');",
+    "CREATE TABLE sync_jobs (\n id INTEGER PRIMARY KEY, segment_id TEXT NOT NULL REFERENCES segments(id), revision INTEGER NOT NULL,\n title TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'pending', new_source_id TEXT,\n old_source_ids TEXT NOT NULL DEFAULT '[]', attempts INTEGER NOT NULL DEFAULT 0,\n next_attempt REAL NOT NULL DEFAULT 0, error TEXT, prior_source_ids TEXT, failure_phase TEXT, UNIQUE(segment_id,revision)\n);",
+    "CREATE UNIQUE INDEX one_open_segment ON segments(state) WHERE state='open';",
+    "CREATE INDEX segment_message_lookup ON segment_messages(message_id);"
+  ],
+  "cases": [
+    {
+      "name": "empty",
+      "inserts": [
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "no_sources",
+        "unassigned_messages": 0,
+        "pending_conversations": 0,
+        "pending_jobs": 0,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": null
+      }
+    },
+    {
+      "name": "unassigned",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 1,
+        "pending_conversations": 1,
+        "pending_jobs": 0,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": 0
+      }
+    },
+    {
+      "name": "unbound",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 1,
+        "pending_conversations": 1,
+        "pending_jobs": 0,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "unbound",
+        "manual_due": 0
+      }
+    },
+    {
+      "name": "covered",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',X'53796E7468657469632066697874757265207075626C69636174696F6E');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"source_map\" VALUES('SEG-001','fixture-source',1);",
+        "INSERT INTO \"source_receipts\" VALUES('fixture-source','SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',1000.0,'ready');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "up_to_date",
+        "unassigned_messages": 0,
+        "pending_conversations": 0,
+        "pending_jobs": 0,
+        "eligible_sources": 1,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": null
+      }
+    },
+    {
+      "name": "missing",
+      "inserts": [
+        "INSERT INTO \"checkpoints\" VALUES('remote-absence:SEG-001:1','null');",
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',X'53796E7468657469632066697874757265207075626C69636174696F6E');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"source_map\" VALUES('SEG-001','fixture-source',1);",
+        "INSERT INTO \"source_receipts\" VALUES('fixture-source','SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',1000.0,'missing');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'SEG-001-r1-missing.md','missing','fixture-source','[]',0,0.0,'remote_missing',NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "missing_only",
+        "binding": "bound",
+        "manual_due": null
+      }
+    },
+    {
+      "name": "restored",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',X'53796E7468657469632066697874757265207075626C69636174696F6E');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"source_map\" VALUES('SEG-001','fixture-source',1);",
+        "INSERT INTO \"source_receipts\" VALUES('fixture-source','SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',1000.0,'ready');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "up_to_date",
+        "unassigned_messages": 0,
+        "pending_conversations": 0,
+        "pending_jobs": 0,
+        "eligible_sources": 1,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": null
+      }
+    },
+    {
+      "name": "restored_cleanup",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',X'53796E7468657469632066697874757265207075626C69636174696F6E');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"source_map\" VALUES('SEG-001','fixture-source',1);",
+        "INSERT INTO \"source_receipts\" VALUES('fixture-source','SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',1000.0,'ready');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'fixture','cleanup','fixture-source','[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 0,
+        "pending_jobs": 1,
+        "eligible_sources": 1,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 0.0
+      }
+    },
+    {
+      "name": "future_retry",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'fixture','pending',NULL,'[]',0,1045.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": 1045.0
+      }
+    },
+    {
+      "name": "uncertain",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'fixture','uncertain',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 0.0
+      }
+    },
+    {
+      "name": "registered",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'fixture','processing','fixture-id','[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 0.0
+      }
+    },
+    {
+      "name": "unknown_stage",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'fixture','foreign_state',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "unknown",
+        "binding": "bound",
+        "manual_due": 0.0
+      }
+    },
+    {
+      "name": "unverified_map",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',X'53796E7468657469632066697874757265207075626C69636174696F6E');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"source_map\" VALUES('SEG-001','fixture-source',1);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 0,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": 0
+      }
+    },
+    {
+      "name": "stale_fallback",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',X'53796E7468657469632066697874757265207075626C69636174696F6E');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',2,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"source_map\" VALUES('SEG-001','fixture-source',1);",
+        "INSERT INTO \"source_receipts\" VALUES('fixture-source','SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',1000.0,'ready');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "python_only": true
+    },
+    {
+      "name": "docs_fallback",
+      "inserts": [
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"settings\" VALUES('docs_web_session','1');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "python_only": true
+    },
+    {
+      "name": "cold_plan_fallback",
+      "inserts": [
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"settings\" VALUES('cold_archive_plan','{\"children\": [\"staged\"], \"parents\": []}');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "python_only": true
+    },
+    {
+      "name": "pending_ambiguous_inventory",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'fixture','pending',NULL,'[]',0,0.0,NULL,'[]',NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 0.0
+      }
+    },
+    {
+      "name": "held_current_successor",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',2,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'old','uncertain',NULL,'[]',0,1800.0,NULL,NULL,NULL);",
+        "INSERT INTO \"sync_jobs\" VALUES(2,'SEG-001',2,'successor','pending',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 2,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 1800.0
+      }
+    },
+    {
+      "name": "held_descendant",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-002','m',1);",
+        "INSERT INTO \"segment_parents\" VALUES('SEG-002','SEG-001');",
+        "INSERT INTO \"segments\" VALUES('SEG-001','retired',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"segments\" VALUES('SEG-002','sealed',2,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'old','uncertain',NULL,'[]',0,1800.0,NULL,NULL,NULL);",
+        "INSERT INTO \"sync_jobs\" VALUES(2,'SEG-002',2,'successor','pending',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 2,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 1800.0
+      }
+    },
+    {
+      "name": "held_descendant_unrelated_due",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-002','m',1);",
+        "INSERT INTO \"segment_parents\" VALUES('SEG-002','SEG-001');",
+        "INSERT INTO \"segments\" VALUES('SEG-001','retired',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"segments\" VALUES('SEG-002','sealed',2,'2025-01-01','fixture',0);",
+        "INSERT INTO \"segments\" VALUES('SEG-003','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'old','uncertain',NULL,'[]',0,1800.0,NULL,NULL,NULL);",
+        "INSERT INTO \"sync_jobs\" VALUES(2,'SEG-002',2,'successor','pending',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO \"sync_jobs\" VALUES(3,'SEG-003',1,'unrelated','pending',NULL,'[]',0,1001.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 3,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 1001.0
+      }
+    },
+    {
+      "name": "historical_docs_hold",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',2,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'old','superseded',NULL,'[]',0,1800.0,NULL,NULL,'google_docs_cutover');",
+        "INSERT INTO \"sync_jobs\" VALUES(2,'SEG-001',2,'successor','pending',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": "unknown"
+      }
+    },
+    {
+      "name": "dot_only",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CG-AABBCCDDEEFF0011','dot:synthetic','chatgpt','fixture','Local chat',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('dot-m','CG-AABBCCDDEEFF0011','dot-m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "no_sources",
+        "unassigned_messages": 0,
+        "pending_conversations": 0,
+        "pending_jobs": 0,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": null
+      }
+    },
+    {
+      "name": "dot_mixed_covered",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CG-AABBCCDDEEFF0011','dot:synthetic','chatgpt','fixture','Local chat',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('dot-m','CG-AABBCCDDEEFF0011','dot-m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',X'53796E7468657469632066697874757265207075626C69636174696F6E');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"source_map\" VALUES('SEG-001','fixture-source',1);",
+        "INSERT INTO \"source_receipts\" VALUES('fixture-source','SEG-001',1,3,'618780fbf1c1edba54c2ab66a34b296cdcc913df46c519ce8c78639634d31be0',1000.0,'ready');",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "up_to_date",
+        "unassigned_messages": 0,
+        "pending_conversations": 0,
+        "pending_jobs": 0,
+        "eligible_sources": 1,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": null
+      }
+    },
+    {
+      "name": "dot_legacy_mixed_job",
+      "inserts": [
+        "INSERT INTO \"conversations\" VALUES('CG-AABBCCDDEEFF0011','dot:synthetic','chatgpt','fixture','Local chat',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('dot-m','CG-AABBCCDDEEFF0011','dot-m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','dot-m',2);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',1,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'legacy mixed fixture','pending',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 1,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "none",
+        "binding": "bound",
+        "manual_due": "unknown"
+      }
+    },
+    {
+      "name": "adopted_predecessor",
+      "inserts": [
+        "INSERT INTO \"checkpoints\" VALUES('source-adoption:old','true');",
+        "INSERT INTO \"conversations\" VALUES('CX-1122334455667788','fixture','codex','fixture','Fixture',NULL,'[]',NULL,NULL,NULL,1);",
+        "INSERT INTO \"messages\" VALUES('m','CX-1122334455667788','m',1,'user','text','fixture',NULL,NULL,'fixture');",
+        "INSERT INTO \"outbound_revisions\" VALUES('SEG-001',1,3,'680608ee15a1288a24024c476d881cb2a0628890d8f2ede22eda08688b72284c',X'53796E746865746963206F6C64657220736E617073686F74');",
+        "INSERT INTO \"segment_messages\" VALUES('SEG-001','m',1);",
+        "INSERT INTO \"segments\" VALUES('SEG-001','sealed',2,'2025-01-01','fixture',0);",
+        "INSERT INTO \"settings\" VALUES('notebook_id','\"fixture-notebook\"');",
+        "INSERT INTO \"settings\" VALUES('import_failures','[{\"reason\": \"synthetic\"}, {\"reason\": \"synthetic\"}]');",
+        "INSERT INTO \"sync_jobs\" VALUES(1,'SEG-001',1,'known older publication','registered','old','[]',0,1800.0,NULL,NULL,NULL);",
+        "INSERT INTO \"sync_jobs\" VALUES(2,'SEG-001',2,'successor','pending',NULL,'[]',0,0.0,NULL,NULL,NULL);",
+        "INSERT INTO settings VALUES('receipt_key',json_quote(lower(hex(zeroblob(32)))));"
+      ],
+      "expected": {
+        "local_status": "pending",
+        "unassigned_messages": 0,
+        "pending_conversations": 1,
+        "pending_jobs": 2,
+        "eligible_sources": 0,
+        "import_failures": 2,
+        "recovery": "in_flight",
+        "binding": "bound",
+        "manual_due": 1800.0
+      }
+    }
+  ]
+}

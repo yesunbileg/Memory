@@ -1,0 +1,17 @@
+[package]
+name = "memory-rust-catalog"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+default-run = "memory-rust-catalog"
+
+[dependencies]
+rusqlite = { version = "=0.34.0", features = ["backup", "bundled", "hooks", "serialize"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.140", features = ["raw_value"] }
+sha2 = { version = "=0.10.9", default-features = false }
+unicode-width = "=0.2.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.4", features = ["fs", "net", "pipe", "process", "runtime", "termios"] }

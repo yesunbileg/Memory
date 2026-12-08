@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+launcher=$(realpath -- "$0")
+repo=$(dirname -- "$(dirname -- "$launcher")")
+if [ "${1:-}" = --background-sync ]; then
+    exec "$repo/.venv/bin/ai-memory" --db "$repo/data/conversations.sqlite" sync --automatic
+fi
+native_mem="$repo/.venv/bin/mem"
+if [ -x "$native_mem" ] && [ "$(head -c 4 -- "$native_mem" 2>/dev/null)" = "$(printf '\177ELF')" ]; then
+    # Retain the checkout default for the wheel's compatibility UI, without
+    # overriding an explicit --repo, AI_MEMORY_REPO, --db, or AI_MEMORY_DB.
+    export AI_MEMORY_REPO="${AI_MEMORY_REPO-$repo}"
+    exec "$native_mem" "$@"
+fi
+python="$repo/.venv/bin/python"
+if [ ! -x "$python" ]; then
+    printf 'mem: Run uv sync --frozen in %s to install the terminal runtime.\n' "$repo" >&2
+    exit 1
+fi
+exec "$python" "$repo/mem.py" "$@"

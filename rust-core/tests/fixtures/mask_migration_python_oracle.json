@@ -1,0 +1,180 @@
+[
+  [
+    "proven_pending",
+    "",
+    1,
+    []
+  ],
+  [
+    "proven_blocked",
+    "UPDATE sync_jobs SET stage='blocked'",
+    1,
+    []
+  ],
+  [
+    "uncertain",
+    "UPDATE sync_jobs SET stage='uncertain'",
+    0,
+    [
+      "unresolved_upload"
+    ]
+  ],
+  [
+    "uploading",
+    "UPDATE sync_jobs SET stage='uploading'",
+    0,
+    [
+      "unresolved_upload"
+    ]
+  ],
+  [
+    "registered",
+    "UPDATE sync_jobs SET stage='registered'",
+    0,
+    [
+      "registered_or_finalizing"
+    ]
+  ],
+  [
+    "missing",
+    "UPDATE sync_jobs SET stage='missing'",
+    0,
+    [
+      "confirmed_missing_hold"
+    ]
+  ],
+  [
+    "unknown",
+    "UPDATE sync_jobs SET stage='unknown'",
+    0,
+    [
+      "unknown_job_stage"
+    ]
+  ],
+  [
+    "known_empty_remote_inventory",
+    "UPDATE sync_jobs SET prior_source_ids='[]'",
+    0,
+    [
+      "not_proven_never_entered_upload"
+    ]
+  ],
+  [
+    "old_receipt",
+    "INSERT INTO source_receipts\n        SELECT 'synthetic-r1',id,0,3,content_hash,5,'ready' FROM segments",
+    0,
+    [
+      "not_proven_never_entered_upload"
+    ]
+  ],
+  [
+    "dangling_registration",
+    "INSERT INTO registered_sources VALUES('synthetic-r1')",
+    0,
+    [
+      "remote_registration_requires_review"
+    ]
+  ],
+  [
+    "superseded_history",
+    "UPDATE sync_jobs SET stage='superseded'",
+    0,
+    []
+  ],
+  [
+    "unproved_hash",
+    "UPDATE outbound_revisions SET sha256=printf('%064d',1)",
+    0,
+    [
+      "missing_v3_provenance"
+    ]
+  ],
+  [
+    "new_epoch",
+    "UPDATE outbound_revisions SET masking_policy=4",
+    0,
+    [
+      "missing_v3_provenance"
+    ]
+  ],
+  [
+    "stale_revision",
+    "UPDATE segments SET revision=revision+1",
+    0,
+    [
+      "missing_v3_provenance"
+    ]
+  ],
+  [
+    "docs_present",
+    "CREATE TABLE google_docs_publications(dummy)",
+    0,
+    [
+      "docs_or_cold_archive_review"
+    ]
+  ],
+  [
+    "restored_history",
+    "INSERT INTO settings VALUES('restored_from','null')",
+    0,
+    [
+      "restored_history_requires_review"
+    ]
+  ],
+  [
+    "restored_before_docs",
+    "INSERT INTO settings VALUES('restored_from','{}');\n        CREATE TABLE google_docs_publications(dummy)",
+    0,
+    [
+      "restored_history_requires_review"
+    ]
+  ],
+  [
+    "foreign_schema",
+    "PRAGMA user_version=4",
+    0,
+    [
+      "unsupported_schema"
+    ]
+  ],
+  [
+    "provenance_key_missing",
+    "DELETE FROM settings WHERE key='receipt_key'",
+    0,
+    [
+      "missing_v3_provenance"
+    ]
+  ],
+  [
+    "superseded_merge_parent",
+    "\n        INSERT INTO segments(id,state,revision,created_at)\n            VALUES('SEG-999','retired',1,'2026-01-01T00:00:00Z');\n        INSERT INTO segment_parents SELECT segment_id,'SEG-999' FROM sync_jobs;\n        INSERT INTO sync_jobs(segment_id,revision,title,stage,prior_source_ids)\n            VALUES('SEG-999',1,'synthetic-parent.md','superseded','[]')\n    ",
+    0,
+    [
+      "merged_lineage_requires_review"
+    ]
+  ],
+  [
+    "valid_shape_wrong_receipt_key",
+    "UPDATE settings SET value=json_quote(printf('%064d',1)) WHERE key='receipt_key'",
+    0,
+    [
+      "missing_v3_provenance"
+    ]
+  ],
+  [
+    "blob_limit",
+    "\n        UPDATE outbound_revisions SET snapshot=zeroblob(8388609)\n    ",
+    0,
+    [
+      "missing_v3_provenance"
+    ]
+  ],
+  [
+    "row_limit",
+    "\n        WITH RECURSIVE ticks(at) AS (\n           VALUES(2) UNION ALL SELECT at+1 FROM ticks WHERE at<1025\n        )\n        INSERT INTO sync_jobs(segment_id,revision,title)\n            SELECT segment_id,at,'synthetic.md' FROM sync_jobs,ticks\n    ",
+    0,
+    [
+      "preview_limit"
+    ]
+  ]
+]
