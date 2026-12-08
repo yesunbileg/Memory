@@ -9,6 +9,7 @@ import time
 from .cold_archive import PLAN
 from .diagnostics import PublicInputError
 from .notebook import validate_source_inventory
+from .outbound_policy import OUTBOUND_POLICY
 from .privacy import MASKING_POLICY, snapshot_sha256
 from .rust_sync_inventory import classify_inventory
 from .rust_sync_inventory_inprocess import _planner as _plain_inventory_planner
@@ -34,6 +35,8 @@ def allowed_sources(store, *, include_staged=False):
             SELECT d.segment_id,d.ready_revision,d.part_count FROM google_docs_publications d
             WHERE d.updating=0 AND d.part_count>0 AND d.part_count=(
                 SELECT count(*) FROM google_docs_parts p JOIN source_receipts r USING(source_id)
+                JOIN outbound_revisions o ON o.segment_id=r.segment_id AND o.revision=r.revision
+                    AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
                 WHERE p.segment_id=d.segment_id AND p.part<d.part_count
                   AND r.segment_id=d.segment_id AND r.revision=d.ready_revision
                   AND r.remote_state='ready')
@@ -59,11 +62,11 @@ def allowed_sources(store, *, include_staged=False):
        JOIN source_receipts r ON r.source_id=m.source_id AND r.segment_id=m.segment_id AND r.revision=m.revision
        JOIN outbound_revisions o ON o.segment_id=m.segment_id AND o.revision=m.revision
           AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
-       WHERE s.state!='retired' AND r.masking_policy=? AND r.remote_state='ready'
+       WHERE s.state!='retired' AND r.masking_policy IN (?,?) AND r.remote_state='ready'
          AND s.id NOT IN (SELECT value FROM json_each(?))
          AND NOT EXISTS(SELECT 1 FROM sync_jobs h WHERE h.segment_id=s.id AND h.stage='missing')
        ORDER BY m.segment_id""",
-            (MASKING_POLICY, json.dumps(staged)),
+            (MASKING_POLICY, OUTBOUND_POLICY, json.dumps(staged)),
         )
     }
 
@@ -87,49 +90,6 @@ def _chat_sections(snapshot):
 
 _MAX_COMPARISON_WIRE = 16 * 1024 * 1024
 _CHAT_ID = re.compile(r"[A-Z]{2}-[A-F0-9]{16}\Z")
-
-
-def _native_unchanged_sections(old_snapshot, current_snapshot, old_sha256):
-    """Compare only already-masked snapshots; return structural IDs, never text."""
-    from ._native_helpers import bundled_helper
-
-    try:
-        binary = bundled_helper("memory-rust-cli")
-        if binary is None or len(old_snapshot) + len(current_snapshot) > _MAX_COMPARISON_WIRE:
-            return None
-        packet = json.dumps(
-            {
-                "version": 3,
-                "operation": "compare_publication_sections",
-                "old_sha256": old_sha256,
-                "old_snapshot": bytes(old_snapshot).decode(),
-                "current_snapshot": current_snapshot,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode()
-        if len(packet) > _MAX_COMPARISON_WIRE:
-            return None
-        result = subprocess.run(
-            [binary, "--render-masked-outbound"],
-            input=packet,
-            capture_output=True,
-            check=False,
-            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
-            timeout=3,
-        )
-        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_COMPARISON_WIRE:
-            return None
-        ids = json.loads(result.stdout)
-        if (
-            type(ids) is not list
-            or any(type(id_) is not str or not _CHAT_ID.fullmatch(id_) for id_ in ids)
-            or len(set(ids)) != len(ids)
-        ):
-            return None
-        return ids
-    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
-        return None
 
 
 def _comparison_witness(db, source):
@@ -321,12 +281,11 @@ def published_message_counts(store, sources, *, comparison_cache=None):
             segment_id,
             refresh_metadata=not content_hash,
         )
-        matches = _native_unchanged_sections(row[0], snapshot, source["sha256"])
-        if matches is None:
-            # Older/absent helpers and oversized requests retain the portable path.
-            old = _chat_sections(bytes(row[0]).decode())
-            new = _chat_sections(snapshot)
-            matches = [chat_id for chat_id, parts in new.items() if old.get(chat_id) == parts]
+        # The policy-3 comparison ABI accepts only already-masked snapshots.
+        # Compare raw/legacy sections locally without feeding raw text to it.
+        old = _chat_sections(bytes(row[0]).decode())
+        new = _chat_sections(snapshot)
+        matches = [chat_id for chat_id, parts in new.items() if old.get(chat_id) == parts]
         if _comparison_witness(db, source) != signature:
             continue
         unchanged[segment_id] = matches
@@ -501,9 +460,9 @@ def _recovery_evidence(db, segment_id, revision, sources):
         """SELECT count(*) FROM source_receipts r
            JOIN outbound_revisions o USING(segment_id,revision)
            WHERE r.segment_id=? AND r.revision=? AND r.source_id IN (SELECT value FROM json_each(?))
-             AND r.masking_policy=? AND o.masking_policy=r.masking_policy
+             AND r.masking_policy IN (?,?) AND o.masking_policy=r.masking_policy
              AND o.sha256=r.sha256 AND r.remote_state='ready'""",
-        (segment_id, revision, json.dumps(sorted(sources)), MASKING_POLICY),
+        (segment_id, revision, json.dumps(sorted(sources)), MASKING_POLICY, OUTBOUND_POLICY),
     ).fetchone()[0]
     if not sources or eligible != len(sources):
         return 0, eligible, len(sources)
@@ -722,6 +681,15 @@ def ordinary_unready_cleanup(db, mappings):
     return True
 
 
+def _legacy_only_inventory(db):
+    """The installed reconciliation writers only recognize policy-3 evidence."""
+    return not db.execute(
+        """SELECT EXISTS(SELECT 1 FROM outbound_revisions WHERE masking_policy!=?)
+               OR EXISTS(SELECT 1 FROM source_receipts WHERE masking_policy!=?)""",
+        (MASKING_POLICY, MASKING_POLICY),
+    ).fetchone()[0]
+
+
 def observe_inventory(
     store, sources, *, ready_batch_min=None, use_inprocess=False, use_grouped_resident=False,
     resident_preflight=False, reconcile_batch=False, expected_binding=None,
@@ -739,9 +707,15 @@ def observe_inventory(
     # The installed direct writer owns eligible ordinary mapped receipts.
     # A refusal here is only safe before dispatch; an uncertain reply raises.
     if reconcile_batch and use_inprocess and not db.in_transaction:
-        from .rust_sync_direct_reconciliation import commit_existing_inventory
+        from .rust_sync_direct_reconciliation import (
+            capture_inventory_binding,
+            commit_existing_inventory,
+        )
 
-        if commit_existing_inventory(store, inventory, now, expected_binding=expected_binding):
+        binding = capture_inventory_binding(db) if expected_binding is None else expected_binding
+        if _legacy_only_inventory(db) and commit_existing_inventory(
+            store, inventory, now, expected_binding=binding,
+        ):
             # The direct Rust transaction included unready queue transitions.
             return unready
     with db:
@@ -773,9 +747,10 @@ def observe_inventory(
             """SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger')
                        OR EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='trigger')"""
         ).fetchone()[0]
+        legacy_only = _legacy_only_inventory(db)
         if (
             reconcile_batch and owns_generation and use_inprocess
-            and not docs_enabled and not custom_triggers
+            and not docs_enabled and not custom_triggers and legacy_only
         ):
             from .rust_sync_existing_reconciliation import reconcile_existing
 
@@ -860,7 +835,7 @@ def observe_inventory(
             ).fetchone():
                 _refresh_ready_receipts(db, mappings, now)
                 return unready
-        native = None if custom_triggers else inventory_journal_binary()
+        native = None if custom_triggers or not legacy_only else inventory_journal_binary()
         missing = []
         for mapping, observation in zip(mappings, states, strict=True):
             source_id = mapping["source_id"]

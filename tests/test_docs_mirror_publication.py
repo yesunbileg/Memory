@@ -80,9 +80,34 @@ async def test_sync_repairs_managed_doc_for_unchanged_archive_and_reindexes(tmp_
         assert len(docs.writes) == 2
 
 
+async def test_docs_sync_publishes_raw_policy_snapshot(tmp_path):
+    from ai_memory.outbound_policy import OUTBOUND_POLICY
+
+    raw = 'database_password:\n  default: "synthetic-example-only"'
+    docs, notebook = Docs(), Notebook()
+    with Store(tmp_path / "archive.sqlite") as store:
+        store.set_setting("notebook_id", "synthetic-notebook")
+        enable_web_docs(store, 3)
+        chat = conversation()
+        chat["messages"][0]["text"] = raw
+        store.ingest(chat)
+        report = await SyncEngine(
+            store, SegmentBuilder(store), notebook, tmp_path / "sync", docs_client=docs
+        ).run_once()
+        assert report["completed"] == 1
+        (document,) = docs.documents.values()
+        (policy, snapshot) = store.connection.execute(
+            "SELECT masking_policy,snapshot FROM outbound_revisions"
+        ).fetchone()
+        assert policy == OUTBOUND_POLICY
+        assert document.split("\n", 1)[1] == snapshot.decode("utf-8")
+        assert raw in document
+        assert len(docs.writes) == 1
+
+
 @pytest.mark.parametrize("window", ["inventory", "after-index"])
 async def test_docs_publish_stops_if_approval_changes(tmp_path, window):
-    from ai_memory.privacy import MASKING_POLICY
+    from ai_memory.outbound_policy import OUTBOUND_POLICY
 
     archive = tmp_path / "archive.sqlite"
 
@@ -97,11 +122,11 @@ async def test_docs_publish_stops_if_approval_changes(tmp_path, window):
                 if not row or self.expected:
                     return
                 if window == "inventory":
-                    self.expected = (row[0], MASKING_POLICY + 1)
+                    self.expected = (row[0], OUTBOUND_POLICY + 1)
                 else:
                     # Keep the digest field unchanged: the actual immutable
                     # bytes are part of approval, not just its claimed hash.
-                    self.expected = (row[0] + b"\nchanged fixture", MASKING_POLICY)
+                    self.expected = (row[0] + b"\nchanged fixture", OUTBOUND_POLICY)
                 writer.connection.execute(
                     "UPDATE outbound_revisions SET snapshot=?,masking_policy=?",
                     self.expected,

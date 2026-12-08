@@ -11,7 +11,7 @@ use std::{path::PathBuf, time::Duration};
 use super::{
     DetachedImportError, Result,
     codex_first_rollout::{
-        capture_indexed_rollout, check_archive_path, python_json, unbound_scoped_state,
+        append_indexed, capture_indexed_rollout, check_archive_path, python_json, unbound_scoped_state,
     },
     lifecycle_codex_index::{self, IndexWitness},
     model_bytes, storage, write_settings,
@@ -32,6 +32,8 @@ pub(super) struct Request {
     source: PathBuf,
     external_id: String,
     fingerprint: String,
+    #[serde(default)]
+    append_from: Option<String>,
     known_ids: String,
     title: String,
     model: String,
@@ -74,9 +76,9 @@ fn verify_archive_id(tx: &Transaction<'_>, r: &Request) -> Result<()> {
     Ok(())
 }
 
-fn plan(tx: &Transaction<'_>, r: &Request) -> Result<Plan> {
-    unbound_scoped_state(tx, true)?;
-    if r.kind != "indexed-directory-refresh"
+fn verify_shape(r: &Request) -> Result<()> {
+    if !matches!((&*r.kind, &r.append_from),
+        ("indexed-directory-refresh", None) | ("indexed-directory-append", Some(_)))
         || r.version != 1
         || r.source.parent() != Some(r.root.as_path())
         || r.root.canonicalize().ok().as_deref() != Some(r.root.as_path())
@@ -94,6 +96,12 @@ fn plan(tx: &Transaction<'_>, r: &Request) -> Result<Plan> {
     {
         return Err(NO);
     }
+    Ok(())
+}
+
+fn plan(tx: &Transaction<'_>, r: &Request) -> Result<Plan> {
+    unbound_scoped_state(tx, true)?;
+    verify_shape(r)?;
     let file_key = format!(
         "codex:local:{}:{}",
         r.root.to_str().ok_or(NO)?,
@@ -179,6 +187,49 @@ fn plan(tx: &Transaction<'_>, r: &Request) -> Result<Plan> {
     })
 }
 
+/// The dispatcher supplied an earlier snapshot witness, not authority to
+/// append. Read and normalize the selected source locally, then let the
+/// exact existing suffix writer prove its complete prior archive prefix.
+fn try_append(tx: &Transaction<'_>, r: &Request) -> Result<(Value, IndexWitness, (String, String))> {
+    unbound_scoped_state(tx, true)?;
+    verify_shape(r)?;
+    let old = r.append_from.as_deref().ok_or(NO)?;
+    let file_key = format!(
+        "codex:local:{}:{}",
+        r.root.to_str().ok_or(NO)?,
+        r.source.file_name().and_then(|n| n.to_str()).ok_or(NO)?
+    );
+    let metadata_key = format!("codex-source-conversations:{file_key}");
+    let saved: Option<String> = tx.query_row(
+        "SELECT value FROM main.checkpoints WHERE key=?1",
+        [&metadata_key],
+        |row| row.get(0),
+    ).optional().map_err(storage)?;
+    if saved.as_deref() != Some(r.known_ids.as_str()) {
+        return Err(NO);
+    }
+    let (source, bytes) = capture_indexed_rollout(r.source.clone())?;
+    if source.0 != r.fingerprint {
+        return Err(NO);
+    }
+    // Optional unsupported index schemas/WAL remain portable before any
+    // writes. The caller rechecks its source and index observations.
+    let witness = lifecycle_codex_index::witness(&r.root, &r.external_id).map_err(|_| NO)?;
+    if !witness.matches_refresh(&r.title, &r.model) {
+        return Err(NO);
+    }
+    let mut records = super::codex_rollout_decode::decode(&bytes)?;
+    if records.len() != 1 || records[0]["external_id"].as_str() != Some(r.external_id.as_str()) {
+        return Err(NO);
+    }
+    witness.enrich(&mut records[0])?;
+    let receipt = python_json(&json!({"model": r.model, "title": r.title}), false)?;
+    let report = append_indexed(tx, &file_key, &metadata_key, old, &source.0, &records, &receipt)?;
+    // The existing receipt has just been proved byte-identical to the current
+    // index; retain it under the same transaction as the newer rollout stamp.
+    Ok((report, witness, source))
+}
+
 pub(super) fn run(r: Request) -> Result<Value> {
     let check = || check_archive_path(&r.archive, (r.device, r.inode));
     check()?;
@@ -196,6 +247,32 @@ pub(super) fn run(r: Request) -> Result<Value> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
     verify_archive_id(&tx, &r)?;
+    if r.append_from.is_some() {
+        let (report, witness, source) = match try_append(&tx, &r) {
+            Ok(result) => result,
+            Err(error) => {
+                tx.rollback().map_err(storage)?;
+                db.close().map_err(|_| NO)?;
+                check()?;
+                if error != NO {
+                    return Err(error);
+                }
+                return Ok(json!({"version":1,"indexed_append":"portable"}));
+            }
+        };
+        if capture_indexed_rollout(r.source.clone())?.0 != source
+            || lifecycle_codex_index::witness(&r.root, &r.external_id)? != witness
+        {
+            return Err(NO);
+        }
+        unbound_scoped_state(&tx, false)?;
+        verify_archive_id(&tx, &r)?;
+        check()?;
+        tx.commit().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        db.close().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        check().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        return Ok(json!({"version":1,"indexed_append":"complete","result":report}));
+    }
     let p = match plan(&tx, &r) {
         Ok(p) => p,
         // No mutation has been attempted. A positive rollback acknowledgement

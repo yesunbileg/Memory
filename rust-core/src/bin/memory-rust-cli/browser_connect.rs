@@ -94,7 +94,7 @@ fn protected_parent(path: &Path, uid: u32) -> Option<()> {
     Some(())
 }
 
-fn wheel_python(shim: &Path, uid: u32) -> Option<PathBuf> {
+pub(super) fn wheel_python(shim: &Path, uid: u32) -> Option<PathBuf> {
     protected_parent(shim, uid)?;
     let mut script = fs::File::open(shim).ok()?.take(4096);
     let mut contents = Vec::new();

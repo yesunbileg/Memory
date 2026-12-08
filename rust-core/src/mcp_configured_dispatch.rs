@@ -17,8 +17,17 @@ use std::{
 
 // Chosen by the trusted startup owner, never by a public method or argument.
 // No archive/provider operation occurs on the framing reader.
+pub(crate) type PublicationGuard = Box<dyn FnOnce() -> Result<(), TransportError> + Send + 'static>;
+
+pub(crate) struct HandlerResult {
+    pub(crate) value: Value,
+    // Successful archive-bearing responses retain the original request's
+    // generation witness until the existing stdout writer commits delivery.
+    pub(crate) publication: Option<PublicationGuard>,
+}
+
 pub(crate) type Handler = dyn Fn(&RequestControl, &str, Map<String, Value>)
-    -> Result<Value, TransportError> + Send + Sync + 'static;
+    -> Result<HandlerResult, TransportError> + Send + Sync + 'static;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const POLL: Duration = Duration::from_millis(10);
@@ -171,7 +180,7 @@ impl Dispatch {
             Body::Cancelled
         } else {
             match result {
-                Ok(Prepared::Result(raw)) => Body::Result(raw),
+                Ok(Prepared::Result(raw, publication)) => Body::Result(raw, publication),
                 Ok(Prepared::Oversized) => Body::Oversized,
                 Ok(Prepared::Invalid) => Body::Invalid,
                 Err(error) => Body::Failure(error),
@@ -202,8 +211,8 @@ impl Write for Bounded {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
-enum Prepared { Result(Box<RawValue>), Oversized, Invalid }
-fn prepare(result: Value) -> Prepared {
+enum Prepared { Result(Box<RawValue>, Option<PublicationGuard>), Oversized, Invalid }
+fn prepare(HandlerResult { value: result, publication }: HandlerResult) -> Prepared {
     if !result.is_object() { return Prepared::Invalid; }
     let mut bytes = Bounded(Vec::new());
     if serde_json::to_writer(&mut bytes, &result).is_err() {
@@ -211,17 +220,27 @@ fn prepare(result: Value) -> Prepared {
         return Prepared::Oversized;
     }
     match String::from_utf8(bytes.0).ok().and_then(|raw| RawValue::from_string(raw).ok()) {
-        Some(raw) => Prepared::Result(raw),
+        Some(raw) => Prepared::Result(raw, publication),
         None => Prepared::Invalid,
     }
 }
 
-enum Body { Result(Box<RawValue>), Cancelled, Oversized, Invalid, Failure(TransportError) }
+enum Body { Result(Box<RawValue>, Option<PublicationGuard>), Cancelled, Oversized, Invalid, Failure(TransportError) }
 pub(super) struct Emission { id: PublicId, body: Body }
 impl Emission {
-    pub(super) fn write(&self, output: &mut impl Write) -> io::Result<()> {
-        match &self.body {
-            Body::Result(raw) => send(output, &PublicResult { jsonrpc: "2.0", id: &self.id, result: raw }),
+    pub(super) fn write(self, output: &mut impl Write) -> io::Result<()> {
+        match self.body {
+            Body::Result(raw, publication) => {
+                // stdout is reserved and the frontend has claimed emission.
+                // Do not acquire a new generation baseline here: the exact
+                // request witness must still be valid after serialization and
+                // any time spent queued behind other public output.
+                if publication.is_some_and(|verify| verify().is_err()) {
+                    return send(output, &tool_failure(&self.id, "unverified_sources",
+                        "The configured result could not be verified and was withheld."));
+                }
+                send(output, &PublicResult { jsonrpc: "2.0", id: &self.id, result: &raw })
+            },
             Body::Cancelled => send(output, &cancelled_reply(&self.id)),
             Body::Oversized => send(output, &tool_failure(&self.id, "mcp_result_too_large",
                 "This result exceeds the transport limit. Try a narrower request.")),
@@ -244,7 +263,7 @@ mod tests {
         let raw = serde_json::from_str::<&RawValue>(raw).unwrap();
         public_id(Some(&raw)).unwrap().unwrap()
     }
-    fn handler() -> Arc<Handler> { Arc::new(|_, _, _| Ok(json!({"content":[]}))) }
+    fn handler() -> Arc<Handler> { Arc::new(|_, _, _| Ok(HandlerResult { value: json!({"content":[]}), publication: None })) }
     fn poll(dispatch: &mut Dispatch) -> Emission {
         let until = Instant::now() + Duration::from_secs(2);
         loop {
@@ -260,7 +279,7 @@ mod tests {
             thread::sleep(POLL);
         }
     }
-    fn wire(emission: &Emission) -> String {
+    fn wire(emission: Emission) -> String {
         let mut output = Vec::new();
         emission.write(&mut output).unwrap();
         assert_eq!(output.iter().filter(|&&b| b == b'\n').count(), 1);
@@ -296,7 +315,7 @@ mod tests {
         let mut d = Dispatch::default();
         assert!(matches!(admit(&mut d, &numeric, handler()), Admission::Accepted));
         assert!(!d.cancel(&text));
-        let response = wire(&poll(&mut d));
+        let response = wire(poll(&mut d));
         assert!(response.contains(&format!("\"id\":{number}")));
         assert!(response.contains("\"result\""));
         d.emitted();
@@ -311,7 +330,7 @@ mod tests {
         assert!(!d.cancel(&id("\"0\"")));
         assert!(d.cancel(&id("-0")));
         assert!(d.cancel(&zero));
-        let response = wire(&poll(&mut d));
+        let response = wire(poll(&mut d));
         assert!(response.contains("Request cancelled"));
         assert!(!response.contains("\"result\""));
         assert!(d.poll().is_none());
@@ -329,21 +348,66 @@ mod tests {
         let slow: Arc<Handler> = Arc::new(move |_, _, _| {
             entered.send(()).unwrap();
             hold.lock().unwrap().recv().unwrap();
-            Ok(json!({"content":[]}))
+            Ok(HandlerResult { value: json!({"content":[]}), publication: None })
         });
         assert!(matches!(admit(&mut d, &one, slow), Admission::Accepted));
         seen.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(admit(&mut d, &one, handler()), Admission::Invalid));
         assert!(matches!(admit(&mut d, &two, handler()), Admission::Full));
         assert!(d.cancel(&one));
-        assert!(wire(&poll(&mut d)).contains("Request cancelled"));
+        assert!(wire(poll(&mut d)).contains("Request cancelled"));
         d.emitted();
         assert!(matches!(admit(&mut d, &two, handler()), Admission::Full));
         release.send(()).unwrap();
         wait_settled(&d);
         assert!(matches!(admit(&mut d, &two, handler()), Admission::Accepted));
-        assert!(wire(&poll(&mut d)).contains("\"result\""));
+        assert!(wire(poll(&mut d)).contains("\"result\""));
         d.emitted();
+    }
+
+    #[test]
+    fn queued_result_rechecks_original_witness_at_delivery() {
+        let mut d = Dispatch::default();
+        let request = id("1234567890123456789012345678901234567890");
+        let changed = Arc::new(AtomicBool::new(false));
+        let witness = Arc::clone(&changed);
+        let guarded: Arc<Handler> = Arc::new(move |_, _, _| {
+            let witness = Arc::clone(&witness);
+            Ok(HandlerResult {
+                value: json!({"content":[{"text":"old archive secret marker"}]}),
+                publication: Some(Box::new(move || {
+                    if witness.load(Ordering::Acquire) { Err(TransportError::Uncertain) } else { Ok(()) }
+                })),
+            })
+        });
+        assert!(matches!(admit(&mut d, &request, guarded), Admission::Accepted));
+        wait_settled(&d);
+        let emission = poll(&mut d);
+        changed.store(true, Ordering::Release);
+        let response = wire(emission);
+        assert!(response.contains("unverified_sources"));
+        assert!(!response.contains("old archive secret marker"));
+        assert!(response.contains("\"id\":1234567890123456789012345678901234567890"));
+        d.emitted();
+        assert!(d.poll().is_none());
+    }
+
+    #[test]
+    fn cancelled_queued_guard_is_not_executed() {
+        let mut d = Dispatch::default();
+        let request = id("\"typed\"");
+        let guarded: Arc<Handler> = Arc::new(|_, _, _| Ok(HandlerResult {
+            value: json!({"content":[{"text":"old archive marker"}]}),
+            publication: Some(Box::new(|| panic!("cancelled guard must not execute"))),
+        }));
+        assert!(matches!(admit(&mut d, &request, guarded), Admission::Accepted));
+        wait_settled(&d);
+        assert!(d.cancel(&request));
+        let response = wire(poll(&mut d));
+        assert!(response.contains("Request cancelled"));
+        assert!(!response.contains("old archive marker"));
+        d.emitted();
+        assert!(d.poll().is_none());
     }
 
     #[test]
@@ -358,12 +422,12 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             entered.send(()).unwrap();
             hold.lock().unwrap().recv().unwrap();
-            Ok(json!({"content":[]}))
+            Ok(HandlerResult { value: json!({"content":[]}), publication: None })
         });
         assert!(matches!(d.admit(&id("9"), slow, "memory_status".into(), Map::new(),
             Duration::from_millis(250)), Admission::Accepted));
         seen.recv_timeout(Duration::from_secs(2)).unwrap();
-        let response = wire(&poll(&mut d));
+        let response = wire(poll(&mut d));
         assert!(response.contains("notebooklm_error"));
         assert!(!response.contains("Request cancelled"));
         d.emitted();
@@ -380,14 +444,14 @@ mod tests {
         assert!(matches!(admit(&mut d, &one, handler()), Admission::Accepted));
         let committed = poll(&mut d);
         assert!(d.cancel(&one));
-        assert!(wire(&committed).contains("\"result\""));
+        assert!(wire(committed).contains("\"result\""));
         d.emitted();
         assert!(d.poll().is_none());
     }
 
     #[test]
     fn oversized_and_invalid_output_are_refused() {
-        assert!(matches!(prepare(json!([])), Prepared::Invalid));
-        assert!(matches!(prepare(json!({"content":"x".repeat(MAX_LARGE_RESULT)})), Prepared::Oversized));
+        assert!(matches!(prepare(HandlerResult { value: json!([]), publication: None }), Prepared::Invalid));
+        assert!(matches!(prepare(HandlerResult { value: json!({"content":"x".repeat(MAX_LARGE_RESULT)}), publication: None }), Prepared::Oversized));
     }
 }

@@ -4,9 +4,11 @@
 use crate::{
     CatalogResult, live_show::inspect_cli_owner_identity, local_call, protected_status,
     typed_transport as typed,
+    configured_archive_owner::OfflineEmptyOwner,
+    tool_result,
     mcp_local_scheduler::{Admission as Slot, Cancellation, LocalScheduler},
 };
-use memory_rust_catalog::archive_status::optional_setting;
+use memory_rust_catalog::{archive_status::optional_setting, mcp_input};
 use rusqlite::Transaction;
 use rustix::fs::{Mode, OFlags, open};
 use serde_json::{Map, Value, json, value::RawValue};
@@ -27,7 +29,7 @@ pub(super) const SCOPE_CHANGED: &str = "native_mcp_scope_changed";
 /// live provider/account binding or permission to start a compatibility SDK.
 enum Admission {
     Local(Value),
-    Configured,
+    Configured { explicit_storage: bool },
     Uncertain,
 }
 
@@ -69,7 +71,11 @@ fn classify(tx: &Transaction<'_>) -> CatalogResult<Admission> {
         Some(Value::Object(identity)) => {
             text_setting(identity.get("account"))?;
             text_setting(identity.get("checked_at"))?;
-            true
+            // The gateway treats an explicit empty identity object exactly
+            // like an absent identity (`get_setting(...) or {}`). It carries
+            // no remembered login. Keep every nonempty object on the existing
+            // configured/refusal route, including unknown fields.
+            !identity.is_empty()
         }
         _ => return Err(SCOPE_CHANGED),
     };
@@ -77,14 +83,14 @@ fn classify(tx: &Transaction<'_>) -> CatalogResult<Admission> {
         return if name.trim().is_empty() {
             Err(SCOPE_CHANGED)
         } else {
-            Ok(Admission::Configured)
+            Ok(Admission::Configured { explicit_storage: storage.is_some_and(|path| std::path::Path::new(path).is_absolute()) })
         };
     }
     // Explicit storage or a remembered login may activate the compatibility
     // provider even before a notebook ID is picked. Never classify that as
     // local-only merely because notebook_id is absent.
     if storage.is_some() || profile.is_some() || has_identity {
-        return Ok(Admission::Configured);
+        return Ok(Admission::Configured { explicit_storage: false });
     }
     protected_status(tx).map(Admission::Local)
 }
@@ -101,14 +107,24 @@ pub(super) struct Session {
     // Open with O_PATH, without reading or writing the archive here.
     _inode_guard: File,
     contract: Value,
+    offline_configured: bool,
 }
 
 impl Session {
     pub(super) fn open(path: PathBuf) -> Result<Self, AdmissionRefusal> {
-        let session = Self::pin(path).map_err(|_| AdmissionRefusal::Uncertain)?;
+        let mut session = Self::pin(path).map_err(|_| AdmissionRefusal::Uncertain)?;
         match session.admission() {
             Admission::Local(_) => Ok(session),
-            Admission::Configured => Err(AdmissionRefusal::Configured),
+            Admission::Configured { explicit_storage: true } => {
+                // The installed launcher already calls this admission before
+                // choosing the Python sibling. Only a fully fenced, explicit
+                // configured empty/missing-storage scope can stay native.
+                OfflineEmptyOwner::open(session.path.clone(), session.id)
+                    .map_err(|_| AdmissionRefusal::Configured)?;
+                session.offline_configured = true;
+                Ok(session)
+            },
+            Admission::Configured { explicit_storage: false } => Err(AdmissionRefusal::Configured),
             Admission::Uncertain => Err(AdmissionRefusal::Uncertain),
         }
     }
@@ -132,6 +148,7 @@ impl Session {
             id: (stat.dev(), stat.ino()),
             _inode_guard: inode_guard,
             contract,
+            offline_configured: false,
         })
     }
 
@@ -144,7 +161,7 @@ impl Session {
         // reuse a cached binding or change routes after a possible handoff.
         match self.admission() {
             Admission::Local(status) => Ok(status),
-            Admission::Configured | Admission::Uncertain => Err(SCOPE_CHANGED),
+            Admission::Configured { .. } | Admission::Uncertain => Err(SCOPE_CHANGED),
         }
     }
 
@@ -176,21 +193,65 @@ pub(super) fn serve(session: Session) -> ExitCode {
     }
 }
 
-type Scheduler = LocalScheduler<typed::PublicId, Map<String, Value>, Option<Value>>;
+struct LocalResult {
+    value: Value,
+    publication: Option<OfflineEmptyOwner>,
+}
 
-fn run_call(session: &Session, tool: &Map<String, Value>) -> Option<Value> {
+type Scheduler = LocalScheduler<typed::PublicId, Map<String, Value>, Option<LocalResult>>;
+
+fn offline_failure() -> Value {
+    tool_result(json!({"error": {
+        "code": "unverified_sources",
+        "message": "The configured result could not be verified and was withheld."
+    }}))
+}
+
+fn run_call(session: &Session, tool: &Map<String, Value>) -> Option<LocalResult> {
+    if session.offline_configured {
+        let name = tool.get("name")?.as_str()?;
+        let arguments = tool.get("arguments")?;
+        let request = match mcp_input::validate(name, arguments) {
+            Ok(request) => request,
+            Err(error) => return Some(LocalResult { value: tool_result(json!({"error": {
+                "code": error.code, "message": error.message
+            }})), publication: None }),
+        };
+        // Re-prove this narrow route for every valid call, without ever
+        // handing off a live stdin to a provider/compatibility process.
+        let verified = OfflineEmptyOwner::open(session.path.clone(), session.id)
+            .and_then(|mut owner| owner.result(request).map(|value| (value, owner)));
+        return Some(match verified {
+            Ok((value, owner)) => LocalResult { value: tool_result(value), publication: Some(owner) },
+            Err(_) => LocalResult { value: offline_failure(), publication: None },
+        });
+    }
     local_call(
         tool,
         || session.status(),
         SCOPE_CHANGED,
         "This native local session cannot use the current archive or binding.",
         true,
-    ).ok()
+    ).ok().map(|value| LocalResult { value, publication: None })
 }
 
 fn send<W: Write>(output: &Mutex<W>, value: &impl serde::Serialize) -> io::Result<()> {
     let mut writer = output.lock().map_err(|_| io::Error::other("native MCP writer poisoned"))?;
     typed::send(&mut *writer, value)
+}
+
+fn write_local_result<W: Write>(output: &Mutex<W>, id: &typed::PublicId, result: LocalResult) -> io::Result<()> {
+    let response = typed::result(id, result.value);
+    let Some(owner) = result.publication else { return send(output, &response); };
+    let bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
+    let mut writer = output.lock().map_err(|_| io::Error::other("native MCP writer poisoned"))?;
+    if owner.verify().is_err() {
+        typed::send(&mut *writer, &typed::result(id, offline_failure()))
+    } else {
+        writer.write_all(&bytes)?;
+        writer.write_all(b"\n")?;
+        writer.flush()
+    }
 }
 
 fn serve_parallel<I, W>(session: Session, input: I, output: W) -> io::Result<()>
@@ -235,12 +296,15 @@ where
         }
     };
     while let Some(delivery) = scheduler.wait_ready() {
-        let response = match delivery.result {
-            Ok(Some(value)) => typed::result(&delivery.id, value),
-            Ok(None) => typed::invalid(&delivery.id),
-            Err(_) => typed::public_error(&delivery.id, -32603, "Internal Server Error"),
+        // Keep configured evidence through serialization and the output lock,
+        // not merely through worker completion. Cancellation still wins until
+        // the existing scheduler claims delivery. No new witness at output.
+        let write = match delivery.result {
+            Ok(Some(result)) => write_local_result(&output, &delivery.id, result),
+            Ok(None) => send(&output, &typed::invalid(&delivery.id)),
+            Err(_) => send(&output, &typed::public_error(&delivery.id, -32603, "Internal Server Error")),
         };
-        if let Err(error) = send(&output, &response) {
+        if let Err(error) = write {
             scheduler.abort();
             // The entry point is exiting; stdin may remain blocked.
             drop(reader);
@@ -390,6 +454,34 @@ fn serve_io(
                     typed::invalid(id)
                 }
             }
+            // The installed SDK accepts canonical logging levels even when
+            // this service does not advertise or implement the method.
+            "logging/setLevel" if initialized && session.offline_configured => {
+                let level = typed::fields(params).and_then(|fields| {
+                    fields
+                        .get("level")
+                        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+                });
+                if typed::control_params(params, false)
+                    && level.as_deref().is_some_and(|level| {
+                        matches!(
+                            level,
+                            "debug"
+                                | "info"
+                                | "notice"
+                                | "warning"
+                                | "error"
+                                | "critical"
+                                | "alert"
+                                | "emergency"
+                        )
+                    })
+                {
+                    typed::unsupported(id)
+                } else {
+                    typed::invalid(id)
+                }
+            }
             // Other extension methods do not gain authority or access to
             // a compatibility process. Full SDK schema parity is not claimed.
             method
@@ -464,6 +556,39 @@ mod tests {
         });
         assert!(committed, "test did not reach the concurrent-commit hook");
         assert!(admission.is_err(), "stale local classification escaped");
-        assert!(matches!(witness.admission(), Admission::Configured));
+        assert!(matches!(witness.admission(), Admission::Configured { .. }));
     }
+
+    #[test]
+    fn configured_empty_scope_publication_rejects_generation_aba() {
+        if geteuid().is_root() { return; }
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("native-mcp-offline-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let scratch = Scratch(path.canonicalize().unwrap());
+        let archive = scratch.0.join("fixture.sqlite");
+        assert!(memory_rust_catalog::init_archive::create_empty(&archive, Some("synthetic-binding"), None).unwrap().is_some());
+        let writer = rusqlite::Connection::open(&archive).unwrap();
+        writer.execute("INSERT INTO settings(key,value) VALUES('storage_path',?1)",
+            [json!(scratch.0.join("absent-storage")).to_string()]).unwrap();
+        let session = Session::open(archive).ok().expect("exact empty scope admitted");
+        assert!(session.offline_configured);
+        let raw = serde_json::from_str::<&RawValue>("42").unwrap();
+        let id = typed::public_id(Some(&raw)).unwrap().unwrap();
+        let args = Map::from_iter([("name".into(), json!("memory_status")), ("arguments".into(), json!({}))]);
+        let ready = run_call(&session, &args).expect("admitted result");
+        assert!(ready.publication.is_some());
+        assert_eq!(ready.value["structuredContent"]["notebook"]["configured"], true);
+        // A commit after calculation/queueing, followed by ABA, must not
+        // escape via the real output function. A fresh owner would miss it.
+        writer.execute("UPDATE settings SET value=?1 WHERE key='notebook_id'", [json!("synthetic-other").to_string()]).unwrap();
+        writer.execute("UPDATE settings SET value=?1 WHERE key='notebook_id'", [json!("synthetic-binding").to_string()]).unwrap();
+        let output = Mutex::new(Vec::new());
+        write_local_result(&output, &id, ready).unwrap();
+        let reply: Value = serde_json::from_slice(&output.into_inner().unwrap()).unwrap();
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["result"]["structuredContent"], offline_failure()["structuredContent"]);
+        assert_eq!(reply["result"]["isError"], true);
+    }
+
 }

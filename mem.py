@@ -43,7 +43,7 @@ if __package__ == "ai_memory":
         rust_progress_keys,
         rust_progress_payload,
     )
-    from ._mem_flow import FlowCanvas, flow_status_labels
+    from ._mem_flow import FlowCanvas
 else:
     from mem_backend import (
         Backend,
@@ -52,7 +52,7 @@ else:
         rust_progress_keys,
         rust_progress_payload,
     )
-    from mem_flow import FlowCanvas, flow_status_labels
+    from mem_flow import FlowCanvas
 
 
 def project_version(repo: Path | None) -> str:
@@ -3648,18 +3648,15 @@ class Mem(App):
         stamp = self.archive_signature()
         if self._archive_identity(stamp) != identity:
             return None
-        from ai_memory.rust_terminal_session import configured_connection_lines
+        from ai_memory.rust_terminal_session import configured_connection_lines, configured_flow_snapshot
 
         if flow:
-            counts = self.flow_counts()
-            labels = flow_status_labels(
-                counts, self.flow_notebook_label(), self.flow_archive_label()
+            projected = configured_flow_snapshot(
+                self.flow_counts(), self.flow_notebook_label(), self.flow_archive_label()
             )
-            mode = "docs" if "docs_total" in counts else "notebook"
-            lines = configured_connection_lines(f"{mode}\n{labels['archive']}\n{labels['sync']}")
-        else:
-            details, configured = self.connection_details()
-            lines = configured_connection_lines(details.plain) if configured else None
+            return (stamp, projected) if projected is not None else None
+        details, configured = self.connection_details()
+        lines = configured_connection_lines(details.plain) if configured else None
         return (stamp, tuple(lines)) if lines else None
 
     async def _run_configured_connection(self, binary, generation, identity, *, flow=False) -> None:
@@ -3680,10 +3677,12 @@ class Mem(App):
                 revision += 1
                 queued = current
             return {
-                "version": 1,
+                "version": 2 if flow else 1,
                 "active": current is not None,
                 "revision": revision,
-                "lines": current[1] if current else [],
+                **({"flow": current[1] if current else None} if flow else {
+                    "lines": current[1] if current else []
+                }),
             }
 
         try:

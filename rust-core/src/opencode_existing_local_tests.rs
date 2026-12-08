@@ -537,3 +537,99 @@ fn indexed_suffix_refuses_provider_receipts_and_dangling_cache_before_sql() {
     assert_eq!(apply(&mut db,&append,|| Ok(()),|| called.set(true)),Err(NO));
     assert!(!called.get()); assert_eq!(state(&db),before); assert_eq!(index_state(&db),index);
 }
+
+// The directory receipt names the root, never the explicit SQLite file.
+fn directory_request(f: &Fixture, previous: Option<String>) -> Request {
+    use std::os::unix::fs::MetadataExt;
+    let mut request = f.request(previous);
+    let dir = fs::symlink_metadata(f.source.parent().unwrap()).unwrap();
+    request.directory_id = Some((dir.dev(), dir.ino()));
+    request.directory_batch = request.previous.is_none();
+    request.normalized = decode_bound(&request, &(request.fingerprint.clone(), request.content_sha256.clone())).unwrap();
+    if request.replay_only { request.normalized.clear(); }
+    request
+}
+
+#[test]
+fn directory_append_refuses_wrong_receipt_and_prefix_before_sql() {
+    let (f, mut db) = Fixture::new(true);
+    let first = directory_request(&f, None);
+    assert_eq!(private_apply(&mut db, &first, || Ok(()), || {}).unwrap()["result"]["imported_conversations"], 1);
+    f.add(2, "synthetic suffix", T2);
+    let before = state(&db);
+    let called = Cell::new(false);
+    let stale = directory_request(&f, Some("0".repeat(64)));
+    assert_eq!(apply_ordinary_existing(&mut db, &stale, || Ok(()), || called.set(true)), Err(NO));
+    assert!(!called.get()); assert_eq!(state(&db), before);
+    let current = directory_request(&f, Some(first.fingerprint.clone()));
+    let mixed = f.source.parent().unwrap().join("storage");
+    private_dir(&mixed);
+    assert_eq!(apply_ordinary_existing(&mut db, &current, || Ok(()), || called.set(true)), Err(NO));
+    assert!(!called.get()); assert_eq!(state(&db), before);
+    fs::remove_dir(&mixed).unwrap();
+    let extra = format!("opencode:local:{}", f.source.display());
+    db.execute("INSERT INTO checkpoints VALUES (?1,?2)", params![extra, first.fingerprint]).unwrap();
+    let ambiguous = state(&db);
+    let current = directory_request(&f, Some(first.fingerprint.clone()));
+    assert_eq!(apply_ordinary_existing(&mut db, &current, || Ok(()), || called.set(true)), Err(NO));
+    assert!(!called.get()); assert_eq!(state(&db), ambiguous);
+    db.execute("DELETE FROM checkpoints WHERE key=?1", [&extra]).unwrap();
+    f.mutate_first();
+    let changed = directory_request(&f, Some(first.fingerprint));
+    assert_eq!(apply_ordinary_existing(&mut db, &changed, || Ok(()), || called.set(true)), Err(NO));
+    assert!(!called.get()); assert_eq!(state(&db), before);
+}
+
+#[test]
+#[ignore = "subprocess entry point for synthetic directory precommit crash"]
+fn directory_crash_child() {
+    let root = PathBuf::from(std::env::var_os("MEMORY_C02_FIXTURE_ROOT").unwrap());
+    assert!(root.file_name().unwrap().to_str().unwrap().starts_with(".opencode-existing-test-"));
+    assert_eq!(root.parent().unwrap(), std::env::current_dir().unwrap());
+    let f = Fixture { source: root.join("donor/opencode.db"), root, sqlite: true, session: "ses_synthetic".to_owned() };
+    let previous = std::env::var("MEMORY_C02_PREVIOUS").ok().filter(|s| !s.is_empty());
+    let request = directory_request(&f, previous);
+    let mut db = f.reopen();
+    // Abrupt exit after rows and cursor SQL, before commit; no Rust Drop.
+    let crash = || std::process::exit(91);
+    let result = if request.directory_batch {
+        private_apply(&mut db, &request, || Ok(()), crash)
+    } else {
+        apply_ordinary_existing(&mut db, &request, || Ok(()), crash)
+    };
+    panic!("did not reach crash fence: {result:?}");
+}
+
+#[test]
+fn directory_first_and_append_crash_recover_and_replay() {
+    let (f, db) = Fixture::new(true);
+    let first = directory_request(&f, None);
+    let empty = state(&db);
+    drop(db);
+    let child = |previous: &str| {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", concat!(module_path!(), "::directory_crash_child").split_once("::").unwrap().1])
+            .env("MEMORY_C02_FIXTURE_ROOT", &f.root)
+            .env("MEMORY_C02_PREVIOUS", previous)
+            .status().unwrap();
+        assert_eq!(status.code(), Some(91));
+    };
+    child("");
+    let mut db = f.reopen();
+    assert_eq!(state(&db), empty);
+    assert_eq!(private_apply(&mut db, &first, || Ok(()), || {}).unwrap()["result"]["imported_conversations"], 1);
+    let seeded = state(&db);
+    f.add(2, "synthetic suffix", T2);
+    let append = directory_request(&f, Some(first.fingerprint.clone()));
+    drop(db);
+    child(&first.fingerprint);
+    let mut db = f.reopen();
+    assert_eq!(state(&db), seeded);
+    assert_eq!(apply_ordinary_existing(&mut db, &append, || Ok(()), || {}).unwrap()["result"]["imported_conversations"], 1);
+    let committed = state(&db);
+    assert_eq!(committed[1].len(), 2); assert_eq!(committed[1][0], seeded[1][0]);
+    assert_eq!(committed[2].len(), 3); // one directory cursor, two versions
+    let replay = directory_request(&f, Some(append.fingerprint));
+    assert_eq!(private_apply(&mut db, &replay, || Ok(()), || {}).unwrap()["result"]["unchanged"], true);
+    assert_eq!(state(&db), committed);
+}

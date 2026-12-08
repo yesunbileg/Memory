@@ -6,7 +6,7 @@ import pytest
 from test_store import conversation
 from test_sync import Remote
 
-from ai_memory import cold_archive
+from ai_memory import cold_archive, sync as sync_module
 from ai_memory.cli import sync_archive
 from ai_memory.privacy import MASKING_POLICY
 from ai_memory.segments import SegmentBuilder
@@ -17,16 +17,22 @@ from ai_memory.web_docs_publication import enable_web_docs
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "edit",
-    [None, "missing", "missing-hybrid", "different", "wrong-policy", "new-title", "uncertain"],
+    ("edit", "portable"),
+    [(edit, False) for edit in
+     (None, "missing", "missing-hybrid", "different", "wrong-policy", "new-title", "uncertain")]
+    + [("new-title", True), ("uncertain", True)],
 )
 async def test_markdown_dispatch_rechecks_immutable_approval_after_inventory(
-    tmp_path, monkeypatch, edit
+    tmp_path, monkeypatch, edit, portable
 ):
     path = tmp_path / "archive.sqlite"
+    if portable:
+        monkeypatch.setattr(sync_module, "open_native_job_router", lambda: None)
+    fenced = sync_module.open_native_job_router() is not None and edit != "missing-hybrid"
 
     class RacingInventory(Remote):
         checked = False
+        original_approval = None
 
         async def list_sources(self):
             if not self.checked:
@@ -36,6 +42,7 @@ async def test_markdown_dispatch_rechecks_immutable_approval_after_inventory(
                         """SELECT o.masking_policy,o.sha256,o.snapshot,j.title
                            FROM outbound_revisions o JOIN sync_jobs j USING(segment_id,revision)"""
                     ).fetchone()
+                    self.original_approval = tuple(snapshot[key] for key in ("masking_policy", "sha256", "snapshot"))
                     assert snapshot["masking_policy"] == MASKING_POLICY
                     assert hashlib.sha256(snapshot["snapshot"]).hexdigest() == snapshot["sha256"]
                     assert snapshot["title"].endswith(f"-{snapshot['sha256'][:16]}.md")
@@ -110,8 +117,19 @@ async def test_markdown_dispatch_rechecks_immutable_approval_after_inventory(
                     assert store.connection.execute("SELECT * FROM sync_jobs").fetchone() == job
                     assert not any(op[0] == "upload" for op in remote.operations)
             else:
-                assert result["blocked"] == []
+                # The installed router fences the SQLite generation across
+                # inventory, including external job edits. The portable path
+                # simply defers on the changed job identity. Neither may send
+                # or overwrite the exactly approved snapshot.
+                expected = ([{"segment_id": job["segment_id"], "reason": "outbound_snapshot_conflict"}]
+                            if fenced else [])
+                assert result["blocked"] == expected
                 assert result["deferred"] == 1
+                approval = store.connection.execute(
+                    "SELECT masking_policy,sha256,snapshot FROM outbound_revisions"
+                ).fetchone()
+                assert tuple(approval) == remote.original_approval
+                assert job["attempts"] == 0
 
 
 async def test_sync_reports_snapshot_conflict_after_worker_exits(tmp_path, monkeypatch):

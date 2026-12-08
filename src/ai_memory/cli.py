@@ -40,7 +40,7 @@ def parser():
     collect.add_argument("platform", choices=["codex", "opencode"])
     collect.add_argument("path", type=Path)
     collect.add_argument("--account", default="local")
-    preview = sub.add_parser("preview", help="Review exact masked Markdown locally")
+    preview = sub.add_parser("preview", help="Review exact unfiltered Markdown locally")
     preview.add_argument("conversation_id")
     backup = sub.add_parser(
         "backup", help="Make a portable private SQLite backup including pending snapshots"

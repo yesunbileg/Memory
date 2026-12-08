@@ -312,10 +312,54 @@ fn local_projection(
 const MARKDOWN_MASKING_POLICY: i64 = 3;
 const MAX_CURRENT_MAPPINGS: i64 = 1024;
 
+// Recognize only the plan shape written by cold_archive.stage_replacement
+// and the cleanup promotion. Before promotion, child mappings are visible
+// as managed inventory but must not count as published message coverage.
+fn staged_markdown_segments(plan: Option<&Value>) -> CatalogResult<Vec<&str>> {
+    let Some(plan) = plan.filter(|plan| truthy(plan)) else {
+        return Ok(Vec::new());
+    };
+    let plan = plan.as_object().ok_or(SCOPE_UNPORTED)?;
+    let segment_ids = |key| -> CatalogResult<Vec<&str>> {
+        let values = plan
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or(SCOPE_UNPORTED)?;
+        if !(1..=50).contains(&values.len()) {
+            return Err(SCOPE_UNPORTED);
+        }
+        let mut seen = std::collections::HashSet::new();
+        values
+            .iter()
+            .map(|value| {
+                let id = value.as_str().ok_or(SCOPE_UNPORTED)?;
+                if !id.strip_prefix("SEG-").is_some_and(|s| {
+                    (3..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+                }) || !seen.insert(id)
+                {
+                    return Err(SCOPE_UNPORTED);
+                }
+                Ok(id)
+            })
+            .collect()
+    };
+    let parents = segment_ids("parents")?;
+    let children = segment_ids("children")?;
+    if parents.iter().any(|parent| children.contains(parent)) {
+        return Err(SCOPE_UNPORTED);
+    }
+    match plan.get("cleanup") {
+        None if plan.len() == 2 => Ok(children),
+        Some(job) if plan.len() == 3 && job.as_i64().is_some_and(|id| id > 0) => Ok(Vec::new()),
+        _ => Err(SCOPE_UNPORTED),
+    }
+}
+
 fn current_markdown(
     tx: &Transaction<'_>,
     counts: CatalogCounts,
     notebook_bound: bool,
+    staged_segments: &[&str],
 ) -> CatalogResult<Value> {
     if !(1..=MAX_CURRENT_MAPPINGS).contains(&counts.mapped_sources)
         || tx
@@ -334,7 +378,7 @@ fn current_markdown(
     // receipt is missing or cannot authorize coverage. allowed_sources, in
     // contrast, requires exact segment/revision/policy/hash linkage, readiness,
     // a non-retired segment and no missing job. Keep the two predicates apart.
-    // cli_pretty has already excluded Docs and active cold-archive plans.
+    // cli_pretty excludes Docs and admits only canonical cold plans.
     let mut query = tx
         .prepare(
             "WITH mapped AS (
@@ -382,7 +426,7 @@ fn current_markdown(
         {
             return Err(UNAVAILABLE);
         }
-        if eligible {
+        if eligible && !staged_segments.contains(&segment.as_str()) {
             if !current {
                 // published_message_counts compares unchanged historical chat
                 // sections for stale eligible revisions. This bounded proof
@@ -656,21 +700,20 @@ pub fn cli_pretty(tx: &Transaction<'_>, live: bool) -> CatalogResult<Vec<u8>> {
     // The ordinary allowed_sources query reads this setting even when there
     // are no mapped sources. Avoid accepting malformed plan state solely
     // because the rest of the visible payload is indistinguishable.
-    if optional_setting(tx, "cold_archive_plan")
-        .ok_or(UNAVAILABLE)?
-        .as_ref()
-        .is_some_and(truthy)
-    {
-        return Err(if docs_bound || counts.mapped_sources != 0 {
+    let cold_plan = optional_setting(tx, "cold_archive_plan").ok_or(UNAVAILABLE)?;
+    let cold_bound = cold_plan.as_ref().is_some_and(truthy);
+    if cold_bound && (docs_bound || counts.mapped_sources == 0) {
+        return Err(if docs_bound {
             SCOPE_UNPORTED
         } else {
             UNAVAILABLE
         });
     }
+    let staged_segments = staged_markdown_segments(cold_plan.as_ref())?;
     let status = if docs_bound {
         unmapped_docs(tx, counts)?
     } else if counts.mapped_sources != 0 {
-        current_markdown(tx, counts, notebook_bound)?
+        current_markdown(tx, counts, notebook_bound, &staged_segments)?
     } else if notebook_bound {
         local_projection(tx, counts, true, true).ok_or(UNAVAILABLE)?
     } else {

@@ -67,11 +67,62 @@ def _text(value):
     return type(value) is str and bool(value) and "\x00" not in value
 
 
+async def _serve_cleanup(reader, writer, frame, *, factory, error_code):
+    """Two strict inventory reads and at most one wait on a pinned source."""
+    notebook, storage, source = frame["notebook_id"], frame["storage_path"], frame["source"]
+    if (
+        not _text(notebook) or not notebook.strip() or not _text(source)
+        or not 1 <= len(source) <= 128 or not source.isascii()
+        or any(not (ch.isalnum() or ch in "_-") for ch in source)
+        or (storage is not None and not _text(storage))
+    ):
+        return
+    remote = factory(notebook, Path(storage) if storage is not None else None)
+    try:
+        _write(writer, 1, "open_cleanup", payload=True)
+        second = None
+        for sequence in range(2, 6):
+            frame = await asyncio.to_thread(_read, reader)
+            if sequence > 2 and _frame(frame, sequence, "close", set()):
+                closing, remote = remote, None
+                await closing.close()
+                _write(writer, sequence, "close", payload=True)
+                return
+            operation = "cleanup_inventory" if sequence in (2, 3) else "cleanup_wait"
+            if not _frame(frame, sequence, operation, set()) or sequence == 5:
+                return
+            try:
+                if operation == "cleanup_inventory":
+                    payload = await remote.list_sources()
+                    if sequence == 3:
+                        second = payload
+                else:
+                    # A ready or missing observation cannot authorize a wait.
+                    known = [row for row in second if row.get("id") == source]
+                    if len(known) != 1 or known[0].get("ready") is not False:
+                        return
+                    await remote.wait_ready(source)
+                    payload = True
+            except Exception as exc:
+                code = error_code(exc)
+                closing, remote = remote, None
+                await closing.close()
+                _write(writer, sequence, operation, error=code if code in ERRORS else "notebooklm_error")
+                return
+            _write(writer, sequence, operation, payload=payload)
+    finally:
+        if remote is not None:
+            await remote.close()
+
+
 async def serve(reader, writer, *, factory, error_code):
     """One pinned adapter per status/retrieval, with at most one list and one ask."""
     remote = None
     try:
         frame = await asyncio.to_thread(_read, reader)
+        if _frame(frame, 1, "open_cleanup", {"notebook_id", "storage_path", "source"}):
+            await _serve_cleanup(reader, writer, frame, factory=factory, error_code=error_code)
+            return
         if not _frame(frame, 1, "open", {"notebook_id", "storage_path"}):
             return
         notebook, storage = frame["notebook_id"], frame["storage_path"]

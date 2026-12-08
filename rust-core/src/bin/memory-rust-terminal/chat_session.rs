@@ -204,7 +204,7 @@ fn file_identity(path: &Path) -> Result<(u64, u64), &'static str> {
         .ok_or(OWNER_CHANGED)
 }
 
-fn instance(tx: &Transaction<'_>) -> Result<String, &'static str> {
+pub(super) fn instance(tx: &Transaction<'_>) -> Result<String, &'static str> {
     let raw: String = tx
         .query_row(
             "SELECT value FROM main.settings WHERE key='archive_instance_id'",
@@ -223,39 +223,7 @@ fn instance(tx: &Transaction<'_>) -> Result<String, &'static str> {
     Ok(value)
 }
 
-// Raw settings are only hashed here. A caller must still own the
-// cooperative archive lock before using these settings for publication.
-fn manual_binding(tx: &Transaction<'_>) -> Result<String, &'static str> {
-    use sha2::{Digest, Sha256};
-    const INVALID: &str = "manual_native_sync_scope_unavailable";
-    let mut statement = tx.prepare(
-        "SELECT key,value FROM main.settings WHERE key IN
-         ('notebook_id','storage_path','notebook_identity','notebook_login_profile',
-          'docs_web_session','tui_auto_sync','cold_archive_plan')
-          ORDER BY key"
-    ).map_err(|_| INVALID)?;
-    let rows = statement.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
-        .map_err(|_| INVALID)?;
-    let mut digest = Sha256::new();
-    let mut bound = false;
-    for item in rows {
-        let (key,raw) = item.map_err(|_| INVALID)?;
-        if raw.len() > 65_536 || raw.contains('\0') { return Err(INVALID); }
-        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| INVALID)?;
-        if key == "notebook_id" {
-            bound = value.as_str().is_some_and(|id| !id.trim().is_empty());
-        }
-        if matches!(key.as_str(), "docs_web_session" | "tui_auto_sync" | "cold_archive_plan")
-            && !(value.is_null() || value == false || value == "" || value.as_object().is_some_and(|map| map.is_empty()))
-        { return Err(INVALID); }
-        digest.update(key.as_bytes());
-        digest.update([0]);
-        digest.update(raw.as_bytes());
-        digest.update([0]);
-    }
-    if !bound { return Err(INVALID); }
-    Ok(format!("{:x}", digest.finalize()))
-}
+pub(super) use memory_rust_catalog::prompt_sync_binding::manual_binding;
 
 impl LocalOwner {
     pub(super) fn read<T>(

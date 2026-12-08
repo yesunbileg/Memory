@@ -11,6 +11,8 @@ from contextlib import suppress
 
 from ._native_helpers import bundled_helper
 from .privacy import MASKING_POLICY, snapshot_sha256
+from .revisions import OutboundSnapshotConflict
+from .rust_sync_direct_reconciliation import capture_inventory_binding
 from .rust_sync_finish_cleanup import _private, _seal_packet, borrow_archive_writer
 
 _CAP = 4 * 1024 * 1024
@@ -56,7 +58,7 @@ def _durable(db, expected):
 
 
 class AppendWriter:
-    def __init__(self, store, path, identity, process, descriptors, batch, sender):
+    def __init__(self, store, path, identity, process, descriptors, batch, sender, native_files, witness):
         self.store = store
         self.path = path
         self.identity = identity
@@ -64,6 +66,10 @@ class AppendWriter:
         self.descriptors = descriptors
         self.batch = batch
         self.sender = sender
+        self.native_files = native_files
+        self.witness = witness
+        self.file_scope_unavailable = False
+        self.verified_witness = False
 
     def __enter__(self):
         return self
@@ -79,9 +85,57 @@ class AppendWriter:
     def claim(self, candidates, prepare, write, *, wait_for_startup=False):
         """Use this worker once, releasing it before any portable fallback."""
         try:
-            return self._claim(candidates, prepare, write, wait_for_startup=wait_for_startup)
+            result = self._claim(candidates, prepare, write, wait_for_startup=wait_for_startup)
+            if result is None and self.verified_witness:
+                from .sync import SnapshotError
+
+                raise SnapshotError("Native outbound snapshot preparation was not confirmed")
+            return result
         finally:
             self.close()
+
+    def _verify_initial(self, prepare, output, segment, revision, content_hash):
+        from .segments import SegmentBuilder
+        from .sync import SnapshotError, SyncEngine
+
+        engine = getattr(prepare, "__self__", None)
+        if (
+            self.witness is None
+            or type(engine) is not SyncEngine
+            or type(engine.builder) is not SegmentBuilder
+            or getattr(prepare, "__func__", None) is not SyncEngine._prepare_snapshot_contract
+            or getattr(engine.builder.render_outbound, "__func__", None)
+               is not SegmentBuilder._render_outbound_contract
+        ):
+            return None
+        packet = json.dumps(
+            dict(segment=segment, revision=revision, content_hash=content_hash),
+            separators=(",", ":"),
+        ).encode("ascii")
+        _fill_and_seal(self.witness, packet)
+        # This signals a read/validation only. No commit authority is sent.
+        os.write(self.sender, b'W')
+        if not select.select([output], [], [], 0.75)[0]:
+            raise TimeoutError
+        outcome = os.read(output, 1)
+        if outcome == b'M':
+            raise SnapshotError("Segment changed before its snapshot was validated")
+        if outcome == b'N':
+            return None
+        if outcome != b'V':
+            raise EOFError
+        self.verified_witness = True
+        # Once V is observed, an application/formatter/oracle failure cannot
+        # look like a pre-admission channel failure at the caller.
+        try:
+            rendered = engine._prepare_native_verified_snapshot(segment, revision)
+            if rendered is None:
+                raise SnapshotError("Native outbound snapshot preparation was not confirmed")
+            return rendered
+        except SnapshotError:
+            raise
+        except Exception:
+            raise SnapshotError("Native outbound snapshot preparation was not confirmed") from None
 
     def _claim(self, candidates, prepare, write, *, wait_for_startup):
         db = self.store.connection
@@ -91,8 +145,17 @@ class AppendWriter:
         batch, sender = self.batch, self.sender
         output = process.stdout.fileno()
         try:
-            if not _recv(output, b"I", 0.75 if wait_for_startup else 0):
-                return None
+            wait = 0.75 if wait_for_startup else 0
+            if self.witness is None:
+                if not _recv(output, b"I", wait):
+                    return None
+            else:
+                if not select.select([output], [], [], wait)[0]:
+                    return None
+                hello = os.read(output, 1)
+                if hello != b"I":
+                    self.file_scope_unavailable = hello == b"U"
+                    return None
             os.write(sender, b"S")
             if not _recv(output, b"R", 0.75):
                 return None
@@ -100,6 +163,7 @@ class AppendWriter:
             return None
         expected = []
         gate_sent = False
+        reply = b""
         try:
             # Rust has acquired BEGIN IMMEDIATE but hasn't changed anything. Read
             # and render from one freshly opened snapshot on the owner connection.
@@ -129,7 +193,20 @@ class AppendWriter:
                         ).fetchone()
                     ):
                         return None
-                    _, text, title = prepare(segment, revision)
+                    rendered = None
+                    if len(fresh) == 1:
+                        try:
+                            rendered = self._verify_initial(
+                                prepare, output, segment, revision, row["content_hash"]
+                            )
+                        except (OSError, EOFError, ValueError):
+                            # Definitive pre-C decline only; release the owner
+                            # before reopening the original validation path.
+                            return None
+                    if rendered is None:
+                        _, text, title = prepare(segment, revision)
+                    else:
+                        text, title = rendered
                     if not text.startswith("---\nschema: 2\n"):
                         return None
                     raw = text.encode("utf-8")
@@ -151,8 +228,9 @@ class AppendWriter:
                 ).encode()
                 if len(data) > _CAP:
                     return None
-                for item in items:
-                    write(item["title"], item["text"], segment_id=item["segment"])
+                if not self.native_files:
+                    for item in items:
+                        write(item["title"], item["text"], segment_id=item["segment"])
                 _fill_and_seal(batch, data)
             finally:
                 db.rollback()
@@ -166,6 +244,8 @@ class AppendWriter:
             gate_sent = True
             os.write(sender, b"C")
             process.wait(timeout=0.75)
+            if self.native_files:
+                reply = process.stdout.read(129)
         except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired):
             if not gate_sent:
                 raise
@@ -174,9 +254,16 @@ class AppendWriter:
         self.close()
         try:
             info = _private(path)
-            return (info.st_dev, info.st_ino) == identity and _durable(db, expected)
+            if (info.st_dev, info.st_ino) != identity:
+                return False
+            if _durable(db, expected):
+                return True
         except (OSError, sqlite3.Error, ValueError):
             return False
+        for segment, *_ in expected:
+            if reply == f"X{segment}\n".encode("ascii"):
+                raise OutboundSnapshotConflict(segment)
+        return False
 
 
 def _recv(fd, exact, timeout):
@@ -200,7 +287,7 @@ def _helper_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid, info.st_ctime_ns
 
 
-def prepare_append_writer(store, *, require_inventory=False):
+def prepare_append_writer(store, *, require_inventory=False, native_files=False, exact_witness=False):
     """Start only the local reader/handshake, not the archive transaction."""
     if MASKING_POLICY != 3:
         return None
@@ -227,10 +314,23 @@ def prepare_append_writer(store, *, require_inventory=False):
     ):
         return None
     binary, path, lock, identity = owner
-    meta = json.dumps(
-        dict(version=1, archive=str(path), device=identity[0], inode=identity[1]),
-        separators=(",", ":"),
-    ).encode("ascii")
+    exact_witness = exact_witness and native_files
+    request = dict(version=3 if exact_witness else 2 if native_files else 1, archive=str(path),
+                   device=identity[0], inode=identity[1])
+    if native_files:
+        binding = capture_inventory_binding(db)[2]
+        try:
+            notebook, archive_id = (json.loads(value) if value is not None else None
+                                    for value in binding[:2])
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if (type(notebook) is not str or not notebook or type(archive_id) is not str
+                or not archive_id or binding[4] is not None):
+            return None
+        request["binding"] = binding
+    meta = json.dumps(request, separators=(",", ":")).encode("ascii")
+    if len(meta) > 48 * 1024:
+        return None
     descriptors = []
     process = None
     try:
@@ -254,27 +354,45 @@ def prepare_append_writer(store, *, require_inventory=False):
         descriptors.append(header)
         batch = os.memfd_create("memory-append-batch", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
         descriptors.append(batch)
+        witness = None
+        if exact_witness:
+            witness = os.memfd_create("memory-append-witness", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+            descriptors.append(witness)
         gate, sender = os.pipe2(os.O_CLOEXEC)
         descriptors.extend((gate, sender))
         process = subprocess.Popen(
             [f"/proc/self/fd/{executable_fd}", "--append-fresh-outbound",
-             str(header), str(gate), str(batch)],
+             str(header), str(gate), str(batch), *([str(witness)] if witness is not None else [])],
             stdin=lock,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            pass_fds=(executable_fd, header, gate, batch),
+            pass_fds=(executable_fd, header, gate, batch, *([witness] if witness is not None else [])),
             start_new_session=True,
             env={"PATH": os.defpath, "LC_ALL": "C"},
         )
-        return AppendWriter(store, path, identity, process, descriptors, batch, sender)
+        return AppendWriter(store, path, identity, process, descriptors, batch, sender, native_files, witness)
     except (OSError, ValueError, OverflowError):
         _close(process, descriptors)
         return None
 
 
-def append_fresh(store, candidates, prepare, write):
-    """Ordinary one-shot Rust writer; the I/R capability gates precede any write."""
-    worker = prepare_append_writer(store)
-    if worker is None:
-        return None
-    return worker.claim(candidates, prepare, write, wait_for_startup=True)
+def append_fresh(store, candidates, prepare, write, *, native_files=False):
+    """A declined capability may fall back only before a possible commit."""
+    file_scope_unavailable = False
+    for native_file_owner, exact_witness in (
+        ((True, True), (True, False), (False, False))
+        if native_files
+        else ((False, False),)
+    ):
+        if native_file_owner and file_scope_unavailable:
+            continue
+        worker = prepare_append_writer(
+            store, native_files=native_file_owner, exact_witness=exact_witness
+        )
+        if worker is None:
+            continue
+        result = worker.claim(candidates, prepare, write, wait_for_startup=True)
+        if result is not None:
+            return result
+        file_scope_unavailable = worker.file_scope_unavailable
+    return None

@@ -148,6 +148,9 @@ fn main() -> ExitCode {
         };
     }
     if args == ["--native-launcher-protocol"] {
+        #[cfg(target_os = "linux")]
+        return output(memory_rust_catalog::prompt_sync_binding::CLEANUP_LAUNCHER_PROTOCOL, ExitCode::SUCCESS);
+        #[cfg(not(target_os = "linux"))]
         return output(b"ai-memory-native-launcher-v3\n", ExitCode::SUCCESS);
     }
     #[cfg(target_os = "linux")]
@@ -195,8 +198,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    if args == ["--render-masked-outbound"] {
-        use memory_rust_catalog::render::{MAX_OWNER_PACKET, render_masked_owner_packet};
+    if args == ["--render-masked-outbound"] || args == ["--render-raw-outbound"] {
+        use memory_rust_catalog::render::{
+            MAX_OWNER_PACKET, render_masked_owner_packet, render_raw_owner_packet,
+        };
         use std::io::Read;
         let mut packet = Vec::new();
         if io::stdin()
@@ -207,7 +212,12 @@ fn main() -> ExitCode {
         {
             return ExitCode::FAILURE;
         }
-        return match render_masked_owner_packet(&packet) {
+        let rendered = if args[0] == "--render-raw-outbound" {
+            render_raw_owner_packet(&packet)
+        } else {
+            render_masked_owner_packet(&packet)
+        };
+        return match rendered {
             Ok(markdown) => output(markdown.as_bytes(), ExitCode::SUCCESS),
             Err(_) => ExitCode::FAILURE,
         };

@@ -1,7 +1,7 @@
 //! Existing ordinary OpenCode archive transaction, with explicit donor membership.
 //! No source selection, empty-archive first import, provider scope or fallback authority.
 
-use super::{NO, Request, graph_image, sqlite_image};
+use super::{NO, Request, graph_image, sqlite_image, source_scope};
 use crate::import_writer::{
     DetachedImportError, Result, insert_conversation, insert_message_suffix, matched_conversation,
     matched_prefix, model_bytes, opencode_configured_local, opencode_json_decode, opencode_sqlite_decode,
@@ -13,6 +13,8 @@ use std::path::Path;
 
 #[path = "opencode_local_membership.rs"]
 mod membership;
+#[path = "opencode_directory_append.rs"]
+mod directory_append;
 
 pub(super) fn bind_first(tx: &Transaction<'_>, key: &str, conversation: &str) -> Result<()> {
     membership::bind(tx, key, conversation)?;
@@ -88,7 +90,7 @@ fn decode_bound(request: &Request, expected: &(String, String)) -> Result<Vec<Va
         if &got != expected {
             return Err(NO);
         }
-        opencode_sqlite_decode::decode_sqlite(&image)
+        opencode_sqlite_decode::decode_sqlite_scope(&image, request.directory_id.is_some())
     } else {
         let mut captured = Vec::new();
         let got = graph_image(&request.source, |path, bytes| {
@@ -120,7 +122,7 @@ pub(super) fn apply_existing(
         // Never trust the caller to have checked the journal under this
         // reservation. Cached archives still require this donor's receipt.
         admit_scope(&tx, request.previous.is_some())?;
-        let key = format!("opencode:local:{}", request.source.to_str().ok_or(NO)?);
+        let key = format!("opencode:local:{}", source_scope(request)?.to_str().ok_or(NO)?);
         let saved: Option<String> = tx.query_row(
             "SELECT value FROM main.checkpoints WHERE key=?1 COLLATE BINARY",
             [&key], |r| r.get(0),
@@ -143,7 +145,14 @@ pub(super) fn apply_existing(
         if c.platform != "opencode" || c.account != "local" || c.messages.is_empty() {
             return Err(NO);
         }
-        let admitted = membership::admit(&tx, &key, &c.id, saved.is_some())?;
+        let admit = |tx: &Transaction<'_>, saved: bool| {
+            if request.directory_id.is_some() {
+                directory_append::admit(tx, &key, &c.id, saved)
+            } else {
+                membership::admit(tx, &key, &c.id, saved)
+            }
+        };
+        let admitted = admit(&tx, saved.is_some())?;
         require_no_alternate(&tx, &c.id)?;
         if admitted.new_donor {
             // No prior source or identity may be adopted by another donor.
@@ -156,7 +165,7 @@ pub(super) fn apply_existing(
                 params![key, request.fingerprint]).map_err(storage)?;
             membership::bind(&tx, &key, &c.id)?;
             after_sql();
-            membership::admit(&tx, &key, &c.id, true)?;
+            admit(&tx, true)?;
             guard()?;
             if &witness(&request.source)? != expected { return Err(NO); }
             return Ok((false, json!({"version":1,"result":{
@@ -238,7 +247,7 @@ pub(super) fn apply_existing(
         // A repeat can therefore commit this receipt without touching transcript rows.
         if admitted.needs_binding { membership::bind(&tx, &key, &c.id)?; }
         after_sql();
-        membership::admit(&tx, &key, &c.id, true)?;
+        admit(&tx, true)?;
         guard()?;
         if &witness(&request.source)? != expected {
             return Err(NO);

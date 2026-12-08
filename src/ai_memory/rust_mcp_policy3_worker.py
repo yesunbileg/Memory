@@ -1,8 +1,9 @@
-"""Private local policy-3 oracle for the configured Rust MCP owner.
+"""Private local policy-3 oracle for native owners.
 
 No archive, provider, account, transport, or MCP request handling here. Raw
 fields are accepted only over the local worker's anonymous stdin. Replies
-contain coordinates, booleans, or wall-clock components, never field text.
+contain coordinates, booleans, wall-clock components, or exact byte receipts;
+never field text or authority to approve, enqueue, or publish a snapshot.
 """
 
 import hashlib
@@ -15,6 +16,7 @@ from zoneinfo import ZoneInfo
 POLICY = 3
 GRAMMAR = bytes.fromhex("cae90a0f239d52d0f3e77bb7b8d54c894e364d5ca501356c7e9d11bc9464289e")
 MAX_FIELD = 2 * 1024 * 1024
+MAX_OUTBOUND_WORDS = 500_000
 MAX_REQUEST = 6 * MAX_FIELD + 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 MAX_SPANS = 100_000
@@ -95,6 +97,32 @@ def _clock(stamp):
     return None
 
 
+def _verify_outbound(text):
+    """Return positive evidence for these bytes only, never publish authority."""
+    if type(text) is not str:
+        raise Refused()
+    try:
+        raw = text.encode("utf-8")
+        if not 0 < len(raw) <= MAX_FIELD or len(text.split()) > MAX_OUTBOUND_WORDS:
+            raise Refused()
+        oracle = _complete_oracle()
+        # The complete publication fence, including the structured YAML gate
+        # before checking the redaction fixed point and independent findings.
+        if oracle.reject_unmasked_yaml_default(text) is not None:
+            raise Refused()
+        redacted = oracle.redact_sensitive(text)
+        if type(redacted) is not str or redacted != text:
+            raise Refused()
+        findings = oracle.find_sensitive(text)
+        if type(findings) is not list or findings:
+            raise Refused()
+        return {"snapshot_sha256": hashlib.sha256(raw).hexdigest(), "byte_length": len(raw)}
+    except Exception:
+        # Do not leak failure details, and never emit a negative-looking
+        # successful reply that a native caller might mistake for a verdict.
+        raise Refused() from None
+
+
 def evaluate(raw):
     if not 0 < len(raw) <= MAX_REQUEST:
         raise Refused()
@@ -111,6 +139,8 @@ def evaluate(raw):
         if text is not None and (type(text) is not str or len(text.encode("utf-8")) > MAX_TIMESTAMP):
             raise Refused()
         result = _clock(text)
+    elif operation == "verify_outbound":
+        result = _verify_outbound(text)
     elif operation in ("spans", "finds_secret"):
         if type(text) is not str or len(text.encode("utf-8")) > MAX_FIELD:
             raise Refused()
@@ -172,6 +202,11 @@ def serve(reader, writer):
 
 def main():
     try:
+        if expected := os.environ.get("AI_MEMORY_PRIVATE_WORKER_PARENT"):
+            from .rust_worker_parent import bind
+
+            if not bind(expected):
+                return 1
         # Save the private reply fd, then silence BOTH Python and native-fd
         # diagnostics before importing the canonical masking implementation.
         with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as replies:

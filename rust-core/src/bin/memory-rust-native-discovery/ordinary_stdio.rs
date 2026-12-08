@@ -3,10 +3,11 @@ use super::{ARCHIVE_CHANGED, isolated_stdio, success};
 use memory_rust_catalog::{
     browser_capture_normalize::{
         normalize_direct_chatgpt_capture, normalize_direct_claude_capture,
-        normalize_direct_dot_capture,
+        normalize_direct_dot_capture, normalize_direct_gemini_capture,
     },
     import_writer::{
         DetachedImportError, OrdinaryBrowserError, apply_ordinary_local_browser_packet,
+        apply_ordinary_local_gemini_packet,
     },
     native_discovery_envelope::MAX_DISCOVERY_BODY,
 };
@@ -377,6 +378,7 @@ pub(super) fn provision_registration_identity(
     path: &Path,
     archive_stamp: [Identity; 2],
     proposed: &str,
+    setup_fence: impl Fn(&str) -> Result<(), &'static str>,
 ) -> Result<(String, RegistrationLease), &'static str> {
     let lock_path = companion(path, ".sync.lock");
     let lock = File::from(
@@ -440,9 +442,11 @@ pub(super) fn provision_registration_identity(
         }
         // SQLite's reserved writer lock also orders older Python callers:
         // observe and retain the ID if they won before our transaction.
+        setup_fence(&existing)?;
         tx.rollback().map_err(|_| UNAVAILABLE)?;
         return Ok((existing, lease));
     }
+    setup_fence(proposed)?;
     let exact_settings: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='settings' AND sql='CREATE TABLE settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
          AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name='settings' COLLATE NOCASE)",
@@ -462,6 +466,7 @@ pub(super) fn provision_registration_identity(
         return Err(ARCHIVE_CHANGED);
     }
     lease.check()?;
+    setup_fence(proposed)?;
     tx.commit()
         .map_err(|_| super::ordinary_install::COMMITTED_UNCONFIRMED)?;
     lease
@@ -534,11 +539,16 @@ fn ordinary_capture(
     archive: &str,
     body: &[u8],
 ) -> Result<Option<String>, &'static str> {
-    let Some(records) = normalize_direct_dot_capture(body)
+    let records = normalize_direct_dot_capture(body)
         .or_else(|| normalize_direct_chatgpt_capture(body))
         .or_else(|| normalize_direct_claude_capture(body))
-        .or_else(|| canonical_empty_capture(body, archive).then(Vec::new))
-    else {
+        .or_else(|| canonical_empty_capture(body, archive).then(Vec::new));
+    let gemini = if records.is_none() {
+        normalize_direct_gemini_capture(body)
+    } else {
+        None
+    };
+    if records.is_none() && gemini.is_none() {
         return Ok(None);
     };
     let Some(baseline) = qualify(path)? else {
@@ -611,7 +621,15 @@ fn ordinary_capture(
             "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;",
         )
         .map_err(|_| UNAVAILABLE)?;
-    let result = apply_ordinary_local_browser_packet(&mut writable, archive, &records, check_path);
+    let result = match (records, gemini) {
+        (Some(records), _) => {
+            apply_ordinary_local_browser_packet(&mut writable, archive, &records, check_path)
+        }
+        (None, Some(capture)) => {
+            apply_ordinary_local_gemini_packet(&mut writable, archive, &capture, check_path)
+        }
+        (None, None) => return Ok(None),
+    };
     match result {
         Ok(Some(receipt)) => Ok(Some(format!(
             r#"{{"conversations":{},"created":{},"updated":{},"unchanged":{}}}"#,

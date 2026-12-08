@@ -1,14 +1,15 @@
-"""Preview masked outbound segments using a private local copy of the archive."""
+"""Preview raw outbound segments using a private local copy of the archive."""
 
 import tempfile
 from pathlib import Path
 
 from .diagnostics import PublicInputError
-from .privacy import MASKING_POLICY, find_sensitive, has_unmasked_yaml_default, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
 
 
 def preview(store, key):
-    """Build the same masked output as sync without mutating the live archive."""
+    """Build the same unfiltered output as sync without mutating the live archive."""
     from .segments import SegmentBuilder
     from .store import Store
 
@@ -29,16 +30,14 @@ def preview(store, key):
             (key,),
         ):
             text = builder.render_outbound(row["id"])
-            # A residual credential must not appear in the preview/error output.
-            blocked = has_unmasked_yaml_default(text) or bool(find_sensitive(text))
             segments.append(
                 {
                     "segment_id": row["id"],
                     "revision": row["revision"],
-                    "masking_policy": MASKING_POLICY,
+                    "masking_policy": OUTBOUND_POLICY,
                     "sha256": snapshot_sha256(text),
-                    "text": None if blocked else text,
-                    "blocked": blocked,
+                    "text": text,
+                    "blocked": False,
                 }
             )
     return {

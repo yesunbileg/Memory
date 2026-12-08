@@ -21,8 +21,8 @@ import pytest
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ordinary native registration")
-@pytest.mark.parametrize("seeded", [False, True])
-def test_native_fresh_connect_installs_owned_pairing(tmp_path, seeded):
+@pytest.mark.parametrize("identity", ["legacy", "legacy-existing-profile", "initialized", "preassigned"])
+def test_native_fresh_connect_installs_owned_pairing(tmp_path, identity):
     helper = os.environ.get("AI_MEMORY_TEST_FRESH_HOST")
     cli = os.environ.get("AI_MEMORY_TEST_NATIVE_CLI")
     if not helper or not cli:
@@ -66,30 +66,52 @@ def test_native_fresh_connect_installs_owned_pairing(tmp_path, seeded):
             ).fetchone()
         return None if row is None else json.loads(row[0])
 
-    assert stored_id() is None  # init remains free of pairing side effects
-    known_archive = "ab" * 16
-    if seeded:
+    initialized_id = stored_id()
+    assert uuid.UUID(hex=initialized_id).version == 4
+    assert uuid.UUID(hex=initialized_id).hex == initialized_id
+    assert not registry.exists() and not profile.exists()
+    known_archive = initialized_id
+    if identity != "initialized":
         with closing(sqlite3.connect(db)) as fixture:
-            fixture.execute(
-                "INSERT INTO settings(key,value) VALUES(?,?)",
-                ("archive_instance_id", json.dumps(known_archive)),
-            )
+            # Model a pre-existing archive without identity, or one with a
+            # known existing identity, without changing native init itself.
+            if identity.startswith("legacy"):
+                fixture.execute("DELETE FROM settings WHERE key='archive_instance_id'")
+                known_archive = None
+            else:
+                known_archive = "ab" * 16
+                fixture.execute(
+                    "UPDATE settings SET value=? WHERE key='archive_instance_id'",
+                    (json.dumps(known_archive),),
+                )
             fixture.commit()
+    assert stored_id() == known_archive
 
-    if not seeded:
+    if identity.startswith("legacy"):
         # Admission precedes identity allocation on known ineligible paths.
         assert run(helper, install, helper, "0" * 64, *args) == b"registration_refused\n"
-        (profile / "NativeMessagingHosts").mkdir(parents=True)
+        hosts = profile / "NativeMessagingHosts"
+        hosts.mkdir(parents=True)
+        occupied = hosts / f"org.ai_memory.connect_{ext}.json"
+        occupied.write_bytes(b"unrelated alias")
         assert run(helper, install, helper, digest, *args) == b"existing_profile\n"
         assert stored_id() is None and not registry.exists()
-        (profile / "NativeMessagingHosts").rmdir()
-        profile.rmdir()
+        assert occupied.read_bytes() == b"unrelated alias"
+        occupied.unlink()
+        if identity == "legacy":
+            hosts.rmdir()
+            profile.rmdir()
+        else:
+            unrelated = hosts / "org.example.other.json"
+            unrelated.write_bytes(b"unrelated browser manifest")
+            unrelated_stamp = (unrelated.stat().st_ino, unrelated.stat().st_mtime_ns)
         lock_file = db.with_name(db.name + ".sync.lock")
         lock_file.touch(mode=0o600)
         with lock_file.open("r+") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX)
             assert run(helper, install, helper, digest, *args) == b"registration_refused\n"
-            assert stored_id() is None and not registry.exists() and not profile.exists()
+            assert stored_id() is None and not registry.exists()
+            assert profile.exists() == (identity == "legacy-existing-profile")
 
     reply = json.loads(run(helper, install, helper, digest, *args))
     descriptor = registry / "extension-connection.json"
@@ -99,10 +121,13 @@ def test_native_fresh_connect_installs_owned_pairing(tmp_path, seeded):
         "connection_file": str(descriptor),
         "transport": "native",
     }
+    if identity == "legacy-existing-profile":
+        assert unrelated.read_bytes() == b"unrelated browser manifest"
+        assert (unrelated.stat().st_ino, unrelated.stat().st_mtime_ns) == unrelated_stamp
     data = json.loads(descriptor.read_bytes())
     archive = data["archive_instance_id"]
     assert stored_id() == archive
-    if seeded:
+    if known_archive is not None:
         assert archive == known_archive
     else:
         assert uuid.UUID(hex=archive).version == 4

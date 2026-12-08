@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .archive_files import _publish_database, legacy_bytes
 from .diagnostics import PublicInputError
+from .outbound_policy import OUTBOUND_POLICY
 from .privacy import MASKING_POLICY, snapshot_sha256
 
 SCHEMA_VERSION = 3
@@ -85,25 +86,33 @@ def initialize(store, original_schema):
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
-def receipt_marker(store, segment_id, revision):
+def _validate_policy(policy):
+    if type(policy) is not int or policy not in (MASKING_POLICY, OUTBOUND_POLICY):
+        raise PublicInputError("Unsupported outbound snapshot policy")
+
+
+def receipt_marker(store, segment_id, revision, *, policy=OUTBOUND_POLICY):
+    _validate_policy(policy)
     key = bytes.fromhex(store.get_setting("receipt_key"))
-    message = f"ai-memory-outbound\n{MASKING_POLICY}\n{segment_id}\n{revision}".encode()
+    message = f"ai-memory-outbound\n{policy}\n{segment_id}\n{revision}".encode()
     return hmac.new(key, message, hashlib.sha256).hexdigest()
 
 
-def save_outbound(store, segment_id, revision, text):
+def save_outbound(store, segment_id, revision, text, *, policy=OUTBOUND_POLICY):
+    _validate_policy(policy)
     raw = text.encode("utf-8") if isinstance(text, str) else text
     sha = snapshot_sha256(raw)
     db = store.connection
-    db.execute(
-        "INSERT OR IGNORE INTO outbound_revisions VALUES(?,?,?,?,?)",
-        (segment_id, revision, MASKING_POLICY, sha, raw),
-    )
+    if policy == OUTBOUND_POLICY:
+        db.execute(
+            "INSERT OR IGNORE INTO outbound_revisions VALUES(?,?,?,?,?)",
+            (segment_id, revision, policy, sha, raw),
+        )
     saved = db.execute(
         "SELECT masking_policy,sha256,snapshot FROM outbound_revisions WHERE segment_id=? AND revision=?",
         (segment_id, revision),
     ).fetchone()
-    if tuple(saved) != (MASKING_POLICY, sha, raw):
+    if saved is None or tuple(saved) != (policy, sha, raw):
         raise OutboundSnapshotConflict(segment_id)
     return sha
 
@@ -111,13 +120,14 @@ def save_outbound(store, segment_id, revision, text):
 def attest_source(store, source_id, segment_id, revision):
     db = store.connection
     row = db.execute(
-        "SELECT sha256 FROM outbound_revisions WHERE segment_id=? AND revision=? AND masking_policy=?",
-        (segment_id, revision, MASKING_POLICY),
+        """SELECT masking_policy,sha256 FROM outbound_revisions
+           WHERE segment_id=? AND revision=? AND masking_policy IN (?,?)""",
+        (segment_id, revision, MASKING_POLICY, OUTBOUND_POLICY),
     ).fetchone()
     if row is None:
         raise PublicInputError("No validated snapshot for this revision")
     db.execute(
         """INSERT OR REPLACE INTO source_receipts(source_id,segment_id,revision,masking_policy,sha256,verified_at,remote_state)
         VALUES(?,?,?,?,?,?,'ready')""",
-        (source_id, segment_id, revision, MASKING_POLICY, row[0], time.time()),
+        (source_id, segment_id, revision, row[0], row[1], time.time()),
     )

@@ -32,8 +32,18 @@ mod local_lifecycle_hook;
 mod migration_preview;
 #[path = "portable_restore.rs"]
 mod portable_restore;
+#[path = "local_preview.rs"]
+mod local_preview;
+#[path = "local_build.rs"]
+mod local_build;
 #[path = "protected_backup.rs"]
 mod protected_backup;
+#[path = "local_republish.rs"]
+mod local_republish;
+#[path = "local_sync.rs"]
+mod local_sync;
+#[path = "prompt_sync_handoff.rs"]
+mod prompt_sync_handoff;
 
 enum Request {
     AutoDisable,
@@ -42,6 +52,7 @@ enum Request {
     CodexCollect(PathBuf),
     OpenCodeCollect(PathBuf),
     AutomaticIdle,
+    ManualSync,
     DocsRecovery(Option<String>),
     Backup(PathBuf),
     Restore(PathBuf),
@@ -51,6 +62,9 @@ enum Request {
     },
     Status,
     Show(String),
+    Preview(String),
+    Build(Option<PathBuf>),
+    Republish(String),
 }
 
 fn init_request(args: &[OsString]) -> Option<Request> {
@@ -171,6 +185,7 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
     let read = match tail {
         [init, options @ ..] if init == "init" => init_request(options)?,
         [sync, flag] if sync == "sync" && flag == "--automatic" => Request::AutomaticIdle,
+        [sync] if sync == "sync" => Request::ManualSync,
         [auto] if auto == "auto" => Request::AutoStatus,
         [auto, status] if auto == "auto" && status == "status" => Request::AutoStatus,
         [auto, off] if auto == "auto" && off == "off" => Request::AutoDisable,
@@ -221,6 +236,34 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
             collect_request(platform, options)?
         }
         [status] if status == "status" => Request::Status,
+        [build] if build == "build" => Request::Build(None),
+        [build, flag, destination]
+            if build == "build"
+                && flag == "--output"
+                && !destination.is_empty()
+                && !destination.as_encoded_bytes().starts_with(b"-") =>
+        {
+            Request::Build(Some(PathBuf::from(destination)))
+        }
+        [build, option] if build == "build" => {
+            let destination = option.as_bytes().strip_prefix(b"--output=")?;
+            if destination.is_empty() {
+                return None;
+            }
+            Request::Build(Some(PathBuf::from(OsStr::from_bytes(destination))))
+        }
+        [preview, id] if preview == "preview" && !id.as_encoded_bytes().starts_with(b"-") => {
+            Request::Preview(id.to_str()?.to_owned())
+        }
+        [preview, end, id] if preview == "preview" && end == "--" => {
+            Request::Preview(id.to_str()?.to_owned())
+        }
+        [republish, id] if republish == "republish" && !id.as_encoded_bytes().starts_with(b"-") => {
+            Request::Republish(id.to_str()?.to_owned())
+        }
+        [republish, end, id] if republish == "republish" && end == "--" => {
+            Request::Republish(id.to_str()?.to_owned())
+        }
         [show, id]
             if show == "show" && !id.is_empty() && !id.as_encoded_bytes().starts_with(b"-") =>
         {
@@ -231,7 +274,7 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
     // Expand the archive path only for these owner-protected commands.
     let path = if matches!(
         read,
-        Request::Backup(_) | Request::Restore(_) | Request::CodexCollect(_) | Request::OpenCodeCollect(_)
+        Request::Backup(_) | Request::Restore(_) | Request::CodexCollect(_) | Request::OpenCodeCollect(_) | Request::Preview(_) | Request::Republish(_) | Request::Build(_) | Request::ManualSync
     ) {
         archive_home_path(Path::new(&database))?
     } else if database.as_encoded_bytes().starts_with(b"~") {
@@ -280,9 +323,52 @@ fn read_archive<T>(
     }
 }
 
+// An option-free init on an already-private, current-schema archive is
+// Store.status(), not a new initialization or binding update. The portable
+// Store also chmods to 0600 and migrates older schemas; neither may be silently
+// skipped. Leave all such archives with the existing owner.
+fn existing_init_status(database: &Path) -> Option<ExitCode> {
+    let before = fs::symlink_metadata(database).ok()?;
+    let uid = rustix::process::geteuid().as_raw();
+    if uid == 0 || !private_init_metadata(&before, uid) {
+        return None;
+    }
+    let result = live_show::inspect_cli_owner(database, false, |tx| {
+        let current = fs::symlink_metadata(database).map_err(|_| "archive_unavailable")?;
+        if !private_init_metadata(&current, uid)
+            || (current.dev(), current.ino()) != (before.dev(), before.ino())
+        {
+            return Err("archive_unavailable");
+        }
+        // Option-free init previously belonged to the portable Store for
+        // every existing archive. A projection failure is not a successful
+        // init. Decline only inside this read-only owner, so the inspector
+        // still verifies archive identity and its read deadline before any
+        // compatibility dispatch. Ownership failures above remain errors.
+        Ok(status_projection(tx, true).ok().flatten())
+    })?;
+    match result {
+        Ok(Some(report)) => Some(output(&report, ExitCode::SUCCESS)),
+        // The checked reader has declined the projection without making a
+        // setting change. Keep the normal compatibility route.
+        Ok(None) => None,
+        Err(_) => Some(output(STATUS_UNAVAILABLE.as_bytes(), ExitCode::FAILURE)),
+    }
+}
+
+fn private_init_metadata(meta: &fs::Metadata, uid: u32) -> bool {
+    meta.is_file() && meta.uid() == uid && meta.nlink() == 1 && meta.mode() & 0o7777 == 0o600
+}
+
 fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
     let (database, verb) = read_request(args)?;
     if let Request::Init { notebook, storage } = verb {
+        if installed_scope && notebook.is_none() && storage.is_none()
+            && fs::symlink_metadata(&database).is_ok()
+        {
+            // An observed existing archive is not a fresh-create candidate.
+            return existing_init_status(&database);
+        }
         return match memory_rust_catalog::init_archive::create_empty(&database, notebook.as_deref(), storage.as_deref()) {
             Ok(Some(data)) => Some(output(&data, ExitCode::SUCCESS)),
             Ok(None) => None,
@@ -295,11 +381,74 @@ fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
     if let Request::Restore(backup) = &verb {
         return portable_restore::run(backup, &database);
     }
+    if let Request::Build(destination) = &verb {
+        return if installed_scope {
+            local_build::run(&database, destination.as_deref())
+        } else {
+            None
+        };
+    }
+    if let Request::Republish(id) = &verb {
+        return if installed_scope {
+            local_republish::run(&database, id)
+        } else {
+            None
+        };
+    }
+    if let Request::Preview(id) = &verb {
+        if !installed_scope {
+            return None;
+        }
+        // Preserve the ordinary owner's chmod/migration semantics by admitting
+        // only an already-private current-schema archive. Never select a new
+        // compatibility owner following an admitted read failure.
+        let uid = rustix::process::geteuid().as_raw();
+        let before = match fs::symlink_metadata(&database) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(output(ABSENT.as_bytes(), ExitCode::FAILURE));
+            }
+            Ok(meta) if uid != 0 && private_init_metadata(&meta, uid) => meta,
+            _ => return None,
+        };
+        let identity = (before.dev(), before.ino());
+        let same_owner = || {
+            fs::symlink_metadata(&database).is_ok_and(|meta| {
+                private_init_metadata(&meta, uid) && (meta.dev(), meta.ino()) == identity
+            })
+        };
+        return match live_show::inspect_cli_owner_at(&database, identity, |tx| {
+            if !same_owner() {
+                return Err("preview_unavailable");
+            }
+            local_preview::project(tx, id)
+        }) {
+            Some(Ok(local_preview::Projection::Missing)) => Some(output(
+                b"{\"error\": {\"code\": \"invalid_configuration\", \"message\": \"Conversation does not exist\"}}\n",
+                ExitCode::FAILURE,
+            )),
+            Some(Ok(local_preview::Projection::Empty(report))) => {
+                Some(output(&report, ExitCode::SUCCESS))
+            }
+            None | Some(Ok(local_preview::Projection::Compatibility)) if same_owner() => None,
+            _ => Some(output(
+                b"{\"error\":{\"code\":\"native_preview_unavailable\",\"message\":\"Preview unavailable; archive retained.\"}}\n",
+                ExitCode::FAILURE,
+            )),
+        };
+    }
     if installed_scope
         && matches!(verb, Request::DocsRecovery(_))
         && fs::symlink_metadata(&database).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
         return Some(output(ABSENT.as_bytes(), ExitCode::FAILURE));
+    }
+    if matches!(verb, Request::ManualSync) {
+        return if installed_scope {
+            local_sync::run(&database).or_else(|| {
+                let this = env::current_exe().ok()?;
+                local_sync::run_first(&database, &this, rustix::process::geteuid().as_raw())
+            })
+        } else { None };
     }
     if matches!(verb, Request::AutomaticIdle) {
         return if installed_scope {
@@ -344,7 +493,7 @@ fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
     // selected archive changes during the read, do not open it via Python.
     let archive = live_show::ProtectedArchive::new(database.clone()).ok();
     match verb {
-        Request::Init { .. } | Request::Restore(_) | Request::AutomaticIdle | Request::CodexCollect(_) | Request::OpenCodeCollect(_) => None,
+        Request::Init { .. } | Request::Restore(_) | Request::AutomaticIdle | Request::CodexCollect(_) | Request::OpenCodeCollect(_) | Request::Preview(_) | Request::Republish(_) | Request::Build(_) | Request::ManualSync => None,
         Request::AutoDisable if installed_scope => Some(
             match live_show::disable_cli_auto(&database, super::auto_projection)? {
                 Ok(report) => output(&report, ExitCode::SUCCESS),
@@ -500,7 +649,11 @@ fn native_local_mcp(this: &Path, uid: u32, args: &[OsString]) -> Option<ExitCode
     let helper = this.with_file_name("memory-rust-mcp-isolated");
     let archive = (!db.as_os_str().is_empty()
         && !db.as_os_str().as_encoded_bytes().starts_with(b"-"))
-    .then(|| absolute_file(&db).ok())
+    // Match the ordinary Store's current-home spelling before checking the
+    // same protected owner. A literal ~/ path may come from AI_MEMORY_DB
+    // or a quoted --db argument, where the invoking shell does not expand it.
+    // Named users and unsafe HOME/tail components remain compatibility-only.
+    .then(|| archive_home_path(&db).and_then(|path| absolute_file(&path).ok()))
     .flatten()
     .filter(|_| trusted_mcp_elf(&helper, uid));
     if let Some(archive) = archive {
@@ -531,6 +684,55 @@ fn native_local_mcp(this: &Path, uid: u32, args: &[OsString]) -> Option<ExitCode
     Some(ExitCode::from(78))
 }
 
+fn native_configured_mcp(this: &Path, uid: u32, args: &[OsString]) -> Option<ExitCode> {
+    if env::var_os("AI_MEMORY_MCP_LOCAL_CANDIDATE").is_some()
+        || env::var_os("AI_MEMORY_TYPED_PROFILE").is_some()
+        || env::var_os("PYTHONHOME").is_some()
+        || env::var_os("PYTHONPATH").is_some()
+        || env::var_os("AI_MEMORY_RUST_MCP_VALIDATOR").is_some_and(|p| Path::new(&p).is_absolute())
+        || [
+            "AI_MEMORY_MCP_ISOLATED_ENDPOINT",
+            "AI_MEMORY_MCP_ISOLATED_SERVICE_UID",
+            "AI_MEMORY_MCP_ISOLATED_ARCHIVE_ID",
+        ].iter().any(|name| env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let db = mcp_database(args, env::var_os("AI_MEMORY_DB"))?;
+    if db.as_os_str().is_empty() || db.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        return None;
+    }
+    let archive = archive_home_path(&db).and_then(|p| absolute_file(&p).ok())?;
+    let native = this.with_file_name("memory-rust-mcp-isolated");
+    let sdk = this.with_file_name("ai-memory-mcp-sdk-bootstrap");
+    if !trusted_mcp_elf(&native, uid) || !trusted_script(&sdk, uid) {
+        return None;
+    }
+    let verdict = Command::new(&native)
+        .arg("--stdio-configured-installed-probe-v1")
+        .arg(&archive)
+        .arg(&sdk)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match verdict {
+        Ok(status) if status.code() == Some(79) => None,
+        Ok(status) if status.success() => {
+            let _ = Command::new(native)
+                .arg("--stdio-configured-installed-v1")
+                .arg(archive)
+                .arg(sdk)
+                .exec();
+            Some(ExitCode::FAILURE)
+        }
+        _ => {
+            eprintln!("Configured MCP archive unavailable. Check the archive and retry.");
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
 pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     let this = env::current_exe().ok()?;
     if this.file_name().is_some_and(|name| name == "memory-rust-cli") {
@@ -547,6 +749,12 @@ pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     let uid = rustix::process::geteuid().as_raw();
     if let Some(code) = native_local_mcp(&this, uid, args) {
         return Some(code);
+    }
+    if let Some(code) = native_configured_mcp(&this, uid, args) {
+        return Some(code);
+    }
+    if args == ["--native-prompt-sync-worker"] {
+        return Some(prompt_sync_handoff::run(&this, uid));
     }
     let acceptable = trusted_script(&shim, uid);
     // The other installed binary identifies the full native wheel even if
@@ -633,6 +841,39 @@ mod init_tests {
         let encoded = OsString::from_vec(b"--db=fixture-\xff".to_vec());
         let path = mcp_database(&[encoded, "mcp".into()], None).unwrap();
         assert_eq!(path.as_os_str().as_encoded_bytes(), b"fixture-\xff");
+    }
+
+    #[test]
+    fn existing_init_requires_exact_private_regular_file() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        let directory = env::temp_dir().join(format!("memory-init-metadata-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let file = directory.join("archive.sqlite");
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        assert!(private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid));
+        for mode in [0o400, 0o640, 0o700, 0o1600] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid));
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid.wrapping_add(1)));
+        let alias = directory.join("hardlink");
+        fs::hard_link(&file, &alias).unwrap();
+        assert!(!private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid));
+        fs::remove_file(alias).unwrap();
+        let link = directory.join("symlink");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(!private_init_metadata(&fs::symlink_metadata(&link).unwrap(), uid));
+        assert!(!private_init_metadata(&fs::symlink_metadata(&directory).unwrap(), uid));
     }
 
     #[test]

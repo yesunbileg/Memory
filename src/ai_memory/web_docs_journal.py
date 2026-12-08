@@ -8,9 +8,14 @@ import time
 from contextlib import suppress
 from uuid import uuid4
 
-from .privacy import reject_unmasked_yaml_default, snapshot_sha256
+from ._native_helpers import bundled_helper
+from .privacy import snapshot_sha256
+from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust
 from .rust_docs_claim_pending import claim_docs_pending
 from .rust_docs_confirm_write import confirm_docs_write
+from .rust_docs_preflight import preflight_route
+from .rust_docs_repair import repair_route
+from .rust_docs_retain_repair import adopt_retained_repair, capture_retained_repair
 from .sync_timing import provider_timing
 from .web_docs_protocol import editor_commands
 from .web_docs_transport import DocsReconciliationRequired, DocsWebError
@@ -34,7 +39,46 @@ def split_document(text):
     binary = os.environ.get("MEMORY_RUST_DOCS_SPLIT_BIN")
     if binary is not None:
         return _native_split_document(binary, text)
+    # Package-owned pure planner only; no untrusted executable discovery.
+    if DOCS_LIMIT == 1_000_000 and type(text) is str and len(text) <= _SPLIT_REQUEST_LIMIT:
+        try:
+            helper = bundled_helper("memory-rust-docs")
+            if helper is not None:
+                payload = text.encode("utf-8")
+                if len(payload) <= _SPLIT_REQUEST_LIMIT:
+                    return _bundled_split_document(helper, text, payload)
+        except ValueError:
+            raise DocsWebError("docs_web_split_failed") from None
     return _python_split_document(text)
+
+
+_SPLIT_REQUEST_LIMIT = 8 * 1024 * 1024
+_SPLIT_RESPONSE_LIMIT = 64 * 1024 * 1024
+
+
+def _checked_parts(parts, text):
+    limit = DOCS_LIMIT - len(INDEX_RECEIPT_PREFIX) - 25
+    if (
+        type(parts) is not list
+        or not parts
+        or any(type(part) is not str or utf16_length(part) > limit for part in parts)
+        or (len(parts) > 1 and any(not part for part in parts))
+        or "".join(parts) != docs_text(text)
+    ):
+        raise ValueError
+    return parts
+
+
+def _bundled_split_document(binary, text, payload):
+    try:
+        raw = _run_local_rust(
+            [str(binary), "--split-document"], request=payload,
+            request_limit=_SPLIT_REQUEST_LIMIT, response_limit=_SPLIT_RESPONSE_LIMIT,
+            timeout=15, child_errors=set(),
+        )
+        return _checked_parts(json.loads(raw, parse_constant=_invalid_constant), text)
+    except (ValueError, RecursionError, _BridgeError):
+        raise DocsWebError("docs_web_split_failed") from None
 
 
 def _native_split_document(binary, text):
@@ -54,17 +98,7 @@ def _native_split_document(binary, text):
         )
         if len(result.stdout) > 64 * 1024 * 1024:
             raise ValueError
-        parts = json.loads(result.stdout)
-        limit = DOCS_LIMIT - len(INDEX_RECEIPT_PREFIX) - 25
-        if (
-            type(parts) is not list
-            or not parts
-            or any(type(part) is not str or utf16_length(part) > limit for part in parts)
-            or (len(parts) > 1 and any(not part for part in parts))
-            or "".join(parts) != docs_text(text)
-        ):
-            raise ValueError
-        return parts
+        return _checked_parts(json.loads(result.stdout), text)
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         # Never retry through the other planner after an explicitly opted-in failure.
         raise DocsWebError("docs_web_split_failed") from None
@@ -153,7 +187,6 @@ class DocumentJournal:
         before = record["text"]
         pending = record["pending"]
         after = pending["text"]
-        reject_unmasked_yaml_default(after)
         try:
             sent = await self._write(
                 self.document_id,
@@ -181,6 +214,7 @@ class DocumentJournal:
             raise DocsWebError("docs_web_conflict")
         if type(remote.get("revision")) is not int or remote["revision"] < 0:
             raise DocsWebError("docs_web_uncertain")
+        return remote["revision"]
 
     async def _prove_pending_hash(self, before, after):
         try:
@@ -207,14 +241,15 @@ class DocumentJournal:
     async def preflight_pending(self):
         """Observe a held part before any other part of a batch can be changed."""
         record = self._load()
-        if "pending" in record:
-            reject_unmasked_yaml_default(record["pending"]["text"])
+        route = preflight_route(record)
+        if route == "pending":
             await self._prove_pending_hash(
                 snapshot_sha256(record["text"]), snapshot_sha256(record["pending"]["text"])
             )
-        elif pending := record.get("repair_pending"):
+        elif route == "repair_pending":
+            pending = record["repair_pending"]
             await self._prove_pending_hash(pending["before"], pending["after"])
-        elif "repair" in record and "repair_pending" not in record:
+        elif route == "hold":
             # A legacy repair journal cannot prove an intermediate snapshot.
             # The single-document repair path can still verify its exact target.
             raise DocsReconciliationRequired("read_unavailable")
@@ -222,7 +257,6 @@ class DocumentJournal:
     async def _observe_pending_write(self, record):
         """A fresh editor read can confirm a save; it cannot authorize a replay."""
         after = record["pending"]["text"]
-        reject_unmasked_yaml_default(after)
         remote_sha, remote_revision = await self._prove_pending_hash(
             snapshot_sha256(record["text"]), snapshot_sha256(after)
         )
@@ -247,7 +281,6 @@ class DocumentJournal:
         self.write_payload_bytes = 0
         self.repaired = False
         text = docs_text(text)
-        reject_unmasked_yaml_default(text)
         record = self._load()
         if "repair" in record:
             raise DocsWebError("docs_web_uncertain")
@@ -307,7 +340,6 @@ class DocumentJournal:
         self.write_payload_bytes = 0
         self.repaired = False
         text = docs_text(text)
-        reject_unmasked_yaml_default(text)
         record = self._load()
         if "repair" not in record:
             try:
@@ -326,12 +358,17 @@ class DocumentJournal:
         self.repaired = True
         if repair_target is not None:
             text = docs_text(repair_target())
-            reject_unmasked_yaml_default(text)
         previous_hash = None
         while True:
             record = self._load()
+            route = repair_route(record)
             retained = record.get("repair_pending")
-            requires_proof = retained is not None or "repair_pending" not in record
+            witness = (
+                capture_retained_repair(self.store, self.document_id, record)
+                if route == "retained" and self.before_mutation is not None
+                else None
+            )
+            requires_proof = route != "fresh"
             try:
                 actual = await self.provider.read_repair_base(self.document_id)
             except (DocsWebError, OSError, TimeoutError):
@@ -353,7 +390,7 @@ class DocumentJournal:
             self._check_mutation()
             if self._load() != record:
                 raise DocsReconciliationRequired("journal_changed")
-            if retained is not None:
+            if route == "retained":
                 if before_hash != retained["after"]:
                     raise DocsReconciliationRequired(
                         "prior_revision" if before_hash == retained["before"] else "other_revision"
@@ -362,9 +399,14 @@ class DocumentJournal:
                 self._check_mutation()
                 if self._load() != record:
                     raise DocsReconciliationRequired("journal_changed")
-                record["repair_pending"] = None
-                self._save(record)
-            elif requires_proof and before != text:
+                if witness is not None:
+                    adopt_retained_repair(
+                        self.store, self.document_id, record, before_hash, revision, witness
+                    )
+                else:
+                    record["repair_pending"] = None
+                    self._save(record)
+            elif route == "legacy" and before != text:
                 # Legacy journals did not retain a candidate hash. Only the
                 # exact approved final text can resolve that ambiguity.
                 raise DocsReconciliationRequired("other_revision")
@@ -375,7 +417,6 @@ class DocumentJournal:
                 raise DocsWebError("docs_web_uncertain")
             previous_hash = before_hash
             after = _next_target(before, text)
-            reject_unmasked_yaml_default(after)
             after_hash = snapshot_sha256(after)
             edits = editor_commands(text_edits(before, after))
             # Retain evidence, not remote-only private content, before a write.

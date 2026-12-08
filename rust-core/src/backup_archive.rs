@@ -115,6 +115,33 @@ pub fn backup_pinned(tx: &Transaction<'_>, destination: &Path) -> Result<PathBuf
     copy_pinned(tx, destination)
 }
 
+// Keep the native recovery admission deliberately narrow: existing immutable
+// batches, or one legacy pending snapshot with at most one immutable peer.
+// Larger mixed batches and multiple legacy snapshots retain the portable path.
+fn recovery_within_limits(pending: u64, legacy: u64, bytes: u64) -> bool {
+    pending <= 256
+        && bytes <= 16 * 1024 * 1024
+        && (legacy == 0 || (legacy == 1 && (1..=2).contains(&pending)))
+}
+
+/// Check recovery shape without reading snapshot payloads. This is admission
+/// only; visit_snapshots must still verify the actual bytes and titles.
+pub fn closed_restore_recovery_supported(tx: &Transaction<'_>) -> Result<bool, rusqlite::Error> {
+    let (pending, legacy, bytes, invalid): (u64, u64, u64, u64) = tx.query_row(
+        "SELECT count(*),
+                COALESCE(sum(CASE WHEN o.snapshot IS NULL THEN 1 ELSE 0 END),0),
+                COALESCE(sum(length(COALESCE(o.snapshot,l.snapshot))),0),
+                COALESCE(sum(CASE WHEN typeof(COALESCE(o.snapshot,l.snapshot))!='blob' THEN 1 ELSE 0 END),0)
+         FROM main.sync_jobs j
+         LEFT JOIN main.outbound_revisions o ON o.segment_id=j.segment_id AND o.revision=j.revision
+         LEFT JOIN main.legacy_job_snapshots l ON l.job_id=j.id
+         WHERE j.stage NOT IN ('done','superseded','cleanup','missing')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    Ok(invalid == 0 && recovery_within_limits(pending, legacy, bytes))
+}
+
 /// Produce a staged copy of a validated, closed v3 backup. A restore with
 /// pending recovery snapshots must use a caller that also preserves those files
 /// in a private recovery workspace before exposing the new archive path.
@@ -139,11 +166,18 @@ pub fn copy_closed_for_restore(
     if mode != "delete" {
         return Err("restore_source_unsupported");
     }
+    if !closed_restore_recovery_supported(tx).map_err(|_| "restore_snapshot_unavailable")? {
+        return Err("restore_snapshot_unavailable");
+    }
     let mut recovery = Vec::new();
-    let mut total = 0_usize;
+    let mut total = 0_u64;
+    let mut legacy = 0_u64;
     visit_snapshots(tx, |title, bytes, immutable| {
-        total = total.saturating_add(bytes.len());
-        if !immutable || total > 16 * 1024 * 1024 || recovery.len() >= 256 {
+        total = total
+            .checked_add(bytes.len() as u64)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        legacy += u64::from(!immutable);
+        if !recovery_within_limits(recovery.len() as u64 + 1, legacy, total) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         recovery.push((title, bytes));
@@ -509,9 +543,11 @@ pub fn verify_closed_backup(path: &Path) -> Result<BackupVerification, &'static 
         .map_err(|_| "backup_snapshot_unavailable")?;
         // Mirrors the recovery payload limits of copy_closed_for_restore.
         // Other restore admission and publication requirements still apply.
-        report.recovery_within_native_restore_limits = report.legacy_snapshots == 0
-            && report.pending_snapshots <= 256
-            && report.recovery_bytes <= 16 * 1024 * 1024;
+        report.recovery_within_native_restore_limits = recovery_within_limits(
+            report.pending_snapshots,
+            report.legacy_snapshots,
+            report.recovery_bytes,
+        );
         Ok(report)
     })?;
     if identity().map_err(|_| CHANGED)? != before {

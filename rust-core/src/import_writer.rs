@@ -720,6 +720,9 @@ fn browser_packet(
     })
 }
 
+#[cfg(target_os = "linux")]
+use crate::browser_capture_normalize::GeminiCaptureMode;
+
 /// Same-owner browser write after its origin, exact packet, account and
 /// cooperative path fence are independently admitted by the normal host.
 /// A portable result is returned only when no transaction was opened or an
@@ -730,6 +733,47 @@ pub fn apply_ordinary_local_browser_packet(
     connection: &mut Connection,
     archive_instance: &str,
     normalized: &[Value],
+    fence: impl Fn() -> Result<()>,
+) -> std::result::Result<Option<DetachedBrowserReceipt>, OrdinaryBrowserError> {
+    apply_ordinary_browser_rows(
+        connection,
+        archive_instance,
+        normalized,
+        None,
+        GeminiCaptureMode::Stable,
+        fence,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn apply_ordinary_local_gemini_packet(
+    connection: &mut Connection,
+    archive_instance: &str,
+    capture: &crate::browser_capture_normalize::OrdinaryGeminiCapture,
+    fence: impl Fn() -> Result<()>,
+) -> std::result::Result<Option<DetachedBrowserReceipt>, OrdinaryBrowserError> {
+    let (bound_archive, account, rows, mode) = capture.admitted();
+    if bound_archive != archive_instance {
+        return Err(OrdinaryBrowserError::ArchiveChanged);
+    }
+    apply_ordinary_browser_rows(
+        connection,
+        archive_instance,
+        rows,
+        Some(account),
+        mode,
+        fence,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn apply_ordinary_browser_rows(
+    connection: &mut Connection,
+    archive_instance: &str,
+    normalized: &[Value],
+    gemini_account: Option<&str>,
+    mode: GeminiCaptureMode,
     fence: impl Fn() -> Result<()>,
 ) -> std::result::Result<Option<DetachedBrowserReceipt>, OrdinaryBrowserError> {
     use DetachedImportError as E;
@@ -748,6 +792,9 @@ pub fn apply_ordinary_local_browser_packet(
         Err(_) => return Err(Browser::Unavailable),
     };
     if conversations.iter().any(|record| {
+        if let Some(account) = gemini_account {
+            return record.platform != "gemini" || record.account != account;
+        }
         !matches!(record.platform, "chatgpt" | "claude")
             || !record
                 .account
@@ -790,9 +837,10 @@ pub fn apply_ordinary_local_browser_packet(
             fence().map_err(|_| Browser::ArchiveChanged)?;
             // A very narrow configured-but-unused NotebookLM archive is
             // also local-only for ordinary stable ChatGPT, one verified Dot
-            // room, or a single verified Claude account. The direct Dot parser
-            // has already checked the exact room URL, namespace and principal;
-            // do not broaden this to mixed rooms or mixed capture families.
+            // room, a single verified Claude account, or one stable-ID Gemini
+            // conversation under the selected account projection. The direct
+            // parsers check the exact URLs and existing account namespaces;
+            // positional and session-fallback Gemini scopes stay unchanged.
             // All branches retain the same exact-schema, disabled-publication,
             // no-provider-effects witness before and after the row transaction.
             let allowed_configured_capture = conversations.first().is_some_and(|first| match first
@@ -805,6 +853,12 @@ pub fn apply_ordinary_local_browser_packet(
                 "claude" => conversations
                     .iter()
                     .all(|record| record.platform == "claude" && record.account == first.account),
+                "gemini" => {
+                    gemini_account == Some(first.account)
+                        && mode == GeminiCaptureMode::Stable
+                        && first.account.starts_with("gemini-account-")
+                        && conversations.len() == 1
+                }
                 _ => false,
             });
             let configured = match offline_state(&tx) {
@@ -823,14 +877,35 @@ pub fn apply_ordinary_local_browser_packet(
                 }
                 Err(_) => return Err(Browser::Unavailable),
             };
-            let result =
-                apply_exact_prepared_rows(&tx, &conversations).map_err(|error| match error {
-                    E::UnsupportedArchive
-                    | E::UnsupportedState
-                    | E::RequiresReconciliation
-                    | E::InvalidInput(_) => Browser::NeedsPortable,
-                    _ => Browser::Unavailable,
-                })?;
+            let result = match mode {
+                GeminiCaptureMode::Stable => {
+                    if configured.is_none()
+                        && ordinary_dot_edit(&tx, normalized, &conversations)
+                            .map_err(|_| Browser::Unavailable)?
+                    {
+                        Ok(DetachedImportSummary {
+                            inserted: 0,
+                            appended: 1,
+                            exact_replays: 0,
+                        })
+                    } else {
+                        apply_exact_prepared_rows(&tx, &conversations)
+                    }
+                }
+                GeminiCaptureMode::PositionalReplay => {
+                    prove_exact_browser_replays(&tx, &conversations)
+                }
+                GeminiCaptureMode::PositionalFirst => {
+                    insert_or_replay_positional_capture(&tx, &conversations)
+                }
+            }
+            .map_err(|error| match error {
+                E::UnsupportedArchive
+                | E::UnsupportedState
+                | E::RequiresReconciliation
+                | E::InvalidInput(_) => Browser::NeedsPortable,
+                _ => Browser::Unavailable,
+            })?;
             if let Some(scope) = configured.as_deref() {
                 opencode_configured_local::witness(&tx, scope, false)
                     .map_err(|_| Browser::Unavailable)?;
@@ -860,6 +935,129 @@ pub fn apply_ordinary_local_browser_packet(
     }))
 }
 
+// A single visible Dot message carries its own stable ID and update clock.
+// Other provider/account shapes, clock-ties, reorder and batch edits retain
+// their established writer until independently qualified.
+#[cfg(target_os = "linux")]
+fn ordinary_dot_edit(
+    tx: &Transaction<'_>,
+    normalized: &[Value],
+    conversations: &[PreparedConversation<'_>],
+) -> Result<bool> {
+    let [conversation] = conversations else {
+        return Ok(false);
+    };
+    if conversation.platform != "chatgpt"
+        || !conversation.external_id.starts_with("dot:")
+        || !conversation
+            .messages
+            .iter()
+            .any(|message| message.updated_at.is_some())
+    {
+        return Ok(false);
+    }
+    tx.execute_batch("SAVEPOINT ordinary_dot_exact_edit")
+        .map_err(storage)?;
+    match exact_content_edit::apply_reviewed_bound_content_edit(tx, normalized) {
+        Ok(receipt)
+            if receipt.conversations == 1
+                && receipt.updated == 1
+                && receipt.created == 0
+                && receipt.unchanged == 0 =>
+        {
+            tx.execute_batch("RELEASE ordinary_dot_exact_edit")
+                .map_err(storage)?;
+            Ok(true)
+        }
+        Ok(_) => Err(DetachedImportError::CommitUnconfirmed),
+        Err(error) => {
+            tx.execute_batch(
+                "ROLLBACK TO ordinary_dot_exact_edit; RELEASE ordinary_dot_exact_edit",
+            )
+            .map_err(storage)?;
+            match error {
+                DetachedImportError::RequiresReconciliation => Ok(false),
+                other => Err(other),
+            }
+        }
+    }
+}
+
+// Do not let the general append path infer a correspondence for positions.
+#[cfg(target_os = "linux")]
+fn insert_or_replay_positional_capture(
+    tx: &Transaction<'_>,
+    conversations: &[PreparedConversation<'_>],
+) -> Result<DetachedImportSummary> {
+    let mut summary = DetachedImportSummary::default();
+    let mut seen = HashSet::new();
+    for c in conversations {
+        if !seen.insert(c.id.as_str()) {
+            return Err(DetachedImportError::RequiresReconciliation);
+        }
+        require_no_alternate(tx, &c.id)?;
+        let models = model_bytes(&c.models);
+        if let Some(existing) = matched_conversation(tx, c, &models)? {
+            prove_exact_browser_replay(tx, c, existing)?;
+            summary.exact_replays += 1;
+            continue;
+        }
+        let orphaned: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.messages WHERE conversation_id=?1)",
+                [&c.id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if orphaned {
+            return Err(DetachedImportError::RequiresReconciliation);
+        }
+        insert_conversation(tx, c, &models)?;
+        insert_message_suffix(tx, c, 0)?;
+        summary.inserted += 1;
+    }
+    Ok(summary)
+}
+
+#[cfg(target_os = "linux")]
+fn prove_exact_browser_replay(
+    tx: &Transaction<'_>,
+    conversation: &PreparedConversation<'_>,
+    existing: ExistingConversation,
+) -> Result<()> {
+    if existing.clock_advanced {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    let prefix = matched_prefix(tx, conversation, false, None)?;
+    if prefix.length != conversation.messages.len()
+        || !prefix.advance_versions.is_empty()
+        || !prefix.restore_versions.is_empty()
+    {
+        return Err(DetachedImportError::RequiresReconciliation);
+    }
+    Ok(())
+}
+
+// Positional source IDs can shift when history changes. Never infer a row
+// correspondence or create even a stable-ID sibling from a positional batch:
+// the entire archived snapshot and its exact clocks must already exist.
+#[cfg(target_os = "linux")]
+fn prove_exact_browser_replays(
+    tx: &Transaction<'_>,
+    conversations: &[PreparedConversation<'_>],
+) -> Result<DetachedImportSummary> {
+    for c in conversations {
+        require_no_alternate(tx, &c.id)?;
+        let existing = matched_conversation(tx, c, &model_bytes(&c.models))?
+            .ok_or(DetachedImportError::RequiresReconciliation)?;
+        prove_exact_browser_replay(tx, c, existing)?;
+    }
+    Ok(DetachedImportSummary {
+        exact_replays: conversations.len(),
+        ..DetachedImportSummary::default()
+    })
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrdinaryBrowserError {
@@ -870,9 +1068,8 @@ pub enum OrdinaryBrowserError {
     Unconfirmed,
 }
 
-// Not admitted by the production writer. Validate this independent
-// transaction component in the synthetic two-UID rehearsal first.
-#[cfg(test)]
+// Activated only by the independently guarded ordinary Dot owner above.
+#[cfg(any(target_os = "linux", test))]
 #[path = "import_writer/exact_content_edit.rs"]
 mod exact_content_edit;
 

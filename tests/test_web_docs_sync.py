@@ -133,7 +133,7 @@ async def test_docs_publication_checks_ready_source_and_indexed_receipt_without_
     receipt = "a" * 24
     sources = SimpleNamespace(
         refresh=AsyncMock(side_effect=NetworkError("refresh response lost")),
-        wait_until_ready=AsyncMock(return_value=SimpleNamespace(is_ready=True)),
+        wait_until_ready=AsyncMock(return_value=SimpleNamespace(id="source", is_ready=True)),
         get_fulltext=AsyncMock(
             return_value=SimpleNamespace(
                 source_id="source", content=f"Memory publication receipt {receipt}\nMessage text"
@@ -153,7 +153,7 @@ async def test_docs_publication_checks_ready_source_and_indexed_receipt_without_
     sources.refresh.assert_awaited_once()
 
     sources.get_fulltext.reset_mock()
-    sources.wait_until_ready.return_value = SimpleNamespace(is_ready=False)
+    sources.wait_until_ready.return_value = SimpleNamespace(id="source", is_ready=False)
     with pytest.raises(NotebookLMError) as rejected:
         await adapter.refresh_document("source", receipt, refresh=False)
     assert rejected.value.code == "not_ready"
@@ -173,7 +173,7 @@ async def test_docs_publication_rejects_unscoped_or_inexact_indexed_receipt(inde
     adapter = NotebookLMAdapter("notebook")
     adapter._client = SimpleNamespace(
         sources=SimpleNamespace(
-            wait_until_ready=AsyncMock(return_value=SimpleNamespace(is_ready=True)),
+            wait_until_ready=AsyncMock(return_value=SimpleNamespace(id="source", is_ready=True)),
             get_fulltext=AsyncMock(
                 return_value=SimpleNamespace(source_id=indexed_id, content=content)
             ),

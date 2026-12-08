@@ -22,7 +22,9 @@ from typing import TYPE_CHECKING, TypeGuard
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from ._native_helpers import bundled_helper
 from .query_trace import trace
+from .rust_catalog import _BridgeError, _run_local_rust
 
 if TYPE_CHECKING:
     from notebooklm import NotebookLMClient
@@ -224,6 +226,76 @@ def _python_source_inventory(sources):
     return sources
 
 
+_SDK_INVENTORY_INVALID_ROW = "NotebookLM inventory contains incomplete or invalid source metadata."
+
+
+def _sdk_inventory_facts(inventory):
+    """Project only exact ID bytes and type facts, never titles or document IDs."""
+    rows = []
+    size = 2
+    for source in inventory:
+        source_id = source["id"]
+        # Bound before encoding; ordinary over-budget inputs keep the full
+        # portable validation, never a truncated proof or an empty inventory.
+        if type(source_id) is str:
+            if len(source_id) > _INVENTORY_MAX_WIRE // 2:
+                return None
+            encoded = source_id.encode("utf-8", "surrogatepass").hex()
+        elif isinstance(source_id, str):
+            return None
+        else:
+            encoded = None
+        row = {
+            "id": encoded,
+            "title": source["title"] is None or isinstance(source["title"], str),
+            "ready": type(source["ready"]) is bool,
+            "document": "drive_document_id" not in source
+            or isinstance(source["drive_document_id"], str),
+        }
+        size += len(json.dumps(row, separators=(",", ":"))) + 1
+        if size > _INVENTORY_MAX_WIRE:
+            return None
+        rows.append(row)
+    return json.dumps(rows, separators=(",", ":")).encode("ascii")
+
+
+def _validate_sdk_inventory(inventory):
+    """Admit a complete strict SDK observation before returning it to callers."""
+    binary = _inventory_binary()
+    wire = _sdk_inventory_facts(inventory) if binary is not None else None
+    if wire is None:
+        # Same semantics for source-only installs or inputs beyond the wire
+        # domain. This path never follows an attempted native validation.
+        if any(
+            (row["title"] is not None and not isinstance(row["title"], str))
+            or type(row["ready"]) is not bool
+            or ("drive_document_id" in row and not isinstance(row["drive_document_id"], str))
+            for row in inventory
+        ):
+            raise NotebookLMError(_SDK_INVENTORY_INVALID_ROW)
+        return _python_source_inventory(inventory)
+    try:
+        result = subprocess.run(
+            [binary, "--validate-sdk-inventory-v1"],
+            input=wire,
+            capture_output=True,
+            timeout=2,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE) from None
+    if result.returncode or result.stderr:
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE)
+    if result.stdout == b"valid\n":
+        return inventory
+    if result.stdout == b"invalid-ids\n":
+        raise NotebookLMError(_INVENTORY_INVALID)
+    if result.stdout == b"invalid-row\n":
+        raise NotebookLMError(_SDK_INVENTORY_INVALID_ROW)
+    raise NotebookLMError(_INVENTORY_UNAVAILABLE)
+
+
 class NotebookLMAuthError(NotebookLMError):
     def __init__(self):
         super().__init__(
@@ -422,6 +494,42 @@ def _registration_error(message, code, *, source_id=None, not_sent=False):
     return error
 
 
+def _tracked_finalize(source, recorded, *, native_selected):
+    # Only the successful synchronous recorder is evidence of the registered
+    # ID. Never adopt the SDK's final ID on a mismatch or a policy failure.
+    registered = recorded[0] if len(recorded) == 1 else None
+    try:
+        returned = _plain_sdk_string(getattr(source, "id", None))
+    except Exception:
+        returned = None
+    valid_return = bool(_valid_source_id(returned))
+    same_source = registered is not None and valid_return and registered == returned
+    facts = {
+        "kind": "upload_finalize",
+        "request": {
+            "recorded": registered is not None,
+            "valid_return": valid_return,
+            "same_source": same_source,
+        },
+    }
+    try:
+        decision = _native_provider_response(facts, {b"confirmed\n", b"uncertain\n"})
+    except NotebookLMError:
+        decision = b"uncertain\n"
+    if same_source and (
+        decision == b"confirmed\n" or (decision is None and not native_selected)
+    ):
+        return registered
+    # Match the existing sync owner's uncertainty category without importing
+    # sync.py or claiming a new durable receipt. Body may already have landed.
+    raise _registration_error(
+        "Upload returned an unverified source identity.",
+        "UploadUncertain",
+        source_id=registered,
+        not_sent=False,
+    )
+
+
 @contextmanager
 def _track_file_registration(sources, notebook_id, filename, on_registration):
     # notebooklm-py 0.8.6 delegates Web add_file to this instance seam.
@@ -457,6 +565,7 @@ def _track_file_registration(sources, notebook_id, filename, on_registration):
         )
 
     started = False
+    recorded = []
 
     async def register_and_record(target, name):
         nonlocal started
@@ -489,11 +598,12 @@ def _track_file_registration(sources, notebook_id, filename, on_registration):
                 source_id=source_id,
                 not_sent=True,
             ) from None
+        recorded.append(_plain_sdk_string(source_id))
         return source_id
 
     uploader.register_file_source = register_and_record
     try:
-        yield
+        yield recorded
     finally:
         del uploader.register_file_source
 
@@ -611,9 +721,46 @@ def _one_line(value: str, maximum: int) -> bool:
     return len(value) <= maximum and all(char.isprintable() for char in value)
 
 
+def _native_notebook_link_id(value: str) -> str | None:
+    # This tool only parses an ASCII URL; no storage paths, sessions, or
+    # provider data cross the process boundary. The portable parser still
+    # owns the wider historical URL shapes and error message.
+    if (
+        type(value) is not str
+        or not 1 <= len(value) <= 2048
+        or not value.isascii()
+        or not value.isprintable()
+        or not value.lstrip(" ").lower().startswith("https://notebooklm.google.com/notebook/")
+    ):
+        return None
+    try:
+        helper = bundled_helper("memory-rust-notebooklm")
+        if helper is None:
+            return None
+        encoded = json.dumps({"kind": "parse_notebook_id", "value": value}).encode("ascii")
+        reply = json.loads(
+            _run_local_rust(
+                [str(helper)],
+                request=encoded,
+                child_errors={"invalid_notebook"},
+                request_limit=16 * 1024,
+                response_limit=256,
+                timeout=3.0,
+            )
+        )
+    except (OSError, ValueError, _BridgeError):
+        return None
+    if type(reply) is not dict or reply.keys() != {"notebook_id"}:
+        return None
+    result = reply["notebook_id"]
+    return result if type(result) is str and _NOTEBOOK_ID.fullmatch(result) else None
+
+
 def _notebook_id(value: str) -> str:
     if _NOTEBOOK_ID.fullmatch(value):
         return value
+    if (native := _native_notebook_link_id(value)) is not None:
+        return native
     if _one_line(value, 2048):
         try:
             url = urlsplit(value)
@@ -712,8 +859,8 @@ def setup_notebook_from_brave(
 
     path = Path(db_path).expanduser()
     if native_guard:
-        from .tui_handoff import setup_settings_fingerprint
         from .rust_prompt_sync import _identity
+        from .tui_handoff import setup_settings_fingerprint
         try:
             expected = json.loads(native_guard)
             if (type(expected) is not list or len(expected) != 3
@@ -793,6 +940,63 @@ def check_notebook_connection(db_path: Path) -> dict:
     return {"notebook": info}
 
 
+def _setup_inventory_wire(sources):
+    """Only exact source ID bytes and typed readiness; no account or title."""
+    rows = []
+    size = 2
+    for row in sources:
+        source_id, ready = row["id"], row["ready"]
+        if type(source_id) is str:
+            if len(source_id) > _INVENTORY_MAX_WIRE // 2:
+                return None
+            encoded = source_id.encode("utf-8", "surrogatepass").hex()
+        elif isinstance(source_id, str):
+            return None
+        else:
+            encoded = None
+        fact = {"id": encoded, "ready": ready if type(ready) is bool else None}
+        size += len(json.dumps(fact, separators=(",", ":"))) + 1
+        if size > _INVENTORY_MAX_WIRE:
+            return None
+        rows.append(fact)
+    return json.dumps(rows, separators=(",", ":")).encode("ascii")
+
+
+def _setup_inventory_summary(sources):
+    """Summarize the observed list, not the remote notebook's completeness."""
+    binary = _inventory_binary()
+    wire = _setup_inventory_wire(sources) if binary is not None else None
+    if wire is None:
+        # Source-only and over-budget compatibility; no native request sent.
+        _python_source_inventory(sources)
+        if any(type(row["ready"]) is not bool for row in sources):
+            raise NotebookLMError(_SDK_INVENTORY_INVALID_ROW)
+        return len(sources), sum(row["ready"] for row in sources)
+    try:
+        result = subprocess.run(
+            [binary, "--summarize-setup-inventory-v1"],
+            input=wire,
+            capture_output=True,
+            timeout=2,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE) from None
+    if result.returncode or result.stderr:
+        raise NotebookLMError(_INVENTORY_UNAVAILABLE)
+    if result.stdout == b"invalid-ids\n":
+        raise NotebookLMError(_INVENTORY_INVALID)
+    if result.stdout == b"invalid-row\n":
+        raise NotebookLMError(_SDK_INVENTORY_INVALID_ROW)
+    match = re.fullmatch(rb"ok\|(0|[1-9][0-9]{0,7})\|(0|[1-9][0-9]{0,7})\n", result.stdout)
+    if match:
+        count, ready = map(int, match.groups())
+        if count == len(sources) and ready <= count:
+            return count, ready
+    raise NotebookLMError(_INVENTORY_UNAVAILABLE)
+
+
 async def _inspect_notebook(
     storage: Path | None,
     notebook_id: str | None,
@@ -838,10 +1042,10 @@ async def _inspect_notebook(
                     if not isinstance(notebook_id, str) or not _NOTEBOOK_ID.fullmatch(notebook_id):
                         raise _unconfirmed_create()
 
-                sources = [
-                    {"id": item.id, "ready": item.is_ready}
-                    for item in await client.sources.list(notebook_id)
-                ]
+                observed = await client.sources.list(notebook_id)
+                if not isinstance(observed, list):
+                    raise NotebookLMError(_INVENTORY_NOT_LIST)
+                sources = [{"id": item.id, "ready": item.is_ready} for item in observed]
                 details = None
                 try:
                     async with asyncio.timeout(8 if bound else 30):
@@ -853,6 +1057,7 @@ async def _inspect_notebook(
                         raise
                 if details is not None and details.id != notebook_id:
                     raise NotebookLMError("Notebook ID таарахгүй байна.", "invalid_notebook")
+                source_count, ready_count = _setup_inventory_summary(sources)
     except NotebookLMError:
         raise
     except NotebookNotFoundError:
@@ -880,8 +1085,8 @@ async def _inspect_notebook(
         "role": share_permission_to_str(role) if role is not None else None,
         "can_write": can_write,
         "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "sources": len(sources),
-        "ready_sources": sum(bool(source["ready"]) for source in sources),
+        "sources": source_count,
+        "ready_sources": ready_count,
     }, sources
 
 
@@ -978,15 +1183,25 @@ class NotebookLMAdapter:
                 # rows and can collapse conflicting source IDs. Those partial
                 # results are not authoritative absence or quota evidence.
                 sources = await client.sources.list(self.notebook_id, strict=True)
-            inventory = []
-            for source in sources:
-                item = {"id": source.id, "title": source.title, "ready": source.is_ready}
-                if document_id := getattr(source, "drive_document_id", None):
-                    item["drive_document_id"] = document_id
-                inventory.append(item)
-            return inventory
         except Exception as error:
             raise _safe_error(error) from None
+        if not isinstance(sources, list):
+            raise NotebookLMError(_INVENTORY_NOT_LIST)
+        inventory = []
+        try:
+            for source in sources:
+                item = {"id": source.id, "title": source.title, "ready": source.is_ready}
+                document_id = getattr(source, "drive_document_id", None)
+                # None and an empty string retain their established meaning
+                # (no document metadata). A wrong-typed value is not absence.
+                if document_id is not None and (not isinstance(document_id, str) or document_id):
+                    item["drive_document_id"] = document_id
+                inventory.append(item)
+        except Exception as error:
+            raise _safe_error(error) from None
+        # No SDK retry or fallback after the strict list has been dispatched.
+        # The local compatibility decision, when needed, sees the same rows.
+        return await asyncio.to_thread(_validate_sdk_inventory, inventory)
 
     async def add_document(self, document_id: str, title: str) -> str:
         client = await self._connect()
@@ -1072,6 +1287,15 @@ class NotebookLMAdapter:
             raise ValueError("Upload title must be a safe Markdown filename ending in .md")
         if not path.is_file():
             raise ValueError("Upload requires an existing Markdown file")
+        # Select the native finalize boundary before any authenticated upload.
+        try:
+            native_selected = on_registration is not None and _inventory_binary() is not None
+        except NotebookLMError:
+            raise _registration_error(
+                "NotebookLM upload registration policy unavailable.",
+                "upload_registration_failed",
+                not_sent=True,
+            ) from None
         client = await self._connect()
         try:
             # The SDK's display-title rename is best effort. Matching the actual
@@ -1086,10 +1310,12 @@ class NotebookLMAdapter:
                     if on_registration is not None
                     else nullcontext()
                 )
-                with _private_sdk_logging(), tracking:
+                with _private_sdk_logging(), tracking as recorded:
                     source = await sources.add_file(
                         self.notebook_id, upload_path, title=title, wait=False
                     )
+                if on_registration is not None:
+                    return _tracked_finalize(source, recorded, native_selected=native_selected)
             return source.id
         except NotebookLMError:
             raise
@@ -1100,14 +1326,89 @@ class NotebookLMAdapter:
             raise _provider_error(error, operation="upload") from None
 
     async def wait_ready(self, source_id: str) -> None:
-        client = await self._connect()
+        # Select the readiness contract before the SDK is connected. A broken
+        # installed policy is not a reason to fall back or repeat a remote read.
+        admission = await asyncio.to_thread(
+            _native_provider_response,
+            {
+                "kind": "readiness",
+                "request": {
+                    "phase": "start",
+                    "valid_source": type(source_id) is str and bool(source_id),
+                },
+            },
+            {b"wait|125000\n", b"invalid\n"},
+        )
+        if admission is None:
+            # Preserve ordinary source-only compatibility, including injected
+            # SDKs, when the packaged executable is genuinely absent.
+            client = await self._connect()
+            try:
+                with _private_sdk_logging():
+                    source = await client.sources.wait_until_ready(self.notebook_id, source_id)
+                if not source.is_ready:
+                    raise NotebookLMError("NotebookLM source is not ready.", "not_ready")
+            except NotebookLMError:
+                raise
+            except Exception as error:
+                raise _safe_error(error) from None
+            return
+
+        if admission == b"invalid\n":
+            raise NotebookLMError(_PROVIDER_POLICY_UNAVAILABLE)
+        budget_ms = int(admission.split(b"|", 1)[1])
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + budget_ms / 1000
+        task = asyncio.current_task()
+        initial_cancellations = task.cancelling() if task is not None else 0
+        timer = asyncio.timeout_at(deadline)
         try:
-            with _private_sdk_logging():
-                source = await client.sources.wait_until_ready(self.notebook_id, source_id)
-            if not source.is_ready:
-                raise NotebookLMError("NotebookLM source is not ready.", "not_ready")
+            # SDK polling, its authenticated session, and typed terminal
+            # failures stay together. The outer deadline is independent of the
+            # SDK's own not-ready timeout. Never launch a replacement poll.
+            async with timer:
+                client = await self._connect()
+                with _private_sdk_logging():
+                    source = await client.sources.wait_until_ready(self.notebook_id, source_id)
+                # Do not accept a result from a coroutine that swallowed a
+                # caller cancellation, even if the outer deadline is not due.
+                if (
+                    task is not None
+                    and task.cancelling() > initial_cancellations
+                    and not timer.expired()
+                ):
+                    raise asyncio.CancelledError
+                returned_id = getattr(source, "id", None)
+                ready = getattr(source, "is_ready", None)
+                observation = {
+                    "phase": "observed",
+                    "same_source": type(returned_id) is str and returned_id == source_id,
+                    "ready": ready if type(ready) is bool else None,
+                    "expired": loop.time() >= deadline,
+                }
+                decision = await asyncio.to_thread(
+                    _native_provider_response,
+                    {"kind": "readiness", "request": observation},
+                    {b"ready\n", b"not_ready\n", b"invalid\n", b"timeout\n"},
+                )
+                # Even if an SDK suppressed timeout cancellation, it cannot
+                # authorize a late result. An absent helper after dispatch is
+                # also a refusal, not permission for Python compatibility.
+                if loop.time() >= deadline or decision == b"timeout\n":
+                    raise NotebookLMError(_ERROR_MESSAGES["timeout"], "timeout")
+                if decision == b"ready\n":
+                    return
+                if decision == b"not_ready\n":
+                    raise NotebookLMError("NotebookLM source is not ready.", "not_ready")
+                raise NotebookLMError(_PROVIDER_POLICY_UNAVAILABLE)
         except NotebookLMError:
             raise
+        except TimeoutError as error:
+            if timer.expired():
+                raise NotebookLMError(_ERROR_MESSAGES["timeout"], "timeout") from None
+            # SDK-specific source timeouts may also subclass TimeoutError.
+            # Preserve the existing typed error precedence for those.
+            raise _safe_error(error) from None
         except Exception as error:
             raise _safe_error(error) from None
 

@@ -62,7 +62,7 @@ SELECT
                   AND NOT EXISTS(SELECT 1 FROM main.sync_jobs j
                       WHERE j.segment_id=s.id AND j.revision=s.revision))))
               OR (m.revision=s.revision AND NOT EXISTS(SELECT 1 FROM main.source_receipts r
-                    WHERE r.source_id=m.source_id AND r.masking_policy=?1))
+                    WHERE r.source_id=m.source_id AND r.masking_policy IN (3,?1)))
           )),
     (SELECT min(j.next_attempt) FROM main.sync_jobs j
         WHERE j.stage NOT IN ('done','superseded','missing')

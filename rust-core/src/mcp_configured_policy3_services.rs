@@ -4,7 +4,10 @@ use super::{
     configured_archive_owner::{PinnedRenderServices, Policy3Services},
     configured_provider::OwnerError,
 };
-use memory_rust_catalog::render::{CompactClock, OracleFailure};
+use memory_rust_catalog::{
+    local_archive_build::compact_clock::PinnedCompactClock,
+    render::{CompactClock, OracleFailure},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -353,6 +356,68 @@ impl LocalPolicy3Services {
         result
     }
 
+    // Reuse the already-qualified R92 exact clock subset rather than assuming
+    // that Ulaanbaatar used UTC+08 at every historical timestamp. The rest
+    // stays with the installed canonical worker, including custom TZ data.
+    fn native_compact_clock(
+        &self,
+        stamp: Option<&str>,
+    ) -> Option<Result<Option<CompactClock>, OwnerError>> {
+        if self.0.tzpath.is_some() {
+            return None;
+        }
+        let mut state = match self.0.active.lock() {
+            Ok(state) => state,
+            Err(_) => return Some(Err(OwnerError::Unavailable)),
+        };
+        let Some(active) = state.as_mut() else {
+            return Some(Err(OwnerError::Unavailable));
+        };
+        // Once a resident has opened, it remains the single timezone
+        // authority for that request. In particular, do not substitute a
+        // view of a newly changed zone file for its cached view.
+        if active.resident.is_some() {
+            return None;
+        }
+        if active.poisoned || active.cancel.cancelled() || active.calls >= MAX_CALLS {
+            active.poison();
+            return Some(Err(OwnerError::Unavailable));
+        }
+        let started = Instant::now();
+        let clock = PinnedCompactClock::open()?.compact_clock(stamp)?;
+        let result = (|| {
+            let raw = serde_json::to_vec(&Request {
+                version: 1,
+                policy: 3,
+                operation: "compact_clock",
+                text: stamp,
+            }).map_err(|_| OwnerError::Unavailable)?;
+            let reply = serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "policy": 3,
+                "operation": "compact_clock",
+                "sha256": format!("{:x}", Sha256::digest(&raw)),
+                "result": clock.as_ref().map(|c| [c.month, c.day, c.hour, c.minute]),
+            })).map_err(|_| OwnerError::Unavailable)?;
+            let total = started.elapsed();
+            active.bytes = active.bytes.checked_add(raw.len() + reply.len() + 2)
+                .ok_or(OwnerError::Unavailable)?;
+            active.calls += 1;
+            active.spent = active.spent.saturating_add(total);
+            if active.cancel.cancelled() || total >= FRAME_TIMEOUT || active.spent >= WORK_BUDGET
+                || raw.len() > MAX_REQUEST || reply.len() > MAX_RESPONSE
+                || active.bytes > MAX_SESSION_BYTES
+            {
+                return Err(OwnerError::Unavailable);
+            }
+            Ok(clock)
+        })();
+        if result.is_err() {
+            active.poison();
+        }
+        Some(result)
+    }
+
     fn refuse(&self) -> OracleFailure {
         if let Ok(mut state) = self.0.active.lock() {
             if let Some(active) = state.as_mut() { active.poison(); }
@@ -405,6 +470,9 @@ impl Policy3Services for LocalPolicy3Services {
         if timestamp.is_some_and(|value| value.len() > MAX_TIMESTAMP) {
             self.refuse(); return Err(OwnerError::Unavailable);
         }
+        if let Some(proved) = self.native_compact_clock(timestamp) {
+            return proved;
+        }
         let clock: Option<[u8; 4]> = self.call("compact_clock", timestamp, |clock: Option<[u8; 4]>| {
             if let Some([month, day, hour, minute]) = clock {
                 let days = match month { 2 => 29, 4 | 6 | 9 | 11 => 30, 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, _ => 0 };
@@ -419,6 +487,38 @@ impl Policy3Services for LocalPolicy3Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proved_clock_retains_the_resident_request_fence() {
+        const STAMP: &str = "2026-01-01T20:34:56Z";
+        let (oracle, mut controller) = LocalPolicy3Services::new(Path::new("/bin/false")).ok().unwrap();
+        assert!(oracle.compact_clock(Some(STAMP)).is_err());
+
+        // Some hosts intentionally carry different ZoneInfo data or override
+        // PYTHONTZPATH. That is not a licensed native qualification.
+        if PinnedCompactClock::open()
+            .and_then(|clock| clock.compact_clock(Some(STAMP)))
+            .is_none()
+        {
+            return;
+        }
+        let request = controller.begin_request().ok().unwrap();
+        let clock = oracle.compact_clock(Some(STAMP)).ok().flatten().unwrap();
+        assert_eq!([clock.month, clock.day, clock.hour, clock.minute], [1, 2, 4, 34]);
+        {
+            let state = oracle.0.active.lock().unwrap();
+            let active = state.as_ref().unwrap();
+            assert!(active.resident.is_none());
+            assert_eq!(active.calls, 1);
+            assert!(active.bytes > STAMP.len());
+        }
+        assert!(request.finish().is_ok());
+
+        let request = controller.begin_request().ok().unwrap();
+        request.cancellation().cancel();
+        assert!(oracle.compact_clock(Some(STAMP)).is_err());
+        assert!(request.finish().is_err());
+    }
+
     #[test]
     fn unicode_ranges_and_order() {
         assert!(matches!(checked_ranges("Ө😀abc", vec![[1, 2], [3, 5]]), Ok(v) if v == vec![1..2, 3..5]));

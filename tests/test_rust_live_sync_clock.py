@@ -92,31 +92,19 @@ def test_live_clock_is_installed_on_default_path(tmp_path, monkeypatch):
         assert result.stdout == result.stderr == b""
         assert store.get_setting("automatic_sync_started_at") is None
 
-    # Exercise manual reconciliation using the installed binary without
-    # replacing its selector or transport. Only the provider is simulated.
+    # The paired runtime now admits eligible jobs through the installed ABI
+    # rather than the old reconciliation subprocess. Keep a real witness at
+    # that boundary and use only a synthetic provider.
     import asyncio
 
+    from test_native_sync_job_installed import A, admit_archive, witness_native_jobs
     from test_store import conversation
     from test_sync import Remote
 
-    from ai_memory import rust_sync_inventory, rust_sync_reconcile
     from ai_memory.segments import SegmentBuilder
     from ai_memory.sync import SyncEngine
 
-    calls = []
-
-    def record(module):
-        actual = module._run_local_rust
-
-        def observed(argv, **kwargs):
-            assert Path(argv[0]) == _binary()
-            calls.append(argv[1])
-            return actual(argv, **kwargs)
-
-        monkeypatch.setattr(module, "_run_local_rust", observed)
-
-    record(rust_sync_inventory)
-    record(rust_sync_reconcile)
+    traces = witness_native_jobs(monkeypatch)
 
     async def manual_with_lost_response():
         provider = Remote()
@@ -124,6 +112,7 @@ def test_live_clock_is_installed_on_default_path(tmp_path, monkeypatch):
         db = tmp_path / "manual.sqlite"
         md = tmp_path / "md"
         with Store(db) as store:
+            admit_archive(store)
             store.ingest(conversation())
             engine = SyncEngine(store, SegmentBuilder(store), provider, md)
             assert (await engine.run_once())["completed"] == 0
@@ -139,7 +128,9 @@ def test_live_clock_is_installed_on_default_path(tmp_path, monkeypatch):
             assert store.connection.execute("SELECT stage FROM sync_jobs").fetchone()[0] == "done"
         assert len(provider.sources) == 1
         assert sum(op[0] == "upload" for op in provider.operations) == 1
-        assert {"--reconcile-receipt", "--inventory-readiness"} <= set(calls)
+        assert traces[0] == ("pending", False, A.VALIDATE_THEN_FRESH)
+        assert any(stage == "uncertain" and action != A.VALIDATE_THEN_FRESH
+                   for stage, _, action in traces[1:])
 
     asyncio.run(manual_with_lost_response())
 
@@ -222,7 +213,11 @@ async def test_native_gate_wakes_one_real_worker_cycle_then_idles(tmp_path, monk
     configured = os.environ.get("AI_MEMORY_RUST_LIVE_SYNC_TEST_BIN")
     if not configured:
         pytest.skip("requires the built live sync clock")
-    monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
+    # Exercise the trusted shipped executable on a paired install. A build
+    # tree override is valid for the editable clock test, not for a pinned
+    # installed archive queue owner.
+    if not rust_live_sync_clock._binary().is_file():
+        monkeypatch.setattr(rust_live_sync_clock, "_binary", lambda: Path(configured))
 
     class ObservedRemote(Remote):
         visits = 0
@@ -235,13 +230,15 @@ async def test_native_gate_wakes_one_real_worker_cycle_then_idles(tmp_path, monk
     with Store(tmp_path / "archive.sqlite") as store:
         store.set_setting("tui_auto_sync", True)
         store.set_setting("notebook_id", "fixture-notebook")
+        store.set_setting("archive_instance_id", "ab" * 16)
         dot = conversation(external_id="dot:test")
         dot["platform"] = "chatgpt"
         store.ingest(dot)
         assert await sync_archive(store, automatic=True) == {"automatic": "idle"}
         assert remote.visits == 0
         store.ingest(conversation(external_id="publishable"))
-        assert (await sync_archive(store, automatic=True))["completed"] == 1
+        result = await sync_archive(store, automatic=True)
+        assert result["completed"] == 1, result
         assert remote.visits == 1
         assert await sync_archive(store, automatic=True) == {"automatic": "idle"}
         assert remote.visits == 1

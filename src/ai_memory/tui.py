@@ -40,6 +40,21 @@ def _main(*, portable_launcher: bool) -> int | None:
 
         return worker_main()
     if not portable_launcher and args == ["--offline-help-view"]:
+        if (
+            sys.platform == "linux"
+            and os.environ.get("AI_MEMORY_FORCE_TEXTUAL") != "1"
+            and os.isatty(0)
+            and os.isatty(1)
+        ):
+            from ._native_helpers import bundled_helper
+
+            try:
+                binary = bundled_helper("memory-rust-terminal")
+                if binary is not None:
+                    os.execv(str(binary), [str(binary), "--offline-help-view"])
+            except (OSError, ValueError):
+                # No admitted offline Rust view started.
+                pass
         try:
             from ._mem_ui import run_offline_help_view
         except ModuleNotFoundError as error:

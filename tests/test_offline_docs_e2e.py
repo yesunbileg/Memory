@@ -52,7 +52,7 @@ async def test_codex_hook_docs_memory_citation_and_backup(tmp_path):
         assert (await engine.run_once())["completed"] == 1
         (source_id,) = allowed_sources(store)
         (doc_id,) = docs.documents
-        assert "ONLY_SYNTHETIC_SECRET_912" not in docs.documents[doc_id]
+        assert "password=ONLY_SYNTHETIC_SECRET_912" in docs.documents[doc_id]
     capture(db, origin, "synthetic-session", base, answer)
     capture(db, origin, "synthetic-session", base, answer)
     with Store(db) as store:

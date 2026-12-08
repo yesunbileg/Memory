@@ -5,7 +5,7 @@ import os
 from contextlib import ExitStack
 
 from .diagnostics import PublicInputError
-from .privacy import MASKING_POLICY
+from .outbound_policy import OUTBOUND_POLICY
 from .revisions import OutboundSnapshotConflict
 from .rust_catalog import _BridgeError, _run_local_rust
 from .rust_docs_ready_writer import _helper_stamp, _pinned_helper
@@ -25,7 +25,7 @@ class PendingRevisionUnconfirmed(OutboundSnapshotConflict):
 def commit_pending_revision(store, job, *, content_hash, legacy_title, text, title, output, stage):
     """None only before staging/dispatch, False when enqueue must stop."""
     if (
-        MASKING_POLICY != 3
+        OUTBOUND_POLICY != 4
         or job["stage"] != "pending"
         or job["attempts"] != 0
         or job["next_attempt"] != 0
@@ -63,16 +63,17 @@ def commit_pending_revision(store, job, *, content_hash, legacy_title, text, tit
             return None
         with _pinned_helper(binary, stamp) as elf:
             probe = _run_local_rust(
-                [f"/proc/self/fd/{elf}", "--pending-revision-capability-v1"],
+                [f"/proc/self/fd/{elf}", "--pending-revision-capability-v2"],
                 child_errors=set(),
                 pass_fds=(elf,),
                 response_limit=64,
                 timeout=0.75,
             )
-        if probe != b"memory-sync-pending-revision-v1\n":
+        if probe != b"memory-sync-pending-revision-v2\n":
             return None
         packet = json.dumps(
             dict(
+                policy=OUTBOUND_POLICY,
                 archive=str(path),
                 device=device,
                 inode=inode,
@@ -102,7 +103,7 @@ def commit_pending_revision(store, job, *, content_hash, legacy_title, text, tit
             or os.path.lexists(output / legacy_title)
         ):
             return False
-        # Crash/retry may reuse only the exact redacted bytes. The old file
+        # Crash/retry may reuse only the exact outbound bytes. The old file
         # is never recreated or removed by this narrowly admitted route.
         stage(title, text, segment_id=job["segment_id"])
         try:
@@ -112,7 +113,7 @@ def commit_pending_revision(store, job, *, content_hash, legacy_title, text, tit
                 return False
             with _pinned_helper(binary, stamp) as elf:
                 reply = _run_local_rust(
-                    [f"/proc/self/fd/{elf}", "--commit-sync-pending-revision", str(fd)],
+                    [f"/proc/self/fd/{elf}", "--commit-sync-pending-revision-v2", str(fd)],
                     child_errors=set(),
                     inherited_stdin=lock,
                     pass_fds=(fd, elf),
@@ -121,7 +122,7 @@ def commit_pending_revision(store, job, *, content_hash, legacy_title, text, tit
                 )
             after = _private(path)
             return (
-                reply == b"memory-sync-pending-revision-v1 committed\n"
+                reply == b"memory-sync-pending-revision-v2 committed\n"
                 and (after.st_dev, after.st_ino) == (device, inode)
                 and capture_inventory_binding(db)[2] == binding[2]
             )

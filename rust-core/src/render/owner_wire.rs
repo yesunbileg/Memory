@@ -1,7 +1,7 @@
 //! Local wire for owner-masked fields and explicitly native-proved prose.
 use super::{
     ConversationMeta, MaskedText, OutboundMessage, OutboundSchema, OutboundSegment, RenderError,
-    render_outbound,
+    render_outbound, render_outbound_framing,
 };
 use crate::detector::prose_negative;
 use serde::Deserialize;
@@ -111,6 +111,30 @@ pub fn render_masked_owner_packet(input: &[u8]) -> Result<String, RenderError> {
         }
         _ => return Err(RenderError::InvalidStructure),
     }
+    render_outbound(&to_segment(packet)?)
+}
+
+/// Exact policy-4 local Markdown framing only. This output cannot authorize
+/// a provider send; queue, receipt, archive and account checks stay with sync.
+pub fn render_raw_owner_packet(input: &[u8]) -> Result<String, RenderError> {
+    if input.len() > MAX_OWNER_PACKET {
+        return Err(RenderError::OutputTooLarge);
+    }
+    let packet: Envelope =
+        serde_json::from_slice(input).map_err(|_| RenderError::InvalidStructure)?;
+    if packet.version != 4
+        || packet.proof_policy.is_some()
+        || packet
+            .messages
+            .iter()
+            .any(|message| message.body_admission.is_some())
+    {
+        return Err(RenderError::InvalidStructure);
+    }
+    render_outbound_framing(&to_segment(packet)?, 4)
+}
+
+fn to_segment(packet: Envelope) -> Result<OutboundSegment, RenderError> {
     let schema = match packet.schema {
         1 => OutboundSchema::V1,
         2 => OutboundSchema::V2,
@@ -138,7 +162,7 @@ pub fn render_masked_owner_packet(input: &[u8]) -> Result<String, RenderError> {
             body: MaskedText(m.body),
         })
         .collect();
-    render_outbound(&OutboundSegment {
+    Ok(OutboundSegment {
         schema,
         segment_id: packet.segment_id,
         receipt: packet.receipt,

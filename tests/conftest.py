@@ -22,6 +22,7 @@ def isolate_mask_helpers(monkeypatch):
         "rust_pem_guard",
         "rust_provider_guard",
         "rust_provider_url",
+        "rust_query_rule",
         "rust_residual_proof",
         "rust_yaml_guard",
         "rust_yaml_profile",

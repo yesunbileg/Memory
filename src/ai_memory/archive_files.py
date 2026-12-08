@@ -130,7 +130,8 @@ def _verify_backup_copy(binary, path):
             != report["immutable_snapshots"] + report["legacy_snapshots"]
             or report["recovery_within_native_restore_limits"]
             is not (
-                report["legacy_snapshots"] == 0
+                (report["legacy_snapshots"] == 0
+                 or (report["legacy_snapshots"] == 1 and 1 <= report["pending_snapshots"] <= 2))
                 and report["pending_snapshots"] <= 256
                 and report["recovery_bytes"] <= 16 * 1024 * 1024
             )

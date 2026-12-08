@@ -186,7 +186,7 @@ fn valid_current_and_legacy_match_python_without_mutation() {
     }
     assert_eq!(actual["schema_version"], 3);
     assert_eq!(actual["integrity_ok"], true);
-    assert_eq!(actual["recovery_within_native_restore_limits"], false);
+    assert_eq!(actual["recovery_within_native_restore_limits"], true);
     assert_eq!(actual.as_object().unwrap().len(), 7);
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
 }
@@ -211,6 +211,31 @@ fn invalid_pending_snapshots_refused_by_both_implementations() {
         assert!(!python_oracle(&fixture.path()).status.success());
         assert_eq!(fs::read(fixture.path()).unwrap(), before);
     }
+}
+
+#[test]
+fn single_legacy_and_pair_are_supported_but_larger_mixed_is_not() {
+    let fixture = Fixture::new();
+    let db = fixture.database();
+    add_job(&db, 1, "legacy Монгол 🦀\r\n".as_bytes(), true, "pending");
+    drop(db);
+    let report = verified(&fixture.path());
+    assert_eq!(report["legacy_snapshots"], 1);
+    assert_eq!(report["recovery_within_native_restore_limits"], true);
+    let db = Connection::open(fixture.path()).unwrap();
+    add_job(&db, 2, b"current", false, "pending");
+    drop(db);
+    assert_eq!(
+        verified(&fixture.path())["recovery_within_native_restore_limits"],
+        true
+    );
+    let db = Connection::open(fixture.path()).unwrap();
+    add_job(&db, 3, b"another current", false, "pending");
+    drop(db);
+    assert_eq!(
+        verified(&fixture.path())["recovery_within_native_restore_limits"],
+        false
+    );
 }
 
 #[test]

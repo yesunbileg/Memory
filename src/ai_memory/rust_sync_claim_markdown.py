@@ -19,10 +19,12 @@ _LEGACY_CLAIM = object()
 
 
 class MarkdownLease:
-    def __init__(self, register, finish_body, registration_authorized=lambda: True):
+    def __init__(self, register, finish_body, registration_authorized=lambda: True, *,
+                 run_result_witness=None):
         self._register = register
         self.finish_body = finish_body
         self.registration_authorized = registration_authorized
+        self.run_result_witness = run_result_witness
 
     def __call__(self, packet):
         return self._register(packet)
@@ -393,7 +395,17 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None, *,
             except (OSError, sqlite3.Error, ValueError):
                 return False
 
+        def run_result_witness(source):
+            # Report only the exact authorized request and callback identity
+            # retained in this lease. Never adopt a newly read marker or ID.
+            if source is None or source != callback_source:
+                return None
+            return dict(title=job["title"], snapshot_sha256=sha,
+                        prior_sources=prior_json, old_sources=old_json,
+                        source=source, attempt_binding=binding_packet)
+
         try:
-            yield MarkdownLease(followup, finish_body, registration_authorized)
+            yield MarkdownLease(followup, finish_body, registration_authorized,
+                                run_result_witness=run_result_witness)
         finally:
             active = False

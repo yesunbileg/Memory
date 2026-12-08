@@ -262,3 +262,23 @@ async def test_legacy_repair_journal_does_not_guess_whether_old_save_was_sent(tm
         remote.text = trusted
         assert await journal.sync_mirror(trusted) == 0
         assert journal._load() == {"text": trusted} and remote.writes == []
+
+
+async def test_raw_credential_shaped_document_survives_lost_ack_without_replay(tmp_path):
+    raw = 'database_password:\n  default: "synthetic-example-only"\n'
+    remote = Mirror("")
+    remote.lose_reply = True
+    archive = tmp_path / "archive.sqlite"
+    with Store(archive) as store:
+        journal = DocumentJournal(store, remote, "document")
+        with pytest.raises(DocsWebError, match="could not confirm"):
+            await journal.sync(raw)
+        assert journal._load()["pending"]["text"] == raw
+        assert remote.text == raw
+    with Store(archive, existing=True) as store:
+        journal = DocumentJournal(store, remote, "document")
+        await journal.preflight_pending()
+        assert await journal.sync(raw) == 0
+        assert await journal.verify_remote(raw) == 1
+        assert remote.text == raw
+        assert len(remote.writes) == 1

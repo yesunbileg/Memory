@@ -706,13 +706,191 @@ pub fn normalize_direct_claude_capture(body: &[u8]) -> Option<Vec<Value>> {
     normalize_basic_capture(&serde_json::from_slice(body).ok()?)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectGeminiPacket {
+    source: String,
+    adapter: String,
+    #[serde(rename = "account")]
+    _account: Option<String>,
+    archive_instance_id: String,
+    conversations: Vec<DirectGeminiConversation>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DirectGeminiConversation {
+    external_id: String,
+    #[serde(rename = "title")]
+    _title: Option<String>,
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+    model: Option<String>,
+    provider: String,
+    metadata: DirectGeminiMetadata,
+    messages: Vec<DirectGeminiMessage>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DirectGeminiMetadata {
+    url: String,
+    account_id: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DirectGeminiMessage {
+    role: String,
+    content: String,
+    created_at: Option<i64>,
+    model: Option<String>,
+    metadata: DirectChatGptMessageMetadata,
+    parts: Vec<DirectVisiblePart>,
+}
+
+/// Keep the provider's existing account key, never derive or infer a verified
+/// ChatGPT/Claude principal from a Gemini account or session label.
+pub(crate) fn ordinary_gemini_account(account: &str) -> bool {
+    account
+        .strip_prefix("gemini-account-")
+        .or_else(|| account.strip_prefix("gemini-session-"))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GeminiCaptureMode {
+    Stable,
+    PositionalReplay,
+    PositionalFirst,
+}
+
+pub struct OrdinaryGeminiCapture {
+    archive_instance_id: String,
+    account: String,
+    records: Vec<Value>,
+    mode: GeminiCaptureMode,
+}
+
+impl OrdinaryGeminiCapture {
+    pub(crate) fn admitted(&self) -> (&str, &str, &[Value], GeminiCaptureMode) {
+        (
+            &self.archive_instance_id,
+            &self.account,
+            &self.records,
+            self.mode,
+        )
+    }
+}
+
+/// Ordinary Gemini extension output with a single existing account/session
+/// identity and complete detail. Positional batches can replay exactly but cannot
+/// edit existing rows; only complete paired positional projections may create
+/// previously unrepresented conversations in the guarded Rust writer.
+pub fn normalize_direct_gemini_capture(body: &[u8]) -> Option<OrdinaryGeminiCapture> {
+    let shape: DirectGeminiPacket = serde_json::from_slice(body).ok()?;
+    let account = &shape.conversations.first()?.metadata.account_id;
+    if shape.adapter != "gemini"
+        || shape.source != "gemini-web"
+        || shape.conversations.len() > MAX_RECORDS
+        || shape.archive_instance_id.len() != 32
+        || !shape
+            .archive_instance_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !ordinary_gemini_account(account)
+    {
+        return None;
+    }
+    let mut conversations = HashSet::new();
+    let mut replay_only = false;
+    for record in &shape.conversations {
+        if record.provider != "google"
+            || record.created_at.is_some()
+            || record.model.is_some()
+            || record.metadata.account_id != *account
+            || !stable_ascii_id(&record.external_id)
+            || record.metadata.url
+                != format!("https://gemini.google.com/app/{}", record.external_id)
+            || !conversations.insert(&record.external_id)
+            || record.messages.is_empty()
+            || record.messages.len() > MAX_NORMALIZED_ROWS
+        {
+            return None;
+        }
+        let mut messages = HashSet::new();
+        for message in &record.messages {
+            let (turn, role) = message.metadata.id.rsplit_once(':')?;
+            let positional = turn.strip_prefix("record:").is_some_and(|index| {
+                !index.starts_with('0')
+                    && index.bytes().all(|byte| byte.is_ascii_digit())
+                    && index
+                        .parse::<u64>()
+                        .is_ok_and(|n| (1..=9_007_199_254_740_991).contains(&n))
+            });
+            replay_only |= positional;
+            let [DirectVisiblePart::Text { id, text }] = message.parts.as_slice() else {
+                return None;
+            };
+            if !matches!(role, "user" | "assistant")
+                || message.role != role
+                || (!stable_ascii_id(turn) && !positional)
+                || message.created_at.is_some()
+                || message.model.is_some()
+                || message.metadata.kind.is_some()
+                || !messages.insert(&message.metadata.id)
+                || !canonical_part_id(id)
+                || text.is_empty()
+                || *text != message.content
+            {
+                return None;
+            }
+        }
+    }
+    let mode = if !replay_only {
+        GeminiCaptureMode::Stable
+    } else if shape.conversations.iter().all(complete_paired_positions) {
+        GeminiCaptureMode::PositionalFirst
+    } else {
+        GeminiCaptureMode::PositionalReplay
+    };
+    Some(OrdinaryGeminiCapture {
+        archive_instance_id: shape.archive_instance_id,
+        account: account.clone(),
+        records: normalize_capture_scoped(&serde_json::from_slice(body).ok()?, true)?,
+        mode,
+    })
+}
+
+fn complete_paired_positions(record: &DirectGeminiConversation) -> bool {
+    // The extension will not push incomplete detail, but does not send
+    // a completeness bit. Restrict first writes to this unambiguous paired
+    // projection and never use it to reconcile existing archived positions.
+    record.updated_at.is_some_and(|ms| ms > 0)
+        && record.messages.len().is_multiple_of(2)
+        && record.messages.iter().enumerate().all(|(index, message)| {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            message.metadata.id == format!("record:{}:{role}", index / 2 + 1)
+        })
+}
+
 /// Basic Rust-normalized records, or compatibility-only when an independent
 /// scope fence does not cover source IDs, timestamps, adapter or shapes.
 pub fn normalize_basic_capture(packet: &Value) -> Option<Vec<Value>> {
+    normalize_capture_scoped(packet, false)
+}
+
+fn normalize_capture_scoped(packet: &Value, direct_gemini: bool) -> Option<Vec<Value>> {
     let adapter = packet.get("adapter")?.as_str()?;
     let platform = match adapter {
         "chatgpt-web" | "dot-web" => "chatgpt",
         "claude-web" => "claude",
+        "gemini" if direct_gemini => "gemini",
         _ => return None,
     };
     let source = packet.get("source")?.as_str()?;
@@ -1261,21 +1439,64 @@ mod tests {
     }
 
     #[test]
-    fn gemini_native_and_positional_fallback_ids_remain_compatibility_only() {
+    fn direct_gemini_preserves_account_and_native_turn_identity() {
+        let account = format!("gemini-session-{}", "b".repeat(64));
         let mut packet = json!({
-            "adapter":"gemini", "source":"gemini-web", "archive_instance_id":"a".repeat(32),
+            "adapter":"gemini", "source":"gemini-web", "account":"label-only",
+            "archive_instance_id":"a".repeat(32),
             "conversations":[{"externalId":"sample", "provider":"google",
-                "metadata":{"url":"https://gemini.google.com/app/sample","accountId":"gemini-session-synthetic"},
+                "metadata":{"url":"https://gemini.google.com/app/sample","accountId":account},
                 "messages":[{"role":"user","content":"Visible input","createdAt":null,
-                    "metadata":{"id":"record:1:user"},
+                    "metadata":{"id":"opaque-native-turn:user"},
                     "parts":[{"id":"p-1","type":"text","text":"Visible input"}]}]}]
         });
-        for id in ["record:1:user", "opaque-native-turn:user"] {
-            packet["conversations"][0]["messages"][0]["metadata"]["id"] = json!(id);
-            let body = serde_json::to_vec(&packet).unwrap();
-            assert!(normalize_direct_chatgpt_capture(&body).is_none());
-            assert!(normalize_direct_claude_capture(&body).is_none());
-            assert!(normalize_direct_dot_capture(&body).is_none());
+        let valid =
+            |packet: &Value| normalize_direct_gemini_capture(&serde_json::to_vec(packet).unwrap());
+        let witness = valid(&packet).unwrap();
+        let (archive, key, rows, mode) = witness.admitted();
+        assert_eq!(mode, GeminiCaptureMode::Stable);
+        assert_eq!(archive, "a".repeat(32));
+        assert_eq!(key, account);
+        assert_eq!(rows[0]["account"], account);
+        assert_eq!(rows[0]["platform"], "gemini");
+        assert_eq!(
+            rows[0]["messages"][0]["native_id"],
+            "opaque-native-turn:user"
+        );
+        assert!(normalize_basic_capture(&packet).is_none());
+        let mut duplicate = packet["conversations"][0].clone();
+        duplicate["externalId"] = json!("other");
+        duplicate["metadata"]["url"] = json!("https://gemini.google.com/app/other");
+        duplicate["metadata"]["accountId"] = json!(format!("gemini-account-{}", "c".repeat(64)));
+        let mut mixed = packet.clone();
+        mixed["conversations"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert!(valid(&mixed).is_none());
+        packet["conversations"][0]["messages"][0]["metadata"]["id"] = json!("record:1:user");
+        let positional = valid(&packet).unwrap();
+        assert_eq!(positional.admitted().3, GeminiCaptureMode::PositionalReplay);
+        assert_eq!(
+            positional.admitted().2[0]["messages"][0]["native_id"],
+            "record:1:user"
+        );
+        for malformed in [
+            "record:0:user",
+            "record:01:user",
+            "record:+1:user",
+            "record:9007199254740992:user",
+        ] {
+            packet["conversations"][0]["messages"][0]["metadata"]["id"] = json!(malformed);
+            assert!(valid(&packet).is_none());
         }
+        packet["conversations"][0]["messages"][0]["metadata"]["id"] =
+            json!("opaque-native-turn:user");
+        packet["conversations"][0]["metadata"]["accountId"] =
+            json!(format!("browser-principal-v1:{}", "b".repeat(64)));
+        assert!(valid(&packet).is_none());
+        packet["conversations"][0]["metadata"]["accountId"] = json!(account);
+        packet["conversations"][0]["metadata"]["capturePrincipal"] = json!(["sample", "account"]);
+        assert!(valid(&packet).is_none());
     }
 }

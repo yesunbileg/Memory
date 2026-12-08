@@ -345,6 +345,16 @@ def _check_protocol(binary: Path, root: Path) -> None:
 
 
 _NATIVE_HELPERS = {
+    "AI_MEMORY_BUILD_NATIVE_NOTEBOOKLM": (
+        "memory-rust-notebooklm",
+        "--notebooklm-protocol",
+        b"memory-rust-notebooklm-v1\n",
+    ),
+    "AI_MEMORY_BUILD_NATIVE_DOCS": (
+        "memory-rust-docs",
+        "--docs-protocol",
+        b"memory-rust-docs-v1 unicode=15.0.0\n",
+    ),
     "AI_MEMORY_BUILD_NATIVE_MAINTENANCE": (
         "memory-rust-maintenance",
         "--maintenance-protocol",
@@ -538,6 +548,13 @@ class CustomBuildHook(BuildHookInterface):
             binary = _executable(configured)
             _check_protocol(binary, Path(self.root))
             build_data["force_include"][str(binary)] = "ai_memory/memory-rust-sync-clock"
+            if standalone_command:
+                with tempfile.TemporaryDirectory(prefix="memory-first-owner-probe-") as isolated:
+                    _probe_sibling(
+                        binary, "--raw-publication-protocol",
+                        b"memory-policy4-portable-publication-v1\n", Path(isolated),
+                    )
+                build_data["shared_scripts"][str(binary)] = "memory-rust-sync-owner"
         with tempfile.TemporaryDirectory(prefix="memory-native-probe-") as isolated:
             if inventory:
                 library = _inventory_library(inventory, Path(isolated))
@@ -583,7 +600,7 @@ class CustomBuildHook(BuildHookInterface):
                         _probe_sibling(
                             binary,
                             f"--{capability}-protocol",
-                            f"memory-rust-{capability} 1\n".encode(),
+                            f"memory-rust-{capability} {2 if capability == 'configured-flow' else 1}\n".encode(),
                             Path(isolated),
                         )
                     if standalone_mem:
@@ -620,7 +637,7 @@ class CustomBuildHook(BuildHookInterface):
                     _probe_sibling(
                         binary,
                         "--native-launcher-protocol",
-                        b"ai-memory-native-launcher-v3\n",
+                        b"ai-memory-native-launcher-v4\n",
                         Path(isolated),
                     )
                     build_data["shared_scripts"][selected] = "ai-memory"

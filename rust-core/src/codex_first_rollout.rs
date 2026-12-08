@@ -427,6 +427,16 @@ fn validate_replay(
     records: &[Value],
     scoped: bool,
 ) -> Result<()> {
+    validate_replay_with_index(tx, metadata_key, records, scoped, None)
+}
+
+fn validate_replay_with_index(
+    tx: &Transaction<'_>,
+    metadata_key: &str,
+    records: &[Value],
+    scoped: bool,
+    index_receipt: Option<&str>,
+) -> Result<()> {
     let c = reviewed(records)?;
     require_no_alternate(tx, &c.id)?;
     if tx
@@ -454,14 +464,15 @@ fn validate_replay(
         let file_key = metadata_key
             .strip_prefix("codex-source-conversations:")
             .ok_or(NO)?;
-        let index: bool = tx
+        let index: Option<String> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM main.checkpoints WHERE key=?1)",
+                "SELECT value FROM main.checkpoints WHERE key=?1",
                 [format!("codex-index:{file_key}:{}", c.external_id)],
                 |r| r.get(0),
             )
+            .optional()
             .map_err(storage)?;
-        if index {
+        if index.as_deref() != index_receipt {
             return Err(NO);
         }
     } else {
@@ -552,8 +563,8 @@ fn read_exact_replay(
     })
     .map_err(storage)?;
     crate::validate_live_owner(&tx).map_err(|_| NO)?;
-    // Deliberately only the unbound, canonical local scope. Do not broaden
-    // admission to configured/provider archives, indexed rollouts or aliases.
+    // Deliberately only the unbound, canonical local scope. The file key may
+    // be the proved direct-directory receipt, never an indexed or aliased source.
     unbound_scoped_state(&tx, true)?;
     scoped_source_checkpoints(&tx)?;
     if !tx
@@ -610,7 +621,7 @@ fn probe_open_codex_replay(
         // Decode only the exact bytes witnessed above, never caller-supplied
         // normalized records that could describe a different donor.
         let records = super::codex_rollout_decode::decode(&raw)?;
-        let file_key = format!("codex:local:{}", source.path.to_str().ok_or(NO)?);
+        let file_key = source.receipt_key()?;
         read_exact_replay(owner, &file_key, fingerprint, &records, || {
             if source.witness()? != binding {
                 return Err(NO);
@@ -682,6 +693,34 @@ fn append_exact(
     records: &[Value],
     scoped: bool,
 ) -> Result<Value> {
+    append_with_index(tx, file_key, metadata_key, old_fingerprint, new_fingerprint, records,
+        scoped, None)
+}
+
+pub(super) fn append_indexed(
+    tx: &Transaction<'_>,
+    file_key: &str,
+    metadata_key: &str,
+    old_fingerprint: &str,
+    new_fingerprint: &str,
+    records: &[Value],
+    receipt: &str,
+) -> Result<Value> {
+    scoped_source_checkpoints(tx)?;
+    append_with_index(tx, file_key, metadata_key, old_fingerprint, new_fingerprint, records,
+        true, Some(receipt))
+}
+
+fn append_with_index(
+    tx: &Transaction<'_>,
+    file_key: &str,
+    metadata_key: &str,
+    old_fingerprint: &str,
+    new_fingerprint: &str,
+    records: &[Value],
+    scoped: bool,
+    index_receipt: Option<&str>,
+) -> Result<Value> {
     let valid_fingerprint = |value: &str| {
         value.len() == 64
             && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -745,7 +784,7 @@ fn append_exact(
     // concealed by a clock advance: the entire old rank and prefix must match.
     // At equal clocks the new longer order wins; at canonical newer clocks the
     // new clock sorts above the old one with the exact same full ID prefix.
-    validate_replay(tx, metadata_key, &[previous], scoped)?;
+    validate_replay_with_index(tx, metadata_key, &[previous], scoped, index_receipt)?;
     // Scoped archives may contain unrelated checkpoints. A dangling receipt
     // for a proposed new message is not ours to overwrite, even if its
     // value happens to match. The IMMEDIATE transaction pins this admission.
@@ -999,10 +1038,10 @@ fn collect_first(
     if packet.scoped_local {
         scoped_source_checkpoints(&tx)?;
     }
-    // An append must still describe the same closed donor after the final
-    // archive/scope guard, not just before it. Refuse and roll back any late
-    // mutation observed here. This is not a lock against a hostile writer.
-    if is_append && src.witness()? != wanted {
+    // An append or directory import must still describe the same donor after
+    // the final archive/scope guard, not just before it. Refuse and roll back
+    // late mutation observed here. This is not a lock against a hostile writer.
+    if (is_append || src.directory_root.is_some()) && src.witness()? != wanted {
         return Err(NO);
     }
     tx.commit()
@@ -1328,11 +1367,9 @@ struct PrepareSourceRequest {
     source: PathBuf,
 }
 
-/// Resolve an explicit Codex rollout without reading source contents.
-/// The lexical absolute spelling must agree with filesystem canonicalization.
-/// Home expansion is performed by the caller, whose environment is not
-/// inherited by the pinned helper. Indexed and non-file sources stay legacy.
-fn select_explicit_codex_source(source: &Path) -> Result<PathBuf> {
+/// Resolve the explicit spelling without traversing aliases. Home expansion
+/// belongs to the caller, not the pinned helper.
+fn canonical_explicit_codex_source(source: &Path) -> Result<PathBuf> {
     use std::path::Component;
     let bytes = source.as_os_str().as_encoded_bytes();
     if bytes.is_empty()
@@ -1357,7 +1394,16 @@ fn select_explicit_codex_source(source: &Path) -> Result<PathBuf> {
         }
     }
     let selected = absolute.canonicalize().map_err(|_| NO)?;
-    if selected != lexical || selected.extension().is_none_or(|ext| ext != "jsonl") {
+    if selected != lexical {
+        return Err(NO);
+    }
+    Ok(selected)
+}
+
+/// The private sealed file-selection helper keeps its original file-only scope.
+fn select_explicit_codex_source(source: &Path) -> Result<PathBuf> {
+    let selected = canonical_explicit_codex_source(source)?;
+    if selected.extension().is_none_or(|ext| ext != "jsonl") {
         return Err(NO);
     }
     if selected.ancestors().skip(1).any(|part| {
@@ -1370,6 +1416,77 @@ fn select_explicit_codex_source(source: &Path) -> Result<PathBuf> {
         return Err(NO);
     }
     Ok(selected)
+}
+
+/// Ordinary directory admission is deliberately narrower than Python's recursive
+/// enumeration: one direct, regular, uncompressed rollout, no index or aliases.
+/// Preserve the directory receipt namespace and fence the enumeration before
+/// using it, during the transaction, and before returning the result.
+struct OrdinaryDirectory {
+    proof: DirectorySource,
+    stamp: (u64, u64, u64, i64, i64, i64, i64),
+}
+
+impl OrdinaryDirectory {
+    fn check(&self, source: &Path) -> Result<()> {
+        self.proof.check(source)?;
+        if identity(&fs::symlink_metadata(&self.proof.root).map_err(|_| NO)?) != self.stamp {
+            return Err(NO);
+        }
+        Ok(())
+    }
+}
+
+fn select_ordinary_codex_source(source: &Path) -> Result<(PathBuf, Option<OrdinaryDirectory>)> {
+    let root = canonical_explicit_codex_source(source)?;
+    let metadata = fs::symlink_metadata(&root).map_err(|_| NO)?;
+    if !metadata.is_dir() {
+        return Ok((select_explicit_codex_source(source)?, None));
+    }
+    private_ancestors(&root)?;
+    if metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o7777 != 0o700 {
+        return Err(NO);
+    }
+    let directory = OrdinaryDirectory {
+        proof: DirectorySource { root: root.clone(), device: metadata.dev(), inode: metadata.ino() },
+        stamp: identity(&metadata),
+    };
+    let mut selected = None;
+    for (i, entry) in fs::read_dir(&root).map_err(|_| NO)?.enumerate() {
+        if i >= 256 {
+            return Err(NO);
+        }
+        let path = entry.map_err(|_| NO)?.path();
+        let meta = fs::symlink_metadata(&path).map_err(|_| NO)?;
+        if !meta.is_file() {
+            return Err(NO);
+        }
+        let name = path.file_name().and_then(|name| name.to_str()).ok_or(NO)?;
+        if name.ends_with(".jsonl.zst") {
+            return Err(NO);
+        }
+        if name.ends_with(".jsonl") {
+            if selected.is_some() || !private_file(&meta) {
+                return Err(NO);
+            }
+            selected = Some(path);
+        }
+    }
+    let selected = selected.ok_or(NO)?;
+    directory.check(&selected)?;
+    Ok((selected, Some(directory)))
+}
+
+fn open_ordinary_codex_source(
+    selected: &Path,
+    directory: Option<&OrdinaryDirectory>,
+) -> Result<ClosedSource> {
+    let mut source = ClosedSource::open(selected.to_path_buf())?;
+    if let Some(directory) = directory {
+        directory.check(selected)?;
+        source.directory_root = Some(directory.proof.root.clone());
+    }
+    Ok(source)
 }
 
 /// Sealed selection request; no archive access or writer authorization.
@@ -1510,8 +1627,8 @@ fn worker(fd: &str) -> Result<Value> {
     Ok(json!({"version":1,"result":result}))
 }
 
-/// Ordinary owner for one closed local rollout: first write, committed
-/// exact replay, or monotonic suffix append. Compatibility is eligible only
+/// Ordinary owner for one closed local rollout (file or admitted directory):
+/// first write, committed exact replay, or monotonic suffix append. Compatibility is eligible only
 /// before write effects or after a proved rollback.
 pub fn ordinary_cli_codex(
     archive: &Path,
@@ -1532,7 +1649,7 @@ pub fn ordinary_cli_codex(
         .ok()
         .map(|m| (m.dev(), m.ino()))?;
     check_archive_file(archive, identity).ok()?;
-    let selected = select_explicit_codex_source(argument).ok()?;
+    let (selected, directory) = select_ordinary_codex_source(argument).ok()?;
     private_ancestors(selected.parent()?).ok()?;
     let path = closed_companion(archive, ".sync.lock");
     let lease = open(
@@ -1549,6 +1666,9 @@ pub fn ordinary_cli_codex(
             || (named.dev(), named.ino()) != (lease_info.st_dev, lease_info.st_ino)
         {
             return Err(NO);
+        }
+        if let Some(directory) = &directory {
+            directory.check(&selected)?;
         }
         Ok(())
     };
@@ -1571,6 +1691,11 @@ pub fn ordinary_cli_codex(
     write_settings(&owner, "wal").ok()?;
     let snapshot = owner.transaction().ok()?;
     offline_state(&snapshot).ok()?;
+    if directory.is_some() {
+        // Refuse an unsupported scoped owner before dispatching the writer.
+        unbound_scoped_state(&snapshot, true).ok()?;
+        scoped_source_checkpoints(&snapshot).ok()?;
+    }
     let empty = snapshot
         .query_row(
             "SELECT NOT (EXISTS(SELECT 1 FROM main.conversations)
@@ -1593,7 +1718,7 @@ pub fn ordinary_cli_codex(
         reader.busy_timeout(Duration::from_millis(250)).ok()?;
         reader.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;").ok()?;
         reader.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline));
-        let mut donor = ClosedSource::open(selected).ok()?;
+        let mut donor = open_ordinary_codex_source(&selected, directory.as_ref()).ok()?;
         let (fingerprint, sha256) = donor.witness().ok()?;
         let before = replay_data_version(&reader).ok()?;
         match probe_open_codex_replay(&mut reader, &mut donor, &fingerprint, &sha256).ok()? {
@@ -1618,7 +1743,7 @@ pub fn ordinary_cli_codex(
     }
     verify_path().ok()?;
 
-    let mut source = ClosedSource::open(selected).ok()?;
+    let mut source = open_ordinary_codex_source(&selected, directory.as_ref()).ok()?;
     let ((fingerprint, content_sha256), raw) = snapshot_rollout(&mut source).ok()?;
     let normalized = super::codex_rollout_decode::decode(&raw).ok()?;
     ranks(&reviewed(&normalized).ok()?).ok()?;
@@ -1635,7 +1760,7 @@ pub fn ordinary_cli_codex(
             replay_only: false,
             append_from: None,
             configured_local: None,
-            scoped_local: false,
+            scoped_local: directory.is_some(),
             #[cfg(test)]
             wait_after_writes: false,
             #[cfg(test)]
@@ -1670,7 +1795,7 @@ fn ordinary_cli_append(
         return None;
     }
     let records = super::codex_rollout_decode::decode(&raw).ok()?;
-    let file_key = format!("codex:local:{}", donor.path.to_str()?);
+    let file_key = donor.receipt_key().ok()?;
     let metadata_key = format!("codex-source-conversations:{file_key}");
     let tx = owner.transaction_with_behavior(TransactionBehavior::Immediate).ok()?;
     let checked = (|| -> Result<Value> {

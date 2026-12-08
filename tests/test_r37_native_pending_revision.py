@@ -26,7 +26,7 @@ async def test_rust_pending_revision_reconstructs_or_stops(tmp_path, monkeypatch
     output = tmp_path / "out"
     segment = "SEG-0001"
     original = "Example fixture with private field"
-    text = "Example fixture with [REDACTED]"
+    text = "Example fixture with exact text"
     hash_original = digest(original)
     old = f"{segment}-r1-{hash_original[:16]}.md"
     title = _filename(segment, 1, text)
@@ -63,11 +63,11 @@ async def test_rust_pending_revision_reconstructs_or_stops(tmp_path, monkeypatch
             command = argv[1]
             calls.append(command)
             assert argv[0].startswith("/proc/self/fd/")
-            if fault == "staged_tamper" and command == "--commit-sync-pending-revision":
+            if fault == "staged_tamper" and command == "--commit-sync-pending-revision-v2":
                 assert (output / title).read_bytes() == text.encode()
                 (output / title).write_bytes(b"synthetic unexpected staged bytes")
             reply = run(argv, **kwargs)
-            if command == "--pending-revision-capability-v1":
+            if command == "--pending-revision-capability-v2":
                 assert "inherited_stdin" not in kwargs and len(kwargs["pass_fds"]) == 1
                 if fault == "changed_binding":
                     with sqlite3.connect(archive) as external:
@@ -76,12 +76,12 @@ async def test_rust_pending_revision_reconstructs_or_stops(tmp_path, monkeypatch
                             (json.dumps("other-synthetic"),),
                         )
             else:
-                assert command == "--commit-sync-pending-revision"
+                assert command == "--commit-sync-pending-revision-v2"
                 assert kwargs["inherited_stdin"] == current_archive_lock_fd(archive)
                 if fault != "staged_tamper":
                     assert (output / title).read_bytes() == text.encode()
                 if fault == "lost_ack":
-                    assert reply == b"memory-sync-pending-revision-v1 committed\n"
+                    assert reply == b"memory-sync-pending-revision-v2 committed\n"
                     raise _BridgeError("synthetic lost acknowledgement")
             return reply
 
@@ -122,8 +122,8 @@ async def test_rust_pending_revision_reconstructs_or_stops(tmp_path, monkeypatch
             else:
                 with pytest.raises(native.PendingRevisionUnconfirmed, match="not confirmed"):
                     engine._migrate_pending_snapshot(job)
-        assert calls == ["--pending-revision-capability-v1"] + (
-            [] if fault == "changed_binding" else ["--commit-sync-pending-revision"]
+        assert calls == ["--pending-revision-capability-v2"] + (
+            [] if fault == "changed_binding" else ["--commit-sync-pending-revision-v2"]
         )
         committed = fault in {"normal", "lost_ack"}
         assert tuple(db.execute("SELECT title,stage,attempts FROM sync_jobs").fetchone()) == (
@@ -133,7 +133,7 @@ async def test_rust_pending_revision_reconstructs_or_stops(tmp_path, monkeypatch
         )
         row = db.execute("SELECT masking_policy,sha256,snapshot FROM outbound_revisions").fetchone()
         if committed:
-            assert tuple(row) == (3, snapshot_sha256(text), text.encode())
+            assert tuple(row) == (4, snapshot_sha256(text), text.encode())
         elif fault == "conflicting_receipt":
             assert tuple(row) == (3, "other", b"\0")
         else:

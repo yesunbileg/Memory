@@ -1,4 +1,4 @@
-"""Publish masked archive snapshots through Google Docs web sync."""
+"""Publish raw archive snapshots through Google Docs web sync."""
 
 import json
 from functools import partial
@@ -8,11 +8,15 @@ from uuid import uuid4
 from . import source_names
 from .diagnostics import PublicInputError, failure_code
 from .notebook import validate_source_inventory
-from .privacy import MASKING_POLICY, reject_unmasked_yaml_default, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import MASKING_POLICY, snapshot_sha256
 from .rust_docs_claim_endpoint import claim_docs_endpoint
 from .rust_docs_finish_create import finish_docs_create
 from .rust_docs_finish_link import finish_docs_link
+from .rust_docs_index_checkpoint import capture_index_checkpoint, finish_index_checkpoint
 from .rust_docs_mirror_plan import classify_committed_journal, classify_source
+from .rust_docs_repair_model import capture_repair_generation, reserve_repair_model
+from .rust_docs_written_checkpoint import capture_written_checkpoint, finish_written_checkpoint
 from .sync_timing import provider_timing
 from .web_docs_background import BACKGROUND_SESSION
 from .web_docs_journal import INDEX_RECEIPT_PREFIX, DocumentJournal, split_document
@@ -296,9 +300,12 @@ class DocsPublisher:
             (row["segment_id"],),
         )
 
-    def _repair_model(self, row, part, part_hash):
-        with self.db:
-            self._mark_repair(row)
+    def _repair_model(self, row, part, part_hash, generation):
+        if not reserve_repair_model(
+            self.store, self.pending_claim, row, self.before_mutation, generation
+        ):
+            with self.db:
+                self._mark_repair(row)
         receipt = self._receipt(row["document_id"], part_hash)
         return f"{INDEX_RECEIPT_PREFIX}{receipt}\n{part}"
 
@@ -652,13 +659,18 @@ class DocsPublisher:
             self.db.execute("DELETE FROM checkpoints WHERE key=?", (request_key,))
         return source_id, True
 
-    async def _verify_part(self, segment_id, number, journal, model):
+    async def _verify_part(self, segment_id, number, journal, model, *, invalidate=None):
         try:
-            await journal.verify_remote(model)
+            return await journal.verify_remote(model)
         except DocsWebError as error:
             if error.code in {"docs_web_conflict", "docs_web_uncertain"}:
                 # A previously indexed receipt cannot attest a now-mismatching
                 # document. Force independent re-indexing after reconciliation.
+                if invalidate is not None:
+                    finish_written_checkpoint(
+                        self.store, invalidate, None, self._check_mutation, rejected=error.code
+                    )
+                    raise
                 with self.db:
                     self.db.execute(
                         """UPDATE google_docs_parts SET written_hash=NULL,indexed_hash=NULL
@@ -674,7 +686,6 @@ class DocsPublisher:
         await self.notebook.refresh_document(part["source_id"], receipt)
 
     async def publish(self, segment_id, text, *, replaceable=()):
-        reject_unmasked_yaml_default(text)
         parts = split_document(text)
         inventory = await self._list_notebook_sources()
         self._check_mutation()
@@ -748,8 +759,11 @@ class DocsPublisher:
                 source_id
                 and registered.get(source_id, {}).get("drive_document_id") == document_id
                 and self.db.execute(
-                    "SELECT 1 FROM source_receipts WHERE source_id=? AND segment_id=? AND masking_policy=?",
-                    (source_id, segment_id, MASKING_POLICY),
+                    """SELECT 1 FROM source_receipts r JOIN outbound_revisions o USING(segment_id,revision)
+                       WHERE r.source_id=? AND r.segment_id=? AND r.masking_policy IN (?,?)
+                         AND r.masking_policy=o.masking_policy AND r.sha256=o.sha256
+                         AND r.remote_state='ready'""",
+                    (source_id, segment_id, MASKING_POLICY, OUTBOUND_POLICY),
                 ).fetchone()
             )
             self.progress("upload", segment_id)
@@ -758,8 +772,10 @@ class DocsPublisher:
             model = f"{INDEX_RECEIPT_PREFIX}{receipt}\n{part}"
             try:
                 if owned:
+                    witness = capture_repair_generation(self.store, self.pending_claim, delta)
                     await delta.sync_mirror(
-                        model, repair_target=partial(self._repair_model, row, part, wanted_hash)
+                        model,
+                        repair_target=partial(self._repair_model, row, part, wanted_hash, witness),
                     )
                     receipt = self._receipt(document_id, wanted_hash)
                     model = f"{INDEX_RECEIPT_PREFIX}{receipt}\n{part}"
@@ -767,38 +783,81 @@ class DocsPublisher:
                     await delta.sync(model)
                 # A save ACK is not independent evidence of the final document.
                 # Also recheck when a prior attempt saved but failed before indexing.
-                await self._verify_part(segment_id, number, delta, model)
+                written = (
+                    capture_written_checkpoint(
+                        self.store,
+                        self.pending_claim,
+                        number,
+                        document_id,
+                        source_id,
+                        wanted_hash,
+                        model,
+                    )
+                    if owned and self.before_mutation is not None
+                    else None
+                )
+                revision = await self._verify_part(segment_id, number, delta, model)
             finally:
                 self.write_payload_bytes += delta.write_payload_bytes
-            with self.db:
-                self.db.execute(
-                    "UPDATE google_docs_parts SET written_hash=? WHERE segment_id=? AND part=?",
-                    (wanted_hash, segment_id, number),
-                )
+            if written is not None:
+                finish_written_checkpoint(self.store, written, revision, self._check_mutation)
+            else:
+                with self.db:
+                    self.db.execute(
+                        "UPDATE google_docs_parts SET written_hash=? WHERE segment_id=? AND part=?",
+                        (wanted_hash, segment_id, number),
+                    )
             row = self._part(segment_id, number)
             source_id, newly_linked = await self._source(row, document_id, title, inventory)
             if newly_linked or row["indexed_hash"] != wanted_hash:
                 self.progress("readiness", segment_id)
                 self._check_mutation()
+                witness = capture_index_checkpoint(
+                    self.store,
+                    self.pending_claim,
+                    number,
+                    document_id,
+                    source_id,
+                    wanted_hash,
+                    receipt,
+                    model,
+                )
                 await self.notebook.refresh_document(
                     source_id,
                     receipt,
                     refresh=not newly_linked,
                 )
-                with self.db:
-                    self.db.execute(
-                        "UPDATE google_docs_parts SET indexed_hash=? WHERE source_id=?",
-                        (wanted_hash, source_id),
-                    )
-                    state = self._receipt_state(document_id)
-                    if state.get("pending"):
-                        state["pending"] = False
-                        self._write_receipt_state(document_id, state)
+                if witness is not None:
+                    finish_index_checkpoint(self.store, witness, self._check_mutation)
+                else:
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE google_docs_parts SET indexed_hash=? WHERE source_id=?",
+                            (wanted_hash, source_id),
+                        )
+                        state = self._receipt_state(document_id)
+                        if state.get("pending"):
+                            state["pending"] = False
+                            self._write_receipt_state(document_id, state)
             sources.append(source_id)
-            verified_parts.append((number, delta, model))
+            verified_parts.append((number, delta, model, document_id, source_id, wanted_hash))
         # Indexing can take a long time; do not publish a multipart revision
         # if an already processed part changed while another part was indexed.
         # This is a second observation, not a server-side atomic write lock.
-        for number, delta, model in verified_parts:
-            await self._verify_part(segment_id, number, delta, model)
+        for number, delta, model, document_id, source_id, wanted_hash in verified_parts:
+            witness = (
+                capture_written_checkpoint(
+                    self.store,
+                    self.pending_claim,
+                    number,
+                    document_id,
+                    source_id,
+                    wanted_hash,
+                    model,
+                    invalidate=True,
+                )
+                if self.before_mutation is not None
+                else None
+            )
+            await self._verify_part(segment_id, number, delta, model, invalidate=witness)
         return sources

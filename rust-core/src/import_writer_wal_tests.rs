@@ -705,3 +705,100 @@ fn ordinary_browser_claude_ui_summary_commits_legacy_group_ids() {
         ["native-1:text:1",3,"text","Last"]
     ]));
 }
+
+#[test]
+fn ordinary_gemini_late_fence_is_terminal_and_replay_never_duplicates() {
+    use super::{OrdinaryBrowserError, apply_ordinary_local_gemini_packet};
+    use std::cell::Cell;
+
+    let (_fixture, mut db) = Fixture::new();
+    let archive = "a".repeat(32);
+    db.execute(
+        "INSERT OR REPLACE INTO settings VALUES ('archive_instance_id',?1)",
+        [serde_json::to_string(&archive).unwrap()],
+    )
+    .unwrap();
+    let packet = json!({
+        "source":"gemini-web","adapter":"gemini","archive_instance_id":archive,
+        "conversations":[{"externalId":"test","provider":"google",
+            "metadata":{"accountId":format!("gemini-session-{}", "b".repeat(64)),
+                        "url":"https://gemini.google.com/app/test"},
+            "messages":[{"role":"assistant","content":"synthetic",
+                         "metadata":{"id":"stable:assistant"},
+                         "parts":[{"id":"p-1","type":"text","text":"synthetic"}]}]}],
+    });
+    let capture = crate::browser_capture_normalize::normalize_direct_gemini_capture(
+        &serde_json::to_vec(&packet).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        apply_ordinary_local_gemini_packet(&mut db, &"b".repeat(32), &capture, || {
+            panic!("a mismatched packet must not reach the ownership fence")
+        }),
+        Err(OrdinaryBrowserError::ArchiveChanged),
+    );
+    let seen = Cell::new(0);
+    let before = state(&db);
+    assert_eq!(
+        apply_ordinary_local_gemini_packet(&mut db, &archive, &capture, || {
+            seen.set(seen.get() + 1);
+            if seen.get() == 4 {
+                Err(Error::OwnerRequired)
+            } else {
+                Ok(())
+            }
+        }),
+        Err(OrdinaryBrowserError::Unconfirmed),
+    );
+    let committed = state(&db);
+    assert_eq!((committed.0, committed.1), (before.0 + 1, before.1 + 1));
+    let receipt = apply_ordinary_local_gemini_packet(&mut db, &archive, &capture, || Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!((receipt.created, receipt.updated, receipt.unchanged), (0, 0, 1));
+    assert_eq!(state(&db), committed);
+}
+
+#[test]
+fn gemini_positional_first_write_uncertain_commit_never_falls_back() {
+    use super::{OrdinaryBrowserError, apply_ordinary_local_gemini_packet};
+    use crate::browser_capture_normalize::{GeminiCaptureMode, normalize_direct_gemini_capture};
+    use std::cell::Cell;
+
+    let (_fixture, mut db) = Fixture::new();
+    let archive = "a".repeat(32);
+    db.execute(
+        "INSERT OR REPLACE INTO settings VALUES ('archive_instance_id',?1)",
+        [serde_json::to_string(&archive).unwrap()],
+    )
+    .unwrap();
+    let packet = json!({
+        "source":"gemini-web","adapter":"gemini","archive_instance_id":archive,
+        "conversations":[{"externalId":"test","updatedAt":1730000000000_i64,"provider":"google",
+            "metadata":{"accountId":format!("gemini-session-{}", "b".repeat(64)),
+                        "url":"https://gemini.google.com/app/test"},
+            "messages":[{"role":"user","content":"question",
+                         "metadata":{"id":"record:1:user"},
+                         "parts":[{"id":"p-1","type":"text","text":"question"}]},
+                        {"role":"assistant","content":"answer",
+                         "metadata":{"id":"record:1:assistant"},
+                         "parts":[{"id":"p-2","type":"text","text":"answer"}]}]}],
+    });
+    let capture = normalize_direct_gemini_capture(&serde_json::to_vec(&packet).unwrap()).unwrap();
+    assert_eq!(capture.admitted().3, GeminiCaptureMode::PositionalFirst);
+    let before = state(&db);
+    let seen = Cell::new(0);
+    assert_eq!(
+        apply_ordinary_local_gemini_packet(&mut db, &archive, &capture, || {
+            seen.set(seen.get() + 1);
+            if seen.get() == 4 { Err(Error::OwnerRequired) } else { Ok(()) }
+        }),
+        Err(OrdinaryBrowserError::Unconfirmed),
+    );
+    let committed = state(&db);
+    assert_eq!((committed.0, committed.1), (before.0 + 1, before.1 + 2));
+    let receipt = apply_ordinary_local_gemini_packet(&mut db, &archive, &capture, || Ok(()))
+        .unwrap().unwrap();
+    assert_eq!((receipt.created, receipt.updated, receipt.unchanged), (0, 0, 1));
+    assert_eq!(state(&db), committed);
+}

@@ -142,24 +142,30 @@ def capture_cleanup_detach(store, job, steps, *, binding=None):
     if binding is None and os.environ.get("AI_MEMORY_EXPERIMENT_NATIVE_CLEANUP_DETACH") != "1":
         return None
     owner = borrow_archive_writer(store)
-    if owner is None or not steps or len(steps) > 64:
+    empty = not steps
+    if owner is None or len(steps) > 64 or (
+        empty and (binding is None or json.loads(job["old_source_ids"]) != [])
+    ):
         return None
     if binding is not None:
         from .rust_docs_ready_writer import _helper_stamp, _pinned_helper
 
         # The capability process does not inherit archive data or its lock.
-        if not binding[2][1] or any(delete_remote for delete_remote, _ in steps):
+        if not binding[2][0] or not binding[2][1] or any(
+            delete_remote for delete_remote, _ in steps
+        ):
             return None
         try:
             stamp = _helper_stamp(owner[0])
             if not stamp:
                 return None
+            version = 4 if empty else 3
             with _pinned_helper(owner[0], stamp) as binary_fd:
                 capability = _run_local_rust(
-                    [f"/proc/self/fd/{binary_fd}", "--cleanup-detach-capability-v3"],
+                    [f"/proc/self/fd/{binary_fd}", f"--cleanup-detach-capability-v{version}"],
                     child_errors=set(), pass_fds=(binary_fd,), response_limit=64, timeout=0.75,
                 )
-            if capability != b"memory-cleanup-detach-v3\n":
+            if capability != f"memory-cleanup-detach-v{version}\n".encode("ascii"):
                 return None
         except (OSError, ValueError, _BridgeError):
             return None
@@ -191,7 +197,7 @@ def capture_cleanup_detach(store, job, steps, *, binding=None):
                WHERE source_id IN (SELECT value FROM json_each(?)) ORDER BY source_id""",
             (json.dumps(ids),),
         ).fetchall()
-        if not rows:
+        if not rows and not empty:
             return None
         detach = owner, current, [tuple(row) for row in rows], ids
         if binding is not None:
@@ -207,7 +213,7 @@ def capture_cleanup_detach(store, job, steps, *, binding=None):
                 for row in rows
             ):
                 return None
-            return (*detach, (binding, stamp))
+            return (*detach, (binding, stamp, version))
         return detach
     finally:
         db.rollback()
@@ -298,7 +304,7 @@ def finish_cleanup(store, job, *, detach=None):
     if qualified:
         _verify_cleanup_binding(db, qualified[0])
     request = dict(
-        version=3 if qualified else 2 if detach else 1,
+        version=qualified[2] if qualified else 2 if detach else 1,
         archive=str(path),
         device=identity[0],
         inode=identity[1],
@@ -318,7 +324,10 @@ def finish_cleanup(store, job, *, detach=None):
     if detach:
         request.update(observed=detach[1], maps=detach[2])
     if qualified:
-        request["archive_instance"] = qualified[0][2][1]
+        if qualified[2] == 4:
+            request["binding"] = qualified[0][2]
+        else:
+            request["archive_instance"] = qualified[0][2][1]
     packet = json.dumps(request, separators=(",", ":")).encode("ascii")
     if len(packet) > _MAX_PACKET:
         return False if detach else None

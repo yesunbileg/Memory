@@ -1,5 +1,6 @@
 """Offline SDK contract tests. They do not establish live Google retrieval."""
 
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -649,7 +650,13 @@ def test_brave_notebook_create_binds_only_the_returned_id_after_verification(tmp
     db = tmp_path / "new.sqlite"
     visits = []
 
+    real_run = subprocess.run
+
     def run(command, **kwargs):
+        if len(command) == 2 and command[1] == "--summarize-setup-inventory-v1":
+            # The browser probe is synthetic; validate setup through the
+            # installed provider subprocess when a paired wheel is present.
+            return real_run(command, **kwargs)
         Path(command[-1]).write_text("verified session")
         return SimpleNamespace(returncode=0)
 

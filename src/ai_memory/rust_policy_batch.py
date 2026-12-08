@@ -8,6 +8,7 @@ import subprocess
 
 from . import (
     rust_authorization_header_rule,
+    rust_command_password_rule,
     rust_database_flag_rule,
     rust_jwt_rule,
     rust_pgpass_rule,
@@ -21,7 +22,7 @@ _VERSION = 10
 _OPERATION = "policy3_batch_spans"
 _MAX_TEXT_BYTES = 2 * 1024 * 1024
 _MAX_WIRE = 16 * 1024 * 1024
-_MAX_REPLY = 6 * 512 * 1024
+_MAX_REPLY = 7 * 512 * 1024
 # Fixed order is shared by the Rust envelope, independent of dictionary order.
 _RULES = (
     ("webhook", rust_webhook_rule, re.UNICODE),
@@ -30,6 +31,7 @@ _RULES = (
     ("database_password_flag", rust_database_flag_rule, re.MULTILINE | re.UNICODE),
     ("authorization_header", rust_authorization_header_rule, re.IGNORECASE | re.UNICODE),
     ("pgpass", rust_pgpass_rule, re.MULTILINE | re.UNICODE),
+    ("command_password", rust_command_password_rule, re.MULTILINE | re.IGNORECASE | re.UNICODE),
 )
 
 
@@ -49,6 +51,8 @@ def _selected(text, patterns, covered):
             hinted = any(prefix in text for prefix in rule._PREFIXES)
         elif label == "jwt":
             hinted = "eyJ" in text
+        elif label == "command_password":
+            hinted = rule.admits(text)
         else:
             hinted = rule._CUE.search(text) is not None
         if hinted:
@@ -88,7 +92,7 @@ def _verify(text, raw, reply, selected, requires_mask):
         if len(candidate) > rule._MAX_SPANS:
             continue
         try:
-            if label in {"database_password_flag", "pgpass"}:
+            if label in {"database_password_flag", "pgpass", "command_password"}:
                 fallback[label] = rule.verified_applied_spans(text, candidate, requires_mask)
                 continue
             if label == "authorization_header":
@@ -124,6 +128,7 @@ def plan(text, patterns, covered, policy, requires_mask):
         "database_password_flag" in selected
         or "authorization_header" in selected
         or "pgpass" in selected
+        or "command_password" in selected
     ):
         return {}
     fallback = dict.fromkeys(selected)

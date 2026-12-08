@@ -126,16 +126,24 @@ def test_ambiguous_prefix_or_short_query_stays_on_legacy_query_policy(monkeypatc
 
     def invoke(args, **kwargs):
         packet = kwargs["input"]
-        assert packet.startswith(b"PCQ1")
+        assert packet[:4] in (b"PCQ1", b"PCQ2")
+        assert len(packet) <= 4 * 64 * 1024 + 8
         versions.append(packet[:4])
         return subprocess.CompletedProcess(args, 0, _packet(packet), b"")
 
     monkeypatch.setattr(rust_mask_pair.subprocess, "run", invoke)
     assert "token=*************" in privacy.redact_sensitive("?token=synthetic-key\n" + _TEXT)
     assert privacy.redact_sensitive(_TEXT + "?sig=Zp91\n").endswith("?sig=****\n")
+    assert versions == [b"PCQ1", b"PCQ1"]
+    # A large but syntactically unambiguous prefix now qualifies the bounded
+    # last-window route. Check complete output against the portable path.
     large = _PREFIX + _TEXT
-    assert _KEY not in privacy.redact_sensitive(large)
-    assert versions == [b"PCQ1", b"PCQ1", b"PCQ1"]
+    masked = privacy.redact_sensitive(large)
+    assert _KEY not in masked and _COOKIE not in masked
+    assert versions == [b"PCQ1", b"PCQ1", b"PCQ2"]
+    with monkeypatch.context() as portable:
+        portable.setattr(rust_mask_pair, "bundled_helper", lambda _: None)
+        assert masked == privacy.redact_sensitive(large)
 
 
 def test_real_query_batch_unicode_modes_and_outbound_parity(monkeypatch):

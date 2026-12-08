@@ -1,5 +1,5 @@
-//! One exact, clock-proven existing-browser text replacement. No admission
-//! for a service or activation is implied. This is exercised only by tests.
+//! One exact, clock-proven existing-browser text replacement. The caller
+//! retains all archive, provider, identity and transaction admission.
 
 use super::{
     DetachedBrowserReceipt, DetachedImportError, Result, all_text, matched_conversation,

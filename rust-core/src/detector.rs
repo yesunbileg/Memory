@@ -15,10 +15,11 @@ pub(crate) use authorization_header::policy_ranges as authorization_header_polic
 mod contextual_default;
 mod english_prose;
 mod legacy_password;
-pub(crate) use legacy_password::pgpass_policy_ranges;
+pub(crate) use legacy_password::{command_password_policy_ranges, pgpass_policy_ranges};
 mod literal_password;
 mod mongolian_prose;
 pub(crate) mod prose_negative;
+pub mod outbound_negative;
 mod python312_word_ranges;
 mod sql_password;
 mod subscript_password;

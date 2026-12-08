@@ -1,9 +1,9 @@
 //! Bounded batch of policy-3 lexical and applied plans; no publication authority.
 use super::super::{MASKING_POLICY, RenderError};
 use crate::detector::{
-    MAX_INPUT_BYTES, ScanError, authorization_header_policy_ranges, credential_query_candidate_ranges,
-    database_flag_policy_ranges,
-    jwt_mask_ranges, pgpass_policy_ranges, webhook_mask_ranges,
+    MAX_INPUT_BYTES, ScanError, authorization_header_policy_ranges, command_password_policy_ranges,
+    credential_query_candidate_ranges, database_flag_policy_ranges, jwt_mask_ranges,
+    pgpass_policy_ranges, webhook_mask_ranges,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,7 @@ enum Family {
     DatabasePasswordFlag,
     AuthorizationHeader,
     Pgpass,
+    CommandPassword,
 }
 
 #[derive(Deserialize)]
@@ -78,13 +79,14 @@ pub(super) fn scan_packet(input: &[u8]) -> Result<String, RenderError> {
         serde_json::from_slice(input).map_err(|_| RenderError::InvalidStructure)?;
     let single_applied = request.families.as_slice() == &[Family::DatabasePasswordFlag]
         || request.families.as_slice() == &[Family::AuthorizationHeader]
-        || request.families.as_slice() == &[Family::Pgpass];
+        || request.families.as_slice() == &[Family::Pgpass]
+        || request.families.as_slice() == &[Family::CommandPassword];
     if request.version != 10
         || request.operation != "policy3_batch_spans"
         || request.masking_policy != MASKING_POLICY
         || request.text.is_empty()
         || request.text.len() > MAX_INPUT_BYTES
-        || !((2..=6).contains(&request.families.len()) || single_applied)
+        || !((2..=7).contains(&request.families.len()) || single_applied)
         || request.families.windows(2).any(|pair| pair[0] >= pair[1])
     {
         return Err(RenderError::InvalidStructure);
@@ -101,11 +103,17 @@ pub(super) fn scan_packet(input: &[u8]) -> Result<String, RenderError> {
                 &request.text,
                 credential_query_candidate_ranges(&request.text),
             ),
-            Family::DatabasePasswordFlag => applied(
-                &request.text, database_flag_policy_ranges(&request.text)),
+            Family::DatabasePasswordFlag => {
+                applied(&request.text, database_flag_policy_ranges(&request.text))
+            }
             Family::AuthorizationHeader => applied(
-                &request.text, authorization_header_policy_ranges(&request.text)),
+                &request.text,
+                authorization_header_policy_ranges(&request.text),
+            ),
             Family::Pgpass => applied(&request.text, pgpass_policy_ranges(&request.text)),
+            Family::CommandPassword => {
+                applied(&request.text, command_password_policy_ranges(&request.text))
+            }
         };
         results.push((family, spans));
     }

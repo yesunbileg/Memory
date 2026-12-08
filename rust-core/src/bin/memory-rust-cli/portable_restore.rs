@@ -193,16 +193,12 @@ pub(super) fn run(backup: &Path, destination: &Path) -> Option<ExitCode> {
         || tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                      WHERE type='trigger' OR (type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%'))
-                  OR (SELECT count(*) > 256 OR COALESCE(sum(length(o.snapshot)),0) > 16777216
-                         OR COALESCE(sum(CASE WHEN typeof(o.snapshot)!='blob' THEN 1 ELSE 0 END),0)>0
-                      FROM main.sync_jobs j LEFT JOIN main.outbound_revisions o
-                      ON o.segment_id=j.segment_id AND o.revision=j.revision
-                      WHERE j.stage NOT IN ('done','superseded','cleanup','missing'))",
+                      WHERE type='trigger' OR (type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%'))",
                 [],
                 |r| r.get::<_, bool>(0),
             )
             .ok()?
+        || !backup_archive::closed_restore_recovery_supported(&tx).ok()?
     {
         // Unsupported historical/large inputs retain their portable path.
         // Native preflight has not touched the destination.

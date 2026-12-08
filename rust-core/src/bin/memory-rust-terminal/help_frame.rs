@@ -253,6 +253,19 @@ impl HelpView {
 pub fn interactive(fd: &str) -> Result<(), &'static str> {
     let request: Request =
         serde_json::from_slice(&packet_bytes(fd, MAX_PACKET)?).map_err(|_| "invalid_help_frame")?;
+    interactive_view(request)
+}
+
+/// A built-in help catalog needs neither an inherited packet nor archive access.
+#[cfg(target_os = "linux")]
+pub fn offline_interactive() -> Result<(), &'static str> {
+    let request: Request = serde_json::from_str(include_str!("prompt_help_catalog.json"))
+        .map_err(|_| "invalid_help_frame")?;
+    interactive_view(request)
+}
+
+#[cfg(target_os = "linux")]
+fn interactive_view(request: Request) -> Result<(), &'static str> {
     let mut dims = size()?;
     let mut view = HelpView::new(request, dims.0, false)?;
     let _terminal = Terminal::enter()?;

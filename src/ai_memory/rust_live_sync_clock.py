@@ -7,7 +7,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-from .privacy import MASKING_POLICY
+from .outbound_policy import OUTBOUND_POLICY
 
 _UNAVAILABLE = (False, None)
 
@@ -45,7 +45,7 @@ def _read_clock(path: Path, identity, mode: str) -> bytes | None:
         if _identity(path) != identity:
             return None
         result = subprocess.run(
-            [binary, path, str(MASKING_POLICY), mode],
+            [binary, path, str(OUTBOUND_POLICY), mode],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=2,

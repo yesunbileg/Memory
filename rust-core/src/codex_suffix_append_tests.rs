@@ -182,3 +182,104 @@ fn scoped_suffix_does_not_overwrite_dangling_receipts() {
         assert_eq!(snapshot(&db), before);
     }
 }
+
+// Exercise the same scoped native writer and directory-specific cursor used
+// by the ordinary owner. Directory admission itself is tested by the CLI ELF
+// integration test; this fixture targets transaction interruption precisely.
+fn directory_capture(root: &Path, old: Option<&str>) -> (ClosedSource, Packet) {
+    let input = root.join("input");
+    let mut source = ClosedSource::open(input.join("rollout.jsonl")).unwrap();
+    source.directory_root = Some(input);
+    let ((fingerprint, content_sha256), raw) = snapshot_rollout(&mut source).unwrap();
+    let normalized = super::super::codex_rollout_decode::decode(&raw).unwrap();
+    let packet = Packet {
+        fingerprint, content_sha256, fresh_only: old.is_none(), replay_only: false,
+        append_from: old.map(str::to_owned), configured_local: None, scoped_local: true,
+        normalized: Some(normalized), wait_after_writes: false, wait_after_commit: false,
+    };
+    (source, packet)
+}
+
+#[test]
+#[ignore = "child of the synthetic directory cursor crash test"]
+fn directory_cursor_crash_child() {
+    let root = env::current_dir().unwrap().canonicalize().unwrap();
+    assert!(root.file_name().unwrap().to_str().unwrap().starts_with("memory-codex-directory-crash-"));
+    assert_eq!(fs::read(root.join("fixture-marker")).unwrap(), b"synthetic-directory-crash");
+    let db_path = root.join("archive.sqlite");
+    assert!(private_file(&fs::symlink_metadata(&db_path).unwrap()));
+    let mut db = Connection::open_with_flags(
+        &db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ).unwrap();
+    configure(&db);
+    let (source, _) = directory_capture(&root, None);
+    let key = source.receipt_key().unwrap();
+    let old: Option<String> = db.query_row("SELECT value FROM checkpoints WHERE key=?1", [&key], |r| r.get(0)).optional().unwrap();
+    let (mut source, packet) = directory_capture(&root, old.as_deref());
+    // Exit the process after all SQL writes (including the cursor), before
+    // COMMIT and without running Rust destructors. No simulated rollback.
+    collect_first(&mut db, &mut source, packet, |_| Ok(()), || std::process::exit(91)).unwrap();
+    panic!("crash fence was not reached");
+}
+
+#[test]
+fn directory_cursor_crash_rolls_back_first_and_append() {
+    let root = env::temp_dir().join(format!("memory-codex-directory-crash-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let f = Fixture(root.canonicalize().unwrap());
+    fs::set_permissions(&f.0, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(f.0.join("fixture-marker"), b"synthetic-directory-crash").unwrap();
+    let input = f.0.join("input");
+    fs::DirBuilder::new().mode(0o700).create(&input).unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o700)).unwrap();
+    let donor = input.join("rollout.jsonl");
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&donor).unwrap();
+    writeln!(out, "{}", json!({"timestamp":OLD,"type":"session_meta","payload":{"id":"directory-crash-fixture","timestamp":OLD,"cwd":"/synthetic"}})).unwrap();
+    writeln!(out, "{}", event("first", "user", "first visible message", OLD)).unwrap();
+    out.sync_all().unwrap();
+    drop(out);
+    let mut db = Connection::open(f.db()).unwrap();
+    fs::set_permissions(f.db(), fs::Permissions::from_mode(0o600)).unwrap();
+    configure(&db);
+    db.execute_batch(include_str!("../../src/ai_memory/archive-schema-v1.sql")).unwrap();
+    db.execute_batch(include_str!("../../src/ai_memory/archive-schema-revisions.sql")).unwrap();
+    db.execute_batch("PRAGMA user_version=3;").unwrap();
+    let key = format!("codex:local:{}:rollout.jsonl", input.to_str().unwrap());
+    let crash = || {
+        let result = std::process::Command::new(env::current_exe().unwrap())
+            .current_dir(&f.0)
+            .args(["--ignored", "--exact", "import_writer::codex_first_rollout::suffix_append_tests::directory_cursor_crash_child"])
+            .output().unwrap();
+        assert_eq!(result.status.code(), Some(91), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    };
+    let before = snapshot(&db);
+    drop(db);
+    crash();
+    db = f.reopen();
+    assert_eq!(snapshot(&db), before);
+    let (mut source, packet) = directory_capture(&f.0, None);
+    let old = packet.fingerprint.clone();
+    assert_eq!(source.receipt_key().unwrap(), key);
+    collect_first(&mut db, &mut source, packet, |_| Ok(()), || {}).unwrap();
+    let committed = snapshot(&db);
+    let mut out = fs::OpenOptions::new().append(true).open(&donor).unwrap();
+    writeln!(out, "{}", event("second", "assistant", "new visible suffix", NEW)).unwrap();
+    out.sync_all().unwrap();
+    drop(out);
+    drop(db);
+    crash();
+    db = f.reopen();
+    assert_eq!(snapshot(&db), committed);
+    let (mut source, packet) = directory_capture(&f.0, Some(&old));
+    let new = packet.fingerprint.clone();
+    collect_first(&mut db, &mut source, packet, |_| Ok(()), || {}).unwrap();
+    assert_eq!(counts(&db), (1, 2, 2, 8));
+    assert_eq!(snapshot(&db)[1][0], committed[1][0]);
+    assert_eq!(db.query_row("SELECT value FROM checkpoints WHERE key=?1", [&key], |r| r.get::<_, String>(0)).unwrap(), new);
+    let final_rows = snapshot(&db);
+    let mut reader = Connection::open_with_flags(f.db(), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW).unwrap();
+    reader.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;").unwrap();
+    let (mut source, packet) = directory_capture(&f.0, None);
+    assert_eq!(probe_open_codex_replay(&mut reader, &mut source, &packet.fingerprint, &packet.content_sha256).unwrap(), ExactCodexReplay::VerifiedUnchanged);
+    assert_eq!(snapshot(&db), final_rows);
+}

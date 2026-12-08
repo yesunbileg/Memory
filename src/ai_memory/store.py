@@ -742,6 +742,7 @@ class Store:
 
     def _has_mapped_masking_replacement(self) -> bool:
         """Find current mappings that the queue must replace under today's policy."""
+        from .outbound_policy import OUTBOUND_POLICY
         from .privacy import MASKING_POLICY
 
         db = self.connection
@@ -755,10 +756,10 @@ class Store:
                     AND NOT EXISTS (SELECT 1 FROM sync_jobs j
                         WHERE j.segment_id=s.id AND j.stage='missing')
                     AND NOT EXISTS (SELECT 1 FROM source_receipts r
-                        WHERE r.source_id=sm.source_id AND r.masking_policy=?)
+                        WHERE r.source_id=sm.source_id AND r.masking_policy IN (?,?))
                 LIMIT 1
                 """,
-                (MASKING_POLICY,),
+                (MASKING_POLICY, OUTBOUND_POLICY),
             ).fetchone()
             is not None
         )

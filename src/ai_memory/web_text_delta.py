@@ -10,6 +10,7 @@ from itertools import accumulate
 from pathlib import Path
 from unicodedata import category, unidata_version
 
+from ._native_helpers import bundled_helper
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 
 _MAX_DIFF_WORK = 1_000_000
@@ -171,10 +172,41 @@ def text_edits(before: str, after: str) -> list[TextEdit]:
     binary = _NATIVE_BINARY.get()
     if binary is not None:
         return _native_text_edits(binary, before, after)
+    # Qualify before dispatch. Unsupported Unicode or a deliberately changed
+    # work budget stays with the incumbent planner. A dispatched failure never
+    # selects a different edit plan while a journal packet may be retained.
+    if (
+        _MAX_DIFF_WORK == 1_000_000 and unidata_version == "15.0.0"
+        and type(before) is str and type(after) is str
+        and len(before) + len(after) < _NATIVE_REQUEST_LIMIT
+    ):
+        try:
+            bundled = bundled_helper("memory-rust-docs")
+        except ValueError:
+            from .web_docs_transport import DocsWebError
+
+            raise DocsWebError("docs_web_text_edits_failed") from None
+        if bundled is not None:
+            try:
+                packet = _docs_planning_packet(before, after)
+            except UnicodeError:
+                packet = None
+            if packet is not None and len(packet) <= _NATIVE_REQUEST_LIMIT:
+                return _native_text_edits(bundled, before, after, packet=packet)
     return _python_text_edits(before, after)
 
 
-def _native_text_edits(binary: Path, before: str, after: str) -> list[TextEdit]:
+def _docs_planning_packet(before: str, after: str) -> bytes:
+    return json.dumps(
+        dict(version=1, unicode_version=unidata_version, before=before, after=after),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _native_text_edits(
+    binary: Path, before: str, after: str, *, packet: bytes | None = None,
+) -> list[TextEdit]:
     try:
         st = binary.lstat()
         if (
@@ -185,11 +217,8 @@ def _native_text_edits(binary: Path, before: str, after: str) -> list[TextEdit]:
             or unidata_version != "15.0.0"
         ):
             raise ValueError
-        packet = json.dumps(
-            dict(version=1, unicode_version=unidata_version, before=before, after=after),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        if packet is None:
+            packet = _docs_planning_packet(before, after)
         raw = _run_local_rust(
             [str(binary), "--text-edits-v1"],
             request=packet,

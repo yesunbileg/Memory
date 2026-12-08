@@ -4,7 +4,8 @@ import json
 import os
 import sqlite3
 
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borrow_archive_writer
 
@@ -42,7 +43,7 @@ def finish_docs_create(
     confirmed = verified_title is not None
     if type(document_id) is not str or not document_id or (not confirmed and not creation_title):
         return False
-    args = (part, *authority, MASKING_POLICY)
+    args = (part, *authority, OUTBOUND_POLICY)
     db = store.connection
     try:
         row = db.execute(_PART, args).fetchone()
@@ -75,7 +76,7 @@ def finish_docs_create(
             job_id=job_id,
             title=title,
             outbound_sha256=sha,
-            masking_policy=MASKING_POLICY,
+            masking_policy=OUTBOUND_POLICY,
             docs_binding_sha256=snapshot_sha256(row["docs"]),
             notebook_binding_sha256=snapshot_sha256(row["notebook"]),
             creation_title_sha256=snapshot_sha256(row["name"]),

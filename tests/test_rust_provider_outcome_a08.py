@@ -184,7 +184,12 @@ async def test_tracked_request_and_registration_once_only(native, monkeypatch, t
     try:
         assert await adapter.upload_tracked(path, TITLE, events.append) == SOURCE_ID
         assert events == ["register", SOURCE_ID, "start", PRIVATE.encode()]
-        assert native == [{"kind": "registration", "started": False, "matches": True}]
+        assert native == [
+            {"kind": "registration", "started": False, "matches": True},
+            {"kind": "upload_finalize", "request": {
+                "recorded": True, "valid_return": True, "same_source": True,
+            }},
+        ]
         events.clear()
         native.clear()
         with notebook._track_file_registration(sdk.sources, "notebook-1", TITLE, events.append):

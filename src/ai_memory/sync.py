@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import time
@@ -14,24 +15,22 @@ from pathlib import Path
 
 from . import cold_archive, source_names
 from .archive_files import prune_completed_snapshots
-from .archive_lock import archive_lock
+from .archive_lock import archive_lock, current_archive_lock_fd
 from .diagnostics import failure_code
 from .notebook import NotebookLMAdapter, NotebookLMError, validate_source_inventory
-from .privacy import (
-    MASKING_POLICY,
-    find_sensitive,
-    redact_sensitive,
-    reject_unmasked_yaml_default,
-    snapshot_sha256,
-)
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import MASKING_POLICY, snapshot_sha256
 from .private_io import sync_directory, write_private_text
 from .publication import forget_inventory_omission, observe_inventory, ordinary_unready_cleanup
 from .revisions import OutboundSnapshotConflict
 from .rust_live_sync_clock import needs_local_preparation
 from .rust_sync_adopt_retained import adopt_retained
 from .rust_sync_append_fresh import append_fresh
+from .rust_sync_archive_queue import ArchiveQueue, NativeArchiveQueueError, select_archive_queue
+from .rust_sync_checkpoint_wait import checkpoint_wait
 from .rust_sync_claim_markdown import MarkdownWriterPool, claim_markdown
 from .rust_sync_cleanup import CleanupPlanUnavailable, plan_cleanup, plan_markdown_cleanup
+from .rust_sync_cycle import CycleAction, CycleOutcome, NativeCycleError, open_native_cycle
 from .rust_sync_dispatch_journal import (
     BATCH_BLOCKING,
     MANUAL_REVIEW,
@@ -59,8 +58,16 @@ from .rust_sync_inventory_inprocess import (
     inventory_planner_loaded,
     prepare_inventory_planner,
 )
+from .rust_sync_job import JobAction, NativeJobRouteError, open_native_job_router
 from .rust_sync_link_ready import link_ready_source
 from .rust_sync_queue_order import plan_queue
+from .rust_sync_read_retry import observe_read_retry
+from .rust_sync_readiness import (
+    NativeReadinessError,
+    ReadyAction,
+    ReadyObserved,
+    open_native_readiness,
+)
 from .rust_sync_reconcile import (
     MAX_CANDIDATES,
     Evidence,
@@ -73,7 +80,7 @@ from .rust_sync_retry import rust_retry
 from .rust_sync_supersede_unsent import supersede_unsent
 from .segments import CapacityError, SegmentBuilder, SourceBudgetError
 from .store import LOCAL_ONLY_DOT_SEGMENTS_SQL, Store, digest
-from .sync_activity import progress_fields, sync_activity
+from .sync_activity import observed_archive_file_identity, progress_fields, sync_activity
 from .sync_schedule import read_hold_roots
 from .sync_timing import dispatch_timing, provider_timing, reconcile_timing
 from .web_docs_publication import DOCS_SETTING, docs_source_ownership, retain_docs_link_protection
@@ -98,8 +105,40 @@ class _DispatchDeferred(RuntimeError):
     """The selected job is no longer eligible; do not update its retry state."""
 
 
+class _UnconfirmedMarkdown(_DispatchDeferred):
+    """A dispatched transfer has no confirmed local body receipt."""
+
+    def __init__(self, transport, source):
+        super().__init__("Markdown upload receipt was not confirmed")
+        witness = getattr(transport, "run_result_witness", None)
+        self.witness = witness(source) if witness is not None else None
+
+
+class _BoundSyncReadFailure(RuntimeError):
+    """A retryable provider observation failed in an exact ordinary scope."""
+
+    def __init__(self, kind, binding, *, journal_version=3, snapshot_sha=None, generation=None):
+        super().__init__(kind)
+        self.code = kind
+        self.binding = binding
+        self.journal_version = journal_version
+        self.snapshot_sha = snapshot_sha
+        self.generation = generation
+
+
+_CLEANUP_READ_RETRIES = {
+    "timeout", "TimeoutError", "network_error", "ConnectionError", "rate_limited", "auth_required",
+}
+
+
 class UploadUncertain(RuntimeError):
     pass
+
+
+class _NoUncertainCandidate(UploadUncertain):
+    """Validated inventory provides no candidate, rather than an ambiguous match."""
+
+    code = "UploadUncertain"
 
 
 def _filename(segment_id: str, revision: int, text: str) -> str:
@@ -157,7 +196,7 @@ def republish(store, segment_id):
 
 class SyncEngine:
     # Use the packaged owner for a fresh bounded batch when it admits the archive.
-    _fresh_outbound_writer = staticmethod(append_fresh)
+    _fresh_outbound_writer = None
     _fresh_outbound_prewarmer = None
 
     def __init__(
@@ -234,7 +273,7 @@ class SyncEngine:
                 self.progress = None
 
     def _prepare_snapshot(self, segment_id: str, revision: int) -> tuple[str, str, str]:
-        """Validate the local render, then make its upload-only redacted snapshot."""
+        """Validate the local render, then make its immutable raw snapshot."""
         self._emit_progress("prepare", segment_id)
         segment = self.store.connection.execute(
             "SELECT revision,content_hash FROM segments WHERE id=?", (segment_id,)
@@ -251,9 +290,24 @@ class SyncEngine:
             else 500_000
         )
         if len(text.split()) > limit:
-            raise SnapshotError("Redacted snapshot exceeds the source word ceiling")
+            raise SnapshotError("Snapshot exceeds the source word ceiling")
         title = _filename(segment_id, revision, text)
         return original, text, title
+
+    _prepare_snapshot_contract = _prepare_snapshot
+
+    def _prepare_native_verified_snapshot(self, segment_id: str, revision: int) -> tuple[str, str]:
+        """The reserved Rust transaction already verified the exact original."""
+        self._emit_progress("prepare", segment_id)
+        text = self.builder.render_outbound_native(segment_id)
+        if text is None:
+            # Formatter admission is not policy approval. A supported V
+            # witness can use the authoritative portable formatter, but the
+            # final bytes must pass the same gate before any commit vote.
+            text = self.builder.render_outbound(segment_id)
+        if len(text.split()) > 500_000:
+            raise SnapshotError("Snapshot exceeds the source word ceiling")
+        return text, _filename(segment_id, revision, text)
 
     def _write_snapshot(self, title: str, text: str, *, segment_id: str) -> Path:
         self.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -434,7 +488,7 @@ class SyncEngine:
         db = self.store.connection
         saved = db.execute(
             "SELECT snapshot FROM outbound_revisions WHERE segment_id=? AND revision=? AND masking_policy=?",
-            (job["segment_id"], job["revision"], MASKING_POLICY),
+            (job["segment_id"], job["revision"], OUTBOUND_POLICY),
         ).fetchone()
         if saved:
             # Current-format jobs already have immutable validated bytes independently of files.
@@ -512,7 +566,7 @@ class SyncEngine:
                     SELECT p.segment_id FROM segment_parents p JOIN held h ON p.parent_id=h.id
                 )
                 SELECT id FROM held""",
-                (include_identified, MASKING_POLICY),
+                (include_identified, OUTBOUND_POLICY),
             )
         }
         # A cold compaction plan only attaches lineage after new sources are ready.
@@ -567,8 +621,8 @@ class SyncEngine:
                 AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=segments.id AND j.stage='missing') AND EXISTS (SELECT 1 FROM source_map sm
                   WHERE sm.segment_id=segments.id AND sm.revision=segments.revision
                     AND NOT EXISTS (SELECT 1 FROM source_receipts r WHERE r.source_id=sm.source_id
-                    AND r.masking_policy=?))""",
-                (json.dumps(sorted(held)), MASKING_POLICY),
+                    AND r.masking_policy IN (?,?)))""",
+                (json.dumps(sorted(held)), MASKING_POLICY, OUTBOUND_POLICY),
             )
 
     async def _recover_terminal_upload_failure(self, job):
@@ -617,7 +671,7 @@ class SyncEngine:
         db = self.store.connection
         from .rust_sync_enqueue_plan import enqueue_plan
 
-        planned = enqueue_plan(self.store, segment_ids)
+        planned = enqueue_plan(self.store, segment_ids) if OUTBOUND_POLICY == MASKING_POLICY else None
         if planned is not None:
             # Migrating an old pending file can end the caller's SQLite
             # transaction. A cached missing job or row ID cannot survive
@@ -662,11 +716,47 @@ class SyncEngine:
             ).fetchone()
             yield row, existing
 
+    def _advance_unstarted_masked_jobs(self):
+        """Only proven unstarted policy-3 jobs may become a fresh raw revision."""
+        db = self.store.connection
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            # A Docs job may still be pending after the editor received bytes.
+            # The Markdown proof below cannot establish a Docs job was unsent.
+            if self.docs_client is not None or self.store.get_setting(DOCS_SETTING) or db.execute(
+                """SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+                    AND name IN ('google_docs_parts','google_docs_publications'))
+                    OR EXISTS(SELECT 1 FROM checkpoints WHERE key>='docs-' AND key<'docs.')"""
+            ).fetchone()[0]:
+                return
+            db.execute(
+                """UPDATE segments SET revision=revision+1
+                   WHERE state IN ('open','sealed') AND content_hash!=''
+                     AND EXISTS(
+                       SELECT 1 FROM sync_jobs j JOIN outbound_revisions o
+                         ON o.segment_id=j.segment_id AND o.revision=j.revision
+                       WHERE j.segment_id=segments.id AND j.revision=segments.revision
+                         AND o.masking_policy=? AND j.stage IN ('pending','blocked')
+                         AND j.attempts=0 AND j.new_source_id IS NULL
+                         AND j.prior_source_ids IS NULL AND j.old_source_ids='[]'
+                         AND j.error IS NULL AND j.failure_phase IS NULL
+                         AND NOT EXISTS(SELECT 1 FROM checkpoints c WHERE c.key IN
+                           ('markdown-attempt-binding:'||j.id,'markdown-upload-name:'||j.id)))
+                     AND NOT EXISTS(SELECT 1 FROM sync_jobs j
+                       WHERE j.segment_id=segments.id AND j.stage IN
+                         ('missing','uploading','uncertain','registered','processing','ready','cleanup'))
+                     AND NOT EXISTS(SELECT 1 FROM outbound_revisions o
+                       WHERE o.segment_id=segments.id AND o.revision>segments.revision)""",
+                (MASKING_POLICY,),
+            )
+
     def _enqueue(self, *, segment_ids=None, prewarmed_writer=None):
         db = self.store.connection
         if segment_ids is None:
+            if OUTBOUND_POLICY != MASKING_POLICY:
+                self._advance_unstarted_masked_jobs()
             successor = None
-            if self.docs_client is None:
+            if self.docs_client is None and OUTBOUND_POLICY == MASKING_POLICY:
                 from .rust_sync_successor import prepare_legacy_successors
 
                 successor = prepare_legacy_successors(self.store)
@@ -692,6 +782,8 @@ class SyncEngine:
                 lambda: self._enqueue_entries(segment_ids),
                 self._prepare_snapshot,
                 self._write_snapshot,
+                **({"native_files": True} if writer is append_fresh and type(self) is SyncEngine
+                   and self.output_dir == self.store.workspace / "sync" else {}),
             )
             if native is True:
                 return
@@ -711,6 +803,7 @@ class SyncEngine:
                     if (
                         existing["stage"] in ("pending", "blocked")
                         and not existing["new_source_id"]
+                        and not self._legacy_policy_snapshot(existing)
                     ):
                         self._migrate_pending_snapshot(existing)
                     if not db.in_transaction:
@@ -728,7 +821,7 @@ class SyncEngine:
                     "INSERT INTO sync_jobs(segment_id,revision,title) VALUES(?,?,?)",
                     (row["id"], row["revision"], title),
                 )
-                # Keep immutable redacted snapshots only while a revision needs sync/reconciliation.
+                # Keep immutable raw snapshots only while a revision needs sync/reconciliation.
                 self._write_snapshot(title, text, segment_id=row["id"])
 
     def _owns(self, source_id):
@@ -795,7 +888,7 @@ class SyncEngine:
         ).fetchone()
         if (
             not snapshot
-            or snapshot["masking_policy"] != MASKING_POLICY
+            or snapshot["masking_policy"] != OUTBOUND_POLICY
             or not isinstance(raw := snapshot["snapshot"], bytes)
         ):
             raise OutboundSnapshotConflict(segment)
@@ -806,8 +899,6 @@ class SyncEngine:
         sha = snapshot_sha256(raw)
         if sha != snapshot["sha256"] or _filename(segment, revision, text) != job["title"]:
             raise OutboundSnapshotConflict(segment)
-        if redact_sensitive(text) != text or find_sensitive(text):
-            raise SnapshotError("Google Docs snapshot failed masking validation")
         old = list(dict.fromkeys(json.loads(job["old_source_ids"]) + self._old_sources(segment)))
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -950,11 +1041,11 @@ class SyncEngine:
             return validate_source_inventory(sources, resident_preflight=True)
         return validate_source_inventory(sources)
 
-    def _ordinary_inventory_preflight(self):
+    def _ordinary_inventory_preflight(self, *, require_loaded=True):
         # Exclude active and historical Docs stores. This route cannot
         # authorize a retry or act on any Google Docs evidence.
         return (
-            inventory_planner_loaded()
+            (not require_loaded or inventory_planner_loaded())
             and self.docs_client is None
             and not self.store.get_setting(DOCS_SETTING)
             and not self.store.connection.execute(
@@ -1138,6 +1229,12 @@ class SyncEngine:
                 ),
             )
         if selected is None:
+            if not candidates and all(
+                source["id"] in prior or source["id"] in excluded_ids
+                or isinstance(source.get("title"), str) and bool(source["title"].strip())
+                for source in sources
+            ):
+                raise _NoUncertainCandidate("Could not prove exactly one upload; no retry or deletion")
             raise UploadUncertain("Could not prove exactly one upload; no retry or deletion")
         return candidates[selected]
 
@@ -1177,7 +1274,7 @@ class SyncEngine:
                 )
         job.update(new_source_id=source_id, old_source_ids=previous_sources)
 
-    async def _delete_verified(self, source_id):
+    async def _delete_verified(self, source_id, *, verify_binding=None):
         if not self._owns(source_id):
             raise SnapshotError("Source deletion requires verified ownership")
         try:
@@ -1185,7 +1282,14 @@ class SyncEngine:
         except Exception as exc:
             if failure_code(exc) != "remote_missing":
                 raise
-        inventory = await self._list_sources()
+        finally:
+            if verify_binding is not None:
+                verify_binding()
+        try:
+            inventory = await self._list_sources()
+        finally:
+            if verify_binding is not None:
+                verify_binding()
         if any(source["id"] == source_id for source in inventory):
             raise NotebookLMError(
                 "NotebookLM source removal is not yet confirmed.", "failed_source_cleanup"
@@ -1201,6 +1305,11 @@ class SyncEngine:
         before = claim["prior_source_ids"]
         prior_ids = set(json.loads(before or "[]"))
         native_registration_failed = False
+        from .rust_sync_direct_reconciliation import capture_inventory_binding
+
+        registration_binding = capture_inventory_binding(db)[2]
+        registration_identity = observed_archive_file_identity(self.store.path)
+        registration_lock = current_archive_lock_fd(self.store.path)
 
         def new_registration(source_id):
             return isinstance(source_id, str) and bool(source_id) and source_id not in prior_ids
@@ -1209,13 +1318,11 @@ class SyncEngine:
             nonlocal native_registration_failed
             if not new_registration(source_id) or job["new_source_id"] is not None:
                 raise UploadUncertain("File registration did not return a new source identity")
-            native = (
-                record_upload_registration(self.store, claim, source_id, title, snapshot_sha)
-                if transport is None
-                else record_upload_registration(
+            native = None
+            if transport is not None:
+                native = record_upload_registration(
                     self.store, claim, source_id, title, snapshot_sha, transport=transport
                 )
-            )
             if native is False:
                 # The SDK wraps callback errors and may attach the rejected ID.
                 # An unconfirmed native outcome cannot be salvaged as a fresh
@@ -1227,6 +1334,22 @@ class SyncEngine:
                 return
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                live = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
+                approved = db.execute(
+                    "SELECT masking_policy,sha256,snapshot FROM outbound_revisions WHERE segment_id=? AND revision=?",
+                    (job["segment_id"], job["revision"]),
+                ).fetchone()
+                if (
+                    live is None or tuple(live) != tuple(claim)
+                    or approved is None or approved["masking_policy"] != OUTBOUND_POLICY
+                    or approved["sha256"] != snapshot_sha
+                    or snapshot_sha256(approved["snapshot"]) != snapshot_sha
+                    or capture_inventory_binding(db)[2] != registration_binding
+                    or observed_archive_file_identity(self.store.path) != registration_identity
+                    or current_archive_lock_fd(self.store.path) != registration_lock
+                ):
+                    native_registration_failed = True
+                    raise UploadUncertain("Registration binding changed before transfer")
                 if self._source_id_reserved(source_id):
                     # Inventory can temporarily omit an earlier registration.
                     # Its durable local ownership must stop transfer anyway.
@@ -1272,7 +1395,7 @@ class SyncEngine:
                     # The existing failure scheduler still owns retry timing.
                     raise
                 if settled is False:
-                    raise _DispatchDeferred("Markdown upload failure was not confirmed") from None
+                    raise _UnconfirmedMarkdown(transport, partial) from None
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 reserved_elsewhere = isinstance(partial, str) and (
@@ -1307,7 +1430,7 @@ class SyncEngine:
             if final is False:
                 # Keep the exact earlier registered ID. A restart independently
                 # checks readiness/content; neither side repeats the upload body.
-                raise _DispatchDeferred("Markdown upload completion was not confirmed")
+                raise _UnconfirmedMarkdown(transport, source_id)
             if final is None:
                 self._record_registration(job, source_id, old_ids)
             else:
@@ -1343,6 +1466,71 @@ class SyncEngine:
             ).fetchone()
         )
 
+    def _fresh_capture_invalidated_snapshot(self, job, text):
+        """Recognize only a never-dispatched, still-exact historical snapshot.
+
+        This permits rebuilding, not using the invalidated inventory or claiming
+        an upload. The ordinary preparation and publication fences run again.
+        """
+        db = self.store.connection
+        live = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
+        if (
+            live is None or dict(live) != job
+            or job["stage"] != "pending" or job["attempts"] != 0
+            or job["new_source_id"] is not None or job["prior_source_ids"] is not None
+            or job["old_source_ids"] != "[]" or job["failure_phase"] is not None
+            or job["error"] is not None
+            or self._contains_local_only_dot(job["segment_id"])
+            or not self._pending_snapshot_changed(job["id"])
+        ):
+            return False
+        raw = text.encode("utf-8")
+        return db.execute(
+            """SELECT 1 FROM outbound_revisions o
+               WHERE o.segment_id=? AND o.revision=? AND o.masking_policy=?
+                 AND o.sha256=? AND o.snapshot=?
+                 AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=o.segment_id
+                     AND (j.stage IN ('missing','uploading','uncertain','registered','processing','ready','cleanup')
+                          OR j.new_source_id IS NOT NULL OR j.prior_source_ids IS NOT NULL))
+                 AND NOT EXISTS(SELECT 1 FROM source_map m WHERE m.segment_id=o.segment_id)
+                 AND NOT EXISTS(SELECT 1 FROM source_receipts r WHERE r.segment_id=o.segment_id)
+                 AND NOT EXISTS(SELECT 1 FROM sync_jobs j JOIN checkpoints c
+                     ON c.key IN ('markdown-attempt-binding:'||j.id,'markdown-upload-name:'||j.id)
+                     WHERE j.segment_id=o.segment_id)""",
+            (job["segment_id"], job["revision"], OUTBOUND_POLICY, snapshot_sha256(raw), raw),
+        ).fetchone() is not None
+
+    def _eligible_preupload_journal(self, job, binding):
+        # Admit only a current first publication with no previous source or
+        # dispatch evidence. Rust repeats this classification under its lock.
+        if (
+            not all(binding[2][:2])
+            or binding[2][4] is not None
+            or self.store.get_setting(cold_archive.PLAN)
+            or not self._ordinary_inventory_preflight(require_loaded=False)
+            or job["stage"] not in {"pending", "blocked"}
+            or job["failure_phase"] is not None
+            or job["new_source_id"] is not None
+            or job["prior_source_ids"] is not None
+            or job["old_source_ids"] != "[]"
+        ):
+            return False
+        return self.store.connection.execute(
+            """SELECT 1 FROM segments s WHERE s.id=? AND s.revision=?
+               AND s.state IN ('open','sealed') AND NOT EXISTS(
+                   SELECT 1 FROM source_map WHERE segment_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM source_receipts WHERE segment_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM segment_parents WHERE segment_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.segment_id=s.id
+                   AND (j.stage IN ('missing','uploading','uncertain','registered','processing','ready','cleanup')
+                        OR j.new_source_id IS NOT NULL OR j.prior_source_ids IS NOT NULL
+                        OR j.old_source_ids!='[]' OR j.failure_phase IS NOT NULL))
+               AND NOT EXISTS(SELECT 1 FROM sync_jobs j JOIN checkpoints c
+                   ON c.key IN ('markdown-attempt-binding:'||j.id,'markdown-upload-name:'||j.id)
+                   WHERE j.segment_id=s.id)""",
+            (job["segment_id"], job["revision"]),
+        ).fetchone() is not None
+
     def _check_outbound_approval(self, job, raw, sha):
         """Recheck the selected job and exact authorized bytes before publication."""
         row = self.store.connection.execute(
@@ -1355,7 +1543,7 @@ class SyncEngine:
                  AND j.prior_source_ids IS ? AND j.old_source_ids=?
                  AND s.state IN ('open','sealed') AND s.content_hash<>''""",
             (
-                MASKING_POLICY,
+                OUTBOUND_POLICY,
                 sha,
                 raw,
                 job["id"],
@@ -1372,9 +1560,48 @@ class SyncEngine:
         if not row[0]:
             raise OutboundSnapshotConflict(job["segment_id"])
 
+    def _unmapped_read_retryable(self, job, source_id, stage, phase):
+        if not self._ordinary_inventory_preflight():
+            return False
+        native = observe_read_retry(self, job, source_id, stage, phase)
+        if native is not None:
+            return native
+        return self.store.connection.execute(
+            """SELECT 1 FROM sync_jobs j
+          JOIN segments s ON s.id=j.segment_id AND s.revision=j.revision
+          JOIN outbound_revisions o ON o.segment_id=j.segment_id
+            AND o.revision=j.revision AND o.masking_policy=?
+          JOIN registered_sources r ON r.source_id=j.new_source_id
+          WHERE j.id=? AND j.new_source_id=? AND j.stage=?
+            AND j.failure_phase IS ? AND j.old_source_ids='[]'
+            AND s.state IN ('open','sealed')
+            AND NOT EXISTS(SELECT 1 FROM source_map
+              WHERE source_id=r.source_id OR segment_id=j.segment_id)
+            AND NOT EXISTS(SELECT 1 FROM source_receipts WHERE source_id=r.source_id)
+            AND NOT EXISTS(SELECT 1 FROM sync_jobs
+              WHERE new_source_id=r.source_id AND id!=j.id)
+            AND NOT EXISTS(SELECT 1 FROM checkpoints
+              WHERE key IN ('markdown-attempt-binding:'||j.id,
+                 'source-adoption:'||r.source_id,'docs-link-ownership:'||r.source_id))
+            AND CASE WHEN json_valid(j.prior_source_ids)
+              THEN json_type(j.prior_source_ids)='array'
+                AND NOT EXISTS (SELECT 1 FROM json_each(j.prior_source_ids)
+                  WHERE type!='text' OR value=r.source_id)
+              ELSE 0 END
+          """,
+            (OUTBOUND_POLICY, job["id"], source_id, stage, phase),
+        ).fetchone() is not None
+
     async def _process(self, job) -> bool:
         with ExitStack() as resources:
             return await self._process_scoped(job, resources)
+
+    def _legacy_policy_snapshot(self, job):
+        row = self.store.connection.execute(
+            "SELECT masking_policy FROM outbound_revisions WHERE segment_id=? AND revision=?",
+            (job["segment_id"], job["revision"]),
+        ).fetchone()
+        return row is not None and row[0] == MASKING_POLICY
 
     async def _process_scoped(self, job, resources) -> bool:
         adopted_transport = None
@@ -1383,6 +1610,24 @@ class SyncEngine:
         if self._contains_local_only_dot(job["segment_id"]):
             return False
         entered_stage = job["stage"]
+        if entered_stage != "cleanup" and self._legacy_policy_snapshot(job):
+            current = db.execute(
+                "SELECT revision,state FROM segments WHERE id=?", (job["segment_id"],)
+            ).fetchone()
+            if (
+                entered_stage in {"pending", "blocked"} and job["attempts"] == 0
+                and job["new_source_id"] is None and job["prior_source_ids"] is None
+                and job["old_source_ids"] == "[]" and job["failure_phase"] is None
+                and job["error"] is None
+                and current is not None and current["revision"] != job["revision"]
+            ):
+                with db:
+                    db.execute(
+                        "UPDATE sync_jobs SET stage='superseded' WHERE id=? AND stage=?",
+                        (job["id"], entered_stage),
+                    )
+                return False
+            raise _DispatchDeferred("Historical publication requires reconciliation")
         # Only attempts with a durable bound-attempt marker enter this
         # protocol. Never backfill an account identity from a legacy row.
         # Once tagged, an unfinished attempt may not fall through to v1
@@ -1466,27 +1711,113 @@ class SyncEngine:
             job = await self._publish_docs(job)
             if job is None:
                 return False
-        if job["stage"] != "cleanup":
+        route = None
+        if (
+            self.docs_client is None
+            and type(self.builder) is SegmentBuilder
+            and current_archive_lock_fd(self.store.path) is not None
+            and not self.store.get_setting(DOCS_SETTING)
+            and job["stage"]
+            in {"pending", "blocked", "uploading", "uncertain", "registered", "processing", "ready", "cleanup"}
+        ):
+            if (
+                job["stage"] in {"pending", "blocked"}
+                and not job["new_source_id"]
+                and job["failure_phase"] == "finalize_uncertain"
+            ):
+                raise OutboundSnapshotConflict(job["segment_id"])
+            try:
+                router = open_native_job_router()
+                if router is not None:
+                    source = job["new_source_id"]
+                    adopted = bool(source and job["stage"] != "cleanup" and self._adopted(source))
+                    route = router.plan(
+                        job["stage"],
+                        has_source=bool(source),
+                        finalize_uncertain=job["failure_phase"] == "finalize_uncertain",
+                        adopted=adopted,
+                    )
+            except NativeJobRouteError as exc:
+                # Fail before the generic error journal or any later job can dispatch.
+                raise OutboundSnapshotConflict(job["segment_id"]) from exc
+        cleanup_only = (
+            job["stage"] == "cleanup" if route is None else route.action == JobAction.CLEANUP_ONLY
+        )
+        verify_readiness = None
+        guard_ready_link = False
+        if not cleanup_only:
             # Registration can survive a crash or ambiguous finalize even
             # though body transfer has not returned. An inventory omission
             # does not make that earlier send safe to repeat.
-            finalize_uncertain = bool(
-                job["new_source_id"]
-                and (
-                    job["stage"] in {"uploading", "uncertain", "ready"}
-                    or job["failure_phase"] == "finalize_uncertain"
-                    or self._adopted(job["new_source_id"])
+            finalize_uncertain = (
+                route.finalize_uncertain
+                if route is not None
+                else bool(
+                    job["new_source_id"]
+                    and (
+                        job["stage"] in {"uploading", "uncertain", "ready"}
+                        or job["failure_phase"] == "finalize_uncertain"
+                        or self._adopted(job["new_source_id"])
+                    )
                 )
             )
-            if job["stage"] not in {"registered", "processing", "ready"}:
+            validate_snapshot = (
+                job["stage"] not in {"registered", "processing", "ready"}
+                if route is None
+                else route.action != JobAction.CHECK_REGISTRATION
+            )
+            if validate_snapshot:
                 # No local text leaves the machine until every byte (including metadata) passes.
                 if not path.exists():
                     if current["revision"] != job["revision"]:
                         raise RuntimeError("Pending revision snapshot missing; archive retained")
                     self._migrate_pending_snapshot(job)
-                    job = dict(
-                        db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
-                    )
+                    latest = db.execute(
+                        "SELECT * FROM sync_jobs WHERE id=?", (job["id"],)
+                    ).fetchone()
+                    if route is not None:
+                        live = db.execute(
+                            "SELECT revision,state FROM segments WHERE id=?", (job["segment_id"],)
+                        ).fetchone()
+                        # A migration may rewrite the title and reset retries, but may
+                        # not widen a native decision into a different dispatch scope.
+                        if (
+                            latest is None
+                            or live is None
+                            or tuple(live) != tuple(current)
+                            or live["state"] == "retired"
+                            or any(
+                                latest[key] != job[key]
+                                for key in (
+                                    "id", "segment_id", "revision", "stage", "new_source_id",
+                                    "failure_phase", "old_source_ids", "prior_source_ids",
+                                )
+                            )
+                            or self.docs_client is not None
+                            or self.store.get_setting(DOCS_SETTING)
+                            or current_archive_lock_fd(self.store.path) is None
+                            or self._contains_local_only_dot(job["segment_id"])
+                            or db.execute(
+                                "SELECT 1 FROM checkpoints WHERE key=?",
+                                (f"markdown-attempt-binding:{job['id']}",),
+                            ).fetchone()
+                        ):
+                            raise OutboundSnapshotConflict(job["segment_id"])
+                        source = latest["new_source_id"]
+                        latest_adopted = bool(source and self._adopted(source))
+                        if latest_adopted != adopted:
+                            raise OutboundSnapshotConflict(job["segment_id"])
+                        try:
+                            if router.plan(
+                                latest["stage"],
+                                has_source=bool(source),
+                                finalize_uncertain=latest["failure_phase"] == "finalize_uncertain",
+                                adopted=latest_adopted,
+                            ) != route:
+                                raise OutboundSnapshotConflict(job["segment_id"])
+                        except NativeJobRouteError as exc:
+                            raise OutboundSnapshotConflict(job["segment_id"]) from exc
+                    job = dict(latest)
                     path = self.output_dir / job["title"]
                 text = path.read_bytes().decode("utf-8")
                 expected = _filename(job["segment_id"], job["revision"], text)
@@ -1501,12 +1832,68 @@ class SyncEngine:
                     )
                     if text != expected_text or job["title"] != expected_title:
                         raise SnapshotError("Pending snapshot differs from its validated revision")
-                reject_unmasked_yaml_default(text)
-                if redact_sensitive(text) != text or find_sensitive(text):
-                    raise SnapshotError("Pending snapshot failed its masking check")
-                if not job["new_source_id"]:
+                observe_registration = (
+                    job["stage"] in {"uploading", "uncertain"}
+                    if route is None
+                    else route.action == JobAction.VALIDATE_THEN_OBSERVE
+                )
+                fresh_registration = (
+                    not job["new_source_id"] and not observe_registration
+                    if route is None
+                    else route.action == JobAction.VALIDATE_THEN_FRESH
+                )
+                if (observe_registration and not job["new_source_id"]) or fresh_registration:
+                    verify_observer = None
+                    observer_sha = snapshot_sha256(text) if observe_registration else None
+                    if (
+                        observe_registration and route is not None
+                        and job["stage"] == "uncertain" and job["new_source_id"] is None
+                        and job["failure_phase"] is None and job["old_source_ids"] == "[]"
+                        and self._ordinary_inventory_preflight()
+                        and not self.store.get_setting(cold_archive.PLAN)
+                        and db.execute(
+                            """SELECT 1 FROM segments s JOIN outbound_revisions o
+                                 ON o.segment_id=s.id AND o.revision=s.revision
+                               WHERE s.id=? AND s.revision=? AND s.state IN ('open','sealed')
+                                 AND o.masking_policy=? AND o.sha256=?
+                                 AND NOT EXISTS(SELECT 1 FROM source_map WHERE segment_id=s.id)
+                                 AND NOT EXISTS(SELECT 1 FROM source_receipts WHERE segment_id=s.id)
+                                 AND NOT EXISTS(SELECT 1 FROM checkpoints
+                                   WHERE key='markdown-attempt-binding:'||?)
+                               """, (job["segment_id"], job["revision"], OUTBOUND_POLICY,
+                                     observer_sha, job["id"]),
+                        ).fetchone()
+                    ):
+                        from .rust_sync_direct_reconciliation import capture_inventory_binding
+
+                        observer_binding = capture_inventory_binding(db)
+                        observer_store, observer_adapter = self.store, self.adapter
+                        observer_path = observer_store.path
+                        observer_lock = current_archive_lock_fd(observer_path)
+                        observer_file = observed_archive_file_identity(observer_path)
+                        observer_notebook = (
+                            observer_adapter.notebook_id
+                            if type(observer_adapter) is NotebookLMAdapter else None
+                        )
+
+                        def verify_observer(*, baseline=observer_binding):
+                            if (
+                                self.store is not observer_store or self.store.connection is not db
+                                or self.store.path != observer_path or self.adapter is not observer_adapter
+                                or self.docs_client is not None or observer_file is None
+                                or observed_archive_file_identity(observer_path) != observer_file
+                                or observer_lock is None
+                                or current_archive_lock_fd(observer_path) != observer_lock
+                                or capture_inventory_binding(db) != baseline
+                                or (type(observer_adapter) is NotebookLMAdapter and (
+                                    observer_adapter.notebook_id != observer_notebook
+                                    or observer_store.get_setting("notebook_id") != observer_notebook
+                                ))
+                            ):
+                                raise OutboundSnapshotConflict(job["segment_id"])
                     self._emit_progress("reconcile", job["segment_id"])
-                    if job["stage"] in {"uploading", "uncertain"}:
+                    verify_fresh_binding = None
+                    if observe_registration:
                         load = None
                         if (
                             self.docs_client is None
@@ -1519,6 +1906,8 @@ class SyncEngine:
                             # provider validation or additional wait is moved.
                             load = asyncio.create_task(asyncio.to_thread(prepare_inventory_planner))
                         try:
+                            if verify_observer is not None:
+                                verify_observer()
                             with provider_timing("uncertain_inventory"):
                                 sources = await self.adapter.list_sources()
                         finally:
@@ -1528,21 +1917,107 @@ class SyncEngine:
                                 elif not load.cancelled():
                                     with suppress(Exception):
                                         load.result()
+                            if verify_observer is not None:
+                                verify_observer()
                     else:
-                        sources = await self._list_sources()
+                        verify_fresh_binding = None
+                        if route is not None:
+                            from .rust_sync_direct_reconciliation import capture_inventory_binding
+
+                            expected_binding = capture_inventory_binding(db)
+                            expected_store, expected_adapter = self.store, self.adapter
+                            expected_path = expected_store.path
+                            expected_file = expected_store.telemetry_file_identity
+                            expected_lock = current_archive_lock_fd(expected_path)
+                            expected_notebook = getattr(expected_adapter, "notebook_id", None)
+
+                            def verify_fresh_binding(*, allow_rebuild=False, baseline=None):
+                                if (
+                                    self.store is not expected_store
+                                    or self.store.connection is not db
+                                    or self.store.path != expected_path
+                                    or expected_file is None
+                                    or observed_archive_file_identity(expected_path) != expected_file
+                                    or self.adapter is not expected_adapter
+                                    or self.docs_client is not None
+                                    or expected_lock is None
+                                    or current_archive_lock_fd(expected_path) != expected_lock
+                                    or getattr(expected_adapter, "notebook_id", None) != expected_notebook
+                                    or (
+                                        type(expected_adapter) is NotebookLMAdapter
+                                        and self.store.get_setting("notebook_id") != expected_notebook
+                                    )
+                                ):
+                                    raise OutboundSnapshotConflict(job["segment_id"])
+                                actual = capture_inventory_binding(db)
+                                if actual == (expected_binding if baseline is None else baseline):
+                                    return
+                                # External capture invalidates this inventory. Never
+                                # reuse it, even if the old approval still exists.
+                                if (
+                                    allow_rebuild and fresh_registration
+                                    and actual[0] != expected_binding[0]
+                                    and actual[1:] == expected_binding[1:]
+                                    and not self.store.get_setting(DOCS_SETTING)
+                                    and not self.store.get_setting(cold_archive.PLAN)
+                                    and self._fresh_capture_invalidated_snapshot(job, text)
+                                    and capture_inventory_binding(db) == actual
+                                ):
+                                    raise SnapshotError("Pending segment changed during inventory")
+                                raise OutboundSnapshotConflict(job["segment_id"])
+
+                            verify_fresh_binding()
+                        inventory_returned = False
+                        try:
+                            sources = await self._list_sources()
+                            inventory_returned = True
+                        except (NotebookLMError, TimeoutError, ConnectionError) as exc:
+                            kind = failure_code(exc)
+                            if (
+                                verify_fresh_binding is not None and fresh_registration
+                                and kind in _CLEANUP_READ_RETRIES
+                                and self._eligible_preupload_journal(job, expected_binding)
+                            ):
+                                verify_fresh_binding()
+                                raise _BoundSyncReadFailure(
+                                    kind, expected_binding, journal_version=7,
+                                    snapshot_sha=snapshot_sha256(text),
+                                    generation=(verify_fresh_binding, lambda: capture_inventory_binding(db)),
+                                ) from None
+                            raise
+                        finally:
+                            if verify_fresh_binding is not None:
+                                verify_fresh_binding(allow_rebuild=inventory_returned)
                     excluded_ids = set(json.loads(job["old_source_ids"]))
                     old = list(
                         dict.fromkeys(
                             json.loads(job["old_source_ids"]) + self._old_sources(job["segment_id"])
                         )
                     )
-                    if job["stage"] in {"uploading", "uncertain"}:
-                        new_id = await self._prove_uncertain_registration(
-                            job, sources, text, excluded_ids
-                        )
+                    if observe_registration:
+                        try:
+                            new_id = await self._prove_uncertain_registration(
+                                job, sources, text, excluded_ids
+                            )
+                        except _NoUncertainCandidate:
+                            if verify_observer is not None:
+                                verify_observer()
+                                guarded = all(observer_binding[2][:2])
+                                raise _BoundSyncReadFailure(
+                                    "UploadUncertain", observer_binding, journal_version=8 if guarded else 6,
+                                    snapshot_sha=observer_sha,
+                                    generation=(
+                                        (verify_observer, lambda: capture_inventory_binding(db))
+                                        if guarded else None
+                                    ),
+                                ) from None
+                            raise
+                        if verify_observer is not None:
+                            verify_observer()
                         if (
                             self.docs_client is None
                             and type(self.adapter) is NotebookLMAdapter
+                            and OUTBOUND_POLICY == MASKING_POLICY
                             and current["revision"] == job["revision"]
                             and current["state"] != "retired"
                         ):
@@ -1587,7 +2062,13 @@ class SyncEngine:
                             for partial in terminal_partials:
                                 # Reuse the validated read immediately after
                                 # the last deletion, before any other await.
-                                sources = await self._delete_verified(partial["id"])
+                                if verify_fresh_binding is None:
+                                    sources = await self._delete_verified(partial["id"])
+                                else:
+                                    verify_fresh_binding()
+                                    sources = await self._delete_verified(
+                                        partial["id"], verify_binding=verify_fresh_binding
+                                    )
                         if len(sources) >= 50:
                             raise SourceQuota(
                                 "No free upload slot; existing remote sources preserved"
@@ -1611,6 +2092,8 @@ class SyncEngine:
                             raw = text.encode("utf-8")
                             approved_sha = snapshot_sha256(raw)
                             inventory_ids = [source["id"] for source in sources]
+                            if verify_fresh_binding is not None:
+                                verify_fresh_binding()
                             lease = (
                                 claim_markdown(
                                     self.store,
@@ -1624,6 +2107,7 @@ class SyncEngine:
                                 )
                                 if self.docs_client is None
                                 and type(self.adapter) is NotebookLMAdapter
+                                and OUTBOUND_POLICY == MASKING_POLICY
                                 else nullcontext(None)
                             )
                             with lease as transport:
@@ -1637,6 +2121,8 @@ class SyncEngine:
                                 if transport is None:
                                     with db:
                                         db.execute("BEGIN IMMEDIATE")
+                                        if verify_fresh_binding is not None:
+                                            verify_fresh_binding()
                                         if self._pending_snapshot_changed(job["id"]):
                                             raise SnapshotError(
                                                 "Pending segment changed before upload"
@@ -1666,36 +2152,295 @@ class SyncEngine:
                                     approved_sha,
                                     transport=transport,
                                 )
-            if not (
-                self._has_registration(job["new_source_id"]) or self._adopted(job["new_source_id"])
+            source_id = job["new_source_id"]
+            readiness = None
+            if (
+                route is not None
+                and adopted_transport is None
+                and current["revision"] == job["revision"]
+                and current["state"] != "retired"
+                and self.docs_client is None
+                and not self.store.get_setting(DOCS_SETTING)
+                and not self.store.get_setting(cold_archive.PLAN)
             ):
-                raise SnapshotError("No confirmed registration or matching source evidence")
-            if job["stage"] == "ready":
-                self._emit_progress("readiness", job["segment_id"])
-                inventory = await self._list_sources()
-                observed = next(
-                    (source for source in inventory if source["id"] == job["new_source_id"]), None
-                )
-                if observed is None:
-                    # Earlier readiness was positive evidence. A later inventory
-                    # omission alone does not authorize the same upload again.
-                    raise NotebookLMError("NotebookLM source is missing.", "remote_missing")
-                ready = observed.get("ready") is True
-            else:
+                try:
+                    readiness = open_native_readiness()
+                except NativeReadinessError as exc:
+                    raise OutboundSnapshotConflict(job["segment_id"]) from exc
+            ready_stage = job["stage"] == "ready"
+            if readiness is None:
+                if not (self._has_registration(source_id) or self._adopted(source_id)):
+                    raise SnapshotError("No confirmed registration or matching source evidence")
                 ready = False
-            needs_ready_checkpoint = not ready and not finalize_uncertain
-            if not ready:
-                with db:
-                    db.execute(
-                        "UPDATE sync_jobs SET stage='processing',failure_phase=? WHERE id=?",
-                        ("finalize_uncertain" if finalize_uncertain else "readiness", job["id"]),
+                if ready_stage:
+                    self._emit_progress("readiness", job["segment_id"])
+                    inventory = await self._list_sources()
+                    observed = next((row for row in inventory if row["id"] == source_id), None)
+                    if observed is None:
+                        # An inventory omission cannot authorize repeating an earlier send.
+                        raise NotebookLMError("NotebookLM source is missing.", "remote_missing")
+                    ready = observed.get("ready") is True
+                needs_ready_checkpoint = not ready and not finalize_uncertain
+                wait_ready = not ready
+            else:
+                from .rust_sync_direct_reconciliation import capture_inventory_binding
+
+                def capture_readiness_binding():
+                    try:
+                        return capture_inventory_binding(db)
+                    except sqlite3.Error as exc:
+                        raise OutboundSnapshotConflict(job["segment_id"]) from exc
+
+                expected_binding = capture_readiness_binding()
+                confirmed = self._has_registration(source_id) or self._adopted(source_id)
+                expected_store, expected_adapter = self.store, self.adapter
+                expected_path = expected_store.path
+                expected_file = expected_store.telemetry_file_identity
+                expected_lock = current_archive_lock_fd(expected_path)
+                expected_notebook = getattr(expected_adapter, "notebook_id", None)
+
+                def verify_readiness(*, advance=0, linked=False, external_capture=False, baseline=None):
+                    actual = capture_readiness_binding()
+                    try:
+                        notebook_matches = (
+                            type(expected_adapter) is not NotebookLMAdapter
+                            or expected_store.get_setting("notebook_id") == expected_notebook
+                        )
+                    except (ValueError, sqlite3.Error) as exc:
+                        raise OutboundSnapshotConflict(job["segment_id"]) from exc
+                    expected = (
+                        expected_binding[0], expected_binding[1] + advance, expected_binding[2]
+                    ) if baseline is None else baseline
+                    # Only the successful wait's recovery gate may inspect an
+                    # external generation; it does not accept readiness itself.
+                    comparison = 2 if linked else 1 if external_capture else 0
+                    if (
+                        self.store is not expected_store
+                        or self.store.connection is not db
+                        or self.store.path != expected_path
+                        or expected_file is None
+                        or observed_archive_file_identity(expected_path) != expected_file
+                        or self.adapter is not expected_adapter
+                        or self.docs_client is not None
+                        or expected_lock is None
+                        or current_archive_lock_fd(expected_path) != expected_lock
+                        or actual[comparison:] != expected[comparison:]
+                        or getattr(expected_adapter, "notebook_id", None) != expected_notebook
+                        or not notebook_matches
+                    ):
+                        raise OutboundSnapshotConflict(job["segment_id"])
+                    return actual
+
+                def readiness_witness():
+                    # Only a normally acknowledged, unmapped first publication is
+                    # eligible. Never widen an ambiguous/adopted or replacement attempt.
+                    if (
+                        not self._unmapped_read_retryable(job, source_id, "processing", "readiness")
+                        or self.store.get_setting(cold_archive.PLAN)
+                        or self._contains_local_only_dot(job["segment_id"])
+                    ):
+                        return None
+                    segment = job["segment_id"]
+                    live = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job["id"],)).fetchone()
+                    local = db.execute("SELECT * FROM segments WHERE id=?", (segment,)).fetchone()
+                    approved = db.execute(
+                        "SELECT * FROM outbound_revisions WHERE segment_id=? AND revision=?",
+                        (segment, job["revision"]),
+                    ).fetchone()
+                    if (
+                        live is None or local is None or approved is None
+                        or any(live[k] != job[k] for k in (
+                            "id", "segment_id", "revision", "title", "new_source_id", "old_source_ids"
+                        ))
+                        or local["revision"] != job["revision"] or not local["content_hash"]
+                        or approved["masking_policy"] != OUTBOUND_POLICY
+                        or not isinstance(raw := approved["snapshot"], bytes)
+                        or snapshot_sha256(raw) != approved["sha256"]
+                        or _filename(segment, job["revision"], raw) != job["title"]
+                        or db.execute("SELECT 1 FROM sync_jobs WHERE segment_id=? AND stage='missing'",
+                                      (segment,)).fetchone()
+                        or db.execute("SELECT 1 FROM source_receipts WHERE segment_id=?", (segment,)).fetchone()
+                    ):
+                        return None
+                    # Capture exact active journal, approval, identity, and name facts.
+                    # Compare settings too: the inventory binding only covers five keys.
+                    def rows(sql, params=()):
+                        return tuple(tuple(row) for row in db.execute(sql, params))
+                    return {
+                        "job": tuple(live), "segment": tuple(local),
+                        "content_hash": local["content_hash"],
+                        "approval": tuple(approved), "raw": raw,
+                        "settings": rows("SELECT * FROM settings ORDER BY key"),
+                        "jobs": rows("SELECT * FROM sync_jobs WHERE segment_id=? ORDER BY id", (segment,)),
+                        "markers": rows("SELECT * FROM checkpoints WHERE key IN (?,?,?,?) ORDER BY key", (
+                            f"markdown-upload-name:{job['id']}", f"markdown-attempt-binding:{job['id']}",
+                            f"source-adoption:{source_id}", f"source-display-name:{source_id}",
+                        )),
+                        "submitted_name": source_names.submitted_markdown_name(self.store, job),
+                    }
+
+                def readiness_plan(observed=ReadyObserved.UNOBSERVED):
+                    verify_readiness()
+                    try:
+                        return readiness.plan(
+                            confirmed=confirmed,
+                            recorded_ready=ready_stage,
+                            finalize_uncertain=finalize_uncertain,
+                            observed=observed,
+                        )
+                    except NativeReadinessError as exc:
+                        raise OutboundSnapshotConflict(job["segment_id"]) from exc
+
+                def checkpoint_readiness(stage, failure_phase):
+                    nonlocal expected_binding
+                    if (stage, failure_phase) == ("processing", "readiness") and not ready_stage and OUTBOUND_POLICY == MASKING_POLICY:
+                        native = checkpoint_wait(
+                            self, job, source_id, expected_binding, verify_readiness, capture_readiness_binding,
+                        )
+                        if native is not None:
+                            expected_binding = native
+                            verify_readiness()
+                            return
+                    # The sole permitted generation change is this exact row.
+                    # Check before commit so an unexpected trigger rolls back.
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        verify_readiness()
+                        changed = db.execute(
+                            """UPDATE sync_jobs SET stage=?,failure_phase=?,
+                               error=CASE WHEN ?='ready' THEN NULL ELSE error END
+                               WHERE id=? AND segment_id=? AND revision=? AND title=?
+                                 AND new_source_id=? AND old_source_ids=?""",
+                            (
+                                stage, failure_phase, stage, job["id"], job["segment_id"],
+                                job["revision"], job["title"], source_id, job["old_source_ids"],
+                            ),
+                        ).rowcount
+                        if changed != 1:
+                            raise OutboundSnapshotConflict(job["segment_id"])
+                        next_binding = verify_readiness(advance=1)
+                    expected_binding = next_binding
+                    verify_readiness()
+
+                plan = readiness_plan()
+                if plan.action == ReadyAction.NO_REGISTRATION:
+                    raise SnapshotError("No confirmed registration or matching source evidence")
+                if plan.action == ReadyAction.OBSERVE_RECORDED_READY:
+                    self._emit_progress("readiness", job["segment_id"])
+                    verify_readiness()
+                    try:
+                        inventory = await self._list_sources()
+                    finally:
+                        verify_readiness()
+                    observed = next((row for row in inventory if row["id"] == source_id), None)
+                    plan = readiness_plan(
+                        ReadyObserved.MISSING if observed is None
+                        else ReadyObserved.READY if observed.get("ready") is True
+                        else ReadyObserved.NOT_READY
                     )
+                if plan.action == ReadyAction.REMOTE_MISSING:
+                    binding = verify_readiness()
+                    if self._unmapped_read_retryable(job, source_id, "ready", None):
+                        raise _BoundSyncReadFailure("remote_missing", binding, journal_version=5)
+                    raise NotebookLMError("NotebookLM source is missing.", "remote_missing")
+                if plan.action not in {ReadyAction.WAIT_READY, ReadyAction.LINK_READY}:
+                    raise OutboundSnapshotConflict(job["segment_id"])
+                needs_ready_checkpoint = plan.checkpoint
+                wait_ready = plan.action == ReadyAction.WAIT_READY
+            if wait_ready:
+                failure_phase = "finalize_uncertain" if finalize_uncertain else "readiness"
+                if verify_readiness is None:
+                    with db:
+                        db.execute(
+                            "UPDATE sync_jobs SET stage='processing',failure_phase=? WHERE id=?",
+                            (failure_phase, job["id"]),
+                        )
+                else:
+                    checkpoint_readiness("processing", failure_phase)
                 self._emit_progress("readiness", job["segment_id"])
-                # Readiness 404s and concurrent inventory omissions are not
-                # proof an acknowledged upload never landed. Keep its exact
-                # registration across retries; explicit terminal failures are
-                # reconciled separately by the batch.
-                await self.adapter.wait_ready(job["new_source_id"])
+                # An acknowledged upload stays fenced across readiness failures.
+                if verify_readiness is not None:
+                    verify_readiness()
+                witness = None
+                if verify_readiness is not None and not finalize_uncertain and not ready_stage:
+                    witness = readiness_witness()
+                    verify_readiness()
+                wait_returned = False
+                cancelled = False
+                try:
+                    await self.adapter.wait_ready(source_id)
+                    wait_returned = True
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                except NotebookLMError as exc:
+                    if (
+                        verify_readiness is not None
+                        and failure_phase == "readiness"
+                        and not ready_stage
+                        and exc.code in {"timeout", "network_error", "not_ready",
+                                         "rate_limited", "auth_required"}
+                    ):
+                        binding = verify_readiness()
+                        if self._unmapped_read_retryable(job, source_id, "processing", "readiness"):
+                            raise _BoundSyncReadFailure(exc.code, binding, journal_version=4) from None
+                    raise
+                finally:
+                    if verify_readiness is not None and not wait_returned and not cancelled:
+                        verify_readiness()
+                if verify_readiness is not None and wait_returned:
+                    actual = verify_readiness(external_capture=True)
+                    if actual != expected_binding:
+                        task = asyncio.current_task()
+                        if task is not None and task.cancelling():
+                            raise asyncio.CancelledError
+                        # Successful readiness on the old generation is not a
+                        # proof on this generation. Revalidate the exact active
+                        # publication, then independently observe the known ID.
+                        try:
+                            if witness is None or readiness_witness() != witness:
+                                raise OutboundSnapshotConflict(job["segment_id"])
+                            raw = witness["raw"]
+                            text = raw.decode("utf-8")
+                            segment = job["segment_id"]
+                            if (
+                                digest(self.builder.render(segment)) != witness["content_hash"]
+                                or self.builder.render_outbound(segment) != text
+                                or capture_readiness_binding() != actual
+                            ):
+                                raise OutboundSnapshotConflict(segment)
+                            expected_binding = actual
+                            verify_readiness()
+                            inventory = await self._list_sources()
+                            if task is not None and task.cancelling():
+                                raise asyncio.CancelledError
+                            verify_readiness()
+                            matches = [row for row in inventory if row["id"] == source_id]
+                            if (len(matches) != 1 or matches[0].get("ready") is not True
+                                or matches[0].get("title") != witness["submitted_name"]):
+                                raise OutboundSnapshotConflict(segment)
+                            observed = await self.adapter.get_source_text(source_id)
+                            if task is not None and task.cancelling():
+                                raise asyncio.CancelledError
+                            verify_readiness()
+                            if type(observed) is not str or observed != text or readiness_witness() != witness:
+                                raise OutboundSnapshotConflict(segment)
+                            verify_readiness()
+                        except (asyncio.CancelledError, OutboundSnapshotConflict):
+                            raise
+                        except Exception as exc:
+                            raise OutboundSnapshotConflict(job["segment_id"]) from exc
+            if verify_readiness is not None:
+                verify_readiness()
+            guard_ready_link = (
+                verify_readiness is not None and needs_ready_checkpoint and not finalize_uncertain
+                and all(expected_binding[2][:2])
+            )
+
+            def advance_ready_link(new_binding):
+                nonlocal expected_binding
+                expected_binding = new_binding
+
             # For a previously ambiguous send, keep the fence until the
             # readiness proof and mapping commit together.
             native_linked = None
@@ -1705,22 +2450,39 @@ class SyncEngine:
                 and current["state"] != "retired"
             ):
                 native_linked = (
-                    link_ready_source(self.store, job, checkpoint=needs_ready_checkpoint)
+                    link_ready_source(
+                        self.store, job, checkpoint=needs_ready_checkpoint,
+                        **({"binding": expected_binding[2]} if verify_readiness is not None else {}),
+                        **({
+                            "generation": (
+                                expected_binding, verify_readiness, capture_readiness_binding, advance_ready_link,
+                            ),
+                        } if guard_ready_link else {}),
+                    )
                     if adopted_transport is None
                     else link_ready_source(self.store, job, transport=adopted_transport)
                 )
             if native_linked is None and needs_ready_checkpoint:
                 # Unsupported bindings/schema keep the same durable
                 # readiness checkpoint before their portable link step.
-                with db:
-                    db.execute(
-                        "UPDATE sync_jobs SET stage='ready',error=NULL,failure_phase=NULL WHERE id=?",
-                        (job["id"],),
-                    )
+                if verify_readiness is None:
+                    with db:
+                        db.execute(
+                            "UPDATE sync_jobs SET stage='ready',error=NULL,failure_phase=NULL WHERE id=?",
+                            (job["id"],),
+                        )
+                else:
+                    checkpoint_readiness("ready", None)
             if native_linked is False:
+                if verify_readiness is not None:
+                    # A lost native link receipt is not proof the child did not commit.
+                    raise OutboundSnapshotConflict(job["segment_id"])
                 raise _DispatchDeferred("Ready source linkage was not confirmed")
             if native_linked is None:
                 with db:
+                    if verify_readiness is not None:
+                        db.execute("BEGIN IMMEDIATE")
+                        verify_readiness()
                     if current["revision"] != job["revision"] or current["state"] == "retired":
                         if not self._carry_old_sources(
                             job["segment_id"],
@@ -1744,15 +2506,84 @@ class SyncEngine:
                         (job["id"],),
                     )
         self._emit_progress("cleanup", job["segment_id"])
+        if verify_readiness is not None:
+            # Linkage intentionally changes the SQLite generation. It cannot
+            # authorize cleanup against a different archive or remote binding.
+            verify_readiness(linked=not guard_ready_link or native_linked is not True)
         old_ids = json.loads(job["old_source_ids"])
         mapped_failure_binding = None
+        cleanup_scope = None
         if self.docs_client is None and not self.store.get_setting(DOCS_SETTING):
             from .rust_sync_direct_reconciliation import capture_inventory_binding
 
             mapped_failure_binding = capture_inventory_binding(db)
-        sources = {s["id"]: s for s in await self._list_sources()}
-        if mapped_failure_binding is not None:
-            self._verify_mapped_failure_binding(db, mapped_failure_binding)
+            if old_ids == [] and not self.store.get_setting(cold_archive.PLAN):
+                cleanup_store, cleanup_adapter = self.store, self.adapter
+                cleanup_path = cleanup_store.path
+                cleanup_identity = observed_archive_file_identity(cleanup_path)
+                cleanup_lock = current_archive_lock_fd(cleanup_path)
+                cleanup_notebook = (
+                    cleanup_adapter.notebook_id
+                    if type(cleanup_adapter) is NotebookLMAdapter else None
+                )
+                cleanup_scope = True
+        def verify_cleanup_scope():
+            if cleanup_scope is not None and (
+                self.store is not cleanup_store
+                or self.store.connection is not db
+                or self.store.path != cleanup_path
+                or self.adapter is not cleanup_adapter
+                or self.docs_client is not None
+                or (type(cleanup_adapter) is NotebookLMAdapter and (
+                    cleanup_adapter.notebook_id != cleanup_notebook
+                    or cleanup_store.get_setting("notebook_id") != cleanup_notebook
+                ))
+                or observed_archive_file_identity(cleanup_path) != cleanup_identity
+                or current_archive_lock_fd(cleanup_path) != cleanup_lock
+            ):
+                raise OutboundSnapshotConflict(job["segment_id"])
+            if mapped_failure_binding is not None:
+                try:
+                    self._verify_mapped_failure_binding(db, mapped_failure_binding)
+                except _DispatchDeferred:
+                    if cleanup_scope is not None:
+                        raise OutboundSnapshotConflict(job["segment_id"]) from None
+                    raise
+
+        try:
+            sources = {s["id"]: s for s in await self._list_sources()}
+        except Exception as exc:
+            kind = failure_code(exc)
+            if cleanup_scope is not None and kind in _CLEANUP_READ_RETRIES:
+                verify_cleanup_scope()
+                if not self._ordinary_inventory_preflight():
+                    raise
+                # Only this read-only inventory operation can admit the bound
+                # retry writer. Uncertain upload, wait and delete keep their
+                # own recovery semantics and must not reach this writer.
+                witness = db.execute(
+                    """SELECT 1 FROM sync_jobs j JOIN source_map m
+                          ON m.segment_id=j.segment_id AND m.revision=j.revision
+                            AND m.source_id=j.new_source_id
+                       JOIN source_receipts r ON r.source_id=m.source_id
+                         AND r.segment_id=m.segment_id AND r.revision=m.revision
+                       JOIN outbound_revisions o ON o.segment_id=r.segment_id
+                         AND o.revision=r.revision AND o.sha256=r.sha256
+                         AND o.masking_policy=r.masking_policy
+                       JOIN segments s ON s.id=m.segment_id AND s.revision=m.revision
+                       WHERE j.id=? AND j.stage='cleanup' AND j.failure_phase IS NULL
+                         AND r.remote_state='ready' AND r.masking_policy=?
+                         AND s.state IN ('open','sealed')
+                         AND NOT EXISTS(SELECT 1 FROM checkpoints
+                           WHERE key IN ('markdown-attempt-binding:'||j.id,
+                              'source-adoption:'||m.source_id,'docs-link-ownership:'||m.source_id))
+                       """,
+                    (job["id"], OUTBOUND_POLICY),
+                ).fetchone()
+                if witness is not None:
+                    raise _BoundSyncReadFailure(kind, mapped_failure_binding) from None
+            raise
+        verify_cleanup_scope()
         replacement_ids = [job["new_source_id"]]
         plan = self.store.get_setting(cold_archive.PLAN)
         # The keeper's revision can change after a missing-source hold. Its
@@ -1880,7 +2711,8 @@ class SyncEngine:
         )
         if (
             mapped_failure_binding is not None
-            and cleanup_steps
+            and OUTBOUND_POLICY == MASKING_POLICY
+            and (cleanup_steps or old_ids == [])
             and not rechecked
             and not finishing_archive
             and not plan
@@ -1903,10 +2735,14 @@ class SyncEngine:
                     )
                     if known_absent is not None:
                         if finish_cleanup(self.store, job, detach=known_absent) is not True:
+                            if old_ids == []:
+                                raise OutboundSnapshotConflict(job["segment_id"])
                             raise _DispatchDeferred("Cleanup completion was not confirmed")
                         path.unlink(missing_ok=True)
                         return True
                 except CleanupBindingChanged:
+                    if old_ids == []:
+                        raise OutboundSnapshotConflict(job["segment_id"]) from None
                     raise _DispatchDeferred("Predecessor cleanup binding changed") from None
             self._verify_mapped_failure_binding(db, mapped_failure_binding)
         with db:
@@ -1975,7 +2811,7 @@ class SyncEngine:
                 if native_detach is not None
                 else finish_cleanup(self.store, job)
             )
-            if self.docs_client is None and not finishing_archive and not plan
+            if self.docs_client is None and not finishing_archive and not plan and OUTBOUND_POLICY == MASKING_POLICY
             else None
         )
         if native_finished is False:
@@ -2087,11 +2923,22 @@ class SyncEngine:
     async def _drain_queue(self, result, changed, *, segment_ids=None):
         db = self.store.connection
         # Reconciliation/cleanup for retired parents always finishes before later uploads.
-        jobs = plan_queue(
-            db,
-            segment_ids,
-            use_inprocess=self.docs_client is None and inventory_planner_loaded(),
-        )
+        try:
+            jobs = (
+                select_archive_queue(self, segment_ids)
+                if OUTBOUND_POLICY == MASKING_POLICY and self._ordinary_inventory_preflight(require_loaded=False) and not self.store.get_setting(cold_archive.PLAN)
+                else None
+            )
+        except (NativeArchiveQueueError, sqlite3.Error):
+            result["blocked"].append({"reason": "native_queue_hold"})
+            result["deferred"] += 1
+            return "hold"
+        if jobs is None:
+            jobs = plan_queue(
+                db,
+                segment_ids,
+                use_inprocess=self.docs_client is None and inventory_planner_loaded(),
+            )
         if jobs is None:
             rows = db.execute("""SELECT id,segment_id FROM sync_jobs j WHERE stage NOT IN ('done','superseded','missing') AND NOT EXISTS (SELECT 1 FROM sync_jobs hold WHERE hold.segment_id=j.segment_id AND hold.stage='missing')
                 ORDER BY CASE WHEN stage IN ('uploading','uncertain','registered','processing','ready','cleanup') THEN 0
@@ -2109,6 +2956,7 @@ class SyncEngine:
             if len(jobs) > 1
             and self.docs_client is None
             and type(self.adapter) is NotebookLMAdapter
+            and OUTBOUND_POLICY == MASKING_POLICY
             else None
         )
         dispatch_load = None
@@ -2141,11 +2989,26 @@ class SyncEngine:
 
     async def _drain_batch(self, result, changed, jobs):
         db = self.store.connection
-        held = self._dispatch_upload_holds()
+        owned = jobs if isinstance(jobs, ArchiveQueue) else None
+        held = self._dispatch_upload_holds() if owned is None else set()
         reported_cutovers = set()
+        first = True
         for job_id in jobs:
             cancelled = False
+            refreshed = None
             try:
+                if owned is not None:
+                    try:
+                        owned.verify(fresh=first)
+                        refreshed = owned.admit(job_id, time.time(), self._automatic)
+                        first = False
+                        if refreshed is None:
+                            continue
+                    except NativeArchiveQueueError:
+                        result["blocked"].append({"reason": "native_queue_hold"})
+                        result["deferred"] += 1
+                        return "hold"
+                    first = False
                 job = db.execute(
                     """SELECT * FROM sync_jobs j WHERE id=?
                     AND stage NOT IN ('done','superseded','missing')
@@ -2153,79 +3016,90 @@ class SyncEngine:
                         WHERE hold.segment_id=j.segment_id AND hold.stage='missing')""",
                     (job_id,),
                 ).fetchone()
+                if refreshed is not None and (job is None or job["stage"] != refreshed[0]):
+                    result["blocked"].append({"reason": "native_queue_hold"})
+                    result["deferred"] += 1
+                    return "hold"
                 if job is None:
                     continue
                 segment = job["segment_id"]
-                local_only = self._contains_local_only_dot(segment)
-                tentative_hold = not local_only and job["stage"] in ("pending", "blocked")
-                if tentative_hold and segment in held:
-                    # An earlier job in this batch may have proved an old
-                    # attempt and carried it to this successor.
-                    held = self._dispatch_upload_holds()
-                lineage_held = tentative_hold and segment in held
-                report_cutover = (
-                    lineage_held
-                    and segment not in reported_cutovers
-                    and segment in self._dispatch_upload_holds(native=False, cutover_only=True)
-                )
-                # Gather live evidence without changing the provider binding.
-                # Cheap, absolute holds need no further SQLite observations.
-                now = time.time()
-                facts = dict(
-                    local_only=local_only,
-                    lineage_held=lineage_held,
-                    report_cutover=report_cutover,
-                    automatic=self._automatic,
-                    automatic_review=False,
-                    review_required=job["error"] == DocsReconciliationRequired.code_value,
-                    uncertain_doc=job["error"] == "docs_web_uncertain",
-                    recoverable_doc=False,
-                    registered=job["new_source_id"] is not None,
-                    snapshot_changed=False,
-                )
-                if not local_only and not lineage_held:
-                    if not self._automatic and facts["uncertain_doc"]:
-                        # Only an exact pending/repair Docs journal allows
-                        # immediate observation; uncertainty alone does not.
-                        facts["recoverable_doc"] = (
-                            db.execute(
-                                """SELECT 1 FROM google_docs_parts p JOIN checkpoints c
-                               ON c.key='docs-web:' || p.document_id
-                               WHERE p.segment_id=? AND CASE WHEN json_valid(c.value)
-                               THEN json_type(c.value,'$.pending')='object'
-                                 OR json_type(c.value,'$.repair_pending')='object' ELSE 0 END""",
-                                (segment,),
-                            ).fetchone()
-                            is not None
-                        )
-                    if self._automatic:
-                        facts["automatic_review"] = (
-                            db.execute(
-                                """SELECT 1 FROM sync_jobs WHERE segment_id=? AND error=?
-                               AND stage NOT IN ('done','superseded','missing')""",
-                                (segment, DocsReconciliationRequired.code_value),
-                            ).fetchone()
-                            is not None
-                        )
+                if owned is not None and owned.entries[job_id] != (segment, job["revision"]):
+                    result["blocked"].append({"reason": "native_queue_hold"})
+                    result["deferred"] += 1
+                    return "hold"
+                if refreshed is not None:
+                    action = Predispatch(refreshed[2])
+                else:
+                    local_only = self._contains_local_only_dot(segment)
+                    tentative_hold = not local_only and job["stage"] in ("pending", "blocked")
+                    if tentative_hold and segment in held:
+                        # An earlier job in this batch may have proved an old
+                        # attempt and carried it to this successor.
+                        held = self._dispatch_upload_holds()
+                    lineage_held = tentative_hold and segment in held
+                    report_cutover = (
+                        lineage_held
+                        and segment not in reported_cutovers
+                        and segment in self._dispatch_upload_holds(native=False, cutover_only=True)
+                    )
+                    # Gather live evidence without changing the provider binding.
+                    # Cheap, absolute holds need no further SQLite observations.
                     now = time.time()
-                    if (
-                        not facts["review_required"]
-                        and not facts["recoverable_doc"]
-                        and not facts["automatic_review"]
-                        and tentative_hold
-                        and not facts["registered"]
-                        and job["next_attempt"] > now
-                    ):
-                        facts["snapshot_changed"] = self._pending_snapshot_changed(job_id)
+                    facts = dict(
+                        local_only=local_only,
+                        lineage_held=lineage_held,
+                        report_cutover=report_cutover,
+                        automatic=self._automatic,
+                        automatic_review=False,
+                        review_required=job["error"] == DocsReconciliationRequired.code_value,
+                        uncertain_doc=job["error"] == "docs_web_uncertain",
+                        recoverable_doc=False,
+                        registered=job["new_source_id"] is not None,
+                        snapshot_changed=False,
+                    )
+                    if not local_only and not lineage_held:
+                        if not self._automatic and facts["uncertain_doc"]:
+                            # Only an exact pending/repair Docs journal allows
+                            # immediate observation; uncertainty alone does not.
+                            facts["recoverable_doc"] = (
+                                db.execute(
+                                    """SELECT 1 FROM google_docs_parts p JOIN checkpoints c
+                                   ON c.key='docs-web:' || p.document_id
+                                   WHERE p.segment_id=? AND CASE WHEN json_valid(c.value)
+                                   THEN json_type(c.value,'$.pending')='object'
+                                     OR json_type(c.value,'$.repair_pending')='object' ELSE 0 END""",
+                                    (segment,),
+                                ).fetchone()
+                                is not None
+                            )
+                        if self._automatic:
+                            facts["automatic_review"] = (
+                                db.execute(
+                                    """SELECT 1 FROM sync_jobs WHERE segment_id=? AND error=?
+                                   AND stage NOT IN ('done','superseded','missing')""",
+                                    (segment, DocsReconciliationRequired.code_value),
+                                ).fetchone()
+                                is not None
+                            )
+                        now = time.time()
+                        if (
+                            not facts["review_required"]
+                            and not facts["recoverable_doc"]
+                            and not facts["automatic_review"]
+                            and tentative_hold
+                            and not facts["registered"]
+                            and job["next_attempt"] > now
+                        ):
+                            facts["snapshot_changed"] = self._pending_snapshot_changed(job_id)
 
-                action = native_predispatch(
-                    job,
-                    now,
-                    use_inprocess=self.docs_client is None and inventory_planner_loaded(),
-                    **facts,
-                )
-                if action is None:
-                    action = portable_predispatch(job, now, **facts)
+                    action = native_predispatch(
+                        job,
+                        now,
+                        use_inprocess=self.docs_client is None and inventory_planner_loaded(),
+                        **facts,
+                    )
+                    if action is None:
+                        action = portable_predispatch(job, now, **facts)
                 if action != Predispatch.RUN:
                     if action == Predispatch.REPORT_LOCAL_ONLY:
                         result["blocked"].append(
@@ -2249,6 +3123,13 @@ class SyncEngine:
                         )
                     result["deferred"] += 1
                     continue
+                if refreshed is not None:
+                    try:
+                        owned.verify_refresh(refreshed[1])
+                    except (NativeArchiveQueueError, sqlite3.Error):
+                        result["blocked"].append({"reason": "native_queue_hold"})
+                        result["deferred"] += 1
+                        return "hold"
                 try:
                     if await self._process(job):
                         # Cold compaction processes its keeper again to clean up
@@ -2260,6 +3141,15 @@ class SyncEngine:
                         self._batch[2] += 1
                 except SpareSlotNeeded:
                     return "merge"
+                except _UnconfirmedMarkdown as exc:
+                    result["deferred"] += 1
+                    if owned is not None:
+                        state = owned.unconfirmed_result(job_id, exc.witness)
+                        result["blocked"].append({
+                            "segment_id": segment, "reason": "native_run_result_unconfirmed",
+                            "state": state,
+                        })
+                        return "hold"
                 except _DispatchDeferred:
                     result["deferred"] += 1
                 except OutboundSnapshotConflict as exc:
@@ -2356,10 +3246,10 @@ class SyncEngine:
                         )
                         logger.warning("Sync %s: %s (%s)", job["segment_id"], kind, exc.observation)
                         continue
-                    if self._native_failure_writer and self.docs_client is None:
-                        # Actual exception type, not its normalized diagnostic,
-                        # determines the quota disposition. The v2 bridge
-                        # refreshes the witness after any verified cleanup.
+                    bound_retry = isinstance(exc, _BoundSyncReadFailure)
+                    experimental_retry = self._native_failure_writer and self.docs_client is None
+                    native = None
+                    if bound_retry or experimental_retry:
                         native = record_sync_failure(
                             self.store,
                             job,
@@ -2370,23 +3260,40 @@ class SyncEngine:
                             expected_action=action,
                             failed_at=failed_at,
                             enabled=True,
+                            **(
+                                {"binding": exc.binding, "bound_version": exc.journal_version,
+                                 **({"snapshot_sha": exc.snapshot_sha} if exc.snapshot_sha else {}),
+                                 **({"generation": exc.generation} if exc.generation else {})}
+                                if bound_retry else {}
+                            ),
                         )
-                        if native is None or native is False:
-                            # No Python fallback, even when the writer was
-                            # unavailable before handoff. Preserve all durable
-                            # provider witnesses and stop this engine's drain.
-                            self._native_failure_hold = {
-                                "segment_id": job["segment_id"],
-                                "reason": "native_failure_receipt_hold",
-                            }
-                            result["blocked"].append(dict(self._native_failure_hold))
-                            result["deferred"] += 1
-                            return "hold"
+                    if native is False or (native is None and (
+                        experimental_retry or (bound_retry and exc.generation is not None)
+                    )):
+                        self._native_failure_hold = {
+                            "segment_id": job["segment_id"],
+                            "reason": "native_failure_receipt_hold",
+                        }
+                        result["blocked"].append(dict(self._native_failure_hold))
+                        result["deferred"] += 1
+                        return "hold"
+                    if native is not None:
                         action, attempts, next_attempt = native
                     else:
-                        # Preserve the established portable owner route unless
-                        # the explicitly qualified v2 experiment is enabled.
+                        # Older paired helpers can still use the portable writer,
+                        # but must not journal stale inventory against a new scope.
                         with db:
+                            if bound_retry:
+                                from .rust_sync_direct_reconciliation import (
+                                    capture_inventory_binding,
+                                )
+
+                                db.execute("BEGIN IMMEDIATE")
+                                if capture_inventory_binding(db) != exc.binding:
+                                    _record_outbound_conflict(
+                                        result, OutboundSnapshotConflict(job["segment_id"])
+                                    )
+                                    return "blocked"
                             db.execute(
                                 """UPDATE sync_jobs SET attempts=attempts+1,next_attempt=?,error=? WHERE id=?""",
                                 (next_attempt, kind, job["id"]),
@@ -2586,6 +3493,135 @@ class SyncEngine:
                 self._activity = None
                 self._automatic = False
 
+    async def _reconcile_and_enqueue(self, result):
+        prewarmer = self._fresh_outbound_prewarmer
+        worker = (
+            prewarmer(self.store, require_inventory=True)
+            if prewarmer is not None
+            and OUTBOUND_POLICY == MASKING_POLICY
+            and self.docs_client is None
+            and type(self.builder) is SegmentBuilder
+            else None
+        )
+        with worker if worker is not None else nullcontext():
+            with reconcile_timing(automatic=self._automatic):
+                self._emit_progress("reconcile")
+                result["blocked"].extend(await self._reconcile_mapped_sources())
+                if worker is None:
+                    self._enqueue()
+                else:
+                    self._enqueue(prewarmed_writer=worker)
+
+    async def _run_native_cycle(self, cycle, result):
+        """Execute scoped effects in the order selected by the packaged Rust driver."""
+        action = CycleAction.START
+        outcome = CycleOutcome.OK
+        flags = 4 if needs_local_preparation(self.store) else 0
+        seen: set[CycleAction] = set()
+        try:
+            while True:
+                action = cycle.step(action, outcome, flags=flags)
+                if action in seen or action == CycleAction.START:
+                    raise NativeCycleError("Invalid sync cycle action")
+                seen.add(action)
+                outcome = CycleOutcome.OK
+                flags = 0
+                if action == CycleAction.PREPARE_BUILD:
+                    self._build_segments(result)
+                elif action == CycleAction.PREPARE_REPORT:
+                    self._emit_progress("prepare")
+                elif action == CycleAction.RECONCILE_ENQUEUE:
+                    try:
+                        await self._reconcile_and_enqueue(result)
+                    except OutboundSnapshotConflict as exc:
+                        _record_outbound_conflict(result, exc)
+                        break
+                    except SnapshotError:
+                        result["blocked"].append({"reason": "SnapshotError"})
+                        break
+                    except (NotebookLMError, ConnectionError, TimeoutError) as exc:
+                        result["blocked"].append({"reason": failure_code(exc)})
+                        result["status"] = self.store.status()
+                        result["status"]["sync_status"] = "pending"
+                        return result
+                elif action in (
+                    CycleAction.DRAIN_INITIAL,
+                    CycleAction.DRAIN_AFTER_MERGE,
+                    CycleAction.DRAIN_FINAL,
+                ):
+                    try:
+                        drained = await self._drain(result)
+                    except OutboundSnapshotConflict as exc:
+                        if action == CycleAction.DRAIN_INITIAL:
+                            raise
+                        _record_outbound_conflict(result, exc)
+                        break
+                    except CapacityError as exc:
+                        if action == CycleAction.DRAIN_INITIAL:
+                            raise
+                        result["blocked"].append({"reason": "CapacityError", "detail": str(exc)})
+                        break
+                    outcome = {
+                        "complete": CycleOutcome.COMPLETE,
+                        "merge": CycleOutcome.MERGE,
+                        "blocked": CycleOutcome.STOPPED,
+                        "retry_stop": CycleOutcome.STOPPED,
+                        "hold": CycleOutcome.STOPPED,
+                    }.get(drained)
+                    if outcome is None:
+                        raise NativeCycleError("Invalid sync drain outcome")
+                    if action == CycleAction.DRAIN_INITIAL and outcome != CycleOutcome.STOPPED:
+                        status = self.store.status()
+                        if (
+                            status["unassigned_messages"]
+                            and status["segments"] >= self.builder.max_active
+                        ):
+                            flags |= 1
+                        if self.store.get_setting(cold_archive.PLAN):
+                            flags |= 2
+                elif action in (
+                    CycleAction.MERGE_QUOTA,
+                    CycleAction.MERGE_CAPACITY,
+                    CycleAction.BUILD_ENQUEUE,
+                ):
+                    try:
+                        self._emit_progress("prepare")
+                        if action == CycleAction.BUILD_ENQUEUE:
+                            self.builder.build()
+                        else:
+                            self.builder.merge_oldest(
+                                include_open=action == CycleAction.MERGE_QUOTA
+                            )
+                        self._enqueue()
+                    except OutboundSnapshotConflict as exc:
+                        _record_outbound_conflict(result, exc)
+                        break
+                    except CapacityError as exc:
+                        result["blocked"].append({"reason": "CapacityError", "detail": str(exc)})
+                        break
+                elif action in (CycleAction.FINISH, CycleAction.REPORT_QUOTA_FINISH):
+                    if action == CycleAction.REPORT_QUOTA_FINISH:
+                        result["blocked"].append(
+                            {
+                                "reason": "SourceQuota",
+                                "detail": "Another merge is needed; retry sync",
+                            }
+                        )
+                    break
+                else:
+                    raise NativeCycleError("Unexpected sync cycle action")
+        except NativeCycleError:
+            # A driver selected for this invocation is never replaced by
+            # compatibility code after an uncertain transition.
+            result["blocked"].append({"reason": "SnapshotError"})
+            result["status"] = self.store.status()
+            result["status"]["sync_status"] = "pending"
+            return result
+        result["status"] = self.store.status()
+        if self._native_failure_hold is not None:
+            result["status"]["sync_status"] = "pending"
+        return result
+
     async def _run_with_activity(self) -> dict:
         result = {"completed": 0, "deferred": 0, "blocked": []}
         if self._native_failure_hold is not None:
@@ -2596,6 +3632,15 @@ class SyncEngine:
             result["status"] = self.store.status()
             return result
         self.docs_write_payload_bytes = 0
+        if (
+            self.docs_client is None
+            and type(self.builder) is SegmentBuilder
+            and current_archive_lock_fd(self.store.path) is not None
+            and not self.store.get_setting(DOCS_SETTING)
+        ):
+            cycle = open_native_cycle()
+            if cycle is not None:
+                return await self._run_native_cycle(cycle, result)
         hybrid = self.docs_client is not None and self.store.get_setting(cold_archive.ENABLED)
         if needs_local_preparation(self.store):
             if hybrid:
@@ -2604,22 +3649,7 @@ class SyncEngine:
         else:
             self._emit_progress("prepare")
         try:
-            prewarmer = self._fresh_outbound_prewarmer
-            worker = (
-                prewarmer(self.store, require_inventory=True)
-                if prewarmer is not None
-                and self.docs_client is None
-                and type(self.builder) is SegmentBuilder
-                else None
-            )
-            with worker if worker is not None else nullcontext():
-                with reconcile_timing(automatic=self._automatic):
-                    self._emit_progress("reconcile")
-                    result["blocked"].extend(await self._reconcile_mapped_sources())
-                    if worker is None:
-                        self._enqueue()
-                    else:
-                        self._enqueue(prewarmed_writer=worker)
+            await self._reconcile_and_enqueue(result)
         except OutboundSnapshotConflict as exc:
             _record_outbound_conflict(result, exc)
             result["status"] = self.store.status()

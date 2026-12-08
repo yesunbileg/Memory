@@ -1,12 +1,16 @@
 // Persists a provider-readiness observation already obtained by the locked
 // publisher. No provider awaits, callbacks, or remote mutations here.
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, time::Duration};
 
-use rusqlite::{OptionalExtension, params};
+use memory_rust_catalog::outbound_receipts::{attest_source, known_policy};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::finish_cleanup_wire::{owner_transaction, read_request};
+use super::append_fresh_wire::{open_gate, pipe_votes};
+use super::finish_cleanup_wire::{
+    open_scoped_owner, owner_transaction, read_request, scoped_owner_transaction,
+};
 
 #[path = "../../native_sync_recovery/resume_ambiguous.rs"]
 mod resume_ambiguous;
@@ -37,22 +41,28 @@ struct Request {
     masking_policy: i64,
     #[serde(default)]
     resume: Option<ResumeProof>,
+    #[serde(default)]
+    binding: Option<[Option<String>; 5]>,
 }
 
 fn transition(
     input: &Request,
     checkpoint_only: bool,
     adopted_notebook: Option<&str>,
+    scoped: Option<(&mut Connection, &mut dyn FnMut(&Transaction<'_>) -> Option<bool>)>,
 ) -> Option<&'static str> {
     let observed = f64::from_bits(input.observed_bits);
     let deadline = f64::from_bits(input.retry_bits);
-    if input.version != (if input.resume.is_some() { 2 } else { 1 })
+    if !matches!(
+        (input.version, input.resume.is_some(), input.binding.is_some(), adopted_notebook),
+        (1, false, false, _) | (2, true, false, None) | (3 | 4, false, true, None)
+    )
         || (input.resume.is_some() && (checkpoint_only || adopted_notebook.is_some()
             || input.masking_policy != 3 || input.old_sources != "[]"
             || input.mapped_source.is_some() || input.prior_sources.is_none()))
         || input.job_id < 1
         || input.revision < 1
-        || input.masking_policy < 1
+        || !known_policy(input.masking_policy)
         || input.source.is_empty()
         || input.title.is_empty()
         || input.attempts < 0
@@ -71,11 +81,45 @@ fn transition(
                 | ("processing", Some("finalize_uncertain"), false)
                 | ("processing", Some("readiness"), true)
         ))
+        || (input.version == 4) != scoped.is_some()
     {
         return None;
     }
 
-    owner_transaction(&input.archive, input.device, input.inode, |tx| {
+    let (conn, mut guard) = match scoped {
+        Some((conn, guard)) => (Some(conn), Some(guard)),
+        None => (None, None),
+    };
+    let operation = |tx: &Transaction<'_>| {
+        if let Some(guard) = guard.as_deref_mut() {
+            if !guard(tx)? {
+                return Some(false);
+            }
+        }
+        if let Some(binding) = &input.binding {
+            for (key, expected) in [
+                "notebook_id",
+                "archive_instance_id",
+                "notebook_identity",
+                "storage_path",
+                "docs_web_session",
+            ]
+            .into_iter()
+            .zip(binding)
+            {
+                let observed: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM main.settings WHERE key=?1",
+                        [key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()?;
+                if &observed != expected {
+                    return Some(false);
+                }
+            }
+        }
         let tagged: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.checkpoints
               WHERE key='markdown-attempt-binding:'||?1)",
@@ -199,12 +243,9 @@ fn transition(
                 [input.job_id],
             ).ok()? == 1);
         }
-        if tx.execute(
-            "INSERT OR REPLACE INTO main.source_receipts
-             (source_id,segment_id,revision,masking_policy,sha256,verified_at,remote_state)
-             VALUES(?,?,?,?,?,?,'ready')",
-            params![input.source, input.segment, input.revision, input.masking_policy, sha, observed],
-        ).ok()? != 1
+        if !attest_source(
+            tx, &input.source, &input.segment, input.revision, input.masking_policy, &sha, observed,
+        ).ok()?
             || tx.execute(
                 "INSERT OR REPLACE INTO main.source_map(segment_id,source_id,revision) VALUES(?,?,?)",
                 params![input.segment, input.source, input.revision],
@@ -218,7 +259,12 @@ fn transition(
             return None;
         }
         Some(true)
-    })
+    };
+    if let Some(conn) = conn {
+        scoped_owner_transaction(conn, &input.archive, input.device, input.inode, operation)
+    } else {
+        owner_transaction(&input.archive, input.device, input.inode, operation)
+    }
 }
 
 pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
@@ -226,20 +272,68 @@ pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
     let status =
         if input.resume.is_none() && input.status == "processing"
             && input.failure_phase.as_deref() == Some("readiness") {
-            match transition(&input, true, None)? {
+            match transition(&input, true, None, None)? {
                 "committed" => {
                     input.status = "ready".to_owned();
                     input.failure_phase = None;
                     input.error = None;
-                    transition(&input, false, None)?
+                    transition(&input, false, None, None)?
                 }
                 conflict => conflict,
             }
         } else {
-            transition(&input, false, None)?
+            transition(&input, false, None, None)?
         };
     writeln!(output, "{{\"status\":\"{status}\",\"version\":1}}").ok()?;
     output.flush().ok()
+}
+
+pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()> {
+    let mut input: Request = read_request(fd, "/memfd:memory-link-ready (deleted)")?;
+    if input.version != 4 {
+        return None;
+    }
+    let gate = pipe_votes(open_gate(gate)?)?;
+    let mut db = open_scoped_owner(&input.archive, input.device, input.inode)?;
+    let mut start = None;
+    let current = |tx: &Transaction<'_>| {
+        tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0)).ok()
+    };
+    let checkpoint = input.status == "processing"
+        && input.failure_phase.as_deref() == Some("readiness");
+    let first = transition(&input, checkpoint, None, Some((&mut db, &mut |tx| {
+        start = Some(current(tx)?);
+        out.write_all(b"P").ok()?;
+        out.flush().ok()?;
+        Some(gate.recv_timeout(Duration::from_secs(1)).ok()? == b'C')
+    })))?;
+    if first != "committed" {
+        return None;
+    }
+    if checkpoint {
+        // Keep the separately durable ready checkpoint, without accepting
+        // provider readiness on a different connection generation at linkage.
+        input.status = "ready".to_owned();
+        input.failure_phase = None;
+        input.error = None;
+        let status = transition(&input, false, None, Some((&mut db, &mut |tx| {
+            Some(Some(current(tx)?) == start)
+        })))?;
+        if status != "committed" {
+            return None;
+        }
+    }
+    out.write_all(b"K").ok()?;
+    out.flush().ok()?;
+    if gate.recv_timeout(Duration::from_secs(1)).ok()? != b'F' {
+        return None;
+    }
+    let generation: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0)).ok()?;
+    if start != Some(generation) {
+        return None;
+    }
+    out.write_all(b"A").ok()?;
+    out.flush().ok()
 }
 
 pub(super) fn adopt_followup(
@@ -251,7 +345,7 @@ pub(super) fn adopt_followup(
     notebook_sha: &str,
 ) -> Option<&'static str> {
     let input: Request = read_request(fd, "/memfd:memory-link-ready (deleted)")?;
-    if input.resume.is_some() || input.archive != archive
+    if input.version != 1 || input.resume.is_some() || input.archive != archive
         || (input.device, input.inode) != identity
         || input.job_id != job_id
         || input.source != source
@@ -260,5 +354,5 @@ pub(super) fn adopt_followup(
     {
         return None;
     }
-    transition(&input, false, Some(notebook_sha))
+    transition(&input, false, Some(notebook_sha), None)
 }

@@ -1,14 +1,18 @@
 // Persist an already observed Markdown failure; never contact a provider.
 // Caller must retain its sync lock, refresh the row after any provider cleanup,
 // and treat conflict or missing receipt as a hold, not a new send or replay.
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, time::Duration};
 
 use memory_rust_catalog::sync_queue::{Retry, retry};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
-use super::finish_cleanup_wire::{owner_transaction, read_request};
+use super::append_fresh_wire::{open_gate, pipe_votes};
+use super::finish_cleanup_wire::{
+    open_scoped_owner, owner_transaction, read_request, scoped_owner_transaction,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +49,10 @@ struct ObservedRequest {
     exception_class: ExceptionClass,
     original_attempts: i64,
     expected_action: String,
+    #[serde(default)]
+    binding: Option<[Option<String>; 5]>,
+    #[serde(default)]
+    snapshot_sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -136,9 +144,110 @@ fn plan(r: &Request) -> Option<(Retry, &'static str)> {
     retry_plan(r, action)
 }
 
+fn prior_excludes_registered_source(r: &Request) -> bool {
+    matches!(
+        r.prior_sources.as_deref().and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok()),
+        Some(ids) if !ids.iter().any(|id| Some(id) == r.source.as_ref())
+    )
+}
+
+fn bounded_prior_inventory(r: &Request) -> bool {
+    let Some(ids) = r
+        .prior_sources
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+    else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    ids.len() <= 50 && ids.iter().all(|id| !id.is_empty() && seen.insert(id))
+}
+
 fn plan_observed(r: &ObservedRequest) -> Option<(Retry, &'static str)> {
-    if r.version != 2 || r.original_attempts != r.witness.attempts || !admitted(&r.witness.kind) {
+    if !matches!(
+        (r.version, r.binding.as_ref()),
+        (2, None) | (3..=8, Some(_))
+    ) || r.original_attempts != r.witness.attempts
+        || !admitted(&r.witness.kind)
+        || matches!(r.version, 6..=8) != r.snapshot_sha.is_some()
+        || r.snapshot_sha.as_ref().is_some_and(|sha| {
+            sha.len() != 64
+                || !sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+    {
         return None;
+    }
+    if let Some(binding) = &r.binding {
+        if binding[0].as_ref().is_none_or(String::is_empty)
+            || binding[1].as_ref().is_none_or(String::is_empty)
+            || binding[4].is_some()
+            || (r.version < 6 && r.witness.source.as_ref().is_none_or(String::is_empty))
+            || !matches!(&r.exception_class, ExceptionClass::Ordinary)
+            || !matches!(
+                r.witness.kind.as_str(),
+                "timeout"
+                    | "not_ready"
+                    | "remote_missing"
+                    | "UploadUncertain"
+                    | "TimeoutError"
+                    | "network_error"
+                    | "ConnectionError"
+                    | "rate_limited"
+                    | "auth_required"
+            )
+            || !matches!(serde_json::from_str::<Vec<String>>(&r.witness.old_sources), Ok(ids) if ids.is_empty())
+        {
+            return None;
+        }
+    }
+    match r.version {
+        3 if r.witness.stage != "cleanup"
+            || r.witness.failure_phase.is_some()
+            || matches!(
+                r.witness.kind.as_str(),
+                "not_ready" | "remote_missing" | "UploadUncertain"
+            ) =>
+        {
+            return None;
+        }
+        4 if r.witness.stage != "processing"
+            || r.witness.failure_phase.as_deref() != Some("readiness")
+            || matches!(
+                r.witness.kind.as_str(),
+                "TimeoutError" | "ConnectionError" | "remote_missing" | "UploadUncertain"
+            )
+            || !prior_excludes_registered_source(&r.witness) =>
+        {
+            return None;
+        }
+        5 if r.witness.stage != "ready"
+            || r.witness.failure_phase.is_some()
+            || r.witness.kind != "remote_missing"
+            || !prior_excludes_registered_source(&r.witness) =>
+        {
+            return None;
+        }
+        6 | 8 if r.witness.stage != "uncertain"
+            || r.witness.source.is_some()
+            || r.witness.failure_phase.is_some()
+            || r.witness.kind != "UploadUncertain"
+            || !bounded_prior_inventory(&r.witness) =>
+        {
+            return None;
+        }
+        7 if !matches!(r.witness.stage.as_str(), "pending" | "blocked")
+            || r.witness.source.is_some()
+            || r.witness.prior_sources.is_some()
+            || r.witness.failure_phase.is_some()
+            || r.witness.old_sources != "[]"
+            || !matches!(r.witness.kind.as_str(), "timeout" | "TimeoutError" | "network_error"
+                | "ConnectionError" | "rate_limited" | "auth_required") =>
+        {
+            return None;
+        }
+        _ => {}
     }
     // Python checks the actual exception class for SourceQuota, not the
     // normalized diagnostic. Auth is code-based after cleanup. The caller
@@ -210,13 +319,36 @@ fn apply(tx: &Transaction<'_>, r: &Request, next: Retry) -> Option<bool> {
     Some(changed == 1)
 }
 
+fn registered_readiness(tx: &Transaction<'_>, r: &Request) -> Option<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.registered_sources WHERE source_id=?3)
+         AND EXISTS(SELECT 1 FROM main.segments s JOIN main.outbound_revisions o
+           ON o.segment_id=s.id AND o.revision=s.revision
+           WHERE s.id=?1 AND s.revision=?2 AND s.state IN ('open','sealed') AND o.masking_policy=3)
+         AND NOT EXISTS(SELECT 1 FROM main.source_map WHERE source_id=?3 OR segment_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM main.source_receipts WHERE source_id=?3)
+         AND NOT EXISTS(SELECT 1 FROM main.sync_jobs WHERE new_source_id=?3 AND id!=?4)
+         AND NOT EXISTS(SELECT 1 FROM main.checkpoints
+            WHERE key IN ('markdown-attempt-binding:'||?4, 'source-adoption:'||?3,
+                          'docs-link-ownership:'||?3))",
+        params![r.segment, r.revision, r.source, r.id],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
 pub(super) fn run(fd: &str, mut out: impl Write) -> Option<()> {
     let packet: Packet = read_request(fd, "/memfd:memory-failure-journal (deleted)")?;
-    let (r, (next, action), version) = match &packet {
-        Packet::Legacy(r) => (r, plan(r)?, 1),
-        Packet::Observed(r) => (&r.witness, plan_observed(r)?, 2),
+    let (r, (next, action), version, binding) = match &packet {
+        Packet::Legacy(r) => (r, plan(r)?, 1, None),
+        Packet::Observed(r) => (&r.witness, plan_observed(r)?, r.version, r.binding.as_ref()),
     };
-    let status = owner_transaction(&r.archive, r.device, r.inode, |tx| apply(tx, r, next))?;
+    if matches!(version, 7 | 8) {
+        return None; // Requires the causally fenced two-vote writer below.
+    }
+    let status = owner_transaction(&r.archive, r.device, r.inode, |tx| {
+        apply_packet(tx, &packet, r, next, version, binding)
+    })?;
     let reply = if status == "committed" {
         json!({
             "version": version, "status": status, "action": action,
@@ -226,6 +358,129 @@ pub(super) fn run(fd: &str, mut out: impl Write) -> Option<()> {
         json!({"version": version, "status": status})
     };
     writeln!(out, "{reply}").ok()?;
+    out.flush().ok()
+}
+
+fn apply_packet(
+    tx: &Transaction<'_>, packet: &Packet, r: &Request, next: Retry,
+    version: u8, binding: Option<&[Option<String>; 5]>,
+) -> Option<bool> {
+    if let Some(binding) = binding {
+        for (key, expected) in [
+            "notebook_id",
+            "archive_instance_id",
+            "notebook_identity",
+            "storage_path",
+            "docs_web_session",
+        ]
+        .into_iter()
+        .zip(binding)
+        {
+            let actual: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM main.settings WHERE key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()?;
+            if &actual != expected {
+                return Some(false);
+            }
+        }
+        let matching: bool = if matches!(version, 6..=8) {
+            let Packet::Observed(observed) = packet else {
+                return None;
+            };
+            let digest = observed.snapshot_sha.as_ref()?;
+            let raw: Option<Vec<u8>> = tx.query_row(
+                "SELECT o.snapshot FROM main.segments s JOIN main.outbound_revisions o
+                     ON o.segment_id=s.id AND o.revision=s.revision
+                 WHERE s.id=?1 AND s.revision=?2 AND s.state IN ('open','sealed')
+                     AND o.masking_policy=3 AND o.sha256=?5
+                     AND printf('%s-r%d-%s.md',s.id,s.revision,substr(o.sha256,1,16))=?4
+                     AND NOT EXISTS(SELECT 1 FROM main.source_map WHERE segment_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM main.source_receipts WHERE segment_id=?1)
+                     AND NOT EXISTS(SELECT 1 FROM main.checkpoints WHERE key='markdown-attempt-binding:'||?3)
+                     AND (?6!=7 OR (
+                       NOT EXISTS(SELECT 1 FROM main.sync_jobs j WHERE j.segment_id=s.id
+                          AND (j.stage IN ('missing','uploading','uncertain','registered','processing','ready','cleanup')
+                               OR j.new_source_id IS NOT NULL OR j.prior_source_ids IS NOT NULL
+                               OR j.old_source_ids!='[]' OR j.failure_phase IS NOT NULL))
+                       AND NOT EXISTS(SELECT 1 FROM main.sync_jobs j JOIN main.checkpoints c
+                          ON c.key IN ('markdown-attempt-binding:'||j.id,'markdown-upload-name:'||j.id)
+                          WHERE j.segment_id=s.id)
+                       AND NOT EXISTS(SELECT 1 FROM main.segment_parents WHERE segment_id=s.id)
+                       AND NOT EXISTS(SELECT 1 FROM main.segment_messages sm
+                          JOIN main.messages m ON m.id=sm.message_id
+                          JOIN main.conversations c ON c.id=m.conversation_id
+                          WHERE sm.segment_id=s.id AND c.platform='chatgpt'
+                            AND substr(c.external_id,1,4)='dot:')
+                       AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table'
+                          AND name IN ('google_docs_parts','google_docs_publications'))
+                       AND NOT EXISTS(SELECT 1 FROM main.checkpoints WHERE key>='docs-' AND key<'docs.')
+                       AND NOT EXISTS(SELECT 1 FROM main.sync_jobs WHERE failure_phase='google_docs_cutover')
+                     ))",
+                params![r.segment, r.revision, r.id, r.title, digest, version], |row| row.get(0),
+            ).optional().ok()?;
+            raw.is_some_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == *digest)
+        } else if version >= 4 {
+            registered_readiness(tx, r)?
+        } else {
+            tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.source_map m
+               JOIN main.source_receipts r USING(source_id, segment_id, revision)
+               JOIN main.outbound_revisions o USING(segment_id, revision)
+               JOIN main.segments s ON s.id=m.segment_id AND s.revision=m.revision
+               WHERE m.segment_id=?1 AND m.revision=?2 AND m.source_id=?3
+               AND s.state IN ('open','sealed') AND r.remote_state='ready'
+               AND r.masking_policy=3 AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256)
+               AND NOT EXISTS(SELECT 1 FROM main.checkpoints
+                 WHERE key IN ('markdown-attempt-binding:'||?4, 'source-adoption:'||?3,
+                               'docs-link-ownership:'||?3))",
+            params![r.segment, r.revision, r.source, r.id], |row| row.get(0),
+        ).ok()?
+        };
+        if !matching {
+            return Some(false);
+        }
+    }
+    apply(tx, r, next)
+}
+
+pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()> {
+    let packet: Packet = read_request(fd, "/memfd:memory-failure-journal (deleted)")?;
+    let Packet::Observed(observed) = &packet else { return None };
+    if !matches!(observed.version, 7 | 8) {
+        return None;
+    }
+    let (next, _) = plan_observed(observed)?;
+    let r = &observed.witness;
+    let gate = pipe_votes(open_gate(gate)?)?;
+    let mut db = open_scoped_owner(&r.archive, r.device, r.inode)?;
+    let mut start = None;
+    let status = scoped_owner_transaction(&mut db, &r.archive, r.device, r.inode, |tx| {
+        start = Some(tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0)).ok()?);
+        out.write_all(b"P").ok()?;
+        out.flush().ok()?;
+        if gate.recv_timeout(Duration::from_secs(1)).ok()? != b'C' {
+            return None;
+        }
+        apply_packet(tx, &packet, r, next, observed.version, observed.binding.as_ref())
+    })?;
+    if status != "committed" {
+        return None;
+    }
+    out.write_all(b"K").ok()?;
+    out.flush().ok()?;
+    if gate.recv_timeout(Duration::from_secs(1)).ok()? != b'F' {
+        return None;
+    }
+    let generation: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0)).ok()?;
+    if start != Some(generation) {
+        return None;
+    }
+    out.write_all(b"A").ok()?;
     out.flush().ok()
 }
 

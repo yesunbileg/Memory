@@ -100,9 +100,23 @@ async def test_cleanup_owned_handoff_never_repeats_or_falls_back(tmp_path, monke
             )
 
     def dispatch(argv, **kwargs):
-        assert argv[:2] == [str(helper), "--finish-sync-cleanup"]
+        if argv[1:] == ["--cleanup-detach-capability-v4"]:
+            binary_fd, = kwargs["pass_fds"]
+            assert argv[0] == f"/proc/self/fd/{binary_fd}"
+            selected, installed = os.fstat(binary_fd), helper.stat()
+            assert (selected.st_dev, selected.st_ino) == (installed.st_dev, installed.st_ino)
+            return original(argv, **kwargs)
+        assert len(argv) == 3 and argv[1] == "--finish-sync-cleanup"
         fd = int(argv[2])
-        assert kwargs["pass_fds"] == (fd,)
+        if argv[0] == str(helper):
+            assert kwargs["pass_fds"] == (fd,)
+        else:
+            binary_fd, = (item for item in kwargs["pass_fds"] if item != fd)
+            assert argv[0] == f"/proc/self/fd/{binary_fd}"
+            assert kwargs["pass_fds"] == (fd, binary_fd)
+            selected = os.fstat(binary_fd)
+            installed = helper.stat()
+            assert (selected.st_dev, selected.st_ino) == (installed.st_dev, installed.st_ino)
         owner_fd = kwargs["inherited_stdin"]
         assert owner_fd == current_archive_lock_fd(archive)
         opened = os.fstat(owner_fd)

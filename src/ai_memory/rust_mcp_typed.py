@@ -96,7 +96,7 @@ class _Channel:
             await self.loop.sock_sendall(self.connection, packet)
 
 
-async def serve_typed(server, channel):
+async def serve_typed(server, channel, *, startup_extra=None):
     from importlib.metadata import PackageNotFoundError, version
 
     from mcp import types
@@ -136,15 +136,22 @@ async def serve_typed(server, channel):
             request not in server.request_handlers
             for request in (types.GetTaskRequest, types.GetTaskPayloadRequest, types.CancelTaskRequest)
         )
+        set_level_request = getattr(types, "SetLevelRequest", None)
+        native_logging_set_level = (
+            pinned_sdk and set_level_request is not None
+            and set_level_request not in server.request_handlers
+        )
         connection.setblocking(False)
         wire = _Channel(connection)
         async with server.lifespan(server):
             await wire.write(
                 wire.encode(
                     {
+                        **(startup_extra or {}),
                         "version": 2,
                         "native_tasks_list": native_tasks_list,
                         "native_task_id_controls": native_task_id_controls,
+                        "native_logging_set_level": native_logging_set_level,
                         "initialize": init,
                         "tool_list": tools.model_dump(
                             mode="json", by_alias=True, exclude_none=True
@@ -153,7 +160,7 @@ async def serve_typed(server, channel):
                 )
             )
 
-            if os.environ.get("AI_MEMORY_TRACE") == "1":
+            if startup_extra is None and os.environ.get("AI_MEMORY_TRACE") == "1":
                 print('{"stage":"rust_typed_stdio_ready"}', file=sys.stderr, flush=True)
             replies = asyncio.Queue(maxsize=_MAX_ACTIVE * 2)
             large_replies = {}
@@ -317,7 +324,8 @@ async def serve_typed(server, channel):
                                 valid = True
                             await enqueue(wire.encode({"token": token, "valid_request": valid}))
                         elif (
-                            packet.get("op") == "call"
+                            startup_extra is None
+                            and packet.get("op") == "call"
                             and packet.keys() == {"op", "token", "name", "arguments"}
                             and type(packet["name"]) is str
                             and type(packet["arguments"]) is dict

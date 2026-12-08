@@ -2,7 +2,21 @@ const fs = require("node:fs");
 const readline = require("node:readline");
 const vm = require("node:vm");
 
-const [playwright, brave, storage] = process.argv.slice(2);
+const [playwright, brave, storage, channel] = process.argv.slice(2);
+const correlated = channel === "--correlated-v1";
+const resultPrefix = "AI_MEMORY_DOCS_RESULT=";
+
+function operation(line) {
+  if (!correlated) return {path: line};
+  const frame = JSON.parse(line);
+  if (!frame || typeof frame !== "object" || Array.isArray(frame)
+      || Object.keys(frame).length !== 2 || typeof frame.id !== "string"
+      || !/^[0-9a-f]{48}$/.test(frame.id)
+      || typeof frame.path !== "string" || !frame.path.startsWith("/")) {
+    throw Error("Invalid local worker request");
+  }
+  return frame;
+}
 
 async function run() {
   let cookies, authuser;
@@ -31,12 +45,13 @@ async function run() {
     const context = await browser.newContext({ storageState: { cookies, origins: [] } });
     const state = Object.create(null);
     state.memoryGoogleAuthuser = authuser;
-    process.stdout.write("ready\n");
-    for await (const path of input) {
+    process.stdout.write(correlated ? "ready-correlated-v1\n" : "ready\n");
+    for await (const line of input) {
+      const {id, path} = operation(line);
       let output;
       try {
         const log = (line) => {
-          if (typeof line === "string" && line.startsWith("AI_MEMORY_DOCS_RESULT=")) output = line;
+          if (typeof line === "string" && line.startsWith(resultPrefix)) output = line;
         };
         const code = fs.readFileSync(path, "utf8");
         await new vm.Script("(async () => {\n" + code + "\n})()").runInNewContext({
@@ -51,7 +66,12 @@ async function run() {
       } catch {
         output = undefined;
       }
-      process.stdout.write((output ?? "AI_MEMORY_DOCS_RESULT={}") + "\n");
+      if (!correlated) {
+        process.stdout.write((output ?? resultPrefix + "{}") + "\n");
+      } else {
+        const result = output === undefined ? {} : JSON.parse(output.slice(resultPrefix.length));
+        process.stdout.write(JSON.stringify({id, result}) + "\n");
+      }
     }
   } finally {
     input.close();

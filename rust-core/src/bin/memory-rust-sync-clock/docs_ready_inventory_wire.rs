@@ -38,7 +38,7 @@ struct Request {
 fn valid(input: &Request) -> Option<()> {
     let observed = f64::from_bits(input.observed_bits);
     if input.version != 1
-        || input.masking_policy != 3
+        || !matches!(input.masking_policy, 3 | 4)
         || !observed.is_finite()
         || observed <= 0.0
         || !(1..=50).contains(&input.rows.len())

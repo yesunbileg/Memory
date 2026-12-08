@@ -112,13 +112,36 @@ fn pgpass_span(line: &str) -> Option<Range<usize>> {
 /// advisory scans, return every lexical match, including exempt values.
 /// Unsupported contextual casefold or size refuses the entire family.
 pub(crate) fn pgpass_policy_ranges(text: &str) -> Option<Vec<(Range<usize>, bool)>> {
+    applied_policy_ranges(text, pgpass_span)
+}
+
+/// The admitted command family is deliberately ASCII-only. The original
+/// owner retains all other inputs and independently verifies every decision.
+pub(crate) fn command_password_policy_ranges(text: &str) -> Option<Vec<(Range<usize>, bool)>> {
+    if !text.is_ascii() {
+        return None;
+    }
+    // The owner's original case-sensitive hint gate is part of policy 3.
+    if !["curl ", "sqlplus ", "curl\t", "sqlplus\t"]
+        .iter()
+        .any(|hint| text.contains(hint))
+    {
+        return Some(Vec::new());
+    }
+    applied_policy_ranges(text, command_span)
+}
+
+fn applied_policy_ranges(
+    text: &str,
+    matcher: fn(&str) -> Option<Range<usize>>,
+) -> Option<Vec<(Range<usize>, bool)>> {
     if text.len() > super::MAX_INPUT_BYTES {
         return None;
     }
     let mut decisions = Vec::new();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        if let Some(local) = pgpass_span(line) {
+        if let Some(local) = matcher(line) {
             if decisions.len() >= super::MAX_CANDIDATES {
                 return None;
             }

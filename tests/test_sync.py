@@ -303,7 +303,7 @@ async def test_real_49_source_overflow_uses_only_one_spare_slot(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_upload_masks_credentials_and_preserves_the_local_original(tmp_path):
+async def test_upload_preserves_exact_credential_text_and_local_original(tmp_path):
     with Store(tmp_path / "db") as store:
         remote = Remote()
         engine = SyncEngine(store, SegmentBuilder(store), remote, tmp_path / "md")
@@ -319,9 +319,7 @@ async def test_upload_masks_credentials_and_preserves_the_local_original(tmp_pat
         assert not result["blocked"]
         assert len(remote.sources) == 1
         uploaded = next(iter(remote.sources.values()))["text"]
-        expected_redacted = f"password = '{'*' * len(secret_value)}'"
-        assert expected_redacted in uploaded
-        assert secret_value not in uploaded
+        assert secret_text in uploaded
         conversation_id = store.connection.execute(
             "SELECT id FROM conversations WHERE external_id='synthetic-secret'"
         ).fetchone()[0]
@@ -698,7 +696,7 @@ async def test_tampered_pending_snapshot_is_never_uploaded(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage,error", [("pending", None), ("blocked", "SensitiveData")])
 @pytest.mark.parametrize("snapshot_exists", [True, False])
-async def test_legacy_sensitive_pending_snapshot_is_redacted_before_resume(
+async def test_legacy_pending_snapshot_is_reframed_before_raw_publication(
     tmp_path, stage, error, snapshot_exists
 ):
     secret = "password = 'SyntheticPass987654!'"
@@ -732,8 +730,7 @@ async def test_legacy_sensitive_pending_snapshot_is_redacted_before_resume(
         assert not result["blocked"]
         assert len(remote.sources) == 1
         uploaded = next(iter(remote.sources.values()))["text"]
-        assert "SyntheticPass987654!" not in uploaded
-        assert "*" * len("SyntheticPass987654!") in uploaded
+        assert "SyntheticPass987654!" in uploaded
         job = store.connection.execute("SELECT * FROM sync_jobs WHERE id=?", (job_id,)).fetchone()
         assert job["stage"] == "done"
         assert job["title"] != old_title
@@ -788,7 +785,7 @@ async def test_legacy_mapped_raw_source_replaced_but_unproven_copy_never_deleted
         assert "SyntheticPass987654!" in original
         assert remote.sources["legacy-raw"]["text"] == original
         published = [row for sid, row in remote.sources.items() if sid != "legacy-raw"]
-        assert len(published) == 1 and "SyntheticPass987654!" not in published[0]["text"]
+        assert len(published) == 1 and "SyntheticPass987654!" in published[0]["text"]
         assert not [op for op in remote.operations if op[0] == "delete"]
         assert store.connection.execute("SELECT revision FROM segments").fetchone()[0] == 2
         mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
@@ -942,7 +939,7 @@ async def test_legacy_inflight_requires_exact_owned_remote_source(tmp_path, evid
             mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
             assert (
                 mapped != "legacy-raw"
-                and "SyntheticPass987654!" not in remote.sources[mapped]["text"]
+                and "SyntheticPass987654!" in remote.sources[mapped]["text"]
             )
         elif evidence == "verified_local_conflict":
             assert result["completed"] == 0
@@ -1198,7 +1195,8 @@ async def test_stale_raw_source_cleanup_moves_to_current_revision_job(tmp_path, 
             assert not [op for op in remote.operations if op[0] == "delete"]
         mapped = store.connection.execute("SELECT source_id FROM source_map").fetchone()[0]
         assert (
-            mapped != "legacy-raw" and "SyntheticPass987654!" not in remote.sources[mapped]["text"]
+            mapped != "legacy-raw" and "A newer local decision." in remote.sources[mapped]["text"]
+            and "SyntheticPass987654!" not in remote.sources[mapped]["text"]
         )
         jobs = store.connection.execute("SELECT stage FROM sync_jobs ORDER BY id").fetchall()
         assert [r[0] for r in jobs] == ["superseded", "done"]
@@ -1790,7 +1788,7 @@ async def test_sync_does_not_label_replacement_archive_with_open_store_telemetry
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hold_due", [True, False])
-@pytest.mark.parametrize("planner", ["python", "native", "invalid"])
+@pytest.mark.parametrize("planner", ["python", "native", "invalid", "bundled"])
 async def test_new_revision_waits_for_current_policy_uncertain_upload(
     tmp_path, monkeypatch, hold_due, planner
 ):
@@ -1802,7 +1800,17 @@ async def test_new_revision_waits_for_current_policy_uncertain_upload(
     flag = "AI_MEMORY_RUST_SYNC_RETRY_BIN"
     seen = []
     monkeypatch.delenv(flag, raising=False)
-    if planner == "native":
+    if planner == "python":
+        actual = rust_sync_holds.upload_holds
+        monkeypatch.setattr(
+            "ai_memory.sync.upload_holds",
+            lambda roots, edges, **_: actual(roots, edges, native=False),
+        )
+    elif planner == "bundled":
+        helper = rust_sync_holds.rust_live_sync_clock._binary()
+        if not (helper.is_file() and os.access(helper, os.X_OK)):
+            pytest.skip("requires installed native default hold planner")
+    elif planner == "native":
         raw = os.environ.get("AI_MEMORY_RUST_SYNC_TEST_BIN")
         if not raw:
             pytest.skip("Set AI_MEMORY_RUST_SYNC_TEST_BIN to use the real worker")
@@ -1961,7 +1969,13 @@ async def test_unknown_upload_receipt_cannot_adopt_another_locally_claimed_sourc
         assert [operation for operation, _ in provider.operations] == ["upload"]
 
 
-async def test_recheck_local_source_claim_inside_reconciliation_transaction(tmp_path):
+@pytest.mark.parametrize("portable", [False, True])
+async def test_recheck_local_source_claim_inside_reconciliation_transaction(tmp_path, monkeypatch, portable):
+    from ai_memory import sync as sync_module
+
+    if portable:
+        monkeypatch.setattr(sync_module, "open_native_job_router", lambda: None)
+    generation_fenced = sync_module.open_native_job_router() is not None
     path = tmp_path / "archive.sqlite"
     output = tmp_path / "md"
     provider = Remote()
@@ -1981,8 +1995,15 @@ async def test_recheck_local_source_claim_inside_reconciliation_transaction(tmp_
         store.ingest(conversation())
         await SyncEngine(store, SegmentBuilder(store), provider, output).run_once()
         make_retries_due(store)
+        original = store.connection.execute("SELECT * FROM outbound_revisions").fetchall()
         result = await LateClaim(store, SegmentBuilder(store), provider, output).run_once()
-        assert result["completed"] == 0 and result["blocked"][0]["reason"] == "UploadUncertain"
+        # The native generation guard sees the concurrent claimant even
+        # before the portable transaction checks source ownership.
+        reason = "outbound_snapshot_conflict" if generation_fenced else "UploadUncertain"
+        assert result["completed"] == 0 and result["blocked"][0]["reason"] == reason
+        assert store.connection.execute("SELECT * FROM outbound_revisions").fetchall() == original
+        assert store.connection.execute("SELECT count(*) FROM source_map").fetchone()[0] == 0
+        assert store.connection.execute("SELECT count(*) FROM registered_sources").fetchone()[0] == 1
         assert tuple(
             store.connection.execute("SELECT stage,new_source_id FROM sync_jobs").fetchone()
         ) == ("uncertain", None)
@@ -2323,15 +2344,49 @@ async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omission
                 # This is the portable rollback case, even on a native wheel.
                 # Only its linkage call is selected explicitly; the native
                 # cases above must run the real bundled executable instead.
-                def portable_link(_store, _job, *, checkpoint=False, transport=None):
+                from ai_memory.rust_sync_direct_reconciliation import capture_inventory_binding
+
+                journal = (
+                    "SELECT stage,failure_phase,new_source_id,prior_source_ids,"
+                    "attempts,next_attempt,error FROM sync_jobs WHERE id=?"
+                )
+                portable_calls = []
+
+                def portable_link(
+                    _store, _job, *, checkpoint=False, transport=None, resume=None, binding=None
+                ):
                     assert _store is store and not checkpoint and transport is None
+                    assert resume is None
+                    # R53 can arrive here through native readiness with a
+                    # pinned provider binding. Decline only the linkage write,
+                    # not readiness admission or its binding checks.
+                    if binding is not None:
+                        assert binding == capture_inventory_binding(store.connection)[2]
+                    assert _job["new_source_id"] == remote.target
+                    prior = store.connection.execute(journal, (_job["id"],)).fetchone()[:]
+                    assert prior[:4] == ("processing", "finalize_uncertain", remote.target, "[]")
+                    assert remote.sources[remote.target]["ready"] is True
+                    assert [kind for kind, _ in remote.operations] == ["upload", "ready"]
+                    no_linkage(store.connection)
+                    portable_calls.append((_job["id"], _job["segment_id"], _job["revision"], prior))
                     return None
 
                 patch.setattr("ai_memory.sync.link_ready_source", portable_link)
                 attest_source = store.attest_source
 
                 def crash_after_attestation(*args):
+                    assert len(portable_calls) == 1
+                    _, segment, revision, _ = portable_calls[0]
+                    assert args == (remote.target, segment, revision)
                     attest_source(*args)
+                    # Observe the real receipt insert inside the transaction
+                    # before interrupting it. The following restart must see
+                    # neither this receipt nor a source mapping.
+                    assert store.connection.in_transaction
+                    assert store.connection.execute(
+                        "SELECT source_id,segment_id,revision,sha256,remote_state FROM source_receipts"
+                    ).fetchone()[:] == (remote.target, segment, revision, before[1], "ready")
+                    assert not store.connection.execute("SELECT 1 FROM source_map").fetchone()
                     raise InterruptedUpload
 
                 patch.setattr(store, "attest_source", crash_after_attestation)
@@ -2341,6 +2396,14 @@ async def test_ambiguous_tracked_upload_keeps_identity_across_inventory_omission
                 committed_linkage(store.connection, packets[0])
             else:
                 no_linkage(store.connection)
+            if map_crash is True:
+                assert len(portable_calls) == 1
+                job_id, _, _, prior = portable_calls[0]
+                assert store.connection.execute(journal, (job_id,)).fetchone()[:] == prior
+                assert [row[0] for row in store.connection.execute(
+                    "SELECT source_id FROM registered_sources"
+                )] == [remote.target]
+                assert [kind for kind, _ in remote.operations] == ["upload", "ready"]
             if native:
                 assert len(packets) == 1
         remote.invisible = True

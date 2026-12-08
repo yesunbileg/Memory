@@ -19,6 +19,7 @@ from .rust_codex_first import (
     _MAX_WIRE,
     _UNCONFIRMED,
     _pinned_read,
+    _reply,
     _private_dir,
     _scoped_local_hint,
     _wheel_artifact,
@@ -26,7 +27,9 @@ from .rust_codex_first import (
 from .rust_sync_finish_cleanup import _seal_packet
 
 
-def refresh_indexed_child(store, root, source, account, external_id, index, fingerprint, known_ids):
+def refresh_indexed_child(
+    store, root, source, account, external_id, index, fingerprint, known_ids, *, append_from=None,
+):
     """Return (handled, conversation ID); never replay a dispatched uncertain write."""
     started = False
     try:
@@ -77,7 +80,10 @@ def refresh_indexed_child(store, root, source, account, external_id, index, fing
             cleanup.callback(os.close, executable)
             os.fchmod(executable, 0o500)
             wire = json.dumps({
-                "kind": "indexed-directory-refresh", "version": 1,
+                "kind": "indexed-directory-append" if append_from is not None
+                else "indexed-directory-refresh",
+                "version": 1,
+                **({"append_from": append_from} if append_from is not None else {}),
                 "archive": str(archive), "device": identity[0], "inode": identity[1],
                 "archive_id": archive_id,
                 "root": str(root), "source": str(source), "external_id": external_id,
@@ -101,6 +107,19 @@ def refresh_indexed_child(store, root, source, account, external_id, index, fing
             actual = archive.lstat()
             if (actual.st_dev, actual.st_ino) != identity:
                 raise ValueError
+            if append_from is not None:
+                if reply == {"version": 1, "indexed_append": "portable"}:
+                    return False, None
+                if set(reply) != {"version", "indexed_append", "result"} or reply[
+                    "indexed_append"
+                ] != "complete":
+                    raise ValueError
+                verified = _reply(json.dumps({"version": 1, "result": reply["result"]}).encode())
+                from .store import digest
+                cid = "CX-" + digest(["codex", account, external_id])[:16].upper()
+                if verified["conversation_ids"] != [cid] or verified["unchanged"]:
+                    raise ValueError
+                return True, cid
             # Only this explicit native pre-write refusal permits compatibility.
             if reply == {"version": 1, "indexed_refresh": "portable"}:
                 return False, None

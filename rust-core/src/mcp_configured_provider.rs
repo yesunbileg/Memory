@@ -311,6 +311,35 @@ async fn status<O: ArchiveOwner, A: ProviderAdapter>(
     owner.status_payload(notebook).unwrap_or_else(owner_error)
 }
 
+fn no_synced_sources(sync: &str) -> Value {
+    error("no_synced_sources", "No verified sources. Inspect memory_status.", Some(sync))
+}
+
+// Only the read-only configured owner may use this local projection. The
+// existing retrieval branch returns before select when the eligible scope
+// is empty; InstalledSdk::select returns AuthRequired before opening its
+// worker if the explicit storage file is absent. Do not skip live inventory
+// for an authenticated binding, even if it has no eligible sources.
+pub(super) fn offline_empty_result(
+    initial: &BoundSnapshot,
+    request: mcp_input::Request<'_>,
+    project_status: impl FnOnce(Value) -> Result<Value, OwnerError>,
+) -> Result<Value, OwnerError> {
+    if initial.binding.storage_exists || !initial.sources.is_empty()
+        || !valid_scope(&initial.sources) || !valid_sync(&initial.sync_status) {
+        return Err(OwnerError::Unavailable);
+    }
+    match request {
+        mcp_input::Request::Status => {
+            let (code, message) = ProviderError::AuthRequired.public();
+            project_status(json!({"configured": true, "connected": false,
+                "error": error(code, message, None)["error"].clone()}))
+        }
+        mcp_input::Request::Ask(_) | mcp_input::Request::Goals(_) =>
+            Ok(no_synced_sources(&initial.sync_status)),
+    }
+}
+
 async fn retrieve<O: ArchiveOwner, A: ProviderAdapter>(
     owner: &mut O,
     session: &mut Session<'_, A>,
@@ -322,7 +351,7 @@ async fn retrieve<O: ArchiveOwner, A: ProviderAdapter>(
         return owner_error(OwnerError::Unavailable);
     }
     if initial.sources.is_empty() {
-        return error("no_synced_sources", "No verified sources. Inspect memory_status.", Some(sync));
+        return no_synced_sources(sync);
     }
     if let Some(failure) = generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY) { return failure; }
     let selection = session.adapter.select(&initial.binding).await;

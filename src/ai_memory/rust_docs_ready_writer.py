@@ -13,7 +13,8 @@ from pathlib import Path
 
 from ._native_helpers import bundled_helper
 from .notebook import NotebookLMError
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 from .rust_sync_claim_markdown import _dispose, _empty_packet, _fill_packet, _receive
 from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borrow_archive_writer
@@ -223,7 +224,7 @@ def begin_ready_docs_observation(store, lease=None):
 
 
 def _snapshot(db):
-    return [tuple(row) for row in db.execute(_QUERY, (MASKING_POLICY,))]
+    return [tuple(row) for row in db.execute(_QUERY, (OUTBOUND_POLICY,))]
 
 
 def _fail():
@@ -281,7 +282,7 @@ def refresh_ready_docs(store, binding, sources, lease=None, *, observation=None)
             inode=identity[1],
             binding=binding,
             observed_bits=int.from_bytes(struct.pack(">d", observed), "big"),
-            masking_policy=MASKING_POLICY,
+            masking_policy=OUTBOUND_POLICY,
             rows=request_rows,
         ),
         separators=(",", ":"),

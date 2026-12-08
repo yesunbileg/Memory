@@ -186,6 +186,16 @@ fn main() -> ExitCode {
             return code;
         }
     }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "--offline-help-view" {
+        return match help_frame::offline_interactive() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if args.len() == 1 && args[0] == "--help" {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -394,7 +404,7 @@ fn main() -> ExitCode {
     }
     #[cfg(target_os = "linux")]
     if args.len() == 1 && args[0] == "--configured-flow-protocol" {
-        println!("memory-rust-configured-flow 1");
+        println!("memory-rust-configured-flow 2");
         return ExitCode::SUCCESS;
     }
     #[cfg(target_os = "linux")]
@@ -406,7 +416,7 @@ fn main() -> ExitCode {
     if args.len() == 3
         && matches!(
             args[0].to_str(),
-            Some("--configured-connect-v1" | "--configured-flow-v1")
+            Some("--configured-connect-v1" | "--configured-flow-v1" | "--configured-flow-v2")
         )
     {
         let result = args[1]
@@ -414,7 +424,10 @@ fn main() -> ExitCode {
             .zip(args[2].to_str())
             .ok_or("invalid_configured_connect")
             .and_then(|(updates, result)| {
-                configured_connect::run(updates, result, args[0] == "--configured-flow-v1")
+                configured_connect::run(
+                    updates, result, args[0] != "--configured-connect-v1",
+                    args[0] == "--configured-flow-v2",
+                )
             });
         return match result {
             Ok(()) => ExitCode::SUCCESS,

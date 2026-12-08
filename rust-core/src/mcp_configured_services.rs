@@ -1,5 +1,6 @@
 //! Services for a configured MCP ticket; never called on the framing reader.
 use super::{
+    typed_transport::configured_dispatch::{HandlerResult, PublicationGuard},
     configured_archive_owner::{PinnedRenderServices, SqliteArchiveOwner},
     configured_policy3_services::{self, LocalPolicy3Services, Policy3Cancellation},
     configured_provider::{self, Binding, OwnerError, ProviderAdapter, ProviderError},
@@ -150,6 +151,18 @@ pub(super) fn call(
     tool: &str,
     arguments: &Value,
 ) -> Result<Option<Value>, TransportError> {
+    call_inner(archive, default_storage, python, control, tool, arguments, false).map(|(result, _)| result)
+}
+
+fn call_inner(
+    archive: PathBuf,
+    default_storage: PathBuf,
+    python: &Path,
+    control: &RequestControl,
+    tool: &str,
+    arguments: &Value,
+    stdio_citation_refusal: bool,
+) -> Result<(Option<Value>, Option<PublicationGuard>), TransportError> {
     control.check()?;
     let inventory: Observer = observe;
     let (services, mut policy): (PinnedRenderServices<Observer, LocalPolicy3Services>, _) =
@@ -159,6 +172,10 @@ pub(super) fn call(
         .begin_request_with(control.cancellation_probe())
         .map_err(|_| TransportError::Uncertain)?;
     let mut owner = SqliteArchiveOwner::new(archive, default_storage, services);
+    let prove_revision_refusal = stdio_citation_refusal && tool == "memory_ask";
+    if prove_revision_refusal {
+        owner = owner.with_revision_refusal();
+    }
     let mut sdk = InstalledSdk {
         python,
         control,
@@ -166,21 +183,42 @@ pub(super) fn call(
         session: None,
         listed: false,
     };
-    let result = poll_ticket(
+    let mut result = poll_ticket(
         control,
         configured_provider::call_configured(&mut owner, &mut sdk, tool, arguments),
     )?;
     request.finish().map_err(|_| TransportError::Uncertain)?;
-    if result
-        .as_ref()
-        .is_none_or(|value| value.get("error").is_none())
+    // Only the configured citation query changes its refusal envelope. The
+    // owner proved an exact stale/ahead revision in a fenced initial read;
+    // no SDK session was started and no partial sync status is manufactured.
+    if prove_revision_refusal && owner.refused_revision()
+        && result.as_ref().and_then(|v| v.pointer("/error/code")).and_then(Value::as_str) == Some("archive_error")
     {
+        result = Some(serde_json::json!({"error": {
+            "code": "unverified_sources",
+            "message": "The answer could not be verified against the selected revisions and was withheld."
+        }}));
+    }
+    let successful = result.as_ref().is_none_or(|value| value.get("error").is_none());
+    if successful {
         owner
             .verify_result_generation()
             .map_err(|_| TransportError::Uncertain)?;
     }
     control.check()?;
-    Ok(result)
+    let publication: Option<PublicationGuard> = if stdio_citation_refusal && successful && result.is_some() {
+        // Transfer the already-verified owner, not a newly opened connection.
+        // No SDK or privacy worker survives request.finish(). The guard is
+        // consumed exactly once by the public writer or dropped on refusal.
+        let cancelled = control.cancellation_probe();
+        Some(Box::new(move || {
+            if cancelled() { return Err(TransportError::Uncertain); }
+            owner.verify_result_generation().map_err(|_| TransportError::Uncertain)?;
+            if cancelled() { return Err(TransportError::Uncertain); }
+            Ok(())
+        }))
+    } else { None };
+    Ok((result, publication))
 }
 
 // Check the exact configured scope before the typed handshake releases
@@ -203,15 +241,16 @@ pub(super) fn handler(
     trusted_python: PathBuf,
 ) -> Arc<super::typed_transport::configured_dispatch::Handler> {
     Arc::new(move |control, tool, arguments| {
-        let result = call(
+        let (result, publication) = call_inner(
             archive.clone(),
             default_storage.clone(),
             &trusted_python,
             control,
             tool,
             &Value::Object(arguments),
+            true,
         )?;
         let result = result.ok_or(TransportError::Uncertain)?;
-        Ok(super::tool_result(result))
+        Ok(HandlerResult { value: super::tool_result(result), publication })
     })
 }

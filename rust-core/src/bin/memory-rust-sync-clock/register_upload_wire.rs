@@ -2,11 +2,11 @@
 // local claim is committed or Python proves the identical durable registration.
 use std::{io::Write, path::PathBuf};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::finish_cleanup_wire::{owner_transaction, read_request};
+use super::finish_cleanup_wire::{owner_transaction, read_request, scoped_owner_transaction};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +53,14 @@ pub(super) fn valid_id(id: &str) -> bool {
 
 fn register(input: &Request, notebook_sha: Option<&str>,
     attempt_binding: Option<&super::claim_markdown_wire::AttemptBinding>) -> Option<&'static str> {
+    register_with(None, input, notebook_sha, attempt_binding, |_| Some(true))
+}
+
+fn register_with(
+    database: Option<&mut Connection>, input: &Request, notebook_sha: Option<&str>,
+    attempt_binding: Option<&super::claim_markdown_wire::AttemptBinding>,
+    verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
+) -> Option<&'static str> {
     let deadline = f64::from_bits(input.retry_bits);
     let prior: Vec<String> = serde_json::from_str(&input.prior_sources).ok()?;
     let precedents = prior.iter().collect::<std::collections::HashSet<_>>();
@@ -78,7 +86,8 @@ fn register(input: &Request, notebook_sha: Option<&str>,
     {
         return None;
     }
-    owner_transaction(&input.archive, input.device, input.inode, |tx| {
+    let mutate = |tx: &Transaction<'_>| {
+        if !verify(tx)? { return Some(false); }
         let bound = match attempt_binding {
             Some(binding) => binding.matches_claim(input.job_id, &input.segment, input.revision,
                 &input.title, &input.snapshot_sha256)? && binding.current(tx, input.job_id, true)?,
@@ -180,7 +189,42 @@ fn register(input: &Request, notebook_sha: Option<&str>,
             return None;
         }
         Some(true)
-    })
+    };
+    match database {
+        Some(database) => scoped_owner_transaction(
+            database, &input.archive, input.device, input.inode, mutate,
+        ),
+        None => owner_transaction(&input.archive, input.device, input.inode, mutate),
+    }
+}
+
+// The native orchestrator has already admitted the typed claim. Reuse
+// the exact registration transaction; do not invent a second identity gate.
+pub(super) fn register_first_claim(
+    database: &mut Connection,
+    claim: &super::claim_markdown_wire::Claim,
+    source: &str,
+    verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
+) -> Option<&'static str> {
+    register_with(Some(database), &Request {
+        version: 1,
+        archive: claim.archive.clone(),
+        device: claim.device,
+        inode: claim.inode,
+        job_id: claim.job_id,
+        segment: claim.segment.clone(),
+        revision: claim.revision,
+        title: claim.title.clone(),
+        submitted_name: claim.title.clone(),
+        source: source.into(),
+        old_sources: claim.old_sources.clone(),
+        prior_sources: claim.prior_sources.clone(),
+        snapshot_sha256: claim.snapshot_sha256.clone(),
+        masking_policy: claim.masking_policy,
+        attempts: 0,
+        retry_bits: 0f64.to_bits(),
+        error: None,
+    }, Some(&claim.notebook_sha256), None, verify)
 }
 
 pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {

@@ -159,8 +159,32 @@ fn filter_progress_fields(data: &mut serde_json::Map<String, Value>) {
     }
 }
 
+pub(super) fn is_live_child(pid: u32, worker: u32) -> bool {
+    let Some(stat) = File::open(format!("/proc/{pid}/stat")).ok().and_then(read_small) else { return false; };
+    let Some((_, fields)) = stat.rsplit_once(')') else { return false; };
+    let mut fields = fields.split_ascii_whitespace();
+    !matches!(fields.next(), None | Some("Z" | "X"))
+        && fields.next().and_then(|field| field.parse().ok()) == Some(worker)
+}
+
+pub(super) fn worker_owns(path: &Path, archive: (u64,u64), pid: u32) -> Option<()> {
+    let start = process_start(pid)?;
+    let lock_path = companion(path, ".sync.lock");
+    let lock = open_regular(&lock_path)?;
+    let lock_identity = file_identity(&lock)?;
+    owns_lock(pid, &lock)?;
+    (matches_archive(path, archive)
+        && matches_archive(&lock_path, lock_identity)
+        && process_start(pid).as_deref() == Some(start.as_str())).then_some(())
+}
+
 pub(super) fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {
-    let lock = open_regular(&companion(path, ".sync.lock"))?;
+    if !matches_archive(path, archive) {
+        return None;
+    }
+    let lock_path = companion(path, ".sync.lock");
+    let lock = open_regular(&lock_path)?;
+    let lock_identity = file_identity(&lock)?;
     let text = read_small(open_regular(&companion(path, ".sync-progress.json"))?)?;
     let mut data: Value = serde_json::from_str(&text).ok()?;
     if (
@@ -182,8 +206,12 @@ pub(super) fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {
         return None;
     }
     owns_lock(pid, &lock)?;
-    // Restart/PID reuse must not make an earlier sidecar valid.
-    if process_start(pid).as_deref() != Some(start) {
+    // Do not show the old worker's telemetry after either name is rebound.
+    // The prompt still owns that process and can cancel it independently.
+    if process_start(pid).as_deref() != Some(start)
+        || !matches_archive(path, archive)
+        || !matches_archive(&lock_path, lock_identity)
+    {
         return None;
     }
     filter_progress_fields(data.as_object_mut()?);
@@ -301,5 +329,56 @@ pub fn watch(path: &Path) -> Result<(), &'static str> {
             Ok(b'r') => refresh = true,
             _ => refresh = false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, flock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn monitor_withholds_living_workers_sidecar_after_same_name_archive_replacement() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "memory-monitor-test-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("synthetic.sqlite");
+        fs::write(&path, b"synthetic").unwrap();
+        let archive = open_regular(&path).and_then(|f| file_identity(&f)).unwrap();
+        let lock = File::create(companion(&path, ".sync.lock")).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let pid = std::process::id();
+        fs::write(
+            companion(&path, ".sync-progress.json"),
+            serde_json::json!({
+                "archive_device": archive.0,
+                "archive_inode": archive.1,
+                "pid": pid,
+                "process_start": process_start(pid).unwrap(),
+                "phase": "upload",
+                "started_at": 1.0,
+                "updated_at": 2.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let before = activity(&path, archive);
+        fs::rename(&path, folder.join("original.sqlite")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let after = activity(&path, archive);
+        drop(lock);
+        fs::remove_dir_all(folder).unwrap();
+        assert!(before.is_some(), "the original worker owns the named lock");
+        assert!(
+            after.is_none(),
+            "the original worker no longer owns this archive name"
+        );
     }
 }

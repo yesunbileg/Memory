@@ -691,15 +691,27 @@ def test_ordinary_real_launcher_direct_capture_crash_replay_and_bound_fence(tmp_
         "source": "claude-web",
         "conversations": [original, other],
     }
-    for otherwise_supported in (dot, mixed_claude):
-        declined = capture(otherwise_supported)
-        assert (declined.returncode, declined.stdout, declined.stderr) == (75, b"", b"")
-        assert rows(db) == baseline
+    # A proven single-room Dot replay is native on this local-only binding.
+    replay = capture(dot)
+    assert replay.returncode == 0 and not replay.stderr
+    assert json.loads(replay.stdout[4:]) == {
+        "conversations": 1,
+        "created": 0,
+        "updated": 0,
+        "unchanged": 1,
+    }
+    assert rows(db) == baseline
+    assert binding_state() == configured
+
+    declined = capture(mixed_claude)
+    assert (declined.returncode, declined.stdout, declined.stderr) == (75, b"", b"")
+    assert rows(db) == baseline
+    assert binding_state() == configured
 
     next_packet = {**packet, "conversations": [renamed("synthetic-provider-fenced")]}
     with Store(db) as owner:
         owner.set_setting("tui_auto_sync", True)
-    for active_packet in (next_packet, configured_claude):
+    for active_packet in (next_packet, configured_claude, dot):
         active = capture(active_packet)
         assert (active.returncode, active.stdout, active.stderr) == (75, b"", b"")
     assert rows(db) == baseline
@@ -709,7 +721,7 @@ def test_ordinary_real_launcher_direct_capture_crash_replay_and_bound_fence(tmp_
             owner.connection.execute("INSERT INTO registered_sources VALUES ('synthetic-history')")
     existing_state = binding_state()
     assert existing_state[1] == (0, 1, 0, 0)
-    for with_history in (next_packet, configured_claude):
+    for with_history in (next_packet, configured_claude, dot):
         denied = capture(with_history)
         assert (denied.returncode, denied.stdout, denied.stderr) == (75, b"", b"")
     assert binding_state() == existing_state

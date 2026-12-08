@@ -398,6 +398,79 @@ impl SdkTransport {
         Ok(session)
     }
 
+    /// One installed SDK context for the ordinary mapped cleanup run.
+    /// The child cannot upload, delete, select a different source, or open SQLite.
+    pub fn open_cleanup(
+        trusted_python: &Path, notebook: &str, storage: Option<&str>, source: &str,
+        timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        if !trusted_python.is_absolute() || !trusted_python.is_file()
+            || notebook.trim().is_empty() || notebook.contains('\0')
+            || storage.is_some_and(|s| s.is_empty() || s.contains('\0'))
+            || source.is_empty() || source.contains('\0')
+        {
+            return Err(TransportError::Uncertain);
+        }
+        let control = RequestControl::new(timeout)?;
+        let mut command = Command::new(trusted_python);
+        command.args(["-I", "-m", "ai_memory.rust_mcp_provider_worker"])
+            .env_remove("AI_MEMORY_TRACE")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut session = Self::start(command, &control)?;
+        let response = session.call(1, "open_cleanup", json!({
+            "version": 1, "sequence": 1, "op": "open_cleanup",
+            "notebook_id": notebook, "storage_path": storage, "source": source,
+        }))?;
+        if response != Value::Bool(true) {
+            return Err(TransportError::Uncertain);
+        }
+        Ok(session)
+    }
+
+    pub fn cleanup_inventory(&mut self, sequence: u8) -> Result<Value, TransportError> {
+        if !matches!(sequence, 2 | 3) {
+            self.stop();
+            return Err(TransportError::Uncertain);
+        }
+        let result = self.call(sequence, "cleanup_inventory", json!({
+            "version": 1, "sequence": sequence, "op": "cleanup_inventory"
+        }))?;
+        if !result.is_array() {
+            self.stop();
+            return Err(TransportError::Uncertain);
+        }
+        Ok(result)
+    }
+
+    /// The SDK observes the source pinned at open; no source selection on wire.
+    pub fn cleanup_wait(&mut self) -> Result<(), TransportError> {
+        let response = self.call(4, "cleanup_wait", json!({
+            "version": 1, "sequence": 4, "op": "cleanup_wait",
+        }))?;
+        if response == Value::Bool(true) {
+            Ok(())
+        } else {
+            self.stop();
+            Err(TransportError::Uncertain)
+        }
+    }
+
+    pub fn finish_cleanup(&mut self) -> Result<(), TransportError> {
+        let sequence = self.phase + 1;
+        if !matches!(sequence, 3..=5) {
+            self.stop();
+            return Err(TransportError::Uncertain);
+        }
+        let response = self.call(sequence, "close", json!({
+            "version": 1, "sequence": sequence, "op": "close",
+        }))?;
+        if response != Value::Bool(true) {
+            self.stop();
+            return Err(TransportError::Uncertain);
+        }
+        self.finish_child()
+    }
+
     fn start(command: Command, control: &RequestControl) -> Result<Self, TransportError> {
         control.claim_child()?;
         let (send, receive) = mpsc::sync_channel(1);

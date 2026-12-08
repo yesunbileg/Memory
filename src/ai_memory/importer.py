@@ -296,6 +296,41 @@ def _collect_into(store, platform, path, account, legacy_decoder) -> dict:
                 ids.extend(native["conversation_ids"])
                 unchanged_sources += native["unchanged"]
                 continue
+        if (
+            platform == "codex" and independent_files and thread_metadata
+            and file.parent == path and file.suffix == ".jsonl" and checkpoint and known_ids
+        ):
+            from .rust_codex_index_refresh import refresh_indexed_child
+
+            try:
+                observed_ids = json.loads(known_ids[0])
+            except (ValueError, TypeError):
+                observed_ids = None
+            if (
+                isinstance(observed_ids, list) and len(observed_ids) == 1
+                and isinstance(observed_ids[0], str) and observed_ids[0] in thread_metadata
+            ):
+                external_id = observed_ids[0]
+                handled, cid = refresh_indexed_child(
+                    store, path, file, account, external_id, thread_metadata[external_id],
+                    fingerprint, known_ids[0], append_from=checkpoint[0],
+                )
+                if handled:
+                    ids.append(cid)
+                    continue
+                # Do not feed an old stat/metadata observation to the portable
+                # writer if the optional native inspection saw moving inputs.
+                try:
+                    stable = (
+                        _fingerprint(platform, path, file, relative, False) == fingerprint
+                        and codex_thread_metadata(path, external_id).get(external_id)
+                        == thread_metadata[external_id]
+                    )
+                except (OSError, ValueError):
+                    stable = False
+                if not stable:
+                    failures.append(_file_failure(relative, "source_changed"))
+                    continue
         # Keep unconfirmed native writes outside the portable per-file
         # exception handler. Do not retry such a write in this invocation.
         if platform == "opencode" and independent_files and opencode_json:

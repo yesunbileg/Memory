@@ -6,19 +6,20 @@ use std::{
     path::PathBuf,
 };
 
+use memory_rust_catalog::outbound_receipts::{RAW_POLICY, save_raw_outbound, snapshot_sha256};
 use rusqlite::{OptionalExtension, Transaction, params};
 use rustix::{
     fs::{Mode, OFlags, open},
     process::geteuid,
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use super::finish_cleanup_wire::{owner_transaction, read_request};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    policy: i64,
     archive: PathBuf,
     device: u64,
     inode: u64,
@@ -134,26 +135,14 @@ fn commit(tx: &Transaction<'_>, r: &Request, sha: &str) -> Option<bool> {
     if changed != 1 {
         return Some(false);
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO main.outbound_revisions
-         (segment_id,revision,masking_policy,sha256,snapshot) VALUES(?1,?2,3,?3,?4)",
-        params![r.segment, r.revision, sha, r.text.as_bytes()],
-    )
-    .ok()?;
-    let matches: bool = tx
-        .query_row(
-            "SELECT masking_policy=3 AND sha256=?3 AND snapshot=?4 FROM main.outbound_revisions
-         WHERE segment_id=?1 AND revision=?2",
-            params![r.segment, r.revision, sha, r.text.as_bytes()],
-            |row| row.get(0),
-        )
-        .ok()?;
-    Some(matches && staged(r)?)
+    let saved = save_raw_outbound(tx, &r.segment, r.revision, r.text.as_bytes()).ok()?;
+    Some(saved.as_deref() == Some(sha) && staged(r)?)
 }
 
 pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
     let r: Request = read_request(fd, "/memfd:memory-sync-pending-revision (deleted)")?;
-    if r.binding[1].as_ref().is_none_or(String::is_empty)
+    if r.policy != RAW_POLICY
+        || r.binding[1].as_ref().is_none_or(String::is_empty)
         || r.job < 1
         || r.revision < 1
         || r.segment.is_empty()
@@ -171,13 +160,13 @@ pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
     {
         return None;
     }
-    let sha = format!("{:x}", Sha256::digest(r.text.as_bytes()));
+    let sha = snapshot_sha256(r.text.as_bytes());
     if r.title != format!("{}-r{}-{}.md", r.segment, r.revision, &sha[..16])
         || r.old_title != format!("{}-r{}-{}.md", r.segment, r.revision, &r.content_hash[..16])
     {
         return None;
     }
     let status = owner_transaction(&r.archive, r.device, r.inode, |tx| commit(tx, &r, &sha))?;
-    writeln!(output, "memory-sync-pending-revision-v1 {status}").ok()?;
+    writeln!(output, "memory-sync-pending-revision-v2 {status}").ok()?;
     output.flush().ok()
 }

@@ -99,7 +99,7 @@ def _bind(archive, bound):
             con.execute("DELETE FROM settings WHERE key = 'notebook_id'")
 
 
-async def _run(command, archive, home, log, trace=None):
+async def _run(command, archive, home, log, trace=None, *, native_local=False):
     launcher = _offline_args(command, "--db", archive, "mcp")
     if trace:
         launcher = [
@@ -142,8 +142,15 @@ async def _run(command, archive, home, log, trace=None):
             _bind(archive, True)
             configured = await session.call_tool(TOOLS[0])
             unavailable = await session.call_tool(TOOLS[1], {"question": QUESTION})
-            assert configured.structuredContent["notebook"]["configured"]
-            assert unavailable.structuredContent["error"]["code"] == "no_synced_sources"
+            if native_local:
+                # A native MCP session is admitted only to its unconfigured
+                # archive. A different binding cannot add new authority.
+                for result in (configured, unavailable):
+                    assert result.isError
+                    assert result.structuredContent["error"]["code"] == "native_mcp_scope_changed"
+            else:
+                assert configured.structuredContent["notebook"]["configured"]
+                assert unavailable.structuredContent["error"]["code"] == "no_synced_sources"
             _bind(archive, False)
             after_status = await session.call_tool(TOOLS[0])
             assert not after_status.structuredContent["notebook"]["configured"]
@@ -217,13 +224,24 @@ async def test_installed_mcp_native_gate(tmp_path):
     _init(oracle, legacy_home, legacy)
     expected = await _run(oracle, legacy, legacy_home, tmp_path / "legacy.stderr")
 
+    baseline = os.getenv("AI_MEMORY_MCP_BASELINE_RED") == "1"
     # Compare the unmodified installed path to the explicit compatibility
     # oracle as well. This distinguishes a healthy fallback from a broken CLI.
     stock_home = tmp_path / "stock-home"
     stock_home.mkdir(mode=0o700)
     stock = stock_home / "fixture.sqlite"
     _init(oracle, stock_home, stock)
-    assert await _run(native, stock, stock_home, tmp_path / "stock.stderr") == expected
+    stock_result = await _run(
+        native, stock, stock_home, tmp_path / "stock.stderr", native_local=not baseline
+    )
+    if baseline:
+        assert [_mcp_semantic(value) for value in stock_result] == [
+            _mcp_semantic(value) for value in expected
+        ]
+    else:
+        assert [_mcp_semantic(value) for value in stock_result[:7] + stock_result[9:]] == [
+            _mcp_semantic(value) for value in expected[:7] + expected[9:]
+        ]
 
     home = tmp_path / "native-home"
     home.mkdir(mode=0o700)
@@ -241,10 +259,10 @@ async def test_installed_mcp_native_gate(tmp_path):
         == 0
     )
     trace = tmp_path / "native.exec" if has_ptrace else None
-    baseline = os.getenv("AI_MEMORY_MCP_BASELINE_RED") == "1"
     try:
         actual = await _run(
-            candidate / "ai-memory", archive, home, tmp_path / "native.stderr", trace
+            candidate / "ai-memory", archive, home, tmp_path / "native.stderr", trace,
+            native_local=True,
         )
     except Exception:
         if marker.exists():
@@ -258,7 +276,9 @@ async def test_installed_mcp_native_gate(tmp_path):
         raise
     assert not baseline, "baseline native route did not enter compatibility shim"
     assert not marker.exists(), "ordinary ai-memory mcp entered its Python compatibility shim"
-    assert actual == expected
+    assert [_mcp_semantic(value) for value in actual] == [
+        _mcp_semantic(value) for value in stock_result
+    ]
     if trace is None:
         pytest.skip("shim and response parity passed; ptrace denied, no full native proof")
     _assert_native_trace(trace, candidate)
@@ -409,7 +429,8 @@ async def test_mcp_ordinary_local_candidate(tmp_path, warm, installed):
                 with closing(sqlite3.connect(local_db, timeout=3)) as writer, writer:
                     writer.execute("DELETE FROM settings WHERE key='notebook_identity'")
                 _bind(local_db, False)
-                assert await session.call_tool(TOOLS[0]) == status
+                recovered = await session.call_tool(TOOLS[0])
+                assert recovered == status, recovered.structuredContent
                 assert await session.call_tool(TOOLS[1], args) == ask
                 assert await session.call_tool(TOOLS[2], topics) == goals
                 assert await session.list_tools() == tools
@@ -581,3 +602,43 @@ async def test_mcp_native_local_raw_sdk_envelopes(tmp_path):
                 await process.wait()
         all_frames.append(frames)
     assert all(frames == all_frames[0] for frames in all_frames[1:])
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux paired-wheel gate")
+async def test_installed_configured_mcp_refuses_exact_stale_citation(tmp_path):
+    import runpy
+
+    supplied = os.getenv("AI_MEMORY_MCP_LOCAL_PAIRED_BIN")
+    if not supplied:
+        pytest.skip("provide the installed candidate paired wheel bin directory")
+    exe = Path(supplied).resolve(strict=True) / "ai-memory"
+    fixture = (
+        Path(__file__).resolve().parents[1] / "rust-core" / "tests"
+        / "fixtures" / "mcp_configured_exact_citation_stdio.py"
+    )
+    seed = runpy.run_path(str(fixture))["seed"]
+    tmp_path.chmod(0o700)
+    with closing(seed(exe, tmp_path, "current")) as archive_fixture:
+        archive, storage, _ = next(archive_fixture)
+        storage.chmod(0o600)
+        with closing(sqlite3.connect(archive)) as db, db:
+            db.execute("INSERT INTO settings VALUES('storage_path',?)", (json.dumps(str(storage)),))
+        launch = _offline_args(exe, "--db", archive, "mcp")
+        params = StdioServerParameters(
+            command=launch[0], args=launch[1:], env=_clean_env(tmp_path), cwd=tmp_path,
+        )
+        with (tmp_path / "mcp.stderr").open("w+", encoding="utf-8") as log:
+            async with (
+                asyncio.timeout(15),
+                stdio_client(params, errlog=log) as streams,
+                ClientSession(*streams) as session,
+            ):
+                await session.initialize()
+                assert set(tool.name for tool in (await session.list_tools()).tools) == set(TOOLS)
+                with closing(sqlite3.connect(archive)) as db, db:
+                    db.execute("UPDATE segments SET revision=2")
+                result = await session.call_tool("memory_ask", {"question": QUESTION})
+                assert result.isError
+                assert result.structuredContent["error"]["code"] == "unverified_sources"
+                assert set(result.structuredContent) == {"error"}
+                assert json.loads(result.content[0].text) == result.structuredContent

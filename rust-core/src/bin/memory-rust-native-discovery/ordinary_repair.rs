@@ -4,14 +4,6 @@ use rustix::fs::RenameFlags;
 
 const UNSUPPORTED: &str = "repair_unsupported";
 
-fn safe_absolute_word(word: &str) -> bool {
-    Path::new(word).is_absolute()
-        && word.len() <= 4096
-        && word
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-}
-
 fn owned_launcher(dir: &OwnedFd, name: &str) -> R<(String, Stat)> {
     let fd = openat(
         dir,
@@ -48,36 +40,15 @@ fn owned_launcher(dir: &OwnedFd, name: &str) -> R<(String, Stat)> {
     Ok((contents, after))
 }
 
-fn check_generated(old: &str, mode: &str, db: &str, archive: &str, origin: &str) -> R<bool> {
-    let Some(exec) = old.lines().find_map(|line| line.strip_prefix("exec ")) else {
-        return Err(REFUSED);
-    };
-    let mut words = exec.splitn(5, ' ');
-    let helper = words.next().ok_or(REFUSED)?;
-    if words.next() != Some("--ordinary-native-stdio") {
-        return Ok(false);
+// Single-launcher repair must apply the same byte-exact prior-launcher
+// admission as paired repair, including the original Python launcher.
+// Never execute a prior launcher or fall back on unrecognized file bytes.
+fn check_generated(old: &str, discover: bool, registration: &[OsString]) -> R<()> {
+    if ordinary_registration::prior_launcher(registration, discover, old.as_bytes()) {
+        Ok(())
+    } else {
+        Err(REFUSED)
     }
-    if words.next() != Some(mode) {
-        return Err(REFUSED);
-    }
-    let pin = words.next().ok_or(REFUSED)?;
-    let tail = words.next().ok_or(REFUSED)?;
-    let end = tail.split_once(' ').ok_or(REFUSED)?;
-    let python = end.0;
-    if !safe_absolute_word(helper) || !safe_absolute_word(python) {
-        return Ok(false);
-    }
-    if pin.len() != 64
-        || !pin
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(REFUSED);
-    }
-    if ordinary_registration::launcher(helper, mode, pin, python, db, archive, origin) != old {
-        return Err(REFUSED);
-    }
-    Ok(true)
 }
 
 fn alias_state(dir: &OwnedFd, name: &str) -> R<Option<Stat>> {
@@ -131,7 +102,7 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
     if profile.starts_with(&registry) || registry.starts_with(profile.join(HOSTS)) {
         return Err(REFUSED);
     }
-    let plan = ordinary_registration::verified_plan(&[
+    let registration = [
         helper.clone(),
         digest.clone(),
         python.clone(),
@@ -139,8 +110,8 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
         registry.as_os_str().to_owned(),
         extension.clone(),
         archive.as_str().into(),
-    ])
-    .ok_or(REFUSED)?;
+    ];
+    let plan = ordinary_registration::verified_plan(&registration).ok_or(REFUSED)?;
     let hosts = profile.join(HOSTS);
     let registry_dir = open_chain(&registry, false)?.ok_or(REFUSED)?;
     let hosts_dir = open_chain(&hosts, false)?.ok_or(REFUSED)?;
@@ -180,7 +151,6 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
     if owned_alias.is_some() && !permit_owned_alias {
         return Ok(UNSUPPORTED.to_owned());
     }
-    let origin = format!("chrome-extension://{extension_text}/");
     let host = Artifact {
         name: "host",
         contents: &plan.host_launcher,
@@ -192,7 +162,7 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
         mode: 0o700,
     };
     let (old_host, host_stamp) = owned_launcher(&registry_dir, host.name)?;
-    let (old, old_stamp, new, mode, mate) = if owned_alias.is_some() {
+    let (old, old_stamp, new, mate) = if owned_alias.is_some() {
         let (old_discovery, discovery_stamp) = owned_launcher(&registry_dir, discovery.name)?;
         let host_stale = old_host != host.contents;
         let discovery_stale = old_discovery != discovery.contents;
@@ -206,7 +176,6 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
                 old_discovery,
                 discovery_stamp,
                 discovery,
-                "discover",
                 Some((host, host_stamp)),
             )
         } else {
@@ -214,12 +183,11 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
                 old_host,
                 host_stamp,
                 host,
-                "paired",
                 Some((discovery, discovery_stamp)),
             )
         }
     } else {
-        (old_host, host_stamp, host, "paired", None)
+        (old_host, host_stamp, host, None)
     };
     rustix::fs::flock(
         &registry_dir,
@@ -229,10 +197,8 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
     if content_stamp(&registry_dir, PAIR_ACTIVE)?.is_some() {
         return Err(REFUSED);
     }
-    if old != new.contents
-        && !check_generated(&old, mode, db.to_str().ok_or(REFUSED)?, &archive, &origin)?
-    {
-        return Ok(UNSUPPORTED.to_owned());
+    if old != new.contents {
+        check_generated(&old, new.name == "discovery", &registration)?;
     }
     let output = serde_json::json!({
         "connection_file": registry.join(descriptor.name).to_str().ok_or(REFUSED)?,
@@ -333,4 +299,54 @@ pub(in super::super) fn run(args: &[OsString], permit_owned_alias: bool) -> R<St
     staged.files[0].1 = stamp(&old_stamp);
     staged.files[0].2 = old;
     Ok(output)
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn single_repair_admits_exact_legacy_launcher_only_for_its_bound_role() {
+        let archive = "b".repeat(32);
+        let extension = "a".repeat(32);
+        let origin = format!("chrome-extension://{extension}/");
+        let registration: Vec<OsString> = [
+            "/new/helper",
+            &"c".repeat(64),
+            "/new/python",
+            "/private/archive.sqlite",
+            "/private/registry",
+            &extension,
+            &archive,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        for discover in [false, true] {
+            let flag = if discover { "--discover " } else { "" };
+            let old = format!(
+                "#!/bin/sh\nexec '/old install/python' -m ai_memory.native {flag}/private/archive.sqlite {archive} {origin} \"$@\"\n"
+            );
+            assert_eq!(check_generated(&old, discover, &registration), Ok(()));
+            assert_eq!(
+                check_generated(&old, !discover, &registration),
+                Err(REFUSED)
+            );
+            for edited in [
+                format!("{old}# edited\n"),
+                old.replace("/private/archive.sqlite", "/foreign/archive.sqlite"),
+                old.replace(
+                    &origin,
+                    "chrome-extension://pppppppppppppppppppppppppppppppp/",
+                ),
+                old.replace(&archive, &"d".repeat(32)),
+                old.replace("'/old install/python'", "'relative python'"),
+            ] {
+                assert_eq!(
+                    check_generated(&edited, discover, &registration),
+                    Err(REFUSED)
+                );
+            }
+        }
+    }
 }

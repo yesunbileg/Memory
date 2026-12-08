@@ -15,6 +15,15 @@ mod sync_cleanup;
 mod enqueue;
 mod receipt_omission_writer;
 
+#[path = "../../src/sync_cycle.rs"]
+mod sync_cycle;
+
+#[path = "../../src/sync_job.rs"]
+mod sync_job;
+
+#[path = "../../src/sync_readiness.rs"]
+mod sync_readiness;
+
 const ABI: u64 = 0x4d45_4d49_4e56_0001;
 const INVALID: u64 = u64::MAX;
 
@@ -22,6 +31,65 @@ const INVALID: u64 = u64::MAX;
 #[unsafe(no_mangle)]
 pub extern "C" fn memory_inventory_abi_v1() -> u64 {
     ABI
+}
+
+/// Next action for the ordinary plain sync cycle (v1).
+///
+/// No I/O, pointers, or retained state. Invalid ordinals, facts, and transitions
+/// return the common INVALID sentinel rather than granting another effect.
+#[unsafe(no_mangle)]
+pub extern "C" fn memory_inventory_sync_cycle_v1(last: u64, outcome: u64, flags: u64) -> u64 {
+    sync_cycle::step_wire(last, outcome, flags).unwrap_or(INVALID)
+}
+
+/// Entry action for an ordinary sync job (v1).
+///
+/// The low byte selects the action; bit 8 marks finalize uncertainty for a
+/// sourced job. Invalid facts return INVALID. This does not perform any I/O.
+#[unsafe(no_mangle)]
+pub extern "C" fn memory_inventory_sync_job_v1(stage: u64, flags: u64) -> u64 {
+    sync_job::route_wire(stage, flags).unwrap_or(INVALID)
+}
+
+#[test]
+fn ordinary_sync_job_export_uses_common_invalid_sentinel() {
+    let route = memory_inventory_sync_job_v1;
+    assert_eq!(route(0, 0), 1);
+    assert_eq!(route(3, 0), 2);
+    assert_eq!(route(3, 1), 0x103);
+    assert_eq!(route(7, 7), 0);
+    assert_eq!(route(0, 2), INVALID);
+    assert_eq!(route(1, 2), INVALID);
+    assert_eq!(route(1, 4), INVALID);
+    assert_eq!(route(0, 8), INVALID);
+    assert_eq!(route(8, 0), INVALID);
+}
+
+/// Readiness disposition for one ordinary sync job (v1).
+///
+/// Flags carry confirmed registration or exact adoption, persisted ready stage,
+/// and finalize uncertainty. Observation ordinals are absent (0), omitted (1),
+/// present but not ready (2), and present ready (3). The low byte selects the
+/// action; bit 8 requests the portable ready checkpoint only when waiting.
+/// Invalid facts return INVALID. This function never grants a send.
+#[unsafe(no_mangle)]
+pub extern "C" fn memory_inventory_sync_readiness_v1(flags: u64, observed: u64) -> u64 {
+    sync_readiness::route_wire(flags, observed).unwrap_or(INVALID)
+}
+
+#[test]
+fn ordinary_sync_readiness_export_uses_common_invalid_sentinel() {
+    let route = memory_inventory_sync_readiness_v1;
+    assert_eq!(route(0, 0), 0);
+    assert_eq!(route(3, 0), 1);
+    assert_eq!(route(1, 0), 0x102);
+    assert_eq!(route(7, 2), 2);
+    assert_eq!(route(3, 3), 3);
+    assert_eq!(route(3, 1), 4);
+    assert_eq!(route(1, 3), INVALID);
+    assert_eq!(route(2, 2), INVALID);
+    assert_eq!(route(8, 0), INVALID);
+    assert_eq!(route(3, u64::MAX), INVALID);
 }
 
 /// Exact equality-class ordinals for one complete, freshly observed inventory.

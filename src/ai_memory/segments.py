@@ -6,7 +6,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import cold_archive
-from .privacy import MASKING_POLICY, find_sensitive, redact_sensitive
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import find_sensitive, redact_sensitive
 from .revisions import receipt_marker
 from .store import LOCAL_ONLY_DOT_SQL, Store, digest
 
@@ -129,10 +130,16 @@ class SegmentBuilder:
     def render_outbound(
         self, segment_id: str, *, refresh_metadata: bool = False, schema: int | None = None
     ) -> str:
-        """Serialize only reviewed cloud fields; local exports retain full originals."""
+        """Serialize the original text in the existing outbound document format."""
         return self._render(
             segment_id, outbound=True, refresh_metadata=refresh_metadata, schema=schema
         )
+
+    _render_outbound_contract = render_outbound
+
+    def render_outbound_native(self, segment_id: str) -> str | None:
+        """Use the installed exact renderer or decline; no portable producer here."""
+        return self._render(segment_id, outbound=True, schema=OUTBOUND_SCHEMA, require_native=True)
 
     def _render(
         self,
@@ -141,7 +148,8 @@ class SegmentBuilder:
         outbound: bool,
         refresh_metadata: bool = False,
         schema: int | None = None,
-    ) -> str:
+        require_native: bool = False,
+    ) -> str | None:
         db = self.store.connection
         segment = db.execute("SELECT * FROM segments WHERE id=?", (segment_id,)).fetchone()
         if segment is None:
@@ -164,7 +172,7 @@ class SegmentBuilder:
             raise ValueError("Unsupported outbound schema")
         receipt = receipt_marker(self.store, segment_id, segment["revision"]) if outbound else ""
         metadata_lines = (
-            [f"masking_policy: {MASKING_POLICY}", f"archive_receipt: {receipt}"]
+            [f"masking_policy: {OUTBOUND_POLICY}", f"archive_receipt: {receipt}"]
             if outbound
             else [f"created_at: {yaml_value(segment['created_at'])}"]
         )
@@ -202,26 +210,22 @@ class SegmentBuilder:
                 else self.store.conversation_metadata(conversation_id)
             )
 
-        if outbound and MASKING_POLICY == 3 and rows:
-            from .rust_outbound_render import native_render
+        if outbound and not require_native and OUTBOUND_POLICY == 4:
+            from .rust_raw_outbound import native_render_raw
 
             def heading_for(row, platform):
                 return (
-                    compact_message_heading(row, platform) if schema == 2 else message_heading(row)
+                    compact_message_heading(row, platform)
+                    if schema == 2 else message_heading(row)
                 )
 
-            rendered = native_render(
-                schema,
-                segment_id,
-                receipt,
-                rows,
-                metadata_for,
-                heading_for,
-                mask_for_upload,
-                compact_facts_for=_compact_heading_facts,
+            rendered = native_render_raw(
+                schema, segment_id, receipt, rows, metadata_for, heading_for,
             )
             if rendered is not None:
                 return rendered
+        if require_native:
+            return None
 
         # A backfilled earlier message can occupy a later arrival slot. Use
         # canonical sequence within each conversation's existing slots without
@@ -263,10 +267,6 @@ class SegmentBuilder:
                         continue
                     name = "conversation_id" if field == "id" else field
                     value = c[field]
-                    if outbound and isinstance(value, str):
-                        value = mask_for_upload(value)
-                    elif outbound and field == "models" and isinstance(value, list):
-                        value = [mask_for_upload(model) for model in value]
                     lines.append(f"{name}: {yaml_value(value)}")
                 lines.extend(["```", ""])
                 previous = m["conversation_id"]
@@ -274,8 +274,6 @@ class SegmentBuilder:
                 compact_message_heading(m, c["platform"]) if schema == 2 else message_heading(m)
             )
             text = m["text"]
-            if outbound:
-                heading, text = mask_for_upload(heading), mask_for_upload(text)
             lines.extend([heading, "", text, ""])
             if schema == 1:
                 lines.extend(["---", ""])

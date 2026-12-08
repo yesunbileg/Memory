@@ -61,7 +61,7 @@ def test_wheel_mem_launch_and_native_provider_view_in_real_pty(tmp_path):
     fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 140, 0, 0))
     try:
         proc = subprocess.Popen(
-            [mem, "--db", db],
+            [mem, "--textual", "--db", db],
             stdin=tty,
             stdout=tty,
             stderr=tty,
@@ -244,7 +244,7 @@ def test_wheel_mem_reader_owns_keys_then_resumes_textual(tmp_path, width):
     fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 32, width, 0, 0))
     try:
         proc = subprocess.Popen(
-            [mem, "--db", path],
+            [mem, "--textual", "--db", path],
             stdin=tty,
             stdout=tty,
             stderr=tty,
@@ -334,7 +334,7 @@ def test_wheel_mem_provider_picker_applies_keys_and_cancels_mouse_changes(tmp_pa
     fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 32, width, 0, 0))
     try:
         proc = subprocess.Popen(
-            [mem, "--db", path],
+            [mem, "--textual", "--db", path],
             stdin=tty,
             stdout=tty,
             stderr=tty,
@@ -459,7 +459,7 @@ def test_wheel_mem_help_owns_events_and_restores_textual(tmp_path, width):
     fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 27, width, 0, 0))
     try:
         proc = subprocess.Popen(
-            [mem, "--db", path],
+            [mem, "--textual", "--db", path],
             stdin=tty,
             stdout=tty,
             stderr=tty,
@@ -554,7 +554,12 @@ def test_installed_mem_sync_monitor_owner_and_native_frames(tmp_path, width, con
     configured = os.environ.get("AI_MEMORY_INSTALLED_MEM_BIN")
     if not configured:
         pytest.skip("Set AI_MEMORY_INSTALLED_MEM_BIN to wheel-installed mem")
-    mem = Path(configured)
+    # This fixture exercises the Textual-owned backend and both of its
+    # monitor renderers. The ordinary Rust prompt owns a different child
+    # protocol (test_installed_native_sync_progress covers that path).
+    import shutil
+    import sys
+
     outside = tmp_path / "synthetic-sync"
     outside.mkdir(mode=0o700)
     path = outside / "archive.sqlite"
@@ -565,7 +570,8 @@ def test_installed_mem_sync_monitor_owner_and_native_frames(tmp_path, width, con
     replacement.write_bytes(path.read_bytes())
     guard = outside / "guard"
     guard.mkdir()
-    (guard / "sitecustomize.py").write_text(
+    fixture = guard / "portable_fixture.py"
+    fixture.write_text(
         """
 import asyncio
 import json
@@ -663,12 +669,27 @@ Backend.call = fake
 """,
         encoding="utf-8",
     )
+    # Use the actual installed launcher and a private trusted sibling which
+    # imports the fixture explicitly; never depend on PYTHONPATH injection
+    # into installed production handoffs or into a provider process.
+    mem = outside / "mem"
+    shutil.copy2(configured, mem)
+    shim = outside / "mem-python"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, runpy\n"
+        "assert 'PYTHONPATH' not in os.environ and 'PYTHONHOME' not in os.environ\n"
+        f"runpy.run_path({str(fixture)!r})\n"
+        "from ai_memory.tui import compat_main\n"
+        "raise SystemExit(compat_main())\n"
+    )
+    shim.chmod(0o700)
     master, tty = pty.openpty()
     before = termios.tcgetattr(tty)
     fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 34, width, 0, 0))
     try:
         proc = subprocess.Popen(
-            [mem, "--db", path],
+            [mem, "--textual", "--db", path],
             stdin=tty,
             stdout=tty,
             stderr=tty,
@@ -678,7 +699,6 @@ Backend.call = fake
                 "PATH": os.defpath,
                 "TERM": "xterm-256color",
                 "HOME": str(outside),
-                "PYTHONPATH": str(guard),
                 "XDG_CONFIG_HOME": str(outside / "config"),
             },
         )

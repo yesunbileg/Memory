@@ -157,7 +157,7 @@ CONVERSATION_ID`, then use manual sync, or explicitly enable automatic
 publication with `/auto on` in `mem` or `ai-memory auto on`. With both a notebook
 and explicit opt-in, browser imports and local hooks can wake the publisher
 even when `mem` is closed. Existing explicit on/off preferences are preserved.
-The publisher batches nearby changes and masks recognized credentials before upload. If a quoted YAML `default` or `example` still appears unmasked beneath a bare credential key, sync blocks that payload rather than sending it. Preview hides the same payload. Remove the credential from the source and import the corrected text before retrying. This is not a general YAML parser, and it does not change earlier uploads.
+**New sync publications are unfiltered.** Google Docs and NotebookLM receive the selected archive text without secret masking or content filtering, including any API keys or passwords present in that text. Turn automatic sync off before importing anything you do not want sent. Existing published snapshots and uncertain attempts are not rewritten by this change.
 `mem` shows upload progress, readiness and cleanup. Use `/sync` in `mem` or
 `ai-memory sync` for a manual run. `/auto off` or `ai-memory auto off` pauses
 automatic publication; `ai-memory auto status` shows the current preference.
@@ -186,7 +186,7 @@ systemctl --user enable --now ai-memory-sync.timer
 .venv/bin/ai-memory preview CX-REPLACE_WITH_RETURNED_ID
 ```
 
-The default archive is `data/conversations.sqlite`. Use `--db PATH` **before** the subcommand to select another archive. Import prints the conversation IDs, and `preview ID` shows the masked text. Before upload, recognized API keys, password/token assignments, cookies, JWTs and private-key payloads are replaced with the same number of `*` characters. Surrounding text and line breaks are preserved. SQLite and local Markdown exports retain the originals. The upload gate blocks residual secrets and recognized quoted values whose boundaries cannot be determined. Exports and snapshots use private temporary files. Detection cannot identify every possible secret.
+The default archive is `data/conversations.sqlite`. Use `--db PATH` **before** the subcommand to select another archive. Import prints the conversation IDs, and `preview ID` shows the unfiltered outbound text without contacting a provider. Outbound framing, archive identity checks, local-only Dot exclusions and private snapshot files still apply. New sync publishes original message text; it does not redact secrets.
 
 Existing archives upgrade locally when opened by the new version. Previously
 withheld chats follow the same publication rules as other archived chats after

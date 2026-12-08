@@ -4,7 +4,8 @@ import json
 import os
 import sqlite3
 
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borrow_archive_writer
 
@@ -28,7 +29,7 @@ def claim_docs_pending(store, document_id, previous, pending, authority):
         return None
     binary, path, lock, identity = owner
     db = store.connection
-    criteria = (document_id, *authority, MASKING_POLICY)
+    criteria = (document_id, *authority, OUTBOUND_POLICY)
     try:
         bound = db.execute(_BOUND_JOB, criteria).fetchone()
         if bound is None:
@@ -54,7 +55,7 @@ def claim_docs_pending(store, document_id, previous, pending, authority):
             job_id=key,
             job_title=title,
             outbound_sha256=outbound_sha,
-            masking_policy=MASKING_POLICY,
+            masking_policy=OUTBOUND_POLICY,
             journal_sha256=None if journal is None else snapshot_sha256(journal),
             before_sha256=snapshot_sha256(previous["text"]),
             pending_id=pending["id"],

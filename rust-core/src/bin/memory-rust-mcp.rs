@@ -672,9 +672,107 @@ fn configured_mcp_scope(path: &Path) -> Option<CatalogResult<bool>> {
     })
 }
 
+// The installed launcher probes with null public input, then execs this
+// owner. The real entry repeats admission and never switches public readers.
+#[cfg(target_os = "linux")]
+fn serve_from_installed(archive: PathBuf, bootstrap: PathBuf, probe: bool) -> ExitCode {
+    use std::{
+        io::BufReader,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::{Command, Stdio},
+    };
+
+    let blocked = || {
+        if !probe {
+            eprintln!("Configured MCP archive unavailable. Check the archive and retry.");
+        }
+        ExitCode::FAILURE
+    };
+    if !archive.is_absolute() || !bootstrap.is_absolute() {
+        return blocked();
+    }
+    let unsupported = || if probe { ExitCode::from(79) } else { blocked() };
+    match configured_mcp_scope(&archive) {
+        None | Some(Ok(false)) => return unsupported(),
+        Some(Err(_)) => return blocked(),
+        Some(Ok(true)) => {}
+    }
+    let Ok((socket, peer)) = UnixStream::pair() else {
+        return blocked();
+    };
+    if socket.set_read_timeout(Some(Duration::from_secs(2))).is_err()
+        || socket.set_write_timeout(Some(Duration::from_secs(2))).is_err()
+    {
+        return blocked();
+    }
+    let Ok(mut child) = Command::new(&bootstrap)
+        .arg("--private-sdk-peer-v1")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONPATH")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONSAFEPATH", "1")
+        .stdin(Stdio::from(OwnedFd::from(peer)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return blocked();
+    };
+    let result = (|| -> io::Result<Option<ExitCode>> {
+        let mut input = BufReader::new(socket);
+        let mut bytes = Vec::new();
+        if !typed_transport::line(&mut input, &mut bytes)? {
+            return Err(io::Error::other("SDK peer closed"));
+        }
+        let startup: Value = serde_json::from_slice(&bytes)?;
+        if startup == json!({"sdk_unsupported": true}) {
+            return Ok(Some(unsupported()));
+        }
+        let trusted_python = startup["trusted_python"]
+            .as_str().map(PathBuf::from).ok_or_else(|| io::Error::other("interpreter path"))?;
+        let default_storage = startup["default_storage"]
+            .as_str().map(PathBuf::from).ok_or_else(|| io::Error::other("storage path"))?;
+        if !trusted_python.is_absolute()
+            || !trusted_python.is_file()
+            || !default_storage.is_absolute()
+        {
+            return Err(io::Error::other("configured MCP refused"));
+        }
+        if trusted_python.parent() != bootstrap.parent()
+            || !configured_services::admits(&archive, &default_storage, &trusted_python)
+        {
+            return Ok(Some(unsupported()));
+        }
+        if probe {
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+        let handler = configured_services::handler(archive, default_storage, trusted_python);
+        // After this point no error may fall back to another public reader.
+        Ok(Some(if typed_transport::run_peer(input, bytes, startup, None, Some(handler)).is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }))
+    })();
+    if !child.try_wait().is_ok_and(|status| status.is_some()) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result.ok().flatten().unwrap_or_else(blocked)
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mode = args.next();
+    #[cfg(target_os = "linux")]
+    if mode.as_deref().is_some_and(|mode| {
+        mode == "--stdio-configured-installed-v1" || mode == "--stdio-configured-installed-probe-v1"
+    }) {
+        let probe = mode.as_deref() == Some("--stdio-configured-installed-probe-v1".as_ref());
+        let (Some(archive), Some(bootstrap), None) = (args.next(), args.next(), args.next())
+        else { return ExitCode::from(2) };
+        return serve_from_installed(archive.into(), bootstrap.into(), probe);
+    }
     #[cfg(target_os = "linux")]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--configured-once-v1")) {
         let (Some(archive), Some(storage), Some(python), None) =

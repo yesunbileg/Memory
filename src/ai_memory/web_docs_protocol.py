@@ -37,3 +37,64 @@ def confirmed_revision(acknowledgement: dict, previous: int) -> int | None:
     ):
         return expected
     return None
+
+
+_MAX_SAFE_INTEGER = (1 << 53) - 1
+_RECEIPT_REPLIES = {b"confirmed\n", b"conflict\n", b"uncertain\n"}
+
+
+def _bridge_integer(value):
+    # Only bounded, exact JS integers can be evidence from the ordinary worker.
+    return value if type(value) is int and 0 <= value <= _MAX_SAFE_INTEGER else None
+
+
+def submitted_receipt(result):
+    """Classify the already received save receipt, never submit or retry a save."""
+    from .notebook import NotebookLMError, _native_provider_response
+
+    ack = result.get("ack")
+    ack = ack if isinstance(ack, dict) else {}
+    metadata = ack.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    ranges = ack.get("revisionRanges")
+    pair = None
+    if (
+        isinstance(ranges, list) and len(ranges) == 1
+        and isinstance(ranges[0], list) and len(ranges[0]) == 2
+    ):
+        start, end = map(_bridge_integer, ranges[0])
+        if start is not None and end is not None:
+            pair = [start, end]
+    transformed = metadata.get("needsTransformOnClient")
+    facts = {
+        "previous": _bridge_integer(result.get("previous")),
+        "bytes": _bridge_integer(result.get("bytes")),
+        "http": _bridge_integer(ack.get("http")),
+        "transformed": transformed if type(transformed) is bool else None,
+        "server_revision": _bridge_integer(metadata.get("serverRevision")),
+        "range": pair,
+    }
+    try:
+        reply = _native_provider_response(
+            {"kind": "docs_receipt", "request": facts}, _RECEIPT_REPLIES
+        )
+    except NotebookLMError:
+        # Dispatch already occurred. A failed helper cannot turn a lost receipt
+        # into a no-send result or authorize a second provider call.
+        return "uncertain"
+    if reply is not None:
+        return reply.decode("ascii").strip()
+    # Same bounded proof on source-only or unsupported-platform installs.
+    previous, count, http = facts["previous"], facts["bytes"], facts["http"]
+    if previous is None or not count or http is None or not 200 <= http < 300:
+        return "uncertain"
+    if facts["transformed"] is True:
+        return "conflict"
+    if (
+        previous < _MAX_SAFE_INTEGER
+        and facts["transformed"] is False
+        and facts["server_revision"] == previous
+        and pair == [previous + 1, previous + 1]
+    ):
+        return "confirmed"
+    return "uncertain"

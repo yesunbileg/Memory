@@ -6,7 +6,7 @@
 //! and revision writes remain in Python. No API in this module reads files or transmits.
 
 mod owner_wire;
-pub use owner_wire::{MAX_OWNER_PACKET, render_masked_owner_packet};
+pub use owner_wire::{MAX_OWNER_PACKET, render_masked_owner_packet, render_raw_owner_packet};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -397,6 +397,13 @@ impl Lines {
 /// Preserve each conversation's existing membership slots while sorting its rows
 /// into canonical sequence, matching SegmentBuilder._render.
 pub fn render_outbound(segment: &OutboundSegment) -> Result<String, RenderError> {
+    render_outbound_framing(segment, MASKING_POLICY)
+}
+
+fn render_outbound_framing(
+    segment: &OutboundSegment,
+    outbound_policy: usize,
+) -> Result<String, RenderError> {
     if segment.messages.len() > MAX_RENDER_ITEMS || segment.metadata.len() > MAX_RENDER_ITEMS {
         return Err(RenderError::OutputTooLarge);
     }
@@ -456,7 +463,7 @@ pub fn render_outbound(segment: &OutboundSegment) -> Result<String, RenderError>
     })?;
     lines.line("segment_id: ")?;
     lines.piece(&segment.segment_id)?;
-    lines.line(&format!("masking_policy: {MASKING_POLICY}"))?;
+    lines.line(&format!("masking_policy: {outbound_policy}"))?;
     lines.line("archive_receipt: ")?;
     lines.piece(&segment.receipt)?;
     lines.line("timezone: Asia/Ulaanbaatar")?;

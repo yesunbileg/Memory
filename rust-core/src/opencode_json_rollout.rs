@@ -576,6 +576,16 @@ pub fn ordinary_cli_opencode(
     // proves exclusive ownership and every row; the old receipt alone does not.
     let directory_receipt = directory_batch && previous.is_some()
         && exclusive_directory_ledger(&snapshot, &key).ok()?;
+    // Exact replay still supports a multi-session ledger, but append claims
+    // only a singleton archive already owned by the same donor conversation.
+    let directory_owner: Option<String> = if directory_receipt {
+        snapshot.query_row(
+            "SELECT id FROM main.conversations WHERE (SELECT count(*) FROM main.conversations)=1",
+            [], |r| r.get(0),
+        ).optional().ok()?
+    } else {
+        None
+    };
     if previous.is_some() && !directory_receipt {
         existing_local::admit_scope(&snapshot, true).ok()?;
     } else {
@@ -610,7 +620,13 @@ pub fn ordinary_cli_opencode(
         return None;
     }
     let replay_only = previous.as_ref() == Some(&fingerprint);
-    if directory_receipt && !replay_only {
+    // The directory receipt covers a batch, not an explicit database file.
+    // Only a single visible session with an exclusive prior receipt can use
+    // the existing suffix writer; multi-session changes stay portable.
+    let directory_append = directory_receipt && !replay_only;
+    if directory_append && (prepared.len() != 1 || prepared[0].messages.is_empty()
+        || directory_owner.as_deref() != Some(prepared[0].id.as_str()))
+    {
         return None;
     }
     let request = Request {
@@ -620,7 +636,7 @@ pub fn ordinary_cli_opencode(
         inode: expected.1,
         source,
         directory_id,
-        directory_batch: directory_batch && !replay_only,
+        directory_batch: directory_batch && !replay_only && !directory_append,
         fingerprint,
         content_sha256,
         previous,
@@ -628,11 +644,19 @@ pub fn ordinary_cli_opencode(
         configured_local: None,
         sqlite_donor,
         replay_only,
-        normalized: if directory_receipt { Vec::new() } else { normalized },
+        normalized: if directory_receipt && replay_only { Vec::new() } else { normalized },
     };
     guard().ok()?;
     const UNCONFIRMED: &str = "opencode_commit_unconfirmed";
-    let result = if directory_receipt {
+    let result = if directory_append {
+        match apply_ordinary_existing(&mut owner, &request, guard, || {}) {
+            Ok(report) => report,
+            Err(DetachedImportError::RequiresReconciliation) if guard().is_ok() => {
+                return Some(Err("opencode_scope_refused"));
+            }
+            Err(_) => return Some(Err(UNCONFIRMED)),
+        }
+    } else if directory_receipt {
         match apply_with_membership(&mut owner, &request, guard, || {}, false) {
             Ok(report) => report,
             Err(DetachedImportError::RequiresReconciliation) if guard().is_ok() => {
@@ -675,14 +699,16 @@ fn apply_ordinary_existing(
 ) -> Result<Value> {
     let tx = owner.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
     let admit = (|| -> Result<()> {
-        if request.configured_local.is_some() || request.directory_id.is_some()
-            || request.directory_batch
+        if request.configured_local.is_some() || request.directory_batch
+            || (request.directory_id.is_some() && (!request.sqlite_donor
+                || request.previous.is_none() || request.replay_only))
         {
             return Err(NO);
         }
-        if request.previous.is_none() {
+        if request.previous.is_none() || request.directory_id.is_some() {
             offline_state(&tx)?;
         }
+        source_scope(request)?;
         let (actual, restored): (Option<String>, bool) = tx.query_row(
             "SELECT (SELECT value FROM main.settings WHERE key='archive_instance_id'),
              EXISTS(SELECT 1 FROM main.settings WHERE key='restored_from')",
@@ -699,7 +725,12 @@ fn apply_ordinary_existing(
     }
     let witness = if request.sqlite_donor { sqlite_witness } else { witness };
     let expected = (request.fingerprint.clone(), request.content_sha256.clone());
-    existing_local::apply_existing(tx, request, &expected, guard, witness, after_sql)
+    existing_local::apply_existing(tx, request, &expected, guard, |source| {
+        source_scope(request)?;
+        let result = witness(source)?;
+        source_scope(request)?;
+        Ok(result)
+    }, after_sql)
 }
 
 fn apply(

@@ -8,10 +8,12 @@ from pathlib import Path
 _HELPERS = frozenset(
     {
         "memory-rust-cli",
+        "memory-rust-docs",
         "memory-rust-sync-clock",
         "memory-rust-mcp",
         "memory-rust-terminal",
         "memory-rust-native-discovery",
+        "memory-rust-notebooklm",
     }
 )
 

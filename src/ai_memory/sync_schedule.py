@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from . import cold_archive
-from .privacy import MASKING_POLICY
+from .outbound_policy import OUTBOUND_POLICY
 
 _HISTORICAL = """(j.stage='superseded' AND j.failure_phase='google_docs_cutover'
     AND j.new_source_id IS NULL)"""
@@ -24,7 +24,7 @@ _CLOCK = Path(__file__).with_name("sync_schedule.sql").read_text(encoding="utf-8
 def read_hold_roots(conn, *, cutover_only=False):
     """Use the same durable facts as the no-send decision clock."""
     predicate = _HISTORICAL if cutover_only else f"{_HISTORICAL} OR {_UNRESOLVED}"
-    args = () if cutover_only else (MASKING_POLICY,)
+    args = () if cutover_only else (OUTBOUND_POLICY,)
     return {
         row[0]
         for row in conn.execute(
@@ -43,7 +43,7 @@ def queue_clock(store, *, plan=None):
     return store.connection.execute(
         _CLOCK,
         (
-            MASKING_POLICY,
+            OUTBOUND_POLICY,
             json.dumps(saved_plan),
             json.dumps(plan["parents"] if plan else []),
         ),

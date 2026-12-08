@@ -222,10 +222,12 @@ async def test_verified_provider_ready_link_is_atomic_and_never_resends_after_re
         await adapter.close()
 
 
+@pytest.mark.parametrize("configured", [False, True], ids=["unconfigured", "configured"])
 async def test_native_ready_link_matches_portable_table_bytes_and_status(
     tmp_path,
     monkeypatch,
     native_owner,
+    configured,
 ):
     _, actual = native_owner
     installed = owner.rust_live_sync_clock
@@ -243,9 +245,21 @@ async def test_native_ready_link_matches_portable_table_bytes_and_status(
         proofs.append(json.loads(result)["status"])
         return result
 
+    generation_writer = writer.run_generation_writer
+
+    def proof_bound(binary, lock, packet, command, name, segment, expected, verify, capture):
+        assert configured and command == "--link-sync-ready-bound"
+        assert json.loads(packet)["version"] == 4
+        generation = generation_writer(binary, lock, packet, command, name, segment, expected, verify, capture)
+        assert generation is not None and generation != expected
+        verify(baseline=generation)
+        proofs.append("committed")
+        return generation
+
     monkeypatch.setattr("ai_memory.segments.datetime", FrozenDateTime)
     monkeypatch.setattr("ai_memory.sync.time.time", lambda: now)
     monkeypatch.setattr(writer, "_run_local_rust", proof)
+    monkeypatch.setattr(writer, "run_generation_writer", proof_bound)
     for label, state in [
         ("portable", SimpleNamespace(_binary=lambda: tmp_path / "missing")),
         ("native", installed),
@@ -256,6 +270,8 @@ async def test_native_ready_link_matches_portable_table_bytes_and_status(
         with Store(root / "archive") as store:
             store.set_setting("receipt_key", "bb" * 32)
             store.set_setting("archive_instance_id", "cc" * 16)
+            if configured:
+                store.set_setting("notebook_id", "synthetic-ready-link-parity")
             remote = Remote()
             engine = SyncEngine(store, SegmentBuilder(store), remote, root / "out")
             data = conversation()

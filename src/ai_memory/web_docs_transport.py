@@ -8,7 +8,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from .web_docs_protocol import confirmed_revision
+from .web_docs_protocol import submitted_receipt
 
 MAX_INSPECT_BATCH = 4
 # One batch allows the cold worker (20s), export page navigation (12s),
@@ -178,22 +178,11 @@ class WebDocsTransport:
             raise DocsWebError("docs_web_not_sent", diagnostic=result.get("diagnostic"))
         if result.get("status") != "submitted":
             raise DocsWebError("docs_web_uncertain", diagnostic=result.get("diagnostic"))
-        previous, ack, count = result.get("previous"), result.get("ack"), result.get("bytes")
-        if not (
-            type(previous) is int
-            and previous >= 0
-            and type(count) is int
-            and count > 0
-            and isinstance(ack, dict)
-            and type(ack.get("http")) is int
-            and 200 <= ack["http"] < 300
-        ):
-            raise DocsWebError("docs_web_uncertain", diagnostic="save_ack_invalid")
-        metadata = ack.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("needsTransformOnClient") is True:
+        receipt = submitted_receipt(result)
+        if receipt == "conflict":
             # The server may have applied a transformed stale packet. Keep the
             # journal pending and show a conflict; never attest this response.
             raise DocsWebError("docs_web_conflict")
-        if confirmed_revision(ack, previous) is None:
+        if receipt != "confirmed":
             raise DocsWebError("docs_web_uncertain", diagnostic="save_ack_invalid")
-        return count
+        return result["bytes"]

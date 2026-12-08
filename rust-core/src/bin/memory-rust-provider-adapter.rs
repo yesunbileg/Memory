@@ -1,48 +1,27 @@
-//! Local NotebookLM inventory and operation outcome policy. No provider transport.
+//! Local provider policy and a supervisor for the existing browser adapter.
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::io::{self, Read, Write};
 
-const MAX_INPUT: usize = 8 * 1024 * 1024;
-
-fn decision(input: &[u8]) -> Option<&'static [u8]> {
-    // null represents a non-list inventory, null entries represent invalid IDs.
-    // IDs are canonical hex of Python UTF-8/surrogatepass bytes; this preserves
-    // exact Python string equality even for unpaired surrogates.
-    let ids: Option<Vec<Option<String>>> = serde_json::from_slice(input).ok()?;
-    let Some(ids) = ids else {
-        return Some(b"not-list\n");
-    };
-    let mut seen = HashSet::with_capacity(ids.len());
-    for id in ids {
-        let Some(id) = id else {
-            return Some(b"invalid-ids\n");
-        };
-        if id.len() % 2 != 0
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return None;
-        }
-        if id.is_empty() || !seen.insert(id) {
-            return Some(b"invalid-ids\n");
-        }
-    }
-    Some(b"valid\n")
-}
-
-fn run(input: impl Read, mut output: impl Write) -> Option<()> {
-    let mut bytes = Vec::new();
-    input
-        .take((MAX_INPUT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_INPUT {
-        return None;
-    }
-    output.write_all(decision(&bytes)?).ok()
-}
+#[path = "memory-rust-provider-adapter/inventory_read.rs"]
+mod inventory_read;
+#[path = "memory-rust-provider-adapter/readiness.rs"]
+mod readiness;
+#[path = "memory-rust-provider-adapter/upload_finalize.rs"]
+mod upload_finalize;
+#[path = "memory-rust-provider-adapter/setup_status.rs"]
+mod setup_status;
+#[path = "memory-rust-provider-adapter/docs_preflight.rs"]
+mod docs_preflight;
+#[path = "memory-rust-provider-adapter/docs_repair.rs"]
+mod docs_repair;
+#[path = "memory-rust-provider-adapter/docs_receipt.rs"]
+mod docs_receipt;
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-provider-adapter/docs_channel.rs"]
+mod docs_channel;
+#[cfg(test)]
+use inventory_read::MAX_INPUT;
+use inventory_read::run;
 
 // The Python SDK boundary projects only type/enum facts, never exception
 // strings, provider IDs, credentials, request bodies or arbitrary metadata.
@@ -77,10 +56,32 @@ enum Request {
         started: bool,
         matches: bool,
     },
+    Readiness {
+        request: readiness::Readiness,
+    },
+    UploadFinalize {
+        request: upload_finalize::Receipt,
+    },
+    DocsPreflight {
+        request: docs_preflight::JournalState,
+    },
+    DocsRepair {
+        request: docs_repair::RepairState,
+    },
+    DocsReceipt {
+        request: docs_receipt::Receipt,
+    },
 }
 
 fn operation_decision(input: &[u8]) -> Option<String> {
     match serde_json::from_slice(input).ok()? {
+        Request::Readiness { request } => Some(readiness::decision(request)),
+        Request::DocsPreflight { request } => docs_preflight::decision(request).map(str::to_owned),
+        Request::DocsRepair { request } => Some(docs_repair::decision(request).to_owned()),
+        Request::DocsReceipt { request } => Some(docs_receipt::decision(request).to_owned()),
+        Request::UploadFinalize { request } => {
+            upload_finalize::decision(request).map(str::to_owned)
+        }
         Request::Registration { started, matches } => Some(
             if !started && matches {
                 "allow\n"
@@ -146,11 +147,21 @@ fn run_operation(input: impl Read, mut output: impl Write) -> Option<()> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
+        #[cfg(target_os = "linux")]
+        [arg, node, child @ ..] if arg == "--docs-worker-channel-v1" => {
+            docs_channel::run(node, child, io::stdout().lock())
+        }
         [arg] if arg == "--provider-adapter-protocol" => io::stdout()
             .lock()
             .write_all(b"memory-rust-provider-adapter-v1\n")
             .ok(),
         [arg] if arg == "--validate-inventory-v1" => run(io::stdin().lock(), io::stdout().lock()),
+        [arg] if arg == "--validate-sdk-inventory-v1" => {
+            inventory_read::run_read(io::stdin().lock(), io::stdout().lock())
+        }
+        [arg] if arg == "--summarize-setup-inventory-v1" => {
+            setup_status::run(io::stdin().lock(), io::stdout().lock())
+        }
         [arg] if arg == "--provider-operation-v1" => {
             run_operation(io::stdin().lock(), io::stdout().lock())
         }

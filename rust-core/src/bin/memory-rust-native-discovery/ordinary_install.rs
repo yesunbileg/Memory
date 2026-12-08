@@ -365,6 +365,7 @@ fn finish_existing_profile(
     registry_path: &Path,
     registry_artifacts: &[Artifact<'_>],
     profile_artifacts: &[Artifact<'_>],
+    permit_existing: bool,
     archive_fence: &impl Fn() -> R<()>,
 ) -> R<&'static str> {
     let [host, discovery] = profile_artifacts else {
@@ -382,6 +383,9 @@ fn finish_existing_profile(
     let parent = open_chain(parent_path, false)?;
     if let Some(parent) = &parent {
         if content_stamp(parent, registry_name)?.is_some() {
+            if !permit_existing {
+                return Err(REFUSED);
+            }
             let Ok(Some(registry)) = open_chain(registry_path, false) else {
                 return Ok("existing_profile");
             };
@@ -411,7 +415,11 @@ fn finish_existing_profile(
     };
     if !manifests_absent()? {
         // Preserve the portable pairing/alias handling before any effect.
-        return Ok("existing_profile");
+        return if permit_existing {
+            Ok("existing_profile")
+        } else {
+            Err(REFUSED)
+        };
     }
     let fence = || -> R<()> {
         archive_fence()?;
@@ -665,6 +673,7 @@ fn publish(
     registry: &Path,
     registry_artifacts: &[Artifact<'_>],
     profile_artifacts: &[Artifact<'_>],
+    permit_existing: bool,
     archive_fence: impl Fn() -> R<()>,
 ) -> R<&'static str> {
     if let Some(profile_dir) = open_chain(profile, false)? {
@@ -682,6 +691,7 @@ fn publish(
                 registry,
                 registry_artifacts,
                 profile_artifacts,
+                permit_existing,
                 &archive_fence,
             );
         }
@@ -698,29 +708,65 @@ fn publish(
     let mut ours = None;
     if content_stamp(&parent, registry_name)?.is_none() {
         let mut stage = Stage::create(&parent, registry_artifacts)?;
+        let marks = registry_artifacts
+            .iter()
+            .map(|artifact| {
+                pair_exact(
+                    &stage.dir,
+                    artifact.name,
+                    artifact.mode,
+                    artifact.contents.as_bytes(),
+                )
+            })
+            .collect::<R<Vec<_>>>()?;
         still_at(parent_path, &parent)?;
         archive_fence()?;
         stage.publish(registry_name)?;
-        ours = Some(stage);
+        ours = Some((stage, marks));
+    } else if !permit_existing {
+        return Err(REFUSED);
     }
     fsync(&parent).map_err(|_| REFUSED)?;
     let registry_dir = exact_registry(&parent, registry_name, registry_artifacts)?;
-    still_at(registry, &registry_dir)?;
+    let confirm_registry = |ours: Option<&(Stage<'_>, Vec<PairMark>)>| -> R<()> {
+        still_at(registry, &registry_dir)?;
+        if !permit_existing {
+            let (ours, marks) = ours.ok_or(REFUSED)?;
+            still_at(registry, &ours.dir)?;
+            for (artifact, expected) in registry_artifacts.iter().zip(marks) {
+                if &pair_exact(
+                    &ours.dir,
+                    artifact.name,
+                    artifact.mode,
+                    artifact.contents.as_bytes(),
+                )? != expected
+                {
+                    return Err(REFUSED);
+                }
+            }
+        }
+        Ok(())
+    };
+    confirm_registry(ours.as_ref())?;
     still_at(profile, &profile_dir)?;
     archive_fence()?;
-    still_at(registry, &registry_dir)?;
+    confirm_registry(ours.as_ref())?;
     still_at(profile, &profile_dir)?;
     exact_registry(&profile_dir, &manifests.name, profile_artifacts)?;
     // Atomic browser-visible commit. Both manifests appear together.
     manifests.publish(OsStr::new(HOSTS))?;
     manifests.armed = false;
-    if let Some(stage) = ours.as_mut() {
+    if let Some((stage, _)) = ours.as_mut() {
         stage.armed = false;
     }
     fsync(&profile_dir).map_err(|_| COMMITTED_UNCONFIRMED)?;
     still_at(profile, &profile_dir).map_err(|_| COMMITTED_UNCONFIRMED)?;
-    still_at(registry, &registry_dir).map_err(|_| COMMITTED_UNCONFIRMED)?;
+    confirm_registry(ours.as_ref()).map_err(|_| COMMITTED_UNCONFIRMED)?;
     archive_fence().map_err(|_| COMMITTED_UNCONFIRMED)?;
+    if !permit_existing {
+        still_at(&profile.join(HOSTS), &manifests.dir).map_err(|_| COMMITTED_UNCONFIRMED)?;
+        confirm_registry(ours.as_ref()).map_err(|_| COMMITTED_UNCONFIRMED)?;
+    }
     Ok("installed")
 }
 
@@ -810,6 +856,13 @@ fn pair_receipt(
     .to_string())
 }
 
+fn bootstrap_names_absent(hosts: &OwnedFd, archive: &str, extension: &str) -> R<bool> {
+    Ok(
+        content_stamp(hosts, format!("org.ai_memory.archive_{archive}.json"))?.is_none()
+            && content_stamp(hosts, format!("org.ai_memory.connect_{extension}.json"))?.is_none(),
+    )
+}
+
 pub(super) fn run_fresh(args: &[OsString]) -> R<String> {
     let [helper, digest, python, db, extension, browser, profile] = args else {
         return Err(REFUSED);
@@ -859,6 +912,7 @@ pub(super) fn run_fresh(args: &[OsString]) -> R<String> {
         ])
         .ok_or(REFUSED)
     };
+    let mut preexisting_hosts = None;
     let (archive, connect_plan, lease) = match archive {
         Some(archive) => {
             let plan = render(&archive)?;
@@ -871,28 +925,53 @@ pub(super) fn run_fresh(args: &[OsString]) -> R<String> {
             let plan = render(&proposed)?;
             if let Some(dir) = open_chain(profile, false)? {
                 if let Some((_, _, uid, mode)) = content_stamp(&dir, HOSTS)? {
-                    return if uid == geteuid().as_raw()
-                        && FileType::from_raw_mode(mode) == FileType::Directory
-                        && mode & 0o022 == 0
+                    if uid != geteuid().as_raw()
+                        || FileType::from_raw_mode(mode) != FileType::Directory
+                        || mode & 0o022 != 0
                     {
-                        Ok("existing_profile".to_owned())
-                    } else {
-                        Err(REFUSED)
-                    };
+                        return Err(REFUSED);
+                    }
+                    let hosts = open_chain(&profile.join(HOSTS), false)?.ok_or(REFUSED)?;
+                    if content_stamp(&dir, HOSTS)?
+                        != Some(stamp(&fstat(&hosts).map_err(|_| REFUSED)?))
+                    {
+                        return Err(REFUSED);
+                    }
+                    // Alias contention is still a compatibility case, before
+                    // allocating a durable UUID. We do not inspect or alter it.
+                    if !bootstrap_names_absent(&hosts, &proposed, extension_text)? {
+                        return Ok("existing_profile".to_owned());
+                    }
+                    preexisting_hosts = Some(hosts);
                 }
             }
             if open_chain(&registry, false)?.is_some() {
                 return Err(REFUSED);
             }
-            let (archive, lease) =
-                ordinary_stdio::provision_registration_identity(db, archive_stamp, &proposed)
-                    .map_err(|error| {
-                        if error == COMMITTED_UNCONFIRMED {
-                            error
-                        } else {
-                            REFUSED
-                        }
-                    })?;
+            let check_bootstrap = |id: &str| {
+                if let Some(hosts) = &preexisting_hosts {
+                    still_at(&profile.join(HOSTS), hosts)?;
+                    if !bootstrap_names_absent(hosts, id, extension_text)?
+                        || open_chain(&registry, false)?.is_some()
+                    {
+                        return Err(REFUSED);
+                    }
+                }
+                Ok(())
+            };
+            let (archive, lease) = ordinary_stdio::provision_registration_identity(
+                db,
+                archive_stamp,
+                &proposed,
+                check_bootstrap,
+            )
+            .map_err(|error| {
+                if error == COMMITTED_UNCONFIRMED {
+                    error
+                } else {
+                    REFUSED
+                }
+            })?;
             let plan = if archive == proposed {
                 plan
             } else {
@@ -920,6 +999,9 @@ pub(super) fn run_fresh(args: &[OsString]) -> R<String> {
         &connect_plan,
         lease.is_none(),
         || {
+            if let Some(hosts) = &preexisting_hosts {
+                still_at(&profile.join(HOSTS), hosts)?;
+            }
             lease
                 .as_ref()
                 .map_or(Ok(()), ordinary_stdio::RegistrationLease::check)
@@ -1014,6 +1096,7 @@ fn publish_plan(
         registry,
         registry_artifacts,
         profile_artifacts,
+        permit_verified_noop,
         archive_fence,
     )
 }
@@ -1084,7 +1167,7 @@ mod tests {
         let profile = root.0.join("profile");
         let registry = root.0.join("native/extension");
         let calls = Cell::new(0);
-        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, || {
+        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, true, || {
             calls.set(calls.get() + 1);
             if calls.get() == 3 {
                 assert!(registry.join("host").is_file());
@@ -1107,7 +1190,7 @@ mod tests {
         assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
         fs::write(profile.join(HOSTS).join("primary.json"), b"foreign primary").unwrap();
         assert_eq!(
-            publish(&profile, &registry, REGISTRY, MANIFESTS, || {
+            publish(&profile, &registry, REGISTRY, MANIFESTS, true, || {
                 panic!("a conflicting primary must predecline before entering publication")
             }),
             Ok("existing_profile")
@@ -1125,7 +1208,7 @@ mod tests {
         fs::create_dir_all(&hosts).unwrap();
         std::os::unix::fs::symlink("/unrelated/never-open", hosts.join("unrelated.json")).unwrap();
         let registry = root.0.join("native/extension");
-        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, || {
+        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, true, || {
             if hosts.join("primary.json").is_file() {
                 let fd = open_chain(&registry, false)?.ok_or(REFUSED)?;
                 assert_eq!(
@@ -1146,7 +1229,7 @@ mod tests {
         let primary_mark = pair_exact(&hosts_fd, "primary.json", 0o600, b"primary\n").unwrap();
         assert!(!hosts.join("discovery.json").exists());
         assert_eq!(
-            publish(&profile, &registry, REGISTRY, MANIFESTS, || Ok(())),
+            publish(&profile, &registry, REGISTRY, MANIFESTS, true, || Ok(())),
             Ok("installed")
         );
         let current_registry = open_chain(&registry, false).unwrap().unwrap();
@@ -1172,7 +1255,7 @@ mod tests {
         let hosts = profile.join(HOSTS);
         fs::create_dir_all(&hosts).unwrap();
         let registry = root.0.join("native/extension");
-        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, || {
+        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, true, || {
             if registry.is_dir() && !hosts.join("primary.json").exists() {
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
@@ -1188,6 +1271,47 @@ mod tests {
         assert_eq!(fs::read(hosts.join("primary.json")).unwrap(), b"primary\n");
         assert!(!hosts.join("discovery.json").exists());
         assert!(registry.join("host").is_file());
+    }
+
+    #[test]
+    fn bootstrap_never_adopts_exact_registry_or_manifest() {
+        if geteuid().is_root() {
+            return;
+        }
+        for with_hosts in [false, true] {
+            let root = Fixture::new();
+            let parent = root.0.join("native");
+            let registry = parent.join("extension");
+            let profile = root.0.join("profile");
+            let hosts = profile.join(HOSTS);
+            if with_hosts {
+                fs::create_dir_all(&hosts).unwrap();
+                let mut exact_alias = File::create(hosts.join("discovery.json")).unwrap();
+                fchmod(&exact_alias, Mode::from_bits_truncate(0o600)).unwrap();
+                exact_alias.write_all(b"discovery\n").unwrap();
+                assert_eq!(
+                    publish(&profile, &registry, REGISTRY, MANIFESTS, false, || Ok(())),
+                    Err(REFUSED)
+                );
+                assert!(!registry.exists());
+                assert!(!hosts.join("primary.json").exists());
+                assert_eq!(
+                    fs::read(hosts.join("discovery.json")).unwrap(),
+                    b"discovery\n"
+                );
+            }
+            let parent_fd = open_chain(&parent, true).unwrap().unwrap();
+            let mut injected = Stage::create(&parent_fd, REGISTRY).unwrap();
+            injected.publish(OsStr::new("extension")).unwrap();
+            injected.armed = false;
+            let initial = content_stamp(&parent_fd, "extension").unwrap();
+            assert_eq!(
+                publish(&profile, &registry, REGISTRY, MANIFESTS, false, || Ok(())),
+                Err(REFUSED)
+            );
+            assert_eq!(content_stamp(&parent_fd, "extension").unwrap(), initial);
+            assert!(!hosts.join("primary.json").exists());
+        }
     }
 
     #[test]
@@ -1207,7 +1331,7 @@ mod tests {
         assert!(!profile.join(HOSTS).exists());
         fs::write(registry.join("host"), b"edited; never replace").unwrap();
         assert_eq!(
-            publish(&profile, &registry, REGISTRY, MANIFESTS, || Ok(())),
+            publish(&profile, &registry, REGISTRY, MANIFESTS, true, || Ok(())),
             Err(REFUSED)
         );
         assert_eq!(
@@ -1219,7 +1343,7 @@ mod tests {
         fs::write(registry.join("host"), REGISTRY[0].contents).unwrap();
         let old = content_stamp(&dir, "extension").unwrap();
         assert_eq!(
-            publish(&profile, &registry, REGISTRY, MANIFESTS, || Ok(())),
+            publish(&profile, &registry, REGISTRY, MANIFESTS, true, || Ok(())),
             Ok("installed")
         );
         assert_eq!(content_stamp(&dir, "extension").unwrap(), old);
@@ -1235,7 +1359,7 @@ mod tests {
         let profile = root.0.join("profile");
         let registry = root.0.join("native/extension");
         let calls = Cell::new(0);
-        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, || {
+        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, true, || {
             calls.set(calls.get() + 1);
             if calls.get() == 3 {
                 Err("archive_changed")
@@ -1258,7 +1382,7 @@ mod tests {
         let displaced = root.0.join("displaced");
         let registry = root.0.join("native/extension");
         let calls = Cell::new(0);
-        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, || {
+        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, true, || {
             calls.set(calls.get() + 1);
             if calls.get() == 3 {
                 fs::rename(&profile, &displaced).unwrap();
@@ -1284,7 +1408,7 @@ mod tests {
         let profile = root.0.join("profile");
         let registry = root.0.join("native/extension");
         let calls = Cell::new(0);
-        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, || {
+        let result = publish(&profile, &registry, REGISTRY, MANIFESTS, true, || {
             calls.set(calls.get() + 1);
             if calls.get() == 4 {
                 Err("archive_changed")

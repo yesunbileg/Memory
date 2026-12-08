@@ -8,7 +8,6 @@ use crate::{
     },
     help_frame::HelpView,
     inline_reader::{Terminal, size},
-    live_show::disable_cli_auto_checked,
     local_flow::wrap,
     provider_picker::Mouse, setup_form,
 };
@@ -20,10 +19,13 @@ use unicode_width::UnicodeWidthChar;
 
 #[path = "prompt_setup.rs"]
 mod prompt_setup;
+#[path = "prompt_connect.rs"]
+mod prompt_connect;
+#[path = "prompt_auto.rs"]
+mod prompt_auto;
 
 const MAX_DRAFT: usize = 512;
 const IO: &str = "native_prompt_pilot_io";
-const HANDOFF_UNCERTAIN: &str = "Auto sync change unconfirmed. Check /auto; not retried.";
 const AUTO_USAGE: &str = "/auto, /auto on, /auto off";
 const AUTO_ON_HELD: &str = "Auto sync on unavailable in this pilot.";
 
@@ -283,52 +285,6 @@ impl AutoDraft {
     }
 }
 
-fn turn_auto_off(owner: &LocalOwner) -> Result<(), &'static str> {
-    owner.check()?;
-    disable_cli_auto_checked(
-        &owner.path,
-        |tx, identity| {
-            if identity != owner.identity {
-                return Err(HANDOFF_UNCERTAIN);
-            }
-            let raw_instance: String = tx
-                .query_row(
-                    "SELECT value FROM main.settings WHERE key='archive_instance_id'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| HANDOFF_UNCERTAIN)?;
-            if serde_json::from_str::<String>(&raw_instance)
-                .ok()
-                .as_deref()
-                != Some(owner.instance.as_str())
-            {
-                return Err(HANDOFF_UNCERTAIN);
-            }
-            let bound: bool = tx
-                .query_row(
-                    r#"SELECT EXISTS(SELECT 1 FROM main.settings
-                       WHERE key IN ('notebook_id','storage_path','docs_web_session',
-                                     'notebook_identity','tui_auto_sync')
-                       AND value NOT IN ('null','false','""','{}'))"#,
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| HANDOFF_UNCERTAIN)?;
-            if bound {
-                return Err(HANDOFF_UNCERTAIN);
-            }
-            tx.prepare("SELECT id FROM main.conversations LIMIT 0")
-                .map_err(|_| HANDOFF_UNCERTAIN)?;
-            Ok(())
-        },
-        |_| Ok(()),
-    )
-    .ok_or(HANDOFF_UNCERTAIN)?
-    .map_err(|_| HANDOFF_UNCERTAIN)?;
-    owner.check().map_err(|_| HANDOFF_UNCERTAIN)
-}
-
 // The admitted local owner already rejects configured provider bindings.
 // Read only the two local configuration facts; never read credential values,
 // inspect browser profiles or imply that receiver reachability was checked.
@@ -453,6 +409,7 @@ fn run_inner(
     let mut active_chat: Option<(String, i64)> = None;
     let mut full_reader = false;
     let mut connection: Option<usize> = None;
+    let mut configured_connection: Option<prompt_connect::View> = None;
     let mut setup: Option<prompt_setup::Dialog> = None;
     let mut auto_draft: Option<AutoDraft> = None;
     let mut provider_picker: Option<ProviderScope> = None;
@@ -526,6 +483,9 @@ fn run_inner(
                 )
                 .map_err(|_| IO)?;
                 out.flush().map_err(|_| IO)?;
+                previous_size = Some(dimensions);
+            } else if let Some(view) = configured_connection.as_mut() {
+                view.paint(owner, &mut out, dimensions)?;
                 previous_size = Some(dimensions);
             } else if let Some(offset) = connection.as_mut() {
                 let rows = connection_rows(owner)?;
@@ -714,9 +674,10 @@ fn run_inner(
                 Key::Apply => {
                     match (*configured, *selected) {
                         (true, 0) => {
-                            if let Some(output) = handoff.as_deref_mut() {
-                                *output = Some(serde_json::json!("/connect"));
-                                return Ok(());
+                            if handoff.is_some() && !sync.active() {
+                                configured_connection = Some(prompt_connect::View::new()?);
+                            } else {
+                                banner = "Stop or finish the current /sync before switching views.".into();
                             }
                         }
                         (true, 2) => {
@@ -738,6 +699,36 @@ fn run_inner(
                     let _ = paste_first_line(&mut input).map_err(|_| IO)?;
                 }
                 _ => {}
+            }
+            continue;
+        }
+        if let Some(view) = configured_connection.as_mut() {
+            owner.check()?;
+            if event == Key::Paste {
+                let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+                continue;
+            }
+            match view.key(event, size()?) {
+                prompt_connect::Outcome::Open => {}
+                prompt_connect::Outcome::Cancel => configured_connection = None,
+                prompt_connect::Outcome::Action(command) => {
+                    configured_connection = None;
+                    if sync.active() {
+                        banner = "Stop or finish the current /sync before switching views.".into();
+                        continue;
+                    }
+                    owner.check()?;
+                    if command == "/flow"
+                        && owner.read(|tx| Ok(crate::local_flow::configured_flow_available(tx)))?
+                    {
+                        flow = Some((0, 0, true));
+                    } else if let Some(output) = handoff.as_deref_mut() {
+                        // Only an explicitly selected ordinary action can leave
+                        // this read-only view. Existing sealed owner handoff.
+                        *output = Some(serde_json::json!(command));
+                        return Ok(());
+                    }
+                }
             }
             continue;
         }
@@ -802,19 +793,13 @@ fn run_inner(
             event
         };
         match event {
-            Key::CompatSources if owner.sync_binding.is_none() => {
-                owner.check()?;
-                dashboard.clear();
-                banner = crate::chat_session::NO_CITATIONS.into();
-            }
-            Key::CompatSources if handoff.is_some() => {
-                if sync.active() {
+            Key::CompatSources if owner.sync_binding.is_none() || handoff.is_some() => {
+                if owner.sync_binding.is_some() && sync.active() {
                     banner = "Stop or finish the current /sync before switching views.".into();
                 } else {
-                    *handoff.as_deref_mut().expect("normal mode") = Some(
-                        serde_json::json!("/sources")
-                    );
-                    return Ok(());
+                    owner.check()?;
+                    dashboard.clear();
+                    banner = crate::chat_session::NO_CITATIONS.into();
                 }
             }
             Key::Text(ch) => editor.insert([ch]),
@@ -933,6 +918,23 @@ fn run_inner(
                     );
                     continue;
                 }
+                if handoff.is_some() && name.eq_ignore_ascii_case("/auto") {
+                    match auto_mode(args) {
+                        AutoMode::Off if owner.sync_binding.is_none() && !sync.active() => {
+                            dashboard.clear();
+                            banner = prompt_auto::turn_off(owner)
+                                .map(|()| prompt_auto::OFF_UNBOUND)
+                                .unwrap_or_else(|error| error)
+                                .into();
+                            continue;
+                        }
+                        AutoMode::Invalid => {
+                            banner = AUTO_USAGE.into();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if handoff.is_some() && owner.sync_binding.is_none() {
                     if args.is_empty() {
                         if name.eq_ignore_ascii_case("/flow") {
@@ -948,12 +950,36 @@ fn run_inner(
                             continue;
                         }
                     }
-                    if name.eq_ignore_ascii_case("/sources") {
+                }
+                // The ordinary configured Connections view is a local read.
+                // Preserve the explicit textual escape hatch and the active
+                // sync guard; only selected actions may invoke an adapter.
+                if handoff.is_some() && owner.sync_binding.is_some()
+                    && (name.eq_ignore_ascii_case("/connect") || name.eq_ignore_ascii_case("/status"))
+                    && !args.eq_ignore_ascii_case("textual")
+                {
+                    if sync.active() {
+                        banner = "Stop or finish the current /sync before switching views.".into();
+                    } else {
+                        owner.check()?;
+                        configured_connection = Some(prompt_connect::View::new()?);
+                    }
+                    continue;
+                }
+                // A native prompt has no provider-answer history: submitting a
+                // question hands the session to the compatibility owner, without
+                // returning here. A configured binding alone is not a citation.
+                // Keep the existing active-sync guard and never reopen Python
+                // just to show the ordinary empty-history result.
+                if handoff.is_some() && name.eq_ignore_ascii_case("/sources") {
+                    if owner.sync_binding.is_some() && sync.active() {
+                        banner = "Stop or finish the current /sync before switching views.".into();
+                    } else {
                         owner.check()?;
                         dashboard.clear();
                         banner = crate::chat_session::NO_CITATIONS.into();
-                        continue;
                     }
+                    continue;
                 }
                 if handoff.is_some()
                     && owner.sync_binding.is_some()
@@ -991,7 +1017,7 @@ fn run_inner(
                     // sync lifecycle in the native process.
                     let legacy = (!name.starts_with('/')
                         || matches!(name, "/setup" | "/login" | "/docs-connect" | "/check"
-                            | "/connect" | "/status" | "/dashboard" | "/flow" | "/sources" | "/auto"))
+                            | "/connect" | "/status" | "/dashboard" | "/flow" | "/auto"))
                         || (name == "/sync" && (owner.sync_binding.is_none() || !args.is_empty()));
                     if legacy || (name == "/textual" && args.is_empty()) {
                         if sync.active() {
@@ -1134,9 +1160,10 @@ fn run_inner(
                             );
                         }
                         AutoMode::Off => {
-                            banner = turn_auto_off(owner)
-                                .map(|_| "Auto sync тохиргоо унтраалттай · NotebookLM-ээ /setup-аар холбоно уу".to_owned())
-                                .unwrap_or_else(|error| error.to_owned());
+                            banner = prompt_auto::turn_off(owner)
+                                .map(|()| prompt_auto::OFF_UNBOUND)
+                                .unwrap_or_else(|error| error)
+                                .into();
                         }
                         AutoMode::On => banner = AUTO_ON_HELD.into(),
                         AutoMode::Invalid => banner = AUTO_USAGE.into(),

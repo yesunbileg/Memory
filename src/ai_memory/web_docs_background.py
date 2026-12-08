@@ -20,6 +20,7 @@ class BackgroundDocsTransport(WebDocsTransport):
             storage = get_storage_path()
         self.storage = Path(storage).expanduser()
         self._process = None
+        self._native_channel = False
         self._lock = asyncio.Lock()
         self._warm_failure = None
 
@@ -33,13 +34,29 @@ class BackgroundDocsTransport(WebDocsTransport):
                 "docs_web_unavailable", definitely_not_sent=True, diagnostic="worker_unavailable"
             )
         driver = Path(playwright.origin).parent / "driver"
+        # Resolve but never read credentials in the Rust supervisor. The
+        # existing pinned browser adapter continues owning authorization.
+        from .notebook import NotebookLMError, _inventory_binary
+
+        try:
+            native = _inventory_binary()
+        except NotebookLMError:
+            raise DocsWebError(
+                "docs_web_unavailable", definitely_not_sent=True, diagnostic="worker_unavailable"
+            ) from None
+        args = [
+            str((driver / "node").absolute()),
+            str(_WORKER.absolute()),
+            str((driver / "package").absolute()),
+            str(Path(brave).absolute()),
+            str(self.storage.absolute()),
+        ]
+        self._native_channel = native is not None
+        if native is not None:
+            args[:0] = [str(native), "--docs-worker-channel-v1"]
         try:
             self._process = await asyncio.create_subprocess_exec(
-                str(driver / "node"),
-                str(_WORKER),
-                str(driver / "package"),
-                brave,
-                str(self.storage),
+                *args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -102,7 +119,9 @@ class BackgroundDocsTransport(WebDocsTransport):
                 async with asyncio.timeout(75):
                     await self._process.stdin.drain()
                     output = await self._process.stdout.readline()
-                if not output:
+                if self._native_channel and output == b"channel_timeout\n":
+                    raise TimeoutError
+                if not output or (self._native_channel and output == b"channel_fault\n"):
                     await self._close_worker()
                     raise DocsWebError("docs_web_uncertain", diagnostic="save_bridge_failed")
                 return output.decode("utf-8", errors="replace"), 0
@@ -115,11 +134,14 @@ class BackgroundDocsTransport(WebDocsTransport):
 
     async def _close_worker(self):
         process, self._process = self._process, None
+        native, self._native_channel = self._native_channel, False
         if process is None:
             return
         process.stdin.close()
         try:
-            async with asyncio.timeout(4):
+            # The native owner closes and reaps its child itself: allow
+            # both bounded 4s shutdown stages before terminating that owner.
+            async with asyncio.timeout(10 if native else 4):
                 await process.wait()
         except TimeoutError:
             with suppress(ProcessLookupError):

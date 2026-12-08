@@ -19,3 +19,5 @@ class CustomMetadataHook(MetadataHookInterface):
                 "ai_memory.tui:compat_main" if native_mem else "ai_memory.tui:main"
             ),
         }
+        if native:
+            metadata["scripts"]["ai-memory-mcp-sdk-bootstrap"] = "ai_memory.rust_mcp_bootstrap:main"

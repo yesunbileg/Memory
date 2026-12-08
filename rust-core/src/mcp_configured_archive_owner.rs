@@ -71,18 +71,36 @@ pub struct SqliteArchiveOwner<S> {
     // Resolved by the trusted installed configuration layer, never an MCP argument.
     default_storage: PathBuf,
     services: S,
+    expected_inode: Option<(u64, u64)>,
     active: Option<Binding>,
     fence: Option<GenerationFence>,
+    prove_revision_refusal: bool,
+    revision_refused: bool,
 }
 
-impl<S: ExistingServices> SqliteArchiveOwner<S> {
+enum SnapshotAdmission {
+    Unbound,
+    Bound(BoundSnapshot),
+    RevisionMismatch,
+}
+
+impl<S> SqliteArchiveOwner<S> {
     pub fn new(path: PathBuf, default_storage: PathBuf, services: S) -> Self {
-        Self { path, default_storage, services, active: None, fence: None }
+        Self { path, default_storage, services, expected_inode: None, active: None, fence: None, prove_revision_refusal: false, revision_refused: false }
     }
+
+    pub fn with_revision_refusal(mut self) -> Self {
+        self.prove_revision_refusal = true;
+        self
+    }
+
+    // Set only by a completed fenced initial read; never inferred from an
+    // arbitrary unsupported status or from a provider claim.
+    pub fn refused_revision(&self) -> bool { self.revision_refused }
 
     pub fn verify_result_generation(&mut self) -> Result<(), OwnerError> {
         if let Some(binding) = self.active.clone() {
-            self.check_generation(&binding)
+            self.verify_binding(&binding)
         } else {
             self.fence.as_ref().ok_or(OwnerError::Unavailable)?.verify(&self.path)
         }
@@ -96,7 +114,11 @@ impl<S: ExistingServices> SqliteArchiveOwner<S> {
         }
         // Existing query-only SQLite owner. It pins a real read, checks v3,
         // owner/ancestry/sidecars, identities and intervening commits.
-        match live_show::inspect_cli_owner(&self.path, true, project) {
+        let result = match self.expected_inode {
+            Some(id) => live_show::inspect_cli_owner_at(&self.path, id, project),
+            None => live_show::inspect_cli_owner(&self.path, true, project),
+        };
+        match result {
             Some(Ok(value)) => Ok(value),
             Some(Err(CHANGED | "live_show_archive_changed")) => Err(OwnerError::BindingChanged),
             _ => Err(OwnerError::Unavailable),
@@ -111,21 +133,110 @@ impl<S: ExistingServices> SqliteArchiveOwner<S> {
         result
     }
 
-    fn read_snapshot(&self) -> Result<Option<BoundSnapshot>, OwnerError> {
+    fn read_admission(&self) -> Result<SnapshotAdmission, OwnerError> {
         let generation = self.fence.as_ref().ok_or(OwnerError::Unavailable)?.generation.as_str();
         self.read(|tx| {
-            let Some(binding) = binding_at(tx, &self.path, &self.default_storage, generation)? else { return Ok(None); };
-            let status = local_status(tx)?;
-            let snap = snapshot(tx, binding, &status)?;
-            if binding_at(tx, &self.path, &self.default_storage, generation)?.as_ref() != Some(&snap.binding) { return Err(CHANGED); }
-            Ok(Some(snap))
+            let Some(binding) = binding_at(tx, &self.path, &self.default_storage, generation)? else { return Ok(SnapshotAdmission::Unbound); };
+            let result = match local_status(tx) {
+                Ok(status) => SnapshotAdmission::Bound(snapshot(tx, binding.clone(), &status)?),
+                Err(archive_status::SCOPE_UNPORTED) if self.prove_revision_refusal && exact_revision_refusal(tx)? => {
+                    SnapshotAdmission::RevisionMismatch
+                }
+                Err(reason) => return Err(reason),
+            };
+            if binding_at(tx, &self.path, &self.default_storage, generation)?.as_ref() != Some(&binding) { return Err(CHANGED); }
+            Ok(result)
         })
+    }
+
+    fn read_snapshot(&self) -> Result<Option<BoundSnapshot>, OwnerError> {
+        match self.read_admission()? {
+            SnapshotAdmission::Unbound => Ok(None),
+            SnapshotAdmission::Bound(snapshot) => Ok(Some(snapshot)),
+            SnapshotAdmission::RevisionMismatch => Err(OwnerError::Unavailable),
+        }
     }
 
     fn open_fence(&self) -> Result<GenerationFence, OwnerError> {
         // Open only inside the already admitted ordinary private WAL read.
         // This connection retains the SQLite lease, but no transaction across await.
         self.admitted_read(|_| GenerationFence::open(&self.path))
+    }
+    fn verify_binding(&self, expected: &Binding) -> Result<(), OwnerError> {
+        if self.active.as_ref() != Some(expected) { return Err(OwnerError::BindingChanged); }
+        let generation = self.fence.as_ref().ok_or(OwnerError::BindingChanged)?.generation.as_str();
+        self.read(|tx| {
+            if binding_at(tx, &self.path, &self.default_storage, generation)?.as_ref() != Some(expected) { return Err(CHANGED); }
+            Ok(())
+        })
+    }
+
+    fn project_status(&self,notebook:Value)->Result<Value,OwnerError> {
+        let generation = self.fence.as_ref().ok_or(OwnerError::BindingChanged)?.generation.as_str();
+        self.read(|tx| {
+            if binding_at(tx,&self.path,&self.default_storage,generation)?.as_ref()!=self.active.as_ref() { return Err(CHANGED); }
+            let mut status=local_status(tx)?;
+            let mut actions=Vec::new();
+            if notebook.get("configured").and_then(Value::as_bool)==Some(false) { actions.push("Configure the notebook with ai-memory init.".to_owned()); }
+            if notebook.get("error").is_some() { actions.push("Check connection and NotebookLM login, then retry.".to_owned()); }
+            if ["pending_jobs","unassigned_messages"].iter().any(|k|status.get(*k).and_then(Value::as_u64).is_some_and(|n|n>0)) { actions.push("Inspect local status and run sync.".to_owned()); }
+            for row in status.pointer("/last_verified_remote/managed_sources").and_then(Value::as_array).ok_or(BAD)? {
+                if row.get("state").and_then(Value::as_str)==Some("missing") { actions.push(format!("Review and run ai-memory republish {} to replace a missing source.",row.get("segment_id").and_then(Value::as_str).ok_or(BAD)?)); }
+            }
+            status["notebook"]=notebook; status["next_actions"]=json!(actions);
+            Ok(status)
+        })
+    }
+}
+
+/// A configured archive can use the ordinary native stdio server only for
+/// the exact empty eligible scope and a proven missing *explicit* storage
+/// file. This owner has no ExistingServices implementation or SDK handle;
+/// it cannot observe inventory, mask a query, or authorize any remote call.
+pub(super) struct OfflineEmptyOwner {
+    owner: SqliteArchiveOwner<()>,
+    snapshot: BoundSnapshot,
+}
+
+impl OfflineEmptyOwner {
+    pub(super) fn open(path: PathBuf, inode: (u64, u64)) -> Result<Self, OwnerError> {
+        // Empty default is deliberately invalid to binding(): do not guess
+        // the installed Python SDK's home or storage configuration.
+        let mut owner = SqliteArchiveOwner::new(path, PathBuf::new(), ());
+        owner.expected_inode = Some(inode);
+        owner.fence = Some(owner.open_fence()?);
+        let snapshot = owner.read_snapshot()?.ok_or(OwnerError::Unavailable)?;
+        if snapshot.binding.storage_exists || !snapshot.sources.is_empty() {
+            return Err(OwnerError::Unavailable);
+        }
+        // Match the configured server's trigger admission. Exclude existing
+        // nonfiles as well; this slice proves actual absence, not an auth
+        // inference from arbitrary path types. The fence is still original.
+        owner.read(|tx| {
+            let triggers: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger')",
+                [], |row| row.get(0),
+            ).map_err(|_| BAD)?;
+            if triggers || !matches!(fs::symlink_metadata(&snapshot.binding.storage_path),
+                Err(e) if e.kind() == ErrorKind::NotFound) {
+                return Err(BAD);
+            }
+            Ok(())
+        })?;
+        owner.active = Some(snapshot.binding.clone());
+        owner.verify_result_generation()?;
+        Ok(Self { owner, snapshot })
+    }
+
+    pub(super) fn result(&mut self, request: memory_rust_catalog::mcp_input::Request<'_>) -> Result<Value, OwnerError> {
+        let result = super::configured_provider::offline_empty_result(&self.snapshot, request,
+            |notebook| self.owner.project_status(notebook))?;
+        self.owner.verify_result_generation()?;
+        Ok(result)
+    }
+
+    pub(super) fn verify(mut self) -> Result<(), OwnerError> {
+        self.owner.verify_result_generation()
     }
 }
 
@@ -338,6 +449,10 @@ fn local_status(tx: &Transaction<'_>) -> ReadResult<Value> {
 // projector already excludes unsupported Docs/stale scope; explicitly fence
 // staged plans too, rather than silently ignoring them.
 fn sources(tx: &Transaction<'_>) -> ReadResult<Vec<Source>> {
+    attested_sources(tx, true)
+}
+
+fn attested_sources(tx: &Transaction<'_>, require_current: bool) -> ReadResult<Vec<Source>> {
     for key in ["docs_web_session", "cold_archive_plan"] {
         if archive_status::truthy(&setting(tx, key)?) { return Err(BAD); }
     }
@@ -355,12 +470,28 @@ fn sources(tx: &Transaction<'_>) -> ReadResult<Vec<Source>> {
     for row in rows {
         let s = row.map_err(|_| BAD)?;
         if result.len() == MAX_SOURCES || s.source_id.is_empty() || s.source_id.len() > 128 || !seen.insert(s.source_id.clone())
-            || s.source_revision < 1 || s.source_revision != s.revision || s.content_hash.is_empty() || !hex_id(&s.sha256,64) { return Err(BAD); }
+            || s.source_revision < 1 || s.revision < 1 || (require_current && s.source_revision != s.revision) || s.content_hash.is_empty() || !hex_id(&s.sha256,64) { return Err(BAD); }
         let bytes = checked_outbound(tx, &s)?;
         budget = budget.checked_sub(bytes.len()).ok_or(BAD)?;
         result.push(s);
     }
     Ok(result)
+}
+
+// Narrow proof for one plain-Markdown attested mapping. This does not
+// compute stale coverage or admit unsupported archives for provider access.
+// The same receipt/outbound byte checks used by current sources must pass.
+fn exact_revision_refusal(tx: &Transaction<'_>) -> ReadResult<bool> {
+    let single: bool = tx.query_row(
+        "SELECT (SELECT count(*) FROM main.source_map)=1 AND NOT EXISTS(
+           SELECT 1 FROM main.sqlite_schema WHERE name IN ('google_docs_parts','google_docs_publications'))",
+        [], |r| r.get(0),
+    ).map_err(|_| BAD)?;
+    if !single { return Ok(false); }
+    let sources = attested_sources(tx, false)?;
+    Ok(matches!(sources.as_slice(), [source] if source.source_revision != source.revision
+        && source.segment_id.strip_prefix("SEG-").is_some_and(|digits|
+            (3..=32).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))))
 }
 
 fn snapshot(tx: &Transaction<'_>, binding: Binding, status: &Value) -> ReadResult<BoundSnapshot> {
@@ -426,6 +557,7 @@ fn proof<S: ExistingServices>(tx: &Transaction<'_>, s: &Source, services: &S) ->
 impl<S: ExistingServices> ArchiveOwner for SqliteArchiveOwner<S> {
     fn snapshot(&mut self) -> Result<Option<BoundSnapshot>, OwnerError> {
         self.active=None;
+        self.revision_refused=false;
         if let Some(fence) = &self.fence {
             if let Err(reason) = fence.verify(&self.path) {
                 self.fence = None;
@@ -434,9 +566,17 @@ impl<S: ExistingServices> ArchiveOwner for SqliteArchiveOwner<S> {
         } else {
             self.fence = Some(self.open_fence()?);
         }
-        let snap=self.read_snapshot()?;
-        self.active=snap.as_ref().map(|s|s.binding.clone());
-        Ok(snap)
+        match self.read_admission()? {
+            SnapshotAdmission::Unbound => Ok(None),
+            SnapshotAdmission::Bound(snapshot) => {
+                self.active = Some(snapshot.binding.clone());
+                Ok(Some(snapshot))
+            }
+            SnapshotAdmission::RevisionMismatch => {
+                self.revision_refused = true;
+                Err(OwnerError::Unavailable)
+            }
+        }
     }
     fn observe_inventory(&mut self, expected:&Binding, inventory:&[Value]) -> Result<BoundSnapshot,OwnerError> {
         let pre=self.read_snapshot()?.ok_or(OwnerError::BindingChanged)?;
@@ -454,12 +594,7 @@ impl<S: ExistingServices> ArchiveOwner for SqliteArchiveOwner<S> {
         Ok(post)
     }
     fn check_generation(&mut self, expected: &Binding) -> Result<(), OwnerError> {
-        if self.active.as_ref() != Some(expected) { return Err(OwnerError::BindingChanged); }
-        let generation = self.fence.as_ref().ok_or(OwnerError::BindingChanged)?.generation.as_str();
-        self.read(|tx| {
-            if binding_at(tx, &self.path, &self.default_storage, generation)?.as_ref() != Some(expected) { return Err(CHANGED); }
-            Ok(())
-        })
+        self.verify_binding(expected)
     }
     fn mask_question(&mut self,question:&str)->Result<MaskedText,OwnerError> { self.services.mask(question) }
     fn citation_snapshot(&mut self,expected:&Binding,selected:&[Source])->Result<ProofSnapshot,OwnerError> {
@@ -483,20 +618,7 @@ impl<S: ExistingServices> ArchiveOwner for SqliteArchiveOwner<S> {
         })
     }
     fn status_payload(&mut self,notebook:Value)->Result<Value,OwnerError> {
-        let generation = self.fence.as_ref().ok_or(OwnerError::BindingChanged)?.generation.as_str();
-        self.read(|tx| {
-            if binding_at(tx,&self.path,&self.default_storage,generation)?.as_ref()!=self.active.as_ref() { return Err(CHANGED); }
-            let mut status=local_status(tx)?;
-            let mut actions=Vec::new();
-            if notebook.get("configured").and_then(Value::as_bool)==Some(false) { actions.push("Configure the notebook with ai-memory init.".to_owned()); }
-            if notebook.get("error").is_some() { actions.push("Check connection and NotebookLM login, then retry.".to_owned()); }
-            if ["pending_jobs","unassigned_messages"].iter().any(|k|status.get(*k).and_then(Value::as_u64).is_some_and(|n|n>0)) { actions.push("Inspect local status and run sync.".to_owned()); }
-            for row in status.pointer("/last_verified_remote/managed_sources").and_then(Value::as_array).ok_or(BAD)? {
-                if row.get("state").and_then(Value::as_str)==Some("missing") { actions.push(format!("Review and run ai-memory republish {} to replace a missing source.",row.get("segment_id").and_then(Value::as_str).ok_or(BAD)?)); }
-            }
-            status["notebook"]=notebook; status["next_actions"]=json!(actions);
-            Ok(status)
-        })
+        self.project_status(notebook)
     }
 }
 

@@ -361,13 +361,26 @@ fn owns_tasks_list(method: &str, params: &Value) -> bool {
 }
 
 #[derive(Clone, Copy, Default)]
-struct NativeTaskControls {
+struct NativeUnsupportedControls {
     list: bool,
     by_id: bool,
+    logging_set_level: bool,
 }
 
-impl NativeTaskControls {
+impl NativeUnsupportedControls {
     fn owns(self, method: &str, params: &Value) -> bool {
+        // The pinned SDK accepts these exact level strings. Other request
+        // shapes remain with its classifier, and no logging capability is
+        // implied by this native Method not found response.
+        if self.logging_set_level && method == "logging/setLevel"
+            && params.as_object().is_some_and(|fields| {
+                fields.len() == 1 && fields.get("level").and_then(Value::as_str).is_some_and(|level| {
+                    matches!(level, "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency")
+                })
+            })
+        {
+            return true;
+        }
         if self.list && owns_tasks_list(method, params) {
             return true;
         }
@@ -673,12 +686,12 @@ impl Front {
         started: Option<Instant>,
         method: &str,
         params: &Value,
-        native_task_controls: NativeTaskControls,
+        native_controls: NativeUnsupportedControls,
     ) -> io::Result<Admission> {
         let frame = |token| json!({
             "op":"classify","token":token,"method":method,"params":params,
         });
-        if native_task_controls.owns(method, params) {
+        if native_controls.owns(method, params) {
             self.admit_entry(id, true, started, Some(NativeReply::UnsupportedControl), frame)
         } else {
             self.admit(id, true, started, frame)
@@ -907,7 +920,7 @@ fn public(
     init: Value,
     tools: &RawValue,
     profiling: bool,
-    native_task_controls: NativeTaskControls,
+    native_controls: NativeUnsupportedControls,
 ) -> io::Result<()> {
     let mut initialized = false;
     let mut bytes = Vec::new();
@@ -1073,7 +1086,7 @@ fn public(
             {
                 // Non-native envelopes still need the pinned SDK's exact
                 // method-specific validation. The peer returns one Boolean.
-                match front.admit_control(id, started, method, params, native_task_controls)? {
+                match front.admit_control(id, started, method, params, native_controls)? {
                     Admission::Accepted => continue,
                     Admission::Invalid => invalid(id),
                     Admission::Full => overloaded(id),
@@ -1089,7 +1102,6 @@ fn run(
     trace: Option<std::fs::File>,
     configured: Option<Arc<configured_dispatch::Handler>>,
 ) -> io::Result<()> {
-    let profiling = trace.is_some();
     // Only an inherited anonymous connection can release the stdio gate.
     let mut peer = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
     peer.set_read_timeout(Some(Duration::from_millis(350)))?;
@@ -1101,6 +1113,17 @@ fn run(
         return Err(io::Error::other("gate closed"));
     }
     let startup: Value = serde_json::from_slice(&bytes)?;
+    run_peer(input, bytes, startup, trace, configured)
+}
+
+pub(super) fn run_peer(
+    input: BufReader<UnixStream>,
+    bytes: Vec<u8>,
+    startup: Value,
+    trace: Option<std::fs::File>,
+    configured: Option<Arc<configured_dispatch::Handler>>,
+) -> io::Result<()> {
+    let profiling = trace.is_some();
     let init = &startup["initialize"];
     let tools = &startup["tool_list"];
     if startup["version"] != 2
@@ -1117,13 +1140,13 @@ fn run(
     let peer = input.get_ref().try_clone()?;
     let writer_peer = peer.try_clone()?;
     let configured_mode = configured.is_some();
-    let native_task_controls = if configured_mode && init["capabilities"]["tasks"].is_null() {
-        NativeTaskControls {
-            list: startup["native_tasks_list"] == true,
-            by_id: startup["native_task_id_controls"] == true,
-        }
-    } else {
-        NativeTaskControls::default()
+    let native_controls = NativeUnsupportedControls {
+        list: configured_mode && init["capabilities"]["tasks"].is_null()
+            && startup["native_tasks_list"] == true,
+        by_id: configured_mode && init["capabilities"]["tasks"].is_null()
+            && startup["native_task_id_controls"] == true,
+        logging_set_level: configured_mode && init["capabilities"]["logging"].is_null()
+            && startup["native_logging_set_level"] == true,
     };
     let front = Arc::new(Front {
         configured_handler: configured,
@@ -1134,6 +1157,11 @@ fn run(
     // Tools are fixed by the private boot frame for this connection. Retain
     // one validated serialization rather than clone the schema on every page.
     let (init, tools) = (init.clone(), serde_json::value::to_raw_value(tools)?);
+    if configured_mode && startup.get("trusted_python").is_some()
+        && std::env::var_os("AI_MEMORY_TRACE").as_deref() == Some("1".as_ref())
+    {
+        eprintln!("{}", r#"{"stage":"rust_configured_launcher_ready"}"#);
+    }
     if configured_mode {
         let output_state = front.clone();
         let output_peer = peer.try_clone()?;
@@ -1145,7 +1173,7 @@ fn run(
         })?;
     }
     thread::spawn(move || {
-        let _ = public(io::stdin().lock(), &public_state, init, &tools, profiling, native_task_controls);
+        let _ = public(io::stdin().lock(), &public_state, init, &tools, profiling, native_controls);
         public_state.close();
         let _ = peer.shutdown(Shutdown::Write);
     });
@@ -1342,7 +1370,7 @@ mod tests {
 
     #[test]
     fn configured_front_uses_same_id_space_without_private_replay() {
-        let handler: Arc<configured_dispatch::Handler> = Arc::new(|_, _, _| Ok(json!({"content":[]})));
+        let handler: Arc<configured_dispatch::Handler> = Arc::new(|_, _, _| Ok(configured_dispatch::HandlerResult { value: json!({"content":[]}), publication: None }));
         let front = Front { configured_handler: Some(handler), ..Front::default() };
         let one = PublicId::Text("1".into());
         let two = PublicId::Text("2".into());
@@ -1397,12 +1425,12 @@ mod tests {
 
     #[test]
     fn configured_tasks_own_only_negotiated_canonical_requests() {
-        let controls = NativeTaskControls { list: true, by_id: true };
+        let controls = NativeUnsupportedControls { list: true, by_id: true, ..Default::default() };
         let task = json!({"taskId": "opaque"});
         for method in ["tasks/get", "tasks/result", "tasks/cancel"] {
             assert!(controls.owns(method, &task));
-            assert!(!NativeTaskControls::default().owns(method, &task));
-            assert!(!NativeTaskControls { list: true, by_id: false }.owns(method, &task));
+            assert!(!NativeUnsupportedControls::default().owns(method, &task));
+            assert!(!NativeUnsupportedControls { list: true, by_id: false, ..Default::default() }.owns(method, &task));
             for params in [
                 Value::Null,
                 json!({}),
@@ -1421,7 +1449,7 @@ mod tests {
         }
     }
 
-    fn assert_canonical_tasks_queue(controls: NativeTaskControls, method: &str, request: &Value) {
+    fn assert_canonical_tasks_queue(controls: NativeUnsupportedControls, method: &str, request: &Value) {
         let front = Front::default();
         let id = PublicId::Integer(RawValue::from_string("90071992547409930000".into()).unwrap());
         let sibling = PublicId::Text("90071992547409930000".into());
@@ -1470,6 +1498,36 @@ mod tests {
             std::str::from_utf8(&wire).unwrap(),
             concat!(r#"{"jsonrpc":"2.0","id":90071992547409930000,"error":{"code":-32601,"message":"Method not found"}}"#, "\n"),
         );
+    }
+
+    #[test]
+    fn configured_logging_owns_only_certified_canonical_levels() {
+        let controls = NativeUnsupportedControls { logging_set_level: true, ..Default::default() };
+        for level in ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"] {
+            let params = json!({"level": level});
+            assert!(controls.owns("logging/setLevel", &params));
+            assert!(!NativeUnsupportedControls::default().owns("logging/setLevel", &params));
+            assert!(!controls.owns("logging/other", &params));
+        }
+        for params in [Value::Null, json!({}), json!({"level": 7}), json!({"level": "WARN"}),
+            json!({"level": "debug", "_meta": {}}), json!({"level": "warning", "unknown": true})] {
+            assert!(!controls.owns("logging/setLevel", &params));
+        }
+        let front = Front::default();
+        let id = PublicId::Text("logging".into());
+        let params = json!({"level": "warning"});
+        assert!(matches!(front.admit_control(&id, None, "logging/setLevel", &params, controls).unwrap(), Admission::Accepted));
+        // Drive the existing shared control queue with a legacy sibling.
+        // The next private frame must belong to the sibling, not logging.
+        let sibling = PublicId::Text("legacy".into());
+        assert!(matches!(front.admit_control(&sibling, None, "logging/setLevel", &json!({"level": 7}), controls).unwrap(), Admission::Accepted));
+        let private: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
+        assert_eq!(private["op"], "classify");
+        assert_eq!(private["params"], json!({"level": 7}));
+        let mut state = front.lock().unwrap();
+        let token = state.ready_native.pop_front().unwrap();
+        assert!(state.calls[&token].id == id);
+        assert!(matches!(state.calls[&token].native_reply, Some(NativeReply::UnsupportedControl)));
     }
 
     #[test]

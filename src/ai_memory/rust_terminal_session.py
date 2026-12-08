@@ -1220,7 +1220,7 @@ def launch_isolated_reader(path: str, uid: str, archive: str, chat_ids: list[str
     raise ValueError("The bundled Rust isolated archive reader is unavailable.")
 
 
-def _prepare_streaming_terminal(name: str) -> Path | None:
+def _prepare_streaming_terminal(name: str, version: int = 1) -> Path | None:
     """Probe before moving foreground ownership away from the installed UI."""
     from .rust_catalog import _BridgeError, _run_local_rust
 
@@ -1244,7 +1244,7 @@ def _prepare_streaming_terminal(name: str) -> Path | None:
                 timeout=0.15,
                 response_limit=64,
             )
-            == f"memory-rust-{name} 1\n".encode("ascii")
+            == f"memory-rust-{name} {version}\n".encode("ascii")
         ):
             return binary
     except (OSError, ValueError, _BridgeError):
@@ -1257,7 +1257,7 @@ def prepare_owned_sync_terminal() -> Path | None:
 
 
 def prepare_configured_connection_terminal(*, flow=False) -> Path | None:
-    return _prepare_streaming_terminal("configured-flow" if flow else "configured-connect")
+    return _prepare_streaming_terminal("configured-flow", 2) if flow else _prepare_streaming_terminal("configured-connect")
 
 
 def configured_connection_lines(details: str) -> list[str] | None:
@@ -1274,6 +1274,38 @@ def configured_connection_lines(details: str) -> list[str] | None:
         return rows if size < 4096 else None
     except ValueError:
         return None
+
+
+def configured_flow_snapshot(counts: dict, notebook_label: str, archive_label: str) -> dict | None:
+    """Package verified local display state; no authority or rendering enters the packet."""
+    projected = {}
+    for key in ("total", "done", "syncable", "docs_total", "docs_indexed"):
+        if key not in counts and key in ("docs_total", "docs_indexed"):
+            continue
+        value = counts.get(key, 0)
+        if type(value) is not int or not 0 <= value < 2**64:
+            return None
+        projected[key] = value
+    if "docs_indexed" in projected and "docs_total" not in projected:
+        return None
+    if (
+        type(notebook_label) is not str
+        or type(archive_label) is not str
+        or "\n" in archive_label
+    ):
+        return None
+    rows = (archive_label, *notebook_label.split("\n"))
+    if len(rows) > 29 or any(
+        _TRANSCRIPT_CONTROL.search(row) or "\t" in row
+        or re.search(r"[\u061c\u200e-\u200f\u202a-\u202e\u2066-\u2069]", row)
+        or len(row.encode("utf-8")) > 512
+        for row in rows
+    ):
+        return None
+    snapshot = {"counts": projected, "notebook_label": notebook_label, "archive_label": archive_label}
+    packet = {"version": 2, "active": True, "revision": 2**64 - 1, "flow": snapshot}
+    size = len(json.dumps(packet, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    return snapshot if size < 4096 else None
 
 
 async def _run_streaming_terminal(binary: Path, suspend, snapshot, *, verb, limit, decode):
@@ -1412,7 +1444,7 @@ async def run_configured_connection_terminal(binary: Path, suspend, snapshot, *,
         binary,
         suspend,
         snapshot,
-        verb="--configured-flow-v1" if flow else "--configured-connect-v1",
+        verb="--configured-flow-v2" if flow else "--configured-connect-v1",
         limit=4096,
         decode=decode,
     )

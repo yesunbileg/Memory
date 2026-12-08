@@ -298,6 +298,17 @@ pub fn inspect_cli_owner<T>(
     inspect_cli_owner_inner(path, None, reject_intervening_commits, project)
 }
 
+/// Hold a caller's observed inode through ordinary read admission, while
+/// returning preflight failures for paths not owned by the native reader.
+#[allow(dead_code)]
+pub fn inspect_cli_owner_at<T>(
+    path: &Path,
+    identity: (u64, u64),
+    project: impl FnOnce(&Transaction<'_>) -> CatalogResult<T>,
+) -> Option<CatalogResult<T>> {
+    inspect_cli_owner_inner(path, Some(identity), true, project)
+}
+
 /// Session reader variant: apply the normal cold/active owner guards, but
 /// refuse a different archive inode before opening even the query-only owner.
 /// A caller that has already selected its session must never treat a failure

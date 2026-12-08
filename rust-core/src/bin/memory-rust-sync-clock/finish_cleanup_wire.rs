@@ -11,7 +11,10 @@ use std::{
 };
 
 use memory_rust_catalog::valid_archive;
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::DbConfig, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig,
+    params,
+};
 use rustix::{
     fs::{FlockOperation, Mode, OFlags, SealFlags, fcntl_get_seals, flock, fstat, open},
     io::Errno,
@@ -48,6 +51,8 @@ struct Request {
     maps: Vec<(String, String, i64)>,
     #[serde(default)]
     archive_instance: Option<String>,
+    #[serde(default)]
+    binding: Option<[Option<String>; 5]>,
 }
 
 fn suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -130,10 +135,25 @@ fn fence(path: &Path) -> Option<()> {
 
 fn finish(input: &Request) -> Option<&'static str> {
     let retry_deadline = f64::from_bits(input.retry_bits);
-    if !matches!(input.version, 1..=3)
+    if !matches!(input.version, 1..=4)
         || (input.version == 1 && (input.observed.is_some() || !input.maps.is_empty()))
-        || (input.version >= 2 && (input.observed.is_none() || input.maps.is_empty()))
-        || (input.version == 3) != input.archive_instance.as_ref().is_some_and(|v| !v.is_empty())
+        || (input.version >= 2 && input.observed.is_none())
+        || (matches!(input.version, 2 | 3) && input.maps.is_empty())
+        || (input.version == 4
+            && (!input.maps.is_empty()
+                || !matches!(serde_json::from_str::<Vec<String>>(&input.old_sources), Ok(ids) if ids.is_empty())))
+        || (input.version == 4) != input.binding.is_some()
+        || input.binding.as_ref().is_some_and(|binding| {
+            binding[0].as_ref().is_none_or(String::is_empty)
+                || binding[1].as_ref().is_none_or(String::is_empty)
+                || binding[4].is_some()
+        })
+        || (input.version == 3)
+            != input
+                .archive_instance
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+        || (input.version == 4 && input.archive_instance.is_some())
         || input.maps.len() > 64
         || input.job_id < 1
         || input.revision < 1
@@ -150,6 +170,30 @@ fn finish(input: &Request) -> Option<&'static str> {
         return None;
     }
     owner_transaction(&input.archive, input.device, input.inode, |tx| {
+        if let Some(binding) = &input.binding {
+            for (key, expected) in [
+                "notebook_id",
+                "archive_instance_id",
+                "notebook_identity",
+                "storage_path",
+                "docs_web_session",
+            ]
+            .into_iter()
+            .zip(binding)
+            {
+                let actual: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM main.settings WHERE key=?1",
+                        [key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()?;
+                if &actual != expected {
+                    return Some(false);
+                }
+            }
+        }
         if let Some(instance) = &input.archive_instance {
             let matching: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='archive_instance_id' AND value=?1)",
@@ -162,7 +206,9 @@ fn finish(input: &Request) -> Option<&'static str> {
         }
         if let Some(observed) = &input.observed {
             if !observed.supports_cleanup_detach(&input.source, input.masking_policy)
-                || exact_ready_witness(tx, input.job_id, &input.source).ok()?.as_ref()
+                || exact_ready_witness(tx, input.job_id, &input.source)
+                    .ok()?
+                    .as_ref()
                     != Some(observed)
             {
                 return Some(false);
@@ -260,9 +306,22 @@ pub(super) fn scoped_owner_transaction(
     inode: u64,
     mutate: impl FnOnce(&Transaction<'_>) -> Option<bool>,
 ) -> Option<&'static str> {
+    scoped_owner_transaction_mut(database, archive, device, inode, |tx| mutate(tx))
+}
+
+// Same inherited lease, SQLite and filesystem fences; a caller requiring
+// a nested savepoint may borrow the transaction mutably. This never lets
+// the closure commit the outer transaction.
+pub(super) fn scoped_owner_transaction_mut(
+    database: &mut Connection,
+    archive: &Path,
+    device: u64,
+    inode: u64,
+    mutate: impl FnOnce(&mut Transaction<'_>) -> Option<bool>,
+) -> Option<&'static str> {
     same(archive, device, inode)?;
     fence(archive)?;
-    let tx = database
+    let mut tx = database
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .ok()?;
     valid_archive(&tx).ok()?;
@@ -280,7 +339,7 @@ pub(super) fn scoped_owner_transaction(
         return None;
     }
     same(archive, device, inode)?;
-    let changed = mutate(&tx)?;
+    let changed = mutate(&mut tx)?;
     if !changed {
         return Some("conflict");
     }

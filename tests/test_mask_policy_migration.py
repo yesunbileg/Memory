@@ -169,10 +169,14 @@ def test_cli_rejects_unsafe_path_without_echo(candidate, tmp_path, capsys, monke
     import os
     from contextlib import ExitStack
 
-    from ai_memory import mask_policy_migration as planner
+    from ai_memory import _native_helpers, mask_policy_migration as planner
     from ai_memory.archive_files import backup_archive
     from ai_memory.cli import main
 
+    # These two injections mutate Python-only hooks. Other cases exercise
+    # the normal installed route and its archive admission.
+    if kind in {"oversized", "changed"}:
+        monkeypatch.setattr(_native_helpers, "bundled_helper", lambda _: None)
     marker = "synthetic-private-path"
     path = tmp_path / (marker + ".sqlite")
     with ExitStack() as stack:
@@ -289,8 +293,12 @@ def test_migration_preview_survives_kill_and_reopen(
 import signal
 import sys
 
-from ai_memory import mask_policy_migration
+from ai_memory import _native_helpers, mask_policy_migration
 from ai_memory.cli import main
+
+# Inject at the Python reader only. The reopening process below uses its
+# ordinary packaged path, without the crash hook or the helper override.
+_native_helpers.bundled_helper = lambda _: None
 
 def stop_inside_pinned_snapshot(db):
     assert db.in_transaction

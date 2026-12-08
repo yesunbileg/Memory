@@ -10,12 +10,12 @@ use std::{
 };
 
 use memory_rust_catalog::sync_journal::holds_new_claim;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    finish_cleanup_wire::{owner_transaction, read_request},
+    finish_cleanup_wire::{owner_transaction, read_request, scoped_owner_transaction},
     register_upload_wire::{after_claim, valid_id},
 };
 
@@ -23,22 +23,28 @@ use super::{
 mod claim_attempt_binding;
 pub(super) use claim_attempt_binding::{AttemptBinding, unbound};
 
+// The tracked transport is implemented independently, but no production
+// dispatch can construct this authority until the strict inventory and
+// transfer run through the same resident authenticated SDK adapter.
+#[path = "first_publication_tracked.rs"]
+pub(super) mod first_publication_tracked;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Claim {
+pub(super) struct Claim {
     version: u8,
-    archive: PathBuf,
-    device: u64,
-    inode: u64,
-    job_id: i64,
-    segment: String,
-    revision: i64,
-    title: String,
-    prior_sources: String,
-    old_sources: String,
-    snapshot_sha256: String,
-    notebook_sha256: String,
-    masking_policy: i64,
+    pub(super) archive: PathBuf,
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) job_id: i64,
+    pub(super) segment: String,
+    pub(super) revision: i64,
+    pub(super) title: String,
+    pub(super) prior_sources: String,
+    pub(super) old_sources: String,
+    pub(super) snapshot_sha256: String,
+    pub(super) notebook_sha256: String,
+    pub(super) masking_policy: i64,
     #[serde(default)]
     attempt_binding: Option<AttemptBinding>,
 }
@@ -59,6 +65,13 @@ pub(super) fn notebook_digest(db: &Connection) -> Option<String> {
 }
 
 fn claim(input: &Claim) -> Option<&'static str> {
+    claim_with(None, input, |_| Some(true))
+}
+
+fn claim_with(
+    database: Option<&mut Connection>, input: &Claim,
+    verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
+) -> Option<&'static str> {
     let prior: Vec<String> = serde_json::from_str(&input.prior_sources).ok()?;
     let old: Vec<String> = serde_json::from_str(&input.old_sources).ok()?;
     let ascii_sha = |text: &str| {
@@ -95,7 +108,8 @@ fn claim(input: &Claim) -> Option<&'static str> {
     {
         return None;
     }
-    owner_transaction(&input.archive, input.device, input.inode, |tx| {
+    let mutate = |tx: &Transaction<'_>| {
+        if !verify(tx)? { return Some(false); }
         if let Some(binding) = &input.attempt_binding {
             if !old.is_empty() || !binding.matches_claim(input.job_id, &input.segment,
                 input.revision, &input.title, &input.snapshot_sha256)?
@@ -160,13 +174,22 @@ fn claim(input: &Claim) -> Option<&'static str> {
             binding.insert(tx, input.job_id)?;
         }
         Some(true)
-    })
+    };
+    transact(database, input, mutate)
 }
 
 // The parent reaches this only after the SDK acknowledges the exact resumed
 // transport, and no SQL transaction previously spanned that network await.
 fn settle_body(input: &Claim, source: &str, error: Option<&str>) -> Option<&'static str> {
-    owner_transaction(&input.archive, input.device, input.inode, |tx| {
+    settle_body_with(None, input, source, error, |_| Some(true))
+}
+
+fn settle_body_with(
+    database: Option<&mut Connection>, input: &Claim, source: &str, error: Option<&str>,
+    verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
+) -> Option<&'static str> {
+    let mutate = |tx: &Transaction<'_>| {
+        if !verify(tx)? { return Some(false); }
         if notebook_digest(tx)? != input.notebook_sha256 {
             return Some(false);
         }
@@ -213,7 +236,20 @@ fn settle_body(input: &Claim, source: &str, error: Option<&str>) -> Option<&'sta
             .ok()?
                 == 1,
         )
-    })
+    };
+    transact(database, input, mutate)
+}
+
+fn transact(
+    database: Option<&mut Connection>, input: &Claim,
+    mutate: impl FnOnce(&Transaction<'_>) -> Option<bool>,
+) -> Option<&'static str> {
+    match database {
+        Some(database) => scoped_owner_transaction(
+            database, &input.archive, input.device, input.inode, mutate,
+        ),
+        None => owner_transaction(&input.archive, input.device, input.inode, mutate),
+    }
 }
 
 fn callback_gate(fd: &str) -> Option<mpsc::Receiver<u8>> {
