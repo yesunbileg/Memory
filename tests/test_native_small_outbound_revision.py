@@ -59,18 +59,27 @@ def seed(store):
 
 @pytest.mark.parametrize("schema", [1, 2])
 def test_small_outbound_real_native_default_parity(tmp_path, monkeypatch, schema):
+    from ai_memory import rust_raw_outbound
+    from ai_memory.outbound_policy import OUTBOUND_POLICY
+
     supplied = os.environ.get("AI_MEMORY_RUST_NATIVE_TEST_BIN")
     if not supplied:
         pytest.skip("requires compiled native CLI")
     binary = Path(supplied).resolve()
-    monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: None)
+    monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: None)
     with Store(tmp_path / "small.sqlite") as store:
         builder, sid = seed(store)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("raw publication must not invoke the masking path")
+
+        monkeypatch.setattr(segments, "mask_for_upload", forbidden)
+        monkeypatch.setattr(rust_outbound_render, "bundled_helper", forbidden)
         expected = builder.render_outbound(sid, schema=schema)
-        assert SECRET not in expected
+        assert SECRET in expected and f"\nmasking_policy: {OUTBOUND_POLICY}\n" in expected
         assert "synthetic-local-account" not in expected
         assert expected.index(PLAIN) < expected.index("interleaved Unicode") < expected.index("later")
-        assert SECRET in builder.render(sid)  # Local original is unchanged.
+        assert SECRET in builder.render(sid)
         row = store.connection.execute(
             "SELECT revision,content_hash FROM segments WHERE id=?", (sid,)
         ).fetchone()
@@ -78,97 +87,90 @@ def test_small_outbound_real_native_default_parity(tmp_path, monkeypatch, schema
         assert row["content_hash"] == digest(builder.render(sid))
         with store.connection:
             expected_sha = revisions.save_outbound(store, sid, revision, expected)
-        packets, preparations, mask_calls = [], [], []
-        run = subprocess.run
-        old_mask = segments.mask_for_upload
-
-        def mask(text):
-            mask_calls.append(text)
-            return old_mask(text)
+        packets = []
+        original = rust_raw_outbound._run_local_rust
 
         def invoke(args, **kwargs):
-            assert args == [binary, "--render-masked-outbound"]
-            assert SECRET.encode() not in kwargs["input"]
-            packet = json.loads(kwargs["input"])
-            if packet["version"] == 6:
-                assert packet.keys() == {"version", "operation", "masking_policy", "facts"}
-                assert packet["operation"] == "prepare_compact_outbound_headings"
-                assert packet["masking_policy"] == 3 and len(packet["facts"]) == 3
-                result = run(args, **kwargs)
-                assert result.returncode == 0 and not result.stderr
-                reply = json.loads(result.stdout)
-                assert reply[1] == hashlib.sha256(kwargs["input"]).hexdigest()
-                preparations.append((packet, reply[2]))
-                return result
-            assert packet["version"] == 1 and len(packet["messages"]) == 3
+            assert args == [str(binary), "--render-raw-outbound"]
+            request = kwargs["request"]
+            packet = json.loads(request)
+            assert packet["version"] == OUTBOUND_POLICY == 4
+            assert packet["schema"] == schema and len(packet["messages"]) == 3
+            assert SECRET.encode() in request
+            assert b"synthetic-local-account" not in request
+            assert any(m["body"] == PLAIN for m in packet["messages"])
+            assert any(m["body"] == "later api_key=" + SECRET for m in packet["messages"])
             assert "proof_policy" not in packet
             assert all("body_admission" not in m for m in packet["messages"])
-            assert b"synthetic-local-account" not in kwargs["input"]
-            result = run(args, **kwargs)
-            assert result.returncode == 0 and not result.stderr
-            assert result.stdout == expected.encode()
-            packets.append(packet)
+            result = original(args, **kwargs)
+            assert result == expected.encode()
+            packets.append(request)
             return result
 
-        monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: binary)
-        monkeypatch.setattr(
-            rust_outbound_render,
-            "subprocess",
-            SimpleNamespace(run=invoke, TimeoutExpired=subprocess.TimeoutExpired),
-        )
-        monkeypatch.setattr(segments, "mask_for_upload", mask)
-        original_heading = segments.compact_message_heading
-        if schema == 2:
-            def portable_heading_forbidden(*args, **kwargs):
-                pytest.fail("native preparation must replace Python heading formatting")
-
-            monkeypatch.setattr(segments, "compact_message_heading", portable_heading_forbidden)
+        monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: binary)
+        monkeypatch.setattr(rust_raw_outbound, "_run_local_rust", invoke)
         for _ in range(2):
-            mask_calls.clear()
             actual = builder.render_outbound(sid, schema=schema)
             assert actual.encode() == expected.encode()
             assert privacy.snapshot_sha256(actual) == privacy.snapshot_sha256(expected)
-            assert PLAIN in mask_calls  # Small bodies still use the owner masking oracle.
-            if schema == 2:
-                assert all(heading in mask_calls for heading in preparations[-1][1])
             with store.connection:
                 assert revisions.save_outbound(store, sid, revision, actual) == expected_sha
         assert len(packets) == 2 and packets[0] == packets[1]
-        assert len(preparations) == (2 if schema == 2 else 0)
-        if schema == 2:
-            assert preparations[0] == preparations[1]
-            monkeypatch.setattr(segments, "compact_message_heading", original_heading)
-        assert store.connection.execute("SELECT count(*) FROM outbound_revisions").fetchone()[0] == 1
+        retained = store.connection.execute(
+            "SELECT masking_policy,sha256,snapshot FROM outbound_revisions"
+        ).fetchall()
+        assert [tuple(r) for r in retained] == [(4, expected_sha, expected.encode())]
         assert SECRET in builder.render(sid)
 
-        def refuse(args, **kwargs):
-            return subprocess.CompletedProcess(args, 1, b"", b"")
+        def refuse(*args, **kwargs):
+            raise OSError("synthetic renderer refusal")
 
-        monkeypatch.setattr(
-            rust_outbound_render,
-            "subprocess",
-            SimpleNamespace(run=refuse, TimeoutExpired=subprocess.TimeoutExpired),
-        )
-        assert builder.render_outbound(sid, schema=schema).encode() == expected.encode()
+        monkeypatch.setattr(rust_raw_outbound, "_run_local_rust", refuse)
+        with pytest.raises(rust_raw_outbound.RawOutboundRenderError):
+            builder.render_outbound(sid, schema=schema)
+        assert [tuple(r) for r in store.connection.execute(
+            "SELECT masking_policy,sha256,snapshot FROM outbound_revisions"
+        )] == [(4, expected_sha, expected.encode())]
 
 
 @pytest.mark.parametrize("schema", [1, 2])
 def test_policy_change_never_replaces_retained_snapshot(tmp_path, monkeypatch, schema):
+    from ai_memory import rust_raw_outbound
+    from ai_memory.outbound_policy import OUTBOUND_POLICY
+
     path = tmp_path / "immutable.sqlite"
-    monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: None)
+    monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: None)
+    assert OUTBOUND_POLICY == 4
     with Store(path) as store:
         builder, sid = seed(store)
         revision = store.connection.execute(
             "SELECT revision FROM segments WHERE id=?", (sid,)
         ).fetchone()[0]
-        original = builder.render_outbound(sid, schema=schema)
-        with store.connection:
-            sha = revisions.save_outbound(store, sid, revision, original)
+        raw = builder.render_outbound(sid, schema=schema)
+        assert SECRET in raw
+        assert f"\nmasking_policy: {OUTBOUND_POLICY}\n" in raw
+        current_receipt = revisions.receipt_marker(store, sid, revision, policy=OUTBOUND_POLICY)
+        historical_receipt = revisions.receipt_marker(store, sid, revision, policy=3)
+        assert current_receipt != historical_receipt
+        # Seed a synthetic pre-upgrade snapshot, not a new policy-3 approval.
+        original = (
+            raw.replace(f"\nmasking_policy: {OUTBOUND_POLICY}\n", "\nmasking_policy: 3\n", 1)
+            .replace(f"archive_receipt: {current_receipt}", f"archive_receipt: {historical_receipt}", 1)
+            .replace(SECRET, "*" * len(SECRET))
+        ).encode()
+        assert SECRET.encode() not in original
+        assert b"\nmasking_policy: 3\n" in original
+        assert segments.outbound_schema(original) == schema
+        sha = hashlib.sha256(original).hexdigest()
         assert sha == privacy.snapshot_sha256(original)
-        old_row = (3, sha, original.encode())
+        old_row = (3, sha, original)
+        with store.connection:
+            store.connection.execute(
+                "INSERT INTO outbound_revisions VALUES(?,?,?,?,?)", (sid, revision, *old_row)
+            )
 
         def forbidden(*args, **kwargs):
-            pytest.fail("policy-3 Rust renderer invoked under changed policy")
+            pytest.fail("policy-3 Rust renderer invoked under current outbound policy")
 
         monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: Path("/synthetic/helper"))
         monkeypatch.setattr(
@@ -176,26 +178,31 @@ def test_policy_change_never_replaces_retained_snapshot(tmp_path, monkeypatch, s
             "subprocess",
             SimpleNamespace(run=forbidden, TimeoutExpired=subprocess.TimeoutExpired),
         )
-        # Direct bridge guard even if a caller retains the old imported constant.
-        monkeypatch.setattr(privacy, "MASKING_POLICY", 4)
-        assert builder.render_outbound(sid) == original
-        monkeypatch.setattr(segments, "MASKING_POLICY", 4)
-        monkeypatch.setattr(revisions, "MASKING_POLICY", 4)
         changed = builder.render_outbound(sid)
-        assert changed != original and "\nmasking_policy: 4\n" in changed
+        assert changed == raw and changed.encode() != original
+        assert f"\nmasking_policy: {OUTBOUND_POLICY}\n" in changed
         assert segments.outbound_schema(changed) == schema
+        assert SECRET in changed and SECRET in builder.render(sid)
+        # Neither historical bytes under the new policy nor new bytes replace history.
         for candidate in (original, changed):
             with pytest.raises(revisions.OutboundSnapshotConflict), store.connection:
                 revisions.save_outbound(store, sid, revision, candidate)
+        with store.connection:
+            assert revisions.save_outbound(store, sid, revision, original, policy=3) == sha
+        with pytest.raises(revisions.OutboundSnapshotConflict), store.connection:
+            revisions.save_outbound(store, sid, revision, changed, policy=3)
         assert tuple(store.connection.execute(
             "SELECT masking_policy,sha256,snapshot FROM outbound_revisions WHERE segment_id=? AND revision=?",
             (sid, revision),
         ).fetchone()) == old_row
     with Store(path, existing=True) as reopened:
-        assert tuple(reopened.connection.execute(
+        retained = tuple(reopened.connection.execute(
             "SELECT masking_policy,sha256,snapshot FROM outbound_revisions WHERE segment_id=? AND revision=?",
             (sid, revision),
-        ).fetchone()) == old_row
+        ).fetchone())
+        assert retained == old_row
+        assert segments.outbound_schema(retained[2]) == schema
+        assert hashlib.sha256(retained[2]).hexdigest() == retained[1]
         assert reopened.connection.execute("SELECT count(*) FROM outbound_revisions").fetchone()[0] == 1
 
 

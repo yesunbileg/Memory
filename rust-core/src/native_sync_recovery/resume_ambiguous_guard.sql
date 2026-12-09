@@ -10,7 +10,7 @@ SELECT EXISTS (
       AND j.attempts=:attempts AND j.next_attempt=:retry
       AND j.old_source_ids='[]' AND j.prior_source_ids=:prior
       AND s.state IN ('open','sealed') AND s.content_hash<>''
-      AND o.masking_policy=3 AND o.sha256=:sha AND o.snapshot=:bytes
+      AND o.masking_policy=json_extract(:marker,'$.masking_policy') AND o.sha256=:sha AND o.snapshot=:bytes
       AND EXISTS(SELECT 1 FROM main.checkpoints WHERE key='markdown-attempt-binding:'||j.id AND value=:marker)
       AND EXISTS(SELECT 1 FROM main.settings WHERE key='archive_instance_id' AND value=:instance)
       AND EXISTS(SELECT 1 FROM main.settings WHERE key='notebook_id' AND value=:notebook)

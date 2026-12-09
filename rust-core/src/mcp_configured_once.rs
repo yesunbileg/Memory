@@ -24,7 +24,11 @@ struct Request {
 }
 
 pub(super) fn run(archive: PathBuf, storage: PathBuf, python: PathBuf) -> ExitCode {
-    if !archive.is_absolute() || !storage.is_absolute() || !python.is_absolute() || !python.is_file() {
+    if !archive.is_absolute()
+        || !storage.is_absolute()
+        || !python.is_absolute()
+        || !python.is_file()
+    {
         return ExitCode::FAILURE;
     }
     match configured_mcp_scope(&archive) {
@@ -36,8 +40,13 @@ pub(super) fn run(archive: PathBuf, storage: PathBuf, python: PathBuf) -> ExitCo
         Some(Ok(true)) => {}
     }
     let mut raw = Vec::new();
-    if io::stdin().lock().take((MAX_REQUEST + 1) as u64).read_to_end(&mut raw).is_err()
-        || raw.is_empty() || raw.len() > MAX_REQUEST
+    if io::stdin()
+        .lock()
+        .take((MAX_REQUEST + 1) as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.is_empty()
+        || raw.len() > MAX_REQUEST
     {
         return ExitCode::FAILURE;
     }
@@ -70,7 +79,10 @@ pub(super) fn run(archive: PathBuf, storage: PathBuf, python: PathBuf) -> ExitCo
     while ticket.child_cleanup() == ChildCleanup::Running && Instant::now() < until {
         thread::sleep(Duration::from_millis(10));
     }
-    if matches!(ticket.child_cleanup(), ChildCleanup::Running | ChildCleanup::Failed) {
+    if matches!(
+        ticket.child_cleanup(),
+        ChildCleanup::Running | ChildCleanup::Failed
+    ) {
         return ExitCode::FAILURE;
     }
     let Ok(Some(value)) = outcome else {

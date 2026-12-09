@@ -8,18 +8,18 @@ use serde::Deserialize;
 
 #[path = "compact_prepare.rs"]
 mod compact_prepare;
+#[path = "jwt_policy.rs"]
+mod jwt_policy;
+#[path = "policy_batch.rs"]
+mod policy_batch;
 #[path = "publication_compare.rs"]
 mod publication_compare;
 #[path = "publication_counts.rs"]
 mod publication_counts;
-#[path = "webhook_policy.rs"]
-mod webhook_policy;
-#[path = "jwt_policy.rs"]
-mod jwt_policy;
 #[path = "query_policy.rs"]
 mod query_policy;
-#[path = "policy_batch.rs"]
-mod policy_batch;
+#[path = "webhook_policy.rs"]
+mod webhook_policy;
 
 pub const MAX_OWNER_PACKET: usize = 16 * 1024 * 1024;
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,6 +30,17 @@ def setup(tmp_path):
 
 def test_installed_targets_resolve_from_any_cwd(tmp_path):
     settings_dir, env, cmd, db, source = setup(tmp_path)
+    # Model the wheel's PATH entry using a real Cargo-built binary in a checkout.
+    target_dirs = [ROOT / "rust-core/target"]
+    if target_dir := env.get("CARGO_TARGET_DIR"):
+        target_dirs.insert(0, Path(target_dir).resolve())
+    candidates = [str(target / profile) for target in target_dirs for profile in ("debug", "release")]
+    native = "memory-rust-native-discovery"
+    path = os.pathsep.join([*candidates, env.get("PATH", os.defpath)])
+    executable = shutil.which(native, path=path)
+    if executable is None:
+        pytest.fail(f"{native} not found in {path}; build the native binary before running this test")
+    env["PATH"] = os.pathsep.join([str(Path(executable).absolute().parent), env.get("PATH", os.defpath)])
     cmd += ["--opencode-db", str(source), "--account", "test-user"]
     subprocess.run(cmd, cwd=tmp_path, env=env, check=True)
     subprocess.run(cmd, cwd=tmp_path, env=env, check=True)

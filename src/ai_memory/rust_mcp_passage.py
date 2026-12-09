@@ -1,7 +1,8 @@
 """Build content-free witnesses for bounded compact outbound passage proofs."""
 
-from .privacy import MASKING_POLICY, snapshot_sha256
-from .segments import compact_message_heading, mask_for_upload, message_heading, outbound_schema
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
+from .segments import compact_message_heading, message_heading, outbound_schema
 
 _MAX_SNAPSHOT = 64 * 1024
 _MAX_PASSAGE_ROWS = 64
@@ -23,18 +24,18 @@ class PassageArchive:
         self.snapshot = None
         self.sha = None
         self.rows = []
-        self.masked = {}
+        self.blocks = {}
         self.revision = mapping["source_revision"]
         headings, messages = index
         limit = _MAX_SNAPSHOT // 2 if narrow else _MAX_SNAPSHOT
         row_limit = _MAX_PASSAGE_ROWS // 2 if narrow else _MAX_PASSAGE_ROWS
-        if MASKING_POLICY != 3 or len(messages) > row_limit:
+        if OUTBOUND_POLICY != 4 or len(messages) > row_limit:
             return
         row = store.connection.execute(
             """SELECT CASE WHEN typeof(snapshot)='blob' AND length(snapshot)<=?
                       THEN snapshot END
-               FROM outbound_revisions WHERE segment_id=? AND revision=? AND masking_policy=3""",
-            (limit, mapping["segment_id"], self.revision),
+               FROM outbound_revisions WHERE segment_id=? AND revision=? AND masking_policy=?""",
+            (limit, mapping["segment_id"], self.revision, OUTBOUND_POLICY),
         ).fetchone()
         if not row or row[0] is None or outbound_schema(row[0]) != 2:
             return
@@ -64,14 +65,14 @@ class PassageArchive:
             ]
         if len(hits) == 1:
             for message, heading, raw in self.rows:
-                if "*" not in quote and quote not in raw:
+                if quote not in raw:
                     continue
                 mid = message["id"]
-                if mid not in self.masked:
-                    text = mask_for_upload(message["text"])
-                    compact = mask_for_upload(compact_message_heading(message, message["platform"]))
-                    self.masked[mid] = (" ".join(text.split()), f"\n{compact}\n\n{text}\n")
-                normalized_body, block = self.masked[mid]
+                if mid not in self.blocks:
+                    text = message["text"]
+                    compact = compact_message_heading(message, message["platform"])
+                    self.blocks[mid] = (" ".join(text.split()), f"\n{compact}\n\n{text}\n")
+                normalized_body, block = self.blocks[mid]
                 start = normalized_body.find(quote)
                 if start < 0:
                     continue

@@ -142,14 +142,70 @@ pub fn closed_restore_recovery_supported(tx: &Transaction<'_>) -> Result<bool, r
     Ok(invalid == 0 && recovery_within_limits(pending, legacy, bytes))
 }
 
-/// Produce a staged copy of a validated, closed v3 backup. A restore with
+// Read-only v2 admission for a historical restore source. The shared
+// valid_archive is intentionally v3-only; keep this exception confined to
+// closed restore copies, never the active writer or live reader gates.
+fn validate_closed_restore_source(tx: &Transaction<'_>) -> Result<(), &'static str> {
+    let version: i64 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| "not_memory_archive")?;
+    if version != 2 {
+        return crate::valid_archive(tx);
+    }
+    if tx
+        .pragma_query_value(None, "trusted_schema", |row| row.get::<_, bool>(0))
+        .map_err(|_| "restore_source_unsupported")?
+    {
+        return Err("unsafe_owner_settings");
+    }
+    let tables: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name IN (
+             'conversations','messages','segments','segment_messages','segment_metadata',
+             'segment_parents','source_map','sync_jobs','checkpoints','settings',
+             'outbound_revisions','source_receipts','legacy_job_snapshots','registered_sources')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "not_memory_archive")?;
+    if tables != 14 {
+        return Err("not_memory_archive");
+    }
+    let marker: bool = tx
+        .query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='receipt_key'
+               AND typeof(value)='text' AND length(value)=66
+               AND substr(value,1,1)='"' AND substr(value,-1)='"'
+               AND substr(value,2,64) NOT GLOB '*[^0-9a-f]*')"#,
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "not_memory_archive")?;
+    if !marker {
+        return Err("not_memory_archive");
+    }
+    let unsafe_objects: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
+            OR (type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "restore_source_unsupported")?;
+    if unsafe_objects {
+        return Err("restore_source_unsupported");
+    }
+    Ok(())
+}
+
+/// Produce a staged copy of a validated, closed v2 or v3 backup. A restore with
 /// pending recovery snapshots must use a caller that also preserves those files
 /// in a private recovery workspace before exposing the new archive path.
 pub fn copy_closed_for_restore(
     tx: &Transaction<'_>,
     destination: &Path,
 ) -> Result<(PathBuf, Vec<(String, Vec<u8>)>), &'static str> {
-    crate::valid_archive(tx)?;
+    validate_closed_restore_source(tx)?;
     if !tx
         .is_readonly(rusqlite::DatabaseName::Main)
         .map_err(|_| "restore_source_unsupported")?
@@ -188,6 +244,38 @@ pub fn copy_closed_for_restore(
 }
 
 fn copy_pinned(tx: &Transaction<'_>, destination: &Path) -> Result<PathBuf, &'static str> {
+    copy_database(tx, destination, true)
+}
+
+// The migration writer has already reserved the original database and this
+// independent read transaction pins its pre-DDL image. A v1 archive has no
+// immutable revision tables yet, so its recovery image cannot use v3 validation.
+pub(crate) fn copy_pre_v2(
+    tx: &Transaction<'_>,
+    destination: &Path,
+) -> Result<PathBuf, &'static str> {
+    if tx
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .ok()
+        != Some(1)
+        || !tx
+            .is_readonly(rusqlite::DatabaseName::Main)
+            .unwrap_or(false)
+        || tx
+            .transaction_state(Some(rusqlite::DatabaseName::Main))
+            .ok()
+            != Some(rusqlite::TransactionState::Read)
+    {
+        return Err("restore_source_unsupported");
+    }
+    copy_database(tx, destination, false)
+}
+
+fn copy_database(
+    tx: &Transaction<'_>,
+    destination: &Path,
+    snapshots: bool,
+) -> Result<PathBuf, &'static str> {
     if !tx
         .pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0))
         .map_err(|_| "archive_unavailable")?
@@ -210,7 +298,9 @@ fn copy_pinned(tx: &Transaction<'_>, destination: &Path) -> Result<PathBuf, &'st
         return Err("backup_destination_unavailable");
     }
     absent(destination)?;
-    validate_snapshots(tx).map_err(|_| "backup_snapshot_unavailable")?;
+    if snapshots {
+        validate_snapshots(tx).map_err(|_| "backup_snapshot_unavailable")?;
+    }
 
     let path = parent.join(format!(
         ".memory-rust-db-{}-{}",

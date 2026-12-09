@@ -6,7 +6,8 @@ import re
 import sqlite3
 import struct
 
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
 from .rust_catalog import _BridgeError, _invalid_constant, _run_local_rust, _unique_keys
 from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borrow_archive_writer
 
@@ -82,7 +83,7 @@ def record_upload_registration(
             old_sources=claim["old_source_ids"],
             prior_sources=claim["prior_source_ids"],
             snapshot_sha256=snapshot_sha,
-            masking_policy=MASKING_POLICY,
+            masking_policy=OUTBOUND_POLICY,
             attempts=claim["attempts"],
             retry_bits=retry_bits,
             error=claim["error"],
@@ -154,7 +155,7 @@ def record_upload_registration(
                 claim["attempts"],
                 claim["next_attempt"],
                 claim["error"],
-                MASKING_POLICY,
+                OUTBOUND_POLICY,
                 snapshot_sha,
                 submitted_name,
             ),

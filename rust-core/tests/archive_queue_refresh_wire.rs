@@ -306,7 +306,7 @@ fn due_refresh_reaches_existing_claim_and_later_missing_cannot_send() {
     db.execute("UPDATE sync_jobs SET title=?1 WHERE id=1", [&title])
         .unwrap();
     db.execute(
-        "INSERT INTO outbound_revisions VALUES('SEG-001',2,3,?1,?2)",
+        "INSERT INTO outbound_revisions VALUES('SEG-001',2,4,?1,?2)",
         params![sha, data.as_slice()],
     )
     .unwrap();
@@ -314,7 +314,7 @@ fn due_refresh_reaches_existing_claim_and_later_missing_cannot_send() {
     let claim = json!({"version":1,"archive":path,"device":meta.dev(),"inode":meta.ino(),
       "job_id":1,"segment":"SEG-001","revision":2,"title":title,
       "prior_sources":"[]","old_sources":"[]","snapshot_sha256":sha,
-      "notebook_sha256":format!("{:x}",Sha256::digest(b"synthetic-notebook")),"masking_policy":3});
+      "notebook_sha256":format!("{:x}",Sha256::digest(b"synthetic-notebook")),"masking_policy":4});
     let pending = json!({"version":1,"status":"eligible","job":[1,"SEG-001",2],"stage":"pending"});
     let stage = || {
         db.query_row("SELECT stage FROM sync_jobs WHERE id=1", [], |r| {
@@ -474,6 +474,16 @@ fn live_admission_reuses_ancestor_fence_and_observes_new_sibling_hold() {
     external
         .execute_batch("INSERT INTO outbound_revisions VALUES('SEG-002',1,3,'sha',X'01')")
         .unwrap();
+    // A historical approval must not satisfy the fresh raw ancestor fence.
+    admission_reply(&input, &lock, admitted("pending", "defer"));
+    // Distinct current revision: retain the historical snapshot untouched.
+    external
+        .execute_batch(
+            "INSERT INTO outbound_revisions VALUES('SEG-002',2,4,'sha',X'01');
+      UPDATE segments SET revision=2 WHERE id='SEG-002';
+      UPDATE sync_jobs SET revision=2 WHERE id=2",
+        )
+        .unwrap();
     admission_reply(&input, &lock, admitted("pending", "run"));
     external
         .execute_batch(
@@ -523,6 +533,10 @@ fn admission_refuses_invalid_capability_input_and_preserves_privacy_scope() {
 const RUN_RESULT: &str = "memory-archive-run-result";
 
 fn result_fixture() -> (Scratch, PathBuf, Connection, File, Value, Value) {
+    result_fixture_for_policy(4)
+}
+
+fn result_fixture_for_policy(policy: i64) -> (Scratch, PathBuf, Connection, File, Value, Value) {
     let (scratch, path, db, lock) = fixture();
     let raw = b"synthetic A03 snapshot";
     let sha = format!("{:x}", Sha256::digest(raw));
@@ -550,18 +564,18 @@ fn result_fixture() -> (Scratch, PathBuf, Connection, File, Value, Value) {
     db.execute("UPDATE sync_jobs SET title=?1 WHERE id=1", [&title])
         .unwrap();
     db.execute(
-        "INSERT INTO outbound_revisions VALUES('SEG-001',2,3,?1,?2)",
-        params![sha, raw.as_slice()],
+        "INSERT INTO outbound_revisions VALUES('SEG-001',2,?1,?2,?3)",
+        params![policy, sha, raw.as_slice()],
     )
     .unwrap();
     let mut job = packet(&path);
     job["binding"] = json!([notebook, instance, identity, null, null]);
-    let binding = json!({"marker":json!({"version":1,"archive_instance":"synthetic-instance","job_id":1,"segment":"SEG-001","revision":2,"title":title,"masking_policy":3,"snapshot_sha256":sha,"issuer":"https://accounts.google.com","account_subject":"synthetic-subject","notebook_id":"synthetic-notebook"}).to_string(),
+    let binding = json!({"marker":json!({"version":1,"archive_instance":"synthetic-instance","job_id":1,"segment":"SEG-001","revision":2,"title":title,"masking_policy":policy,"snapshot_sha256":sha,"issuer":"https://accounts.google.com","account_subject":"synthetic-subject","notebook_id":"synthetic-notebook"}).to_string(),
         "archive_instance_json":instance,"notebook_json":notebook,"identity_json":identity,"account_email":"a@example.invalid"});
     let request = json!({"job":job,"title":title,"snapshot_sha256":sha,"prior_sources":null,"old_sources":"[]","source":null,"attempt_binding":null,"outcome":"returned_deferred"});
     let meta = path.metadata().unwrap();
     let claim = json!({"version":2,"archive":path,"device":meta.dev(),"inode":meta.ino(),"job_id":1,"segment":"SEG-001","revision":2,"title":title,"prior_sources":"[]","old_sources":"[]","snapshot_sha256":sha,
-        "notebook_sha256":format!("{:x}",Sha256::digest(notebook.as_bytes())),"masking_policy":3,"attempt_binding":binding});
+        "notebook_sha256":format!("{:x}",Sha256::digest(notebook.as_bytes())),"masking_policy":policy,"attempt_binding":binding});
     (scratch, path, db, lock, request, claim)
 }
 
@@ -603,7 +617,7 @@ fn a03_status_rejects_stale_witness_and_uncertain_outcome_even_after_commit() {
     external.execute_batch("UPDATE sync_jobs SET stage='cleanup',new_source_id='synthetic-source' WHERE id=1; INSERT INTO registered_sources VALUES('synthetic-source'); INSERT INTO source_map VALUES('SEG-001','synthetic-source',2);").unwrap();
     external
         .execute(
-            "INSERT INTO source_receipts VALUES('synthetic-source','SEG-001',2,3,?1,10,'ready')",
+            "INSERT INTO source_receipts VALUES('synthetic-source','SEG-001',2,4,?1,10,'ready')",
             [input["snapshot_sha256"].as_str().unwrap()],
         )
         .unwrap();
@@ -697,7 +711,7 @@ fn claim_and_lose_receipt(
         fd
     };
     let request = seal("memory-claim-markdown", claim);
-    let register = json!({"version":1,"archive":claim["archive"],"device":claim["device"],"inode":claim["inode"],"job_id":1,"segment":"SEG-001","revision":2,"title":claim["title"],"submitted_name":claim["title"],"source":"synthetic-source","old_sources":"[]","prior_sources":"[]","snapshot_sha256":claim["snapshot_sha256"],"masking_policy":3,"attempts":0,"retry_bits":0,"error":null});
+    let register = json!({"version":1,"archive":claim["archive"],"device":claim["device"],"inode":claim["inode"],"job_id":1,"segment":"SEG-001","revision":2,"title":claim["title"],"submitted_name":claim["title"],"source":"synthetic-source","old_sources":"[]","prior_sources":"[]","snapshot_sha256":claim["snapshot_sha256"],"masking_policy":claim["masking_policy"],"attempts":0,"retry_bits":0,"error":null});
     let callback = seal("memory-register-upload", &register);
     let (gate, mut writer) = std::io::pipe().unwrap();
     fcntl_setfd(&gate, FdFlags::empty()).unwrap();
@@ -815,4 +829,77 @@ fn a03_status_wire_refuses_bad_owner_binding_and_untrusted_outcome() {
     let mut bad = input.clone();
     bad["job"]["binding"][0] = json!("wrong");
     refused(invoke(&bad, Some(&lock), RUN_RESULT, true));
+}
+
+#[test]
+fn historical_policy3_reconciliation_is_read_only_and_never_a_fresh_claim() {
+    for receipt_policy in [3, 4] {
+        let (_scratch, path, db, lock, mut input, claim) = result_fixture_for_policy(3);
+        let retained = || {
+            db.query_row(
+                "SELECT masking_policy,sha256,snapshot FROM outbound_revisions WHERE segment_id='SEG-001' AND revision=2",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)),
+            ).unwrap()
+        };
+        let before = retained();
+        let rejected = invoke_claim(&claim, &lock);
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(rejected.stdout.is_empty()); // policy 3 cannot enter a fresh claim
+        let mut raw_claim = claim.clone();
+        raw_claim["masking_policy"] = json!(4);
+        let mut marker: Value =
+            serde_json::from_str(claim["attempt_binding"]["marker"].as_str().unwrap()).unwrap();
+        marker["masking_policy"] = json!(4);
+        raw_claim["attempt_binding"]["marker"] = json!(marker.to_string());
+        let rejected = invoke_claim(&raw_claim, &lock);
+        assert_eq!(rejected.status.code(), Some(1));
+        assert_eq!(rejected.stdout, b"X"); // raw claim cannot consume retained policy 3
+        assert_eq!(
+            db.query_row("SELECT stage FROM sync_jobs WHERE id=1", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "pending"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM checkpoints", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        // Seed an already-committed historical attempt, never perform a send.
+        let external = Connection::open(&path).unwrap();
+        external
+            .execute(
+                "INSERT INTO checkpoints VALUES('markdown-attempt-binding:1',?1)",
+                [claim["attempt_binding"]["marker"].as_str().unwrap()],
+            )
+            .unwrap();
+        external.execute_batch("UPDATE sync_jobs SET stage='cleanup',prior_source_ids='[]',new_source_id='synthetic-source' WHERE id=1;
+          INSERT INTO registered_sources VALUES('synthetic-source');
+          INSERT INTO source_map VALUES('SEG-001','synthetic-source',2);").unwrap();
+        external.execute("INSERT INTO source_receipts VALUES('synthetic-source','SEG-001',2,?1,?2,10,'ready')",
+            params![receipt_policy,input["snapshot_sha256"].as_str().unwrap()]).unwrap();
+        input["source"] = json!("synthetic-source");
+        input["prior_sources"] = json!("[]");
+        input["attempt_binding"] = claim["attempt_binding"].clone();
+        if receipt_policy == 3 {
+            result_reply(&input, &lock, "cleanup", "continue");
+            input["outcome"] = json!("unconfirmed");
+            result_reply(&input, &lock, "cleanup", "stop");
+        } else {
+            result_reply(&input, &lock, "unknown", "stop");
+        }
+        assert_eq!(retained(), before);
+        assert_eq!(
+            db.query_row(
+                "SELECT masking_policy FROM source_receipts WHERE source_id='synthetic-source'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            receipt_policy
+        );
+    }
 }

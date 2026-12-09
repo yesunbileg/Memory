@@ -121,13 +121,17 @@ fn payload_line(
             .filter(|secs| 0.0 <= *secs && *secs < TWO_TO_63)?
     };
     let bytes = format!("{label} · {}", payload_size(amount as f64));
+    // A verified ACK is preserved even when elapsed time cannot produce a
+    // ratio; only the rate suffix is omitted in that case.
+    if seconds == 0.0 {
+        return Some(bytes);
+    }
     let average = amount as f64 / seconds;
-    // A clock sample that cannot support a finite rate doesn't undo an ACK.
-    Some(if average.is_finite() {
-        format!("{bytes} · дундаж {}/с", payload_size(average))
+    if average.is_finite() {
+        Some(format!("{bytes} · дундаж {}/с", payload_size(average)))
     } else {
-        bytes
-    })
+        Some(bytes)
+    }
 }
 
 fn payload_size(amount: f64) -> String {

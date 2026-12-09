@@ -28,7 +28,6 @@ use std::{
     io::{self, BufRead, BufReader, IsTerminal, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub fn interactive() -> bool {
@@ -87,7 +86,10 @@ fn enrolled_identity(path: &Path, expected: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn provider_unbound(tx: &Transaction<'_>, allow_idle_auto: bool) -> Result<(), &'static str> {
+pub(super) fn provider_unbound(
+    tx: &Transaction<'_>,
+    allow_idle_auto: bool,
+) -> Result<(), &'static str> {
     // Keep the automatic native path strictly local: an archive with an
     // existing account binding or auto sync request belongs in Textual.
     let provider_bound: bool = tx
@@ -106,9 +108,11 @@ pub(super) fn provider_unbound(tx: &Transaction<'_>, allow_idle_auto: bool) -> R
     if provider_bound {
         return Err(ENROLLMENT_REJECTED);
     }
-    if allow_idle_auto && idle_auto_enabled(tx)?
+    if allow_idle_auto
+        && idle_auto_enabled(tx)?
         && memory_rust_catalog::archive_clock::deadline_when_enabled(
-            tx, memory_rust_catalog::outbound_receipts::RAW_POLICY,
+            tx,
+            memory_rust_catalog::outbound_receipts::RAW_POLICY,
         ) != Some(None)
     {
         return Err(ENROLLMENT_REJECTED);
@@ -119,8 +123,10 @@ pub(super) fn provider_unbound(tx: &Transaction<'_>, allow_idle_auto: bool) -> R
 pub(super) fn idle_auto_enabled(tx: &Transaction<'_>) -> Result<bool, &'static str> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.settings WHERE key='tui_auto_sync' AND value='true')",
-        [], |row| row.get(0),
-    ).map_err(|_| ENROLLMENT_REJECTED)
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|_| ENROLLMENT_REJECTED)
 }
 
 fn enrolled_scope(tx: &Transaction<'_>, chats: &ChronologicalPage) -> Result<(), &'static str> {
@@ -207,7 +213,6 @@ pub(super) struct LocalOwner {
     pub(super) path: PathBuf,
     pub(super) identity: (u64, u64),
     pub(super) instance: String,
-    pub(super) shim: Option<PathBuf>,
     pub(super) sync_binding: Option<String>,
     stream: bool,
     pub(super) allow_idle_auto: bool,
@@ -254,7 +259,9 @@ impl LocalOwner {
                 return Err(OWNER_CHANGED);
             }
             if let Some(expected) = &self.sync_binding {
-                if manual_binding(tx)? != *expected { return Err(OWNER_CHANGED); }
+                if manual_binding(tx)? != *expected {
+                    return Err(OWNER_CHANGED);
+                }
             } else {
                 provider_unbound(tx, self.allow_idle_auto)?;
             }
@@ -273,24 +280,10 @@ impl LocalOwner {
 
     fn display_portable_help(&self) -> Result<bool, &'static str> {
         self.check()?;
-        let Some(shim) = self
-            .shim
-            .as_deref()
-            .filter(|path| crate::installed_mem::trusted_shim(path))
-        else {
-            return Ok(false);
-        };
         let original = tcgetattr(io::stdin()).map_err(|_| "input_unavailable")?;
         tcflush(io::stdin(), QueueSelector::IFlush).map_err(|_| "input_unavailable")?;
-        // No archive path, command text, config, or user data enters this
-        // fixed compatibility view. The query-only transactions are gone.
-        let finished = Command::new(shim)
-            .arg("--offline-help-view")
-            .env_clear()
-            .env("TERM", env::var_os("TERM").unwrap_or_else(|| "dumb".into()))
-            .env("LC_ALL", "C.UTF-8")
-            .status()
-            .is_ok_and(|status| status.success());
+        // Native help uses no archive data and returns to this owner.
+        let finished = crate::help_frame::offline_interactive().is_ok();
         tcsetattr(io::stdin(), OptionalActions::Now, &original).map_err(|_| "input_unavailable")?;
         tcflush(io::stdin(), QueueSelector::IFlush).map_err(|_| "input_unavailable")?;
         self.check()?;
@@ -298,50 +291,55 @@ impl LocalOwner {
     }
 }
 
-pub fn run_owner(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, summary) = admit_owner(path, shim, false, false, false)?;
+pub fn run_owner(path: PathBuf) -> Result<(), &'static str> {
+    let (owner, summary) = admit_owner(path, false, false, false)?;
     browse(Archive::Owner(&owner), MAX_ITEMS, None, Some(summary))
 }
 
-pub fn run_prompt_pilot(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, _) = admit_owner(path, shim, true, false, false)?;
+pub fn run_prompt_pilot(path: PathBuf) -> Result<(), &'static str> {
+    let (owner, _) = admit_owner(path, true, false, false)?;
     crate::prompt_pilot::run(&owner)
 }
 
-pub fn run_sync_prompt(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, _) = admit_owner(path, shim, true, true, false)?;
+pub fn run_sync_prompt(path: PathBuf) -> Result<(), &'static str> {
+    let (owner, _) = admit_owner(path, true, true, false)?;
     crate::prompt_pilot::run(&owner)
 }
 
 // Returning None is meaningful only before opening the native prompt.
 // After receiving input, the launcher must never silently run the other UI.
-pub(super) fn run_ordinary_prompt(
-    path: PathBuf, shim: PathBuf,
-) -> Option<Result<(), &'static str>> {
-    let owner = admit_owner(path.clone(), Some(shim.clone()), true, true, false)
-        .or_else(|_| admit_owner(path, Some(shim), true, false, true)).ok()?.0;
-    if owner.sync_binding.is_none() && owner.read(|tx| {
-        tx.query_row(
-            r#"SELECT EXISTS(SELECT 1 FROM main.settings
+pub(super) fn run_ordinary_prompt(path: PathBuf) -> Option<Result<(), &'static str>> {
+    let owner = admit_owner(path.clone(), true, true, false)
+        .or_else(|_| admit_owner(path, true, false, true))
+        .ok()?
+        .0;
+    if owner.sync_binding.is_none()
+        && owner
+            .read(|tx| {
+                tx.query_row(
+                    r#"SELECT EXISTS(SELECT 1 FROM main.settings
                 WHERE key IN ('notebook_login_profile','cold_archive_plan')
                 AND value NOT IN ('null','false','""','{}'))"#,
-            [], |row| row.get::<_, bool>(0),
-        ).map_err(|_| OWNER_UNAVAILABLE)
-    }).ok()? {
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|_| OWNER_UNAVAILABLE)
+            })
+            .ok()?
+    {
         return None;
     }
     let mut handoff = None;
-    Some(crate::prompt_pilot::run_normal(&owner, &mut handoff).and_then(|()| {
-        match handoff {
+    Some(
+        crate::prompt_pilot::run_normal(&owner, &mut handoff).and_then(|()| match handoff {
             Some(line) => crate::installed_mem::finish_handoff(&owner, &line),
             None => Ok(()),
-        }
-    }))
+        }),
+    )
 }
 
 fn admit_owner(
     path: PathBuf,
-    shim: Option<PathBuf>,
     stream: bool,
     configured: bool,
     allow_idle_auto: bool,
@@ -368,7 +366,6 @@ fn admit_owner(
         path,
         identity,
         instance: archive_instance,
-        shim,
         sync_binding,
         stream,
         allow_idle_auto,
@@ -712,7 +709,11 @@ pub(super) fn local_connection_rows(
         "NotebookLM".into(),
         "NotebookLM тохируулаагүй · /setup".into(),
         "Шинэ notebook үүсгэх эсвэл бэлэн notebook-ийн линкийг оруулна.".into(),
-        if auto { "Auto sync асаалттай · NotebookLM тохируулаагүй".into() } else { "Auto sync унтраалттай".into() },
+        if auto {
+            "Auto sync асаалттай · NotebookLM тохируулаагүй".into()
+        } else {
+            "Auto sync унтраалттай".into()
+        },
         "Вебээс локал архивт".into(),
         "Receiver: not checked".into(),
     ];

@@ -10,17 +10,36 @@ use std::path::Path;
 const INVALID: &str = "restore_staging_invalid";
 const FAILURE: &str = "restore_staging_failed";
 
-fn random_hex(size: usize) -> Result<String, &'static str> {
-    let mut bytes = vec![0; size];
+fn random_bytes<const N: usize>() -> Result<[u8; N], &'static str> {
+    let mut bytes = [0; N];
     File::open("/dev/urandom")
         .and_then(|mut random| random.read_exact(&mut bytes))
         .map_err(|_| FAILURE)?;
-    const HEX: &[u8] = b"0123456789abcdef";
-    Ok(bytes
-        .into_iter()
+    Ok(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .copied()
         .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]])
         .map(char::from)
-        .collect())
+        .collect()
+}
+
+fn fresh_instance_id() -> Result<String, &'static str> {
+    let mut bytes = random_bytes::<16>()?;
+    // Match Python uuid4().hex without changing the receipt key entropy.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(hex(&bytes))
+}
+
+// Only for the already-admitted private staging transaction. No live archive
+// migration or ownership takeover is implied by accepting a v2 copy here.
+fn upgrade_staged_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), &'static str> {
+    crate::init_archive::upgrade_schema(tx, None)
 }
 
 fn setting(db: &Connection, key: &str) -> Result<Value, &'static str> {
@@ -97,7 +116,6 @@ pub fn detach_staged_restore(path: &Path) -> Result<(), &'static str> {
     if mode != "delete" {
         return Err(INVALID);
     }
-    crate::valid_archive(&db)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| FAILURE)?;
@@ -112,6 +130,7 @@ pub fn detach_staged_restore(path: &Path) -> Result<(), &'static str> {
     if unsafe_objects {
         return Err(INVALID);
     }
+    upgrade_staged_schema(&tx)?;
     let saved = setting(&tx, "restored_from")?;
     let notebook = setting(&tx, "notebook_id")?;
     let provenance = json!({
@@ -120,8 +139,8 @@ pub fn detach_staged_restore(path: &Path) -> Result<(), &'static str> {
     });
     let values = [
         ("restored_from", provenance),
-        ("archive_instance_id", Value::String(random_hex(16)?)),
-        ("receipt_key", Value::String(random_hex(32)?)),
+        ("archive_instance_id", Value::String(fresh_instance_id()?)),
+        ("receipt_key", Value::String(hex(&random_bytes::<32>()?))),
         ("tui_auto_sync", Value::Bool(false)),
     ];
     tx.execute("DELETE FROM main.settings WHERE key!='import_failures'", [])

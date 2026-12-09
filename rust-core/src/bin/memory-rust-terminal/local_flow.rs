@@ -210,14 +210,18 @@ pub(super) fn configured_flow_available(tx: &rusqlite::Transaction<'_>) -> bool 
         optional_setting(tx, "notebook_id"),
         Some(Some(Value::String(value))) if !value.trim().is_empty()
     );
-    configured && inactive("cold_archive_plan") && inactive("docs_web_session")
-        && tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM main.source_map)
+    configured
+        && inactive("cold_archive_plan")
+        && inactive("docs_web_session")
+        && tx
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM main.source_map)
                  AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
                      WHERE name IN ('google_docs_parts','google_docs_publications'))",
-            [],
-            |row| row.get::<_, bool>(0),
-        ).unwrap_or(false)
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
 }
 
 /// Project only from the caller’s admitted local read transaction. Configuration
@@ -264,13 +268,22 @@ pub(super) fn admitted_flow_rows(
         "Нийтлэгдсэн чатын тоо баталгаажаагүй".into()
     };
     let sync = format!("{sync}\n{coverage}");
-    let counts = Counts { version: 1, total, syncable: populated, done: 0 };
+    let counts = Counts {
+        version: 1,
+        total,
+        syncable: populated,
+        done: 0,
+    };
     let mut rows = Vec::new();
     if offline {
         rows.push("Memory | local archive flow".into());
     }
     rows.extend([
-        format!("{} чат · {} chats have messages", grouped(total), grouped(populated)),
+        format!(
+            "{} чат · {} chats have messages",
+            grouped(total),
+            grouped(populated)
+        ),
         if offline {
             "Read-only snapshot. Provider operations are unavailable."
         } else if !unbound {
@@ -461,23 +474,33 @@ mod tests {
              INSERT INTO settings VALUES ('notebook_id', json_quote('fixture'));
              INSERT INTO conversations VALUES ('populated'), ('empty');
              INSERT INTO messages VALUES ('populated');",
-        ).unwrap();
+        )
+        .unwrap();
         let tx = db.transaction().unwrap();
         assert!(configured_flow_available(&tx));
         let rows = admitted_flow_rows(&tx, 53, false, false).unwrap();
         assert!(rows.iter().any(|row| row.contains("0/1 чат нийтлэгдсэн")));
-        assert!(rows.iter().any(|row| row.contains("NotebookLM тохируулсан · /check")));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("NotebookLM тохируулсан · /check"))
+        );
 
-        tx.execute("INSERT INTO source_map VALUES ('old')", []).unwrap();
+        tx.execute("INSERT INTO source_map VALUES ('old')", [])
+            .unwrap();
         assert!(!configured_flow_available(&tx));
         let rows = admitted_flow_rows(&tx, 53, false, false).unwrap();
         assert!(!rows.iter().any(|row| row.contains("0/1 чат нийтлэгдсэн")));
         tx.execute("DELETE FROM source_map", []).unwrap();
-        tx.execute("CREATE TABLE google_docs_publications(id TEXT)", []).unwrap();
-        assert!(!configured_flow_available(&tx));
-        tx.execute("DROP TABLE google_docs_publications", []).unwrap();
-        tx.execute(r#"INSERT INTO settings VALUES ('cold_archive_plan', '{"active":true}')"#, [])
+        tx.execute("CREATE TABLE google_docs_publications(id TEXT)", [])
             .unwrap();
+        assert!(!configured_flow_available(&tx));
+        tx.execute("DROP TABLE google_docs_publications", [])
+            .unwrap();
+        tx.execute(
+            r#"INSERT INTO settings VALUES ('cold_archive_plan', '{"active":true}')"#,
+            [],
+        )
+        .unwrap();
         assert!(!configured_flow_available(&tx));
     }
 

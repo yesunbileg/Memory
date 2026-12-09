@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 
-pub mod mcp_configured_inventory;
 pub mod archive_clock;
-#[cfg(target_os = "linux")]
-pub mod first_publication_baseline;
 pub mod archive_state_witness;
 pub mod archive_status;
 #[cfg(unix)]
 pub mod backup_archive;
 pub mod browser_capture_normalize;
+pub mod codex_plugin;
 pub mod detector;
 #[cfg(target_os = "linux")]
 pub mod docs;
+#[cfg(target_os = "linux")]
+pub mod first_publication_baseline;
 pub mod import;
 pub mod import_resume;
 pub mod import_writer;
@@ -25,11 +25,15 @@ pub mod local_archive_build;
 #[cfg(target_os = "linux")]
 pub mod local_sync_prequeue;
 pub mod mask_migration;
+pub mod mcp_configured_inventory;
+pub mod mcp_configured_sdk_transport;
+pub mod mcp_gateway;
 pub mod mcp_input;
 pub mod native_discovery_envelope;
-pub mod mcp_configured_sdk_transport;
+pub mod native_messaging;
 pub mod outbound_receipts;
 pub mod partition;
+pub mod privacy;
 #[cfg(target_os = "linux")]
 pub mod prompt_sync_binding;
 pub mod render;
@@ -41,15 +45,16 @@ mod structural_ids;
 pub mod sync_batch;
 pub mod sync_cleanup;
 pub mod sync_decision;
+pub mod sync_engine;
 pub mod sync_journal;
 pub mod sync_queue;
-#[cfg(target_os = "linux")]
-pub mod sync_registered_completion;
 pub mod sync_recovery;
 #[cfg(target_os = "linux")]
-pub mod tracked_sdk_upload;
+pub mod sync_registered_completion;
 pub mod terminal_chat;
 pub mod terminal_preview;
+#[cfg(target_os = "linux")]
+pub mod tracked_sdk_upload;
 pub mod tui_progress;
 
 use rusqlite::{Connection, DatabaseName, Transaction, TransactionState};

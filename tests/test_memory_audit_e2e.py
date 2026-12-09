@@ -314,9 +314,8 @@ async def test_mongolian_upload_restarts_and_limits_stdio_citations(tmp_path, tr
     source_id, remote_source = next(iter(remote["sources"].items()))
     assert not remote_source["ready"]
     outbound = remote_source["text"].encode()
-    masked_password = "*" * len(SYNTHETIC_PASSWORD)
-    assert ORIGINAL.replace(SYNTHETIC_PASSWORD, masked_password).encode() in outbound
-    assert SYNTHETIC_PASSWORD.encode() not in outbound
+    assert ORIGINAL.encode() in outbound
+    assert SYNTHETIC_PASSWORD.encode() in outbound
     assert outbound == expected_outbound
     outbound_digest = hashlib.sha256(outbound).hexdigest()
     assert outbound_digest == expected_snapshots[0]["sha256"]

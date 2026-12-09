@@ -269,3 +269,74 @@ def test_authenticated_reader_failure_never_emits_child_diagnostics(
         assert not output.err and "private" not in output.out
     finally:
         root.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() == 0, reason="Sealed Linux reader")
+@pytest.mark.parametrize("failure", [None, "missing-seals", "get-seals", "add-seals"])
+def test_managed_executable_requires_verified_kernel_seals(tmp_path, monkeypatch, failure):
+    import fcntl
+    from contextlib import ExitStack
+    from ai_memory import entrypoint, _sealed_memfd
+
+    managed = tmp_path / "managed"
+    runtime = managed / "runtime"
+    bins = runtime / "bin"
+    for directory in (managed, runtime, bins):
+        directory.mkdir(mode=0o700)
+    payload = b"\x7fELFsynthetic pinned executable"
+    binary = bins / entrypoint._NAME
+    binary.write_bytes(payload)
+    binary.chmod(0o500)
+    receipt = json.dumps({
+        "format_version": 2, "purpose": "managed_native_show", "commit": "a" * 40,
+        "archive_sha256": "b" * 64, "os": "linux", "architecture": "x86_64",
+        "binaries": [{"name": entrypoint._NAME, "bytes": len(payload),
+                      "sha256": hashlib.sha256(payload).hexdigest()}],
+    }).encode()
+    manifest = runtime / "manifest.json"
+    manifest.write_bytes(receipt)
+    manifest.chmod(0o400)
+    envelope = hashlib.sha256(receipt).hexdigest()
+    pin = managed / f"trusted-{envelope}.pin"
+    pin.write_text(envelope + "\n", encoding="ascii")
+    pin.chmod(0o400)
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    real_create = _sealed_memfd.create_sealable_memfd
+    created = []
+
+    def track(name):
+        fd = real_create(name)
+        created.append(fd)
+        return fd
+
+    monkeypatch.setattr(_sealed_memfd, "create_sealable_memfd", track)
+    real_fcntl = fcntl.fcntl
+    add = getattr(fcntl, "F_ADD_SEALS", 1033)
+    get = getattr(fcntl, "F_GET_SEALS", 1034)
+
+    def inject(fd, cmd, *args):
+        if cmd == add and failure == "add-seals":
+            raise OSError("synthetic F_ADD_SEALS failure")
+        if cmd == get:
+            if failure == "missing-seals":
+                return 0
+            if failure == "get-seals":
+                raise OSError("synthetic F_GET_SEALS failure")
+        return real_fcntl(fd, cmd, *args)
+
+    monkeypatch.setattr(fcntl, "fcntl", inject)
+    with ExitStack() as stack:
+        if failure:
+            with pytest.raises(OSError):
+                entrypoint._sealed_native(runtime, os.geteuid(), stack)
+        else:
+            fd = entrypoint._sealed_native(runtime, os.geteuid(), stack)
+            assert real_fcntl(fd, get) & 15 == 15
+            assert not os.get_inheritable(fd)
+            assert os.fstat(fd).st_mode & 0o777 == 0o500
+            assert os.pread(fd, len(payload), 0) == payload
+            with pytest.raises(OSError):
+                os.pwrite(fd, b"x", 0)
+    assert len(created) == 1
+    with pytest.raises(OSError):
+        os.fstat(created[0])

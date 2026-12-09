@@ -52,6 +52,7 @@ def helper(monkeypatch, tmp_path):
     return binary
 
 
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_one_provider_url_child_covers_overlapping_unicode_and_legacy_bytes(monkeypatch, helper):
     baseline = _legacy(monkeypatch, _TEXT)
     called = []

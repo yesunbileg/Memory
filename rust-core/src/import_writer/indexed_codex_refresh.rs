@@ -11,7 +11,8 @@ use std::{path::PathBuf, time::Duration};
 use super::{
     DetachedImportError, Result,
     codex_first_rollout::{
-        append_indexed, capture_indexed_rollout, check_archive_path, python_json, unbound_scoped_state,
+        append_indexed, capture_indexed_rollout, check_archive_path, python_json,
+        unbound_scoped_state,
     },
     lifecycle_codex_index::{self, IndexWitness},
     model_bytes, storage, write_settings,
@@ -77,9 +78,10 @@ fn verify_archive_id(tx: &Transaction<'_>, r: &Request) -> Result<()> {
 }
 
 fn verify_shape(r: &Request) -> Result<()> {
-    if !matches!((&*r.kind, &r.append_from),
-        ("indexed-directory-refresh", None) | ("indexed-directory-append", Some(_)))
-        || r.version != 1
+    if !matches!(
+        (&*r.kind, &r.append_from),
+        ("indexed-directory-refresh", None) | ("indexed-directory-append", Some(_))
+    ) || r.version != 1
         || r.source.parent() != Some(r.root.as_path())
         || r.root.canonicalize().ok().as_deref() != Some(r.root.as_path())
         || r.source.ancestors().any(|p| {
@@ -190,7 +192,10 @@ fn plan(tx: &Transaction<'_>, r: &Request) -> Result<Plan> {
 /// The dispatcher supplied an earlier snapshot witness, not authority to
 /// append. Read and normalize the selected source locally, then let the
 /// exact existing suffix writer prove its complete prior archive prefix.
-fn try_append(tx: &Transaction<'_>, r: &Request) -> Result<(Value, IndexWitness, (String, String))> {
+fn try_append(
+    tx: &Transaction<'_>,
+    r: &Request,
+) -> Result<(Value, IndexWitness, (String, String))> {
     unbound_scoped_state(tx, true)?;
     verify_shape(r)?;
     let old = r.append_from.as_deref().ok_or(NO)?;
@@ -200,11 +205,14 @@ fn try_append(tx: &Transaction<'_>, r: &Request) -> Result<(Value, IndexWitness,
         r.source.file_name().and_then(|n| n.to_str()).ok_or(NO)?
     );
     let metadata_key = format!("codex-source-conversations:{file_key}");
-    let saved: Option<String> = tx.query_row(
-        "SELECT value FROM main.checkpoints WHERE key=?1",
-        [&metadata_key],
-        |row| row.get(0),
-    ).optional().map_err(storage)?;
+    let saved: Option<String> = tx
+        .query_row(
+            "SELECT value FROM main.checkpoints WHERE key=?1",
+            [&metadata_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
     if saved.as_deref() != Some(r.known_ids.as_str()) {
         return Err(NO);
     }
@@ -224,7 +232,15 @@ fn try_append(tx: &Transaction<'_>, r: &Request) -> Result<(Value, IndexWitness,
     }
     witness.enrich(&mut records[0])?;
     let receipt = python_json(&json!({"model": r.model, "title": r.title}), false)?;
-    let report = append_indexed(tx, &file_key, &metadata_key, old, &source.0, &records, &receipt)?;
+    let report = append_indexed(
+        tx,
+        &file_key,
+        &metadata_key,
+        old,
+        &source.0,
+        &records,
+        &receipt,
+    )?;
     // The existing receipt has just been proved byte-identical to the current
     // index; retain it under the same transaction as the newer rollout stamp.
     Ok((report, witness, source))
@@ -268,8 +284,10 @@ pub(super) fn run(r: Request) -> Result<Value> {
         unbound_scoped_state(&tx, false)?;
         verify_archive_id(&tx, &r)?;
         check()?;
-        tx.commit().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
-        db.close().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        tx.commit()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        db.close()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
         check().map_err(|_| DetachedImportError::CommitUnconfirmed)?;
         return Ok(json!({"version":1,"indexed_append":"complete","result":report}));
     }

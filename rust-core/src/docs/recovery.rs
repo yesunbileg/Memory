@@ -52,7 +52,9 @@ pub struct DocsRecoveryReport {
 
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<Value>> {
     let raw: Option<String> = conn
-        .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))
+        .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+            r.get(0)
+        })
         .optional()?;
     match raw {
         Some(s) => Ok(serde_json::from_str(&s).ok()),
@@ -83,15 +85,18 @@ pub fn drive_creation_name(
             }
         }
     }
-    let archive_id = get_setting(conn, "archive_instance_id")?
-        .and_then(|v| v.as_str().map(str::to_owned));
+    let archive_id =
+        get_setting(conn, "archive_instance_id")?.and_then(|v| v.as_str().map(str::to_owned));
     let Some(id) = archive_id.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let prefix: String = id.chars().take(12).collect();
     let title = if new_name {
         let nonce = &new_transaction_id()[..8];
-        format!("AI Memory {prefix} {segment_id} part {} {nonce}", number + 1)
+        format!(
+            "AI Memory {prefix} {segment_id} part {} {nonce}",
+            number + 1
+        )
     } else {
         format!("AI Memory {prefix} {segment_id} part {}", number + 1)
     };
@@ -292,8 +297,14 @@ pub fn docs_recovery(conn: &Connection, segment_id: Option<&str>) -> Result<Docs
                 .optional()?;
             let title = match name_raw {
                 Some(raw) if raw.len() <= 4096 => serde_json::from_str::<Option<String>>(&raw)
-                    .map_err(|_| DocsWebError::new(crate::docs::error::DocsErrorCode::DocsWebUncertain))?,
-                Some(_) => return Err(DocsWebError::new(crate::docs::error::DocsErrorCode::DocsWebUncertain)),
+                    .map_err(|_| {
+                        DocsWebError::new(crate::docs::error::DocsErrorCode::DocsWebUncertain)
+                    })?,
+                Some(_) => {
+                    return Err(DocsWebError::new(
+                        crate::docs::error::DocsErrorCode::DocsWebUncertain,
+                    ));
+                }
                 None => get_setting(conn, "archive_instance_id")?
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .filter(|s| !s.is_empty())

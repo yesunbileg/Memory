@@ -90,6 +90,13 @@ def link_ready_source(
     # Do not hand an unclassified historical mapping to a detached writer.
     if row["prior_source_ids"] is None:
         return None if transport is None and resume is None else False
+    snapshot = db.execute(
+        "SELECT masking_policy FROM outbound_revisions WHERE segment_id=? AND revision=?",
+        (key[1], key[2]),
+    ).fetchone()
+    if snapshot is None or snapshot[0] not in (3, 4):
+        return False
+    policy = snapshot[0]
     verified_at = time.time()
     try:
         retry_bits, observed_bits = _bits(row["next_attempt"]), _bits(verified_at)
@@ -116,7 +123,7 @@ def link_ready_source(
             observed_bits=observed_bits,
             mapped_source=row["mapped_source"],
             mapped_revision=row["mapped_revision"],
-            masking_policy=MASKING_POLICY,
+            masking_policy=policy,
             **({"resume": resume} if resume is not None else {}),
             **({"binding": binding} if binding is not None else {}),
         ),
@@ -208,7 +215,7 @@ def link_ready_source(
                     row["prior_source_ids"],
                     row["attempts"],
                     row["next_attempt"],
-                    MASKING_POLICY,
+                    policy,
                     verified_at,
                 ),
             ).fetchone()

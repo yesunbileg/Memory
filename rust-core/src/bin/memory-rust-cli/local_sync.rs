@@ -10,14 +10,14 @@ use rustix::{
 };
 use std::{ffi::OsStr, fs::File, os::unix::fs::MetadataExt, path::Path, process::ExitCode};
 
+#[path = "local_sync_first_dispatch.rs"]
+mod first_dispatch;
+#[path = "local_sync_first_markdown.rs"]
+pub(super) mod first_markdown;
 #[path = "local_sync_cleanup.rs"]
 mod local_sync_cleanup;
 #[path = "local_sync_stale.rs"]
 mod local_sync_stale;
-#[path = "local_sync_first_markdown.rs"]
-pub(super) mod first_markdown;
-#[path = "local_sync_first_dispatch.rs"]
-mod first_dispatch;
 
 pub(super) fn run_first(path: &Path, installed: &Path, uid: u32) -> Option<ExitCode> {
     first_dispatch::run(path, installed, uid)

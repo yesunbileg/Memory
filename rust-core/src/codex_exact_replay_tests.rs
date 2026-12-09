@@ -69,7 +69,9 @@ fn fixture() -> Fixture {
         .execute_batch(include_str!("../../src/ai_memory/archive-schema-v1.sql"))
         .unwrap();
     writer
-        .execute_batch(include_str!("../../src/ai_memory/archive-schema-revisions.sql"))
+        .execute_batch(include_str!(
+            "../../src/ai_memory/archive-schema-revisions.sql"
+        ))
         .unwrap();
     writer
         .execute_batch(
@@ -84,10 +86,15 @@ fn fixture() -> Fixture {
         params![c.id,c.external_id,c.platform,c.account,c.title,c.project,model_bytes(&c.models),c.created_at,c.updated_at,c.source_url],
     ).unwrap();
     let checkpoint = |key: &str, value: &str| {
-        writer.execute("INSERT INTO checkpoints VALUES(?1,?2)", params![key,value]).unwrap();
+        writer
+            .execute("INSERT INTO checkpoints VALUES(?1,?2)", params![key, value])
+            .unwrap();
     };
     checkpoint(&file_key, &binding.0);
-    checkpoint(&metadata_key, &python_json(&json!([c.external_id]), false).unwrap());
+    checkpoint(
+        &metadata_key,
+        &python_json(&json!([c.external_id]), false).unwrap(),
+    );
     checkpoint(&format!("codex-order:{}", c.id), &order);
     checkpoint(&format!("codex-meta-rank:{}", c.id), &rank);
     for m in &c.messages {
@@ -96,18 +103,30 @@ fn fixture() -> Fixture {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![m.id,c.id,m.native_id,m.sequence,m.role,m.kind,m.text,m.timestamp,m.model,m.content_hash],
         ).unwrap();
-        checkpoint(&format!("codex-message-rank:{}",m.id), &rank);
-        if let Some(clock) = version(&c,m) {
-            checkpoint(&format!("message-version:{}",m.id),clock);
+        checkpoint(&format!("codex-message-rank:{}", m.id), &rank);
+        if let Some(clock) = version(&c, m) {
+            checkpoint(&format!("message-version:{}", m.id), clock);
         }
     }
     writer.execute_batch("COMMIT;").unwrap();
     let reader = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ).unwrap();
-    reader.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;").unwrap();
-    Fixture { writer, reader, source, binding, records, file_key, metadata_key, scratch }
+    )
+    .unwrap();
+    reader
+        .execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+        .unwrap();
+    Fixture {
+        writer,
+        reader,
+        source,
+        binding,
+        records,
+        file_key,
+        metadata_key,
+        scratch,
+    }
 }
 
 fn state(db: &Connection) -> (String, String, String, String) {
@@ -197,10 +216,18 @@ fn concurrent_archive_commit_invalidates_the_pinned_membership() {
     let mut f = fixture();
     let before = state(&f.writer);
     let result = read_exact_replay(&mut f.reader, &f.file_key, &f.binding.0, &f.records, || {
-        f.writer.execute("UPDATE checkpoints SET value='[]' WHERE key=?1", [&f.metadata_key]).unwrap();
+        f.writer
+            .execute(
+                "UPDATE checkpoints SET value='[]' WHERE key=?1",
+                [&f.metadata_key],
+            )
+            .unwrap();
         Ok(())
     });
-    assert_eq!(replay_verdict(result).unwrap(), ExactCodexReplay::NeedsLegacy);
+    assert_eq!(
+        replay_verdict(result).unwrap(),
+        ExactCodexReplay::NeedsLegacy
+    );
     assert_ne!(state(&f.writer), before);
     assert_eq!(f.reader.total_changes(), 0);
     assert!(f.reader.is_autocommit());
@@ -218,7 +245,10 @@ fn final_donor_witness_rejects_source_drift_without_archive_changes() {
         }
         Ok(())
     });
-    assert_eq!(replay_verdict(result).unwrap(), ExactCodexReplay::NeedsLegacy);
+    assert_eq!(
+        replay_verdict(result).unwrap(),
+        ExactCodexReplay::NeedsLegacy
+    );
     assert_eq!(state(&f.writer), before);
     assert_eq!(f.reader.total_changes(), 0);
 }
@@ -243,7 +273,9 @@ fn rejects_writable_connection_and_already_active_transaction() {
 #[test]
 fn absent_committed_rows_are_not_a_first_import() {
     let mut f = fixture();
-    f.writer.execute_batch("DELETE FROM messages; DELETE FROM conversations; DELETE FROM checkpoints;").unwrap();
+    f.writer
+        .execute_batch("DELETE FROM messages; DELETE FROM conversations; DELETE FROM checkpoints;")
+        .unwrap();
     let before = state(&f.writer);
     assert_eq!(probe(&mut f), ExactCodexReplay::NeedsLegacy);
     assert_eq!(state(&f.writer), before);

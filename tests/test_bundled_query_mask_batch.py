@@ -58,6 +58,7 @@ def local(monkeypatch, tmp_path):
     return helper
 
 
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_three_overlapping_families_make_one_process_and_preserve_exact_bytes(monkeypatch, local):
     with monkeypatch.context() as legacy:
         legacy.setattr(rust_mask_pair, "mask_tail_triple", lambda *_: None)
@@ -92,6 +93,7 @@ def test_three_overlapping_families_make_one_process_and_preserve_exact_bytes(mo
 @pytest.mark.parametrize(
     "bad", ["missing-query", "bad-cookie-offset", "bad-query-star", "v1", "timeout"]
 )
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_malformed_triple_uses_existing_pair_and_complete_python_query(monkeypatch, local, bad):
     with monkeypatch.context() as legacy:
         legacy.setattr(rust_mask_pair, "mask_tail_triple", lambda *_: None)
@@ -121,6 +123,7 @@ def test_malformed_triple_uses_existing_pair_and_complete_python_query(monkeypat
     assert versions == [b"PCQ2", b"PCQ1"]
 
 
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_ambiguous_prefix_or_short_query_stays_on_legacy_query_policy(monkeypatch, local):
     versions = []
 

@@ -194,7 +194,7 @@ def test_bounded_body_passage_real_sdk_replay_keeps_all_text_out_of_child(tmp_pa
         assert forbidden.encode() not in wire
 
 
-def test_body_proof_rejects_non_policy_three_snapshot_before_projection(tmp_path, monkeypatch):
+def test_body_proof_rejects_non_current_raw_policy_snapshot_before_projection(tmp_path, monkeypatch):
     import importlib.util
 
     from ai_memory import gateway, rust_mcp_citations, rust_mcp_passage
@@ -214,14 +214,14 @@ def test_body_proof_rejects_non_policy_three_snapshot_before_projection(tmp_path
             is not None
         )
         with monkeypatch.context() as changed:
-            changed.setattr(rust_mcp_passage, "MASKING_POLICY", 4)
+            changed.setattr(rust_mcp_passage, "OUTBOUND_POLICY", 3)
             assert (
                 rust_mcp_citations._packet(
                     archive, refs, scope, scope, gateway._citation_index, body=True
                 )
                 is None
             )
-        archive.connection.execute("UPDATE outbound_revisions SET masking_policy=4")
+        archive.connection.execute("UPDATE outbound_revisions SET masking_policy=3")
         archive.connection.commit()
         assert (
             rust_mcp_citations._packet(

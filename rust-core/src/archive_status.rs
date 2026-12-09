@@ -1,10 +1,12 @@
-//! Bounded local status for validated unmapped and current Markdown archives.
+//! Bounded local status for validated unmapped and attested Markdown archives.
 //! The caller owns the pinned read-only snapshot and any admission checks.
 
 use crate::{CatalogCounts, CatalogResult, catalog_counts};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+#[path = "catalog_views/stale_markdown.rs"]
+mod stale_markdown;
 
 const MAX_SETTING_BYTES: i64 = 64 * 1024;
 
@@ -306,9 +308,8 @@ fn local_projection(
     }))
 }
 
-// Mirror the Python publication policy for Markdown mappings whose eligible
-// subset is current. Ineligible mappings are observations, not coverage.
-// Do not reconstruct stale snapshots or infer receipt ownership.
+// Mirror the Python publication policy. Ineligible mappings are observations,
+// not coverage; stale eligible mappings require a local section comparison.
 const MARKDOWN_MASKING_POLICY: i64 = 3;
 const MAX_CURRENT_MAPPINGS: i64 = 1024;
 
@@ -400,7 +401,8 @@ fn current_markdown(
                              AND r.masking_policy IN (?1,?2) AND r.remote_state='ready'
                              AND o.segment_id=m.segment_id AND o.revision=m.revision
                              AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256),
-                    s.revision=m.revision AND typeof(s.content_hash)='text' AND s.content_hash!=''
+                    s.revision=m.revision AND typeof(s.content_hash)='text' AND s.content_hash!='',
+                    s.revision,s.content_hash,r.sha256
              FROM mapped m
              JOIN main.segments s ON s.id=m.segment_id
              LEFT JOIN main.source_receipts r ON r.source_id=m.source_id
@@ -409,8 +411,13 @@ fn current_markdown(
         .map_err(|_| UNAVAILABLE)?;
     let mut inventory = Vec::new();
     let mut eligible_segments = Vec::new();
+    let mut current_segments = Vec::new();
+    let mut stale = std::collections::BTreeMap::new();
     let mut cursor = query
-        .query([MARKDOWN_MASKING_POLICY, crate::outbound_receipts::RAW_POLICY])
+        .query([
+            MARKDOWN_MASKING_POLICY,
+            crate::outbound_receipts::RAW_POLICY,
+        ])
         .map_err(|_| UNAVAILABLE)?;
     while let Some(row) = cursor.next().map_err(|_| UNAVAILABLE)? {
         let segment: String = row.get(0).map_err(|_| UNAVAILABLE)?;
@@ -427,11 +434,21 @@ fn current_markdown(
             return Err(UNAVAILABLE);
         }
         if eligible && !staged_segments.contains(&segment.as_str()) {
-            if !current {
-                // published_message_counts compares unchanged historical chat
-                // sections for stale eligible revisions. This bounded proof
-                // cannot certify that comparison; never count or drop it.
-                return Err(SCOPE_UNPORTED);
+            if current {
+                current_segments.push(segment.clone());
+            } else {
+                let current_revision: i64 = row.get(6).map_err(|_| UNAVAILABLE)?;
+                let content_hash: String = row.get(7).map_err(|_| UNAVAILABLE)?;
+                let sha: String = row.get(8).map_err(|_| UNAVAILABLE)?;
+                let unchanged = stale_markdown::unchanged_chats(
+                    tx,
+                    &segment,
+                    revision,
+                    current_revision,
+                    &content_hash,
+                    &sha,
+                )?;
+                stale.insert(segment.clone(), unchanged);
             }
             eligible_segments.push(segment.clone());
         }
@@ -445,15 +462,20 @@ fn current_markdown(
     }
 
     let mut status = local_projection(tx, counts, notebook_bound, true).ok_or(UNAVAILABLE)?;
-    // Python unions message identities across all eligible current segments,
-    // not all mappings. No source IDs or private transcript text are needed.
-    // The selected segments were established in this same pinned transaction.
-    let selection = serde_json::to_string(&eligible_segments).map_err(|_| UNAVAILABLE)?;
+    // Union current membership and unchanged historical chat membership.
+    // The selected segments and comparisons share this pinned transaction;
+    // raw transcript text never enters the status payload.
+    let selection = serde_json::to_string(&current_segments).map_err(|_| UNAVAILABLE)?;
+    let historical = serde_json::to_string(&stale).map_err(|_| UNAVAILABLE)?;
     let ready: i64 = tx
         .query_row(
             "WITH published AS (
                  SELECT DISTINCT sm.message_id FROM main.segment_messages sm
                  JOIN json_each(?1) eligible ON eligible.value=sm.segment_id
+                 UNION
+                 SELECT sm.message_id FROM json_each(?2) stale JOIN json_each(stale.value) chat
+                 JOIN main.messages m ON m.conversation_id=chat.value
+                 JOIN main.segment_messages sm ON sm.segment_id=stale.key AND sm.message_id=m.id
              )
 
              SELECT count(*) FROM main.conversations c
@@ -464,7 +486,7 @@ fn current_markdown(
                      WHERE msg.conversation_id=c.id
                      AND NOT EXISTS (SELECT 1 FROM published p WHERE p.message_id=msg.id)
                  )",
-            [selection],
+            [selection, historical],
             |row| row.get(0),
         )
         .map_err(|_| UNAVAILABLE)?;

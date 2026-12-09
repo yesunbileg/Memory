@@ -63,7 +63,7 @@ fn snapshot_header(snapshot: &[u8], segment: &str) -> bool {
     lines.next() == Some("---")
         && matches!(lines.next(), Some("schema: 1" | "schema: 2"))
         && lines.next() == Some(format!("segment_id: {segment}").as_str())
-        && lines.next() == Some("masking_policy: 3")
+        && lines.next() == Some("masking_policy: 4")
         && lines
             .next()
             .and_then(|line| line.strip_prefix("archive_receipt: "))
@@ -120,7 +120,7 @@ fn eligible(tx: &Transaction<'_>) -> Result<Option<FirstMarkdownWitness>, &'stat
            AND j.new_source_id IS NULL AND j.prior_source_ids IS NULL
            AND j.error IS NULL AND j.failure_phase IS NULL
            AND s.state IN ('open','sealed') AND typeof(s.content_hash)='text'
-           AND o.masking_policy=3 AND typeof(o.snapshot)='blob' AND length(o.snapshot) BETWEEN 1 AND ?1
+           AND o.masking_policy=4 AND typeof(o.snapshot)='blob' AND length(o.snapshot) BETWEEN 1 AND ?1
            AND EXISTS(SELECT 1 FROM main.segment_messages sm WHERE sm.segment_id=s.id)
            AND NOT EXISTS(SELECT 1 FROM main.messages msg
                         LEFT JOIN main.conversations c ON c.id=msg.conversation_id
@@ -805,11 +805,11 @@ mod tests {
         let hash = original_digest(&db, "SEG-001", CREATED).unwrap();
         db.execute("UPDATE segments SET content_hash=?", [&hash])
             .unwrap();
-        let bytes = format!("---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: {}\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\nSafe mock\n", "a".repeat(64)).into_bytes();
+        let bytes = format!("---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 4\narchive_receipt: {}\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\nSafe mock\n", "a".repeat(64)).into_bytes();
         let sha = format!("{:x}", Sha256::digest(&bytes));
         let title = format!("SEG-001-r1-{}.md", &sha[..16]);
         db.execute(
-            "INSERT INTO outbound_revisions VALUES('SEG-001',1,3,?,?)",
+            "INSERT INTO outbound_revisions VALUES('SEG-001',1,4,?,?)",
             params![sha, bytes],
         )
         .unwrap();
@@ -942,7 +942,7 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO outbound_revisions VALUES('SEG-002',1,3,?,?)",
+            "INSERT INTO outbound_revisions VALUES('SEG-002',1,4,?,?)",
             params![sha, approved.as_slice()],
         )
         .unwrap();
@@ -954,7 +954,7 @@ mod tests {
         .unwrap();
         db.execute_batch(
             "INSERT INTO source_map VALUES('SEG-002','mapped-id',1);
-             INSERT INTO source_receipts SELECT 'mapped-id','SEG-002',1,3,sha256,123.0,'ready'
+             INSERT INTO source_receipts SELECT 'mapped-id','SEG-002',1,4,sha256,123.0,'ready'
                 FROM outbound_revisions WHERE segment_id='SEG-002';
              INSERT INTO registered_sources VALUES('mapped-id');",
         )

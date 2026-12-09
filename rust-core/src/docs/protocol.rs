@@ -55,11 +55,7 @@ pub fn editor_commands(edits: &[TextEdit]) -> Result<Vec<MultiCommand>> {
 
 fn bridge_integer(value: Option<&Value>) -> Option<u64> {
     let n = value?.as_u64()?;
-    if n <= MAX_SAFE_INTEGER {
-        Some(n)
-    } else {
-        None
-    }
+    if n <= MAX_SAFE_INTEGER { Some(n) } else { None }
 }
 
 /// Accept only the next revision without a concurrent-edit transformation.

@@ -2,11 +2,12 @@
 //! never turn into a compatibility (or provider) command after reading stdin.
 
 use crate::{
-    CatalogResult, live_show::inspect_cli_owner_identity, local_call, protected_status,
-    typed_transport as typed,
+    CatalogResult,
     configured_archive_owner::OfflineEmptyOwner,
-    tool_result,
+    live_show::inspect_cli_owner_identity,
+    local_call,
     mcp_local_scheduler::{Admission as Slot, Cancellation, LocalScheduler},
+    ordinary_status, tool_result, typed_transport as typed,
 };
 use memory_rust_catalog::{archive_status::optional_setting, mcp_input};
 use rusqlite::Transaction;
@@ -83,16 +84,21 @@ fn classify(tx: &Transaction<'_>) -> CatalogResult<Admission> {
         return if name.trim().is_empty() {
             Err(SCOPE_CHANGED)
         } else {
-            Ok(Admission::Configured { explicit_storage: storage.is_some_and(|path| std::path::Path::new(path).is_absolute()) })
+            Ok(Admission::Configured {
+                explicit_storage: storage
+                    .is_some_and(|path| std::path::Path::new(path).is_absolute()),
+            })
         };
     }
     // Explicit storage or a remembered login may activate the compatibility
     // provider even before a notebook ID is picked. Never classify that as
     // local-only merely because notebook_id is absent.
     if storage.is_some() || profile.is_some() || has_identity {
-        return Ok(Admission::Configured { explicit_storage: false });
+        return Ok(Admission::Configured {
+            explicit_storage: false,
+        });
     }
-    protected_status(tx).map(Admission::Local)
+    ordinary_status(tx).map(Admission::Local)
 }
 
 // Snapshot of the public contract from the locked SDK (1.30.0), generated
@@ -115,7 +121,9 @@ impl Session {
         let mut session = Self::pin(path).map_err(|_| AdmissionRefusal::Uncertain)?;
         match session.admission() {
             Admission::Local(_) => Ok(session),
-            Admission::Configured { explicit_storage: true } => {
+            Admission::Configured {
+                explicit_storage: true,
+            } => {
                 // The installed launcher already calls this admission before
                 // choosing the Python sibling. Only a fully fenced, explicit
                 // configured empty/missing-storage scope can stay native.
@@ -123,8 +131,10 @@ impl Session {
                     .map_err(|_| AdmissionRefusal::Configured)?;
                 session.offline_configured = true;
                 Ok(session)
-            },
-            Admission::Configured { explicit_storage: false } => Err(AdmissionRefusal::Configured),
+            }
+            Admission::Configured {
+                explicit_storage: false,
+            } => Err(AdmissionRefusal::Configured),
             Admission::Uncertain => Err(AdmissionRefusal::Uncertain),
         }
     }
@@ -213,17 +223,28 @@ fn run_call(session: &Session, tool: &Map<String, Value>) -> Option<LocalResult>
         let arguments = tool.get("arguments")?;
         let request = match mcp_input::validate(name, arguments) {
             Ok(request) => request,
-            Err(error) => return Some(LocalResult { value: tool_result(json!({"error": {
-                "code": error.code, "message": error.message
-            }})), publication: None }),
+            Err(error) => {
+                return Some(LocalResult {
+                    value: tool_result(json!({"error": {
+                        "code": error.code, "message": error.message
+                    }})),
+                    publication: None,
+                });
+            }
         };
         // Re-prove this narrow route for every valid call, without ever
         // handing off a live stdin to a provider/compatibility process.
         let verified = OfflineEmptyOwner::open(session.path.clone(), session.id)
             .and_then(|mut owner| owner.result(request).map(|value| (value, owner)));
         return Some(match verified {
-            Ok((value, owner)) => LocalResult { value: tool_result(value), publication: Some(owner) },
-            Err(_) => LocalResult { value: offline_failure(), publication: None },
+            Ok((value, owner)) => LocalResult {
+                value: tool_result(value),
+                publication: Some(owner),
+            },
+            Err(_) => LocalResult {
+                value: offline_failure(),
+                publication: None,
+            },
         });
     }
     local_call(
@@ -232,19 +253,34 @@ fn run_call(session: &Session, tool: &Map<String, Value>) -> Option<LocalResult>
         SCOPE_CHANGED,
         "This native local session cannot use the current archive or binding.",
         true,
-    ).ok().map(|value| LocalResult { value, publication: None })
+    )
+    .ok()
+    .map(|value| LocalResult {
+        value,
+        publication: None,
+    })
 }
 
 fn send<W: Write>(output: &Mutex<W>, value: &impl serde::Serialize) -> io::Result<()> {
-    let mut writer = output.lock().map_err(|_| io::Error::other("native MCP writer poisoned"))?;
+    let mut writer = output
+        .lock()
+        .map_err(|_| io::Error::other("native MCP writer poisoned"))?;
     typed::send(&mut *writer, value)
 }
 
-fn write_local_result<W: Write>(output: &Mutex<W>, id: &typed::PublicId, result: LocalResult) -> io::Result<()> {
+fn write_local_result<W: Write>(
+    output: &Mutex<W>,
+    id: &typed::PublicId,
+    result: LocalResult,
+) -> io::Result<()> {
     let response = typed::result(id, result.value);
-    let Some(owner) = result.publication else { return send(output, &response); };
+    let Some(owner) = result.publication else {
+        return send(output, &response);
+    };
     let bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
-    let mut writer = output.lock().map_err(|_| io::Error::other("native MCP writer poisoned"))?;
+    let mut writer = output
+        .lock()
+        .map_err(|_| io::Error::other("native MCP writer poisoned"))?;
     if owner.verify().is_err() {
         typed::send(&mut *writer, &typed::result(id, offline_failure()))
     } else {
@@ -268,30 +304,43 @@ where
     for _ in 0..WORKERS {
         let pool = Arc::clone(&scheduler);
         let archive = Arc::clone(&session);
-        match thread::Builder::new().name("memory-mcp-local-worker".into()).spawn(move || {
-            pool.run_worker(|tool, _token| run_call(&archive, &tool));
-        }) {
+        match thread::Builder::new()
+            .name("memory-mcp-local-worker".into())
+            .spawn(move || {
+                pool.run_worker(|tool, _token| run_call(&archive, &tool));
+            }) {
             Ok(worker) => workers.push(worker),
             Err(error) => {
                 scheduler.abort();
-                for worker in workers { let _ = worker.join(); }
+                for worker in workers {
+                    let _ = worker.join();
+                }
                 return Err(error);
             }
         }
     }
     let pool = Arc::clone(&scheduler);
     let writer = Arc::clone(&output);
-    let reader = match thread::Builder::new().name("memory-mcp-local-reader".into()).spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            serve_io(&session, input, &writer, &pool)
-        })).unwrap_or_else(|_| Err(io::Error::other("native MCP reader panicked")));
-        if result.is_ok() { pool.finish_input(); } else { pool.abort(); }
-        result
-    }) {
+    let reader = match thread::Builder::new()
+        .name("memory-mcp-local-reader".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serve_io(&session, input, &writer, &pool)
+            }))
+            .unwrap_or_else(|_| Err(io::Error::other("native MCP reader panicked")));
+            if result.is_ok() {
+                pool.finish_input();
+            } else {
+                pool.abort();
+            }
+            result
+        }) {
         Ok(reader) => reader,
         Err(error) => {
             scheduler.abort();
-            for worker in workers { let _ = worker.join(); }
+            for worker in workers {
+                let _ = worker.join();
+            }
             return Err(error);
         }
     };
@@ -302,20 +351,29 @@ where
         let write = match delivery.result {
             Ok(Some(result)) => write_local_result(&output, &delivery.id, result),
             Ok(None) => send(&output, &typed::invalid(&delivery.id)),
-            Err(_) => send(&output, &typed::public_error(&delivery.id, -32603, "Internal Server Error")),
+            Err(_) => send(
+                &output,
+                &typed::public_error(&delivery.id, -32603, "Internal Server Error"),
+            ),
         };
         if let Err(error) = write {
             scheduler.abort();
             // The entry point is exiting; stdin may remain blocked.
             drop(reader);
-            for worker in workers { let _ = worker.join(); }
+            for worker in workers {
+                let _ = worker.join();
+            }
             return Err(error);
         }
         let _ = scheduler.finish_delivery(&delivery.id);
     }
-    let result = reader.join().map_err(|_| io::Error::other("native MCP reader panicked"))?;
+    let result = reader
+        .join()
+        .map_err(|_| io::Error::other("native MCP reader panicked"))?;
     for worker in workers {
-        worker.join().map_err(|_| io::Error::other("native MCP worker panicked"))?;
+        worker
+            .join()
+            .map_err(|_| io::Error::other("native MCP worker panicked"))?;
     }
     result
 }
@@ -370,18 +428,20 @@ fn serve_io(
                 initialized = true;
             }
             if method == "notifications/cancelled" && typed::control_params(params, false) {
-                let target = typed::fields(params)
-                    .and_then(|fields| {
-                        if fields.get("reason").is_some_and(|raw| {
-                            raw.get() != "null" && serde_json::from_str::<String>(raw.get()).is_err()
-                        }) {
-                            return None;
-                        }
-                        typed::public_id(fields.get("requestId")).ok().flatten()
-                    });
+                let target = typed::fields(params).and_then(|fields| {
+                    if fields.get("reason").is_some_and(|raw| {
+                        raw.get() != "null" && serde_json::from_str::<String>(raw.get()).is_err()
+                    }) {
+                        return None;
+                    }
+                    typed::public_id(fields.get("requestId")).ok().flatten()
+                });
                 if let Some(target) = target {
                     if !matches!(scheduler.cancel(&target), Cancellation::Ignored) {
-                        send(output, &typed::public_error(&target, 0, "Request cancelled"))?;
+                        send(
+                            output,
+                            &typed::public_error(&target, 0, "Request cancelled"),
+                        )?;
                     }
                 }
             }
@@ -437,7 +497,10 @@ fn serve_io(
                             continue;
                         }
                         Slot::Closed => {
-                            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "scheduler closed"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "scheduler closed",
+                            ));
                         }
                     }
                 }
@@ -561,34 +624,72 @@ mod tests {
 
     #[test]
     fn configured_empty_scope_publication_rejects_generation_aba() {
-        if geteuid().is_root() { return; }
-        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("native-mcp-offline-{}-{nonce}", std::process::id()));
+        if geteuid().is_root() {
+            return;
+        }
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("native-mcp-offline-{}-{nonce}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let scratch = Scratch(path.canonicalize().unwrap());
         let archive = scratch.0.join("fixture.sqlite");
-        assert!(memory_rust_catalog::init_archive::create_empty(&archive, Some("synthetic-binding"), None).unwrap().is_some());
+        assert!(
+            memory_rust_catalog::init_archive::create_empty(
+                &archive,
+                Some("synthetic-binding"),
+                None
+            )
+            .unwrap()
+            .is_some()
+        );
         let writer = rusqlite::Connection::open(&archive).unwrap();
-        writer.execute("INSERT INTO settings(key,value) VALUES('storage_path',?1)",
-            [json!(scratch.0.join("absent-storage")).to_string()]).unwrap();
-        let session = Session::open(archive).ok().expect("exact empty scope admitted");
+        writer
+            .execute(
+                "INSERT INTO settings(key,value) VALUES('storage_path',?1)",
+                [json!(scratch.0.join("absent-storage")).to_string()],
+            )
+            .unwrap();
+        let session = Session::open(archive)
+            .ok()
+            .expect("exact empty scope admitted");
         assert!(session.offline_configured);
         let raw = serde_json::from_str::<&RawValue>("42").unwrap();
         let id = typed::public_id(Some(&raw)).unwrap().unwrap();
-        let args = Map::from_iter([("name".into(), json!("memory_status")), ("arguments".into(), json!({}))]);
+        let args = Map::from_iter([
+            ("name".into(), json!("memory_status")),
+            ("arguments".into(), json!({})),
+        ]);
         let ready = run_call(&session, &args).expect("admitted result");
         assert!(ready.publication.is_some());
-        assert_eq!(ready.value["structuredContent"]["notebook"]["configured"], true);
+        assert_eq!(
+            ready.value["structuredContent"]["notebook"]["configured"],
+            true
+        );
         // A commit after calculation/queueing, followed by ABA, must not
         // escape via the real output function. A fresh owner would miss it.
-        writer.execute("UPDATE settings SET value=?1 WHERE key='notebook_id'", [json!("synthetic-other").to_string()]).unwrap();
-        writer.execute("UPDATE settings SET value=?1 WHERE key='notebook_id'", [json!("synthetic-binding").to_string()]).unwrap();
+        writer
+            .execute(
+                "UPDATE settings SET value=?1 WHERE key='notebook_id'",
+                [json!("synthetic-other").to_string()],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "UPDATE settings SET value=?1 WHERE key='notebook_id'",
+                [json!("synthetic-binding").to_string()],
+            )
+            .unwrap();
         let output = Mutex::new(Vec::new());
         write_local_result(&output, &id, ready).unwrap();
         let reply: Value = serde_json::from_slice(&output.into_inner().unwrap()).unwrap();
         assert_eq!(reply["id"], 42);
-        assert_eq!(reply["result"]["structuredContent"], offline_failure()["structuredContent"]);
+        assert_eq!(
+            reply["result"]["structuredContent"],
+            offline_failure()["structuredContent"]
+        );
         assert_eq!(reply["result"]["isError"], true);
     }
-
 }

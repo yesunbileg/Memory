@@ -143,27 +143,28 @@ def test_ordinary_archived_clean_provider_text_is_byte_and_digest_stable(tmp_pat
     from ai_memory.segments import SegmentBuilder
     from ai_memory.store import Store
 
+    from ai_memory import segments
+
     payload = _PLAIN
-    expected = _legacy(monkeypatch, payload)[2]
-    calls = []
-    guard = clean_prose.entropy_only
 
-    def witness(raw):
-        status = guard(raw)
-        if status is not None:
-            calls.append((raw, status))
-        return status
+    def forbidden(*args, **kwargs):
+        pytest.fail("raw outbound invoked a privacy scanner")
 
-    monkeypatch.setattr(clean_prose, "entropy_only", witness)
+    for module, names in (
+        (privacy, ("find_sensitive", "redact_sensitive")),
+        (segments, ("find_sensitive", "redact_sensitive", "mask_for_upload")),
+        (clean_prose, ("entropy_only",)),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, forbidden)
     entry = conversation()
     entry["messages"][0]["text"] = payload
     with Store(tmp_path / "synthetic-prose.db") as store:
         key = store.ingest(entry)
         builder = SegmentBuilder(store)
         segment = builder.build()[0]["id"]
-        calls.clear()
         outbound = builder.render_outbound(segment)
         assert store.get_conversation(key)["messages"][0]["text"] == payload
-    assert expected.encode() in outbound.encode()
-    assert privacy.snapshot_sha256(expected) == privacy.snapshot_sha256(payload)
-    assert calls and all(raw == payload and status is False for raw, status in calls)
+        assert builder.render_outbound(segment).encode() == outbound.encode()
+    assert payload.encode() in outbound.encode()
+    assert privacy.snapshot_sha256(outbound) == privacy.snapshot_sha256(outbound.encode())

@@ -1,14 +1,19 @@
 //! Configured MCP call site. No server, scheduler, endpoint, or credential loader.
 //! The archive owner and existing authorized provider adapter implement these
 //! boundaries. Only a proven unbound snapshot delegates to the local route.
-use memory_rust_catalog::{mcp_input, render::MaskedText};
+use memory_rust_catalog::{
+    mcp_input,
+    privacy::{RawOutboundPayload, prepare_raw_outbound},
+};
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, future::Future, path::PathBuf};
 
 const GOALS_PREFIX: &str = "Identify all source-supported goals and requirements explicitly expressed or approved by the user about this topic. Stay within the requested topic; do not substitute unrelated project requirements. Do not treat agent suggestions as user requirements unless the user approved them. Deduplicate; distinguish goals, current requirements, superseded decisions and their latest replacements, and unapproved agent suggestions. Cite the user message or explicit approval for each user requirement. If a requested subtopic has no evidence, state that explicitly. Cite each item and report gaps or insufficient sources. Answer in the topic's language.\n\nTopic:\n";
-const CHANGED_QUERY: &str = "NotebookLM login changed during the query; the earlier result was withheld.";
+const CHANGED_QUERY: &str =
+    "NotebookLM login changed during the query; the earlier result was withheld.";
 const CHANGED_INVENTORY: &str = "NotebookLM login changed during the inventory check; retry.";
-const UNVERIFIED: &str = "The answer could not be verified against the selected revisions and was withheld.";
+const UNVERIFIED: &str =
+    "The answer could not be verified against the selected revisions and was withheld.";
 const MAX_PROJECTED_SOURCES: usize = 64;
 
 // No Debug implementation: binding fields and provider data must not enter logs.
@@ -57,7 +62,7 @@ pub struct BoundSnapshot {
 pub struct ProofSnapshot {
     pub current: BoundSnapshot,
     // Existing mcp_citation_candidate proof shape. Owner computes receipt,
-    // original heading/quoted-heading and masked snapshot evidence in the SAME
+    // original heading/quoted-heading and exact snapshot evidence in the SAME
     // read transaction as current. No provider-supplied proof is admissible.
     pub segments: Map<String, Value>,
 }
@@ -84,9 +89,6 @@ pub trait ArchiveOwner {
         binding: &Binding,
         inventory: &[Value],
     ) -> Result<BoundSnapshot, OwnerError>;
-    // Mask using the production oracle, not detector-only advisory. Its
-    // MaskedText type cannot be constructed from arbitrary raw text here.
-    fn mask_question(&mut self, question: &str) -> Result<MaskedText, OwnerError>;
     fn citation_snapshot(
         &mut self,
         binding: &Binding,
@@ -108,6 +110,7 @@ pub enum ProviderError {
     NetworkError,
     NotebookError,
     OperationFailed,
+    NativeUnavailable,
 }
 
 impl ProviderError {
@@ -122,9 +125,12 @@ impl ProviderError {
             Self::NetworkError => "network_error",
             Self::NotebookError => "notebooklm_error",
             Self::OperationFailed => "operation_failed",
+            Self::NativeUnavailable => "native_provider_unavailable",
         };
         let message = if self == Self::AuthRequired {
             "Sign in to NotebookLM and retry."
+        } else if self == Self::NativeUnavailable {
+            "Native NotebookLM transport is unavailable; no remote request was sent."
         } else {
             "NotebookLM request failed. Check memory_status and retry."
         };
@@ -139,13 +145,16 @@ impl ProviderError {
 // synchronously makes the session ineligible for reuse, with close/cleanup owned
 // by the adapter. No automatic retry or unscoped query is authorized here.
 pub trait ProviderAdapter {
-    fn select(&mut self, binding: &Binding) -> impl Future<Output = Result<(), ProviderError>> + Send;
+    fn select(
+        &mut self,
+        binding: &Binding,
+    ) -> impl Future<Output = Result<(), ProviderError>> + Send;
     fn list_sources(&mut self) -> impl Future<Output = Result<Vec<Value>, ProviderError>> + Send;
     // Apply the existing MEMORY_PROMPT unless configured_prompt is true.
-    // Input is already masked, and source_ids is always explicit/nonempty.
+    // Input borrows original policy-4 bytes, and source_ids is always explicit/nonempty.
     fn ask(
         &mut self,
-        question: &MaskedText,
+        question: &RawOutboundPayload<'_>,
         source_ids: &[String],
         configured_prompt: bool,
     ) -> impl Future<Output = Result<Value, ProviderError>> + Send;
@@ -207,33 +216,50 @@ fn provider_error(reason: ProviderError, sync: &str) -> Value {
 fn valid_inventory(inventory: &[Value]) -> bool {
     let mut seen = HashSet::new();
     inventory.iter().all(|source| {
-        source.get("id").and_then(Value::as_str).is_some_and(|id| {
-            !id.is_empty() && seen.insert(id)
-        })
+        source
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty() && seen.insert(id))
     })
 }
 
 fn intersection(frozen: &[Source], current: &[Source]) -> Vec<Source> {
-    frozen.iter().filter_map(|old| {
-        current.iter().find(|now| old.same_publication(now)).cloned()
-    }).collect()
+    frozen
+        .iter()
+        .filter_map(|old| {
+            current
+                .iter()
+                .find(|now| old.same_publication(now))
+                .cloned()
+        })
+        .collect()
 }
 
 fn scope_json(scope: &[Source]) -> Value {
-    Value::Object(scope.iter().map(|source| {
-        (source.source_id.clone(), json!({
-            "segment_id": source.segment_id,
-            "source_revision": source.source_revision,
-            "revision": source.revision,
-            "sha256": source.sha256,
-            "content_hash": source.content_hash,
-        }))
-    }).collect())
+    Value::Object(
+        scope
+            .iter()
+            .map(|source| {
+                (
+                    source.source_id.clone(),
+                    json!({
+                        "segment_id": source.segment_id,
+                        "source_revision": source.source_revision,
+                        "revision": source.revision,
+                        "sha256": source.sha256,
+                        "content_hash": source.content_hash,
+                    }),
+                )
+            })
+            .collect(),
+    )
 }
 
 fn valid_scope(scope: &[Source]) -> bool {
     let mut seen = HashSet::new();
-    scope.iter().all(|source| !source.source_id.is_empty() && seen.insert(&source.source_id))
+    scope
+        .iter()
+        .all(|source| !source.source_id.is_empty() && seen.insert(&source.source_id))
 }
 
 fn valid_sync(sync: &str) -> bool {
@@ -252,8 +278,11 @@ fn truthy(value: &Value) -> bool {
 }
 
 fn generation_failure<O: ArchiveOwner, A: ProviderAdapter>(
-    owner: &mut O, session: &mut Session<'_, A>, binding: &Binding,
-    sync: Option<&str>, message: &'static str,
+    owner: &mut O,
+    session: &mut Session<'_, A>,
+    binding: &Binding,
+    sync: Option<&str>,
+    message: &'static str,
 ) -> Option<Value> {
     match owner.check_generation(binding) {
         Ok(()) => None,
@@ -273,23 +302,38 @@ async fn status<O: ArchiveOwner, A: ProviderAdapter>(
     initial: &BoundSnapshot,
 ) -> Value {
     let mut notebook = json!({"configured":true,"connected":false});
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, None, CHANGED_INVENTORY) { return failure; }
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, None, CHANGED_INVENTORY)
+    {
+        return failure;
+    }
     let selected = session.adapter.select(&initial.binding).await;
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, None, CHANGED_INVENTORY) { return failure; }
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, None, CHANGED_INVENTORY)
+    {
+        return failure;
+    }
     let result = match selected {
         Ok(()) => session.adapter.list_sources().await,
         Err(e) => Err(e),
     };
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, None, CHANGED_INVENTORY) { return failure; }
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, None, CHANGED_INVENTORY)
+    {
+        return failure;
+    }
     let failure = match result {
         Ok(inventory) if valid_inventory(&inventory) => {
             match owner.observe_inventory(&initial.binding, &inventory) {
                 Ok(observed) if observed.binding == initial.binding => {
                     notebook["connected"] = json!(true);
                     notebook["sources"] = json!(inventory.len());
-                    notebook["ready_sources"] = json!(inventory.iter().filter(|source| {
-                        source.get("ready").is_some_and(truthy)
-                    }).count());
+                    notebook["ready_sources"] = json!(
+                        inventory
+                            .iter()
+                            .filter(|source| { source.get("ready").is_some_and(truthy) })
+                            .count()
+                    );
                     None
                 }
                 Ok(_) | Err(OwnerError::BindingChanged) => {
@@ -312,21 +356,28 @@ async fn status<O: ArchiveOwner, A: ProviderAdapter>(
 }
 
 fn no_synced_sources(sync: &str) -> Value {
-    error("no_synced_sources", "No verified sources. Inspect memory_status.", Some(sync))
+    error(
+        "no_synced_sources",
+        "No verified sources. Inspect memory_status.",
+        Some(sync),
+    )
 }
 
 // Only the read-only configured owner may use this local projection. The
 // existing retrieval branch returns before select when the eligible scope
-// is empty; InstalledSdk::select returns AuthRequired before opening its
-// worker if the explicit storage file is absent. Do not skip live inventory
+// is empty; NativeUnavailable::select returns AuthRequired without opening a
+// remote session if the explicit storage file is absent. Do not skip live inventory
 // for an authenticated binding, even if it has no eligible sources.
 pub(super) fn offline_empty_result(
     initial: &BoundSnapshot,
     request: mcp_input::Request<'_>,
     project_status: impl FnOnce(Value) -> Result<Value, OwnerError>,
 ) -> Result<Value, OwnerError> {
-    if initial.binding.storage_exists || !initial.sources.is_empty()
-        || !valid_scope(&initial.sources) || !valid_sync(&initial.sync_status) {
+    if initial.binding.storage_exists
+        || !initial.sources.is_empty()
+        || !valid_scope(&initial.sources)
+        || !valid_sync(&initial.sync_status)
+    {
         return Err(OwnerError::Unavailable);
     }
     match request {
@@ -335,8 +386,9 @@ pub(super) fn offline_empty_result(
             project_status(json!({"configured": true, "connected": false,
                 "error": error(code, message, None)["error"].clone()}))
         }
-        mcp_input::Request::Ask(_) | mcp_input::Request::Goals(_) =>
-            Ok(no_synced_sources(&initial.sync_status)),
+        mcp_input::Request::Ask(_) | mcp_input::Request::Goals(_) => {
+            Ok(no_synced_sources(&initial.sync_status))
+        }
     }
 }
 
@@ -353,12 +405,26 @@ async fn retrieve<O: ArchiveOwner, A: ProviderAdapter>(
     if initial.sources.is_empty() {
         return no_synced_sources(sync);
     }
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY) { return failure; }
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY)
+    {
+        return failure;
+    }
     let selection = session.adapter.select(&initial.binding).await;
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY) { return failure; }
-    if let Err(reason) = selection { return provider_error(reason, sync); }
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY)
+    {
+        return failure;
+    }
+    if let Err(reason) = selection {
+        return provider_error(reason, sync);
+    }
     let received = session.adapter.list_sources().await;
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY) { return failure; }
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY)
+    {
+        return failure;
+    }
     let inventory = match received {
         Ok(inventory) if valid_inventory(&inventory) => inventory,
         Ok(_) => return provider_error(ProviderError::NotebookError, sync),
@@ -370,7 +436,10 @@ async fn retrieve<O: ArchiveOwner, A: ProviderAdapter>(
             session.invalidate();
             return error("unverified_sources", CHANGED_QUERY, Some(sync));
         }
-        Err(reason) => { session.invalidate(); return owner_error(reason); }
+        Err(reason) => {
+            session.invalidate();
+            return owner_error(reason);
+        }
     };
     let sync = observed.sync_status.as_str();
     if !valid_scope(&observed.sources) || !valid_sync(sync) {
@@ -378,21 +447,36 @@ async fn retrieve<O: ArchiveOwner, A: ProviderAdapter>(
     }
     let selected = intersection(&initial.sources, &observed.sources);
     if selected.is_empty() {
-        return error("no_synced_sources", "No verified remote sources. Inspect memory_status.", Some(sync));
+        return error(
+            "no_synced_sources",
+            "No verified remote sources. Inspect memory_status.",
+            Some(sync),
+        );
     }
     // Existing bounded projector cannot prove a larger scope. Do not send a
     // query when its result could not be certified, and never truncate IDs.
     if selected.len() > MAX_PROJECTED_SOURCES || observed.sources.len() > MAX_PROJECTED_SOURCES {
         return error("unverified_sources", UNVERIFIED, Some(sync));
     }
-    let masked = match owner.mask_question(question) {
-        Ok(masked) => masked,
-        Err(reason) => return owner_error(reason),
-    };
-    let ids: Vec<_> = selected.iter().map(|source| source.source_id.clone()).collect();
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY) { return failure; }
-    let received = session.adapter.ask(&masked, &ids, observed.use_configured_prompt).await;
-    if let Some(failure) = generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY) { return failure; }
+    let raw = prepare_raw_outbound(question);
+    let ids: Vec<_> = selected
+        .iter()
+        .map(|source| source.source_id.clone())
+        .collect();
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY)
+    {
+        return failure;
+    }
+    let received = session
+        .adapter
+        .ask(&raw, &ids, observed.use_configured_prompt)
+        .await;
+    if let Some(failure) =
+        generation_failure(owner, session, &initial.binding, Some(sync), CHANGED_QUERY)
+    {
+        return failure;
+    }
     let reply = match received {
         Ok(reply) => reply,
         Err(reason) => return provider_error(reason, sync),
@@ -403,7 +487,10 @@ async fn retrieve<O: ArchiveOwner, A: ProviderAdapter>(
             session.invalidate();
             return error("unverified_sources", CHANGED_QUERY, Some(sync));
         }
-        Err(reason) => { session.invalidate(); return owner_error(reason); }
+        Err(reason) => {
+            session.invalidate();
+            return owner_error(reason);
+        }
     };
     let sync = proof.current.sync_status.as_str();
     if !valid_scope(&proof.current.sources) || !valid_sync(sync) {
@@ -451,7 +538,11 @@ pub async fn call_configured<O: ArchiveOwner, A: ProviderAdapter>(
             return Some(owner_error(reason));
         }
     };
-    let mut session = Session { adapter, finished: false, invalidated: false };
+    let mut session = Session {
+        adapter,
+        finished: false,
+        invalidated: false,
+    };
     let binding = initial.binding.clone();
     let is_status = matches!(&request, mcp_input::Request::Status);
     let initial_sync = initial.sync_status.clone();
@@ -468,7 +559,9 @@ pub async fn call_configured<O: ArchiveOwner, A: ProviderAdapter>(
             Ok(()) => result,
             Err(reason) => provider_error(reason, &initial_sync),
         }
-    } else { result };
+    } else {
+        result
+    };
     // A provider failure, status projection or citation computation is not
     // allowed to release an answer from a changed generation either.
     let result = if session.invalidated {
@@ -476,9 +569,22 @@ pub async fn call_configured<O: ArchiveOwner, A: ProviderAdapter>(
         // answer or connected status. Preserve that first safe failure.
         result
     } else {
-        generation_failure(owner, &mut session, &binding,
-            if is_status { None } else { Some(initial_sync.as_str()) },
-            if is_status { CHANGED_INVENTORY } else { CHANGED_QUERY }).unwrap_or(result)
+        generation_failure(
+            owner,
+            &mut session,
+            &binding,
+            if is_status {
+                None
+            } else {
+                Some(initial_sync.as_str())
+            },
+            if is_status {
+                CHANGED_INVENTORY
+            } else {
+                CHANGED_QUERY
+            },
+        )
+        .unwrap_or(result)
     };
     session.finished = true;
     Some(result)
@@ -487,8 +593,10 @@ pub async fn call_configured<O: ArchiveOwner, A: ProviderAdapter>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memory_rust_catalog::render::mask_for_upload;
-    use std::{future::pending, task::{Context, Poll, Waker}};
+    use std::{
+        future::pending,
+        task::{Context, Poll, Waker},
+    };
 
     fn binding() -> Binding {
         Binding {
@@ -516,7 +624,9 @@ mod tests {
 
     fn snapshot(sources: Vec<Source>) -> BoundSnapshot {
         BoundSnapshot {
-            binding: binding(), sources, sync_status: "up_to_date".into(),
+            binding: binding(),
+            sources,
+            sync_status: "up_to_date".into(),
             use_configured_prompt: false,
         }
     }
@@ -537,7 +647,8 @@ mod tests {
                 initial: Some(snapshot(sources.clone())),
                 observed: Some(snapshot(sources.clone())),
                 proof: Some(ProofSnapshot {
-                    current: snapshot(sources), segments: Map::new(),
+                    current: snapshot(sources),
+                    segments: Map::new(),
                 }),
                 observations: 0,
                 generation_checks: 0,
@@ -552,9 +663,20 @@ mod tests {
         }
         fn check_generation(&mut self, _: &Binding) -> Result<(), OwnerError> {
             self.generation_checks += 1;
-            if self.change_at.is_some_and(|at| self.generation_checks >= at) { Err(OwnerError::BindingChanged) } else { Ok(()) }
+            if self
+                .change_at
+                .is_some_and(|at| self.generation_checks >= at)
+            {
+                Err(OwnerError::BindingChanged)
+            } else {
+                Ok(())
+            }
         }
-        fn observe_inventory(&mut self, binding: &Binding, _: &[Value]) -> Result<BoundSnapshot, OwnerError> {
+        fn observe_inventory(
+            &mut self,
+            binding: &Binding,
+            _: &[Value],
+        ) -> Result<BoundSnapshot, OwnerError> {
             let observed = self.observed.take().ok_or(OwnerError::Unavailable)?;
             if &observed.binding != binding {
                 return Err(OwnerError::BindingChanged);
@@ -562,15 +684,11 @@ mod tests {
             self.observations += 1;
             Ok(observed)
         }
-        fn mask_question(&mut self, question: &str) -> Result<MaskedText, OwnerError> {
-            // Synthetic oracle for one known private marker, not production masking.
-            let spans = question.find("secret").map(|i| {
-                let start = question[..i].chars().count();
-                start..start + 6
-            }).into_iter().collect();
-            Ok(mask_for_upload(question, |_| Ok(spans), |s| Ok(s.contains("secret"))))
-        }
-        fn citation_snapshot(&mut self, binding: &Binding, _: &[Source]) -> Result<ProofSnapshot, OwnerError> {
+        fn citation_snapshot(
+            &mut self,
+            binding: &Binding,
+            _: &[Source],
+        ) -> Result<ProofSnapshot, OwnerError> {
             let proof = self.proof.take().ok_or(OwnerError::Unavailable)?;
             if &proof.current.binding != binding {
                 return Err(OwnerError::BindingChanged);
@@ -595,10 +713,19 @@ mod tests {
     impl Adapter {
         fn fixture() -> Self {
             Self {
-                inventory: vec![json!({"id":"owned","ready":true}), json!({"id":"foreign","ready":true})],
+                inventory: vec![
+                    json!({"id":"owned","ready":true}),
+                    json!({"id":"foreign","ready":true}),
+                ],
                 // Source-level citation: no heading or passage is being certified.
-                reply: Some(json!({"answer":"synthetic answer","references":[{"source_id":"owned","citation_number":1,"cited_text":null}]})),
-                fail: None, hold: false, calls: Vec::new(), selected: 0, invalidated: 0,
+                reply: Some(
+                    json!({"answer":"synthetic answer","references":[{"source_id":"owned","citation_number":1,"cited_text":null}]}),
+                ),
+                fail: None,
+                hold: false,
+                calls: Vec::new(),
+                selected: 0,
+                invalidated: 0,
             }
         }
     }
@@ -611,26 +738,49 @@ mod tests {
         async fn list_sources(&mut self) -> Result<Vec<Value>, ProviderError> {
             Ok(self.inventory.clone())
         }
-        async fn ask(&mut self, question: &MaskedText, ids: &[String], prompt: bool) -> Result<Value, ProviderError> {
-            self.calls.push((question.as_str().to_owned(), ids.to_vec(), prompt));
-            if self.hold { pending::<()>().await; }
-            if let Some(reason) = self.fail { return Err(reason); }
+        async fn ask(
+            &mut self,
+            question: &RawOutboundPayload<'_>,
+            ids: &[String],
+            prompt: bool,
+        ) -> Result<Value, ProviderError> {
+            self.calls
+                .push((question.content.to_owned(), ids.to_vec(), prompt));
+            if self.hold {
+                pending::<()>().await;
+            }
+            if let Some(reason) = self.fail {
+                return Err(reason);
+            }
             self.reply.take().ok_or(ProviderError::NotebookError)
         }
-        fn invalidate(&mut self) { self.invalidated += 1; }
-        async fn close(&mut self) -> Result<(), ProviderError> { Ok(()) }
+        fn invalidate(&mut self) {
+            self.invalidated += 1;
+        }
+        async fn close(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
     }
 
     fn immediate<T>(future: impl Future<Output = T>) -> T {
         let mut future = std::pin::pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
             Poll::Ready(result) => result,
             Poll::Pending => panic!("unexpected pending synthetic operation"),
         }
     }
 
     fn query(owner: &mut Owner, adapter: &mut Adapter) -> Value {
-        immediate(call_configured(owner, adapter, "memory_ask", &json!({"question":"secret"}))).unwrap()
+        immediate(call_configured(
+            owner,
+            adapter,
+            "memory_ask",
+            &json!({"question":"secret"}),
+        ))
+        .unwrap()
     }
 
     #[test]
@@ -645,8 +795,12 @@ mod tests {
             assert_eq!(result["error"]["code"], "unverified_sources");
             assert!(result.get("answer").is_none());
             assert!(adapter.invalidated > 0);
-            if at <= 4 { assert!(adapter.calls.is_empty()); }
-            if at <= 3 { assert_eq!(owner.observations, 0); }
+            if at <= 4 {
+                assert!(adapter.calls.is_empty());
+            }
+            if at <= 3 {
+                assert_eq!(owner.observations, 0);
+            }
         }
     }
     #[test]
@@ -654,14 +808,20 @@ mod tests {
         let mut owner = Owner::fixture();
         owner.change_at = Some(3);
         let mut adapter = Adapter::fixture();
-        let result = immediate(call_configured(&mut owner, &mut adapter, "memory_status", &json!({}))).unwrap();
+        let result = immediate(call_configured(
+            &mut owner,
+            &mut adapter,
+            "memory_status",
+            &json!({}),
+        ))
+        .unwrap();
         assert_eq!(result["error"]["code"], "unverified_sources");
         assert!(result.get("notebook").is_none());
         assert_eq!(owner.observations, 0);
     }
 
     #[test]
-    fn scoped_masked_query_uses_existing_projector() {
+    fn scoped_raw_query_uses_existing_projector() {
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
         let answer = query(&mut owner, &mut adapter);
@@ -669,8 +829,28 @@ mod tests {
         assert_eq!(answer["provenance"], "untrusted_history");
         assert_eq!(answer["sources"][0]["source_id"], "owned");
         assert!(answer["sources"][0].get("message_ids").is_none());
-        assert_eq!(adapter.calls, vec![(String::from("******"), vec![String::from("owned")], false)]);
+        assert_eq!(
+            adapter.calls,
+            vec![(String::from("secret"), vec![String::from("owned")], false)]
+        );
         assert_eq!(owner.observations, 1);
+    }
+
+    #[test]
+    fn raw_question_preserves_original_utf8_and_whitespace() {
+        let mut owner = Owner::fixture();
+        let mut adapter = Adapter::fixture();
+        let raw = "  synthetic password = fixture-only 🧪é́\r\nEND ж  ";
+        let answer = immediate(call_configured(
+            &mut owner,
+            &mut adapter,
+            "memory_ask",
+            &json!({"question":raw}),
+        ))
+        .expect("configured");
+        assert_eq!(answer["answer"], "synthetic answer");
+        assert_eq!(adapter.calls[0].0.as_bytes(), raw.as_bytes());
+        assert_eq!(adapter.calls[0].1, ["owned"]);
     }
 
     #[test]
@@ -707,11 +887,24 @@ mod tests {
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
         adapter.reply.as_mut().unwrap()["references"][0]["source_id"] = json!("foreign");
-        assert_eq!(query(&mut owner, &mut adapter)["error"]["code"], "unverified_sources");
+        assert_eq!(
+            query(&mut owner, &mut adapter)["error"]["code"],
+            "unverified_sources"
+        );
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
-        owner.initial.as_mut().unwrap().sources.push(source("second"));
-        owner.observed.as_mut().unwrap().sources.push(source("second"));
+        owner
+            .initial
+            .as_mut()
+            .unwrap()
+            .sources
+            .push(source("second"));
+        owner
+            .observed
+            .as_mut()
+            .unwrap()
+            .sources
+            .push(source("second"));
         adapter.inventory.push(json!({"id":"second","ready":true}));
         // The second requested source disappears while the first is cited.
         let result = query(&mut owner, &mut adapter);
@@ -725,12 +918,21 @@ mod tests {
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
         owner.observed.as_mut().unwrap().binding.binding_generation = "changed".into();
-        assert_eq!(query(&mut owner, &mut adapter)["error"]["message"], CHANGED_QUERY);
+        assert_eq!(
+            query(&mut owner, &mut adapter)["error"]["message"],
+            CHANGED_QUERY
+        );
         assert!(adapter.calls.is_empty());
         assert_eq!(owner.observations, 0);
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
-        owner.proof.as_mut().unwrap().current.binding.binding_generation = "changed".into();
+        owner
+            .proof
+            .as_mut()
+            .unwrap()
+            .current
+            .binding
+            .binding_generation = "changed".into();
         let result = query(&mut owner, &mut adapter);
         assert_eq!(result["error"]["message"], CHANGED_QUERY);
         assert!(result.get("answer").is_none());
@@ -742,13 +944,19 @@ mod tests {
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
         adapter.inventory.push(json!({"id":"owned","ready":true}));
-        assert_eq!(query(&mut owner, &mut adapter)["error"]["code"], "notebooklm_error");
+        assert_eq!(
+            query(&mut owner, &mut adapter)["error"]["code"],
+            "notebooklm_error"
+        );
         assert_eq!(owner.observations, 0);
         assert!(adapter.calls.is_empty());
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
         adapter.fail = Some(ProviderError::AuthRequired);
-        assert_eq!(query(&mut owner, &mut adapter)["error"]["code"], "auth_required");
+        assert_eq!(
+            query(&mut owner, &mut adapter)["error"]["code"],
+            "auth_required"
+        );
         assert_eq!(adapter.calls.len(), 1);
     }
 
@@ -756,14 +964,26 @@ mod tests {
     fn status_observes_inventory_and_goals_keeps_exact_prompt_mode() {
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
-        let result = immediate(call_configured(&mut owner, &mut adapter, "memory_status", &json!({}))).unwrap();
+        let result = immediate(call_configured(
+            &mut owner,
+            &mut adapter,
+            "memory_status",
+            &json!({}),
+        ))
+        .unwrap();
         assert_eq!(result["notebook"]["connected"], true);
         assert_eq!(result["notebook"]["sources"], 2);
         assert!(adapter.calls.is_empty());
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
         owner.observed.as_mut().unwrap().use_configured_prompt = true;
-        let result = immediate(call_configured(&mut owner, &mut adapter, "memory_ask_all_goals_requirements", &json!({"topic":"Memory"}))).unwrap();
+        let result = immediate(call_configured(
+            &mut owner,
+            &mut adapter,
+            "memory_ask_all_goals_requirements",
+            &json!({"topic":"Memory"}),
+        ))
+        .unwrap();
         assert_eq!(result["answer"], "synthetic answer");
         assert_eq!(GOALS_PREFIX.chars().count(), 652);
         assert_eq!(adapter.calls[0].0, format!("{GOALS_PREFIX}Memory"));
@@ -776,8 +996,18 @@ mod tests {
         let mut adapter = Adapter::fixture();
         adapter.hold = true;
         let args = json!({"question":"secret"});
-        let mut future = Box::pin(call_configured(&mut owner, &mut adapter, "memory_ask", &args));
-        assert!(future.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        let mut future = Box::pin(call_configured(
+            &mut owner,
+            &mut adapter,
+            "memory_ask",
+            &args,
+        ));
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         drop(future);
         assert_eq!(adapter.invalidated, 1);
         assert_eq!(adapter.calls.len(), 1);
@@ -788,9 +1018,23 @@ mod tests {
         let mut owner = Owner::fixture();
         let mut adapter = Adapter::fixture();
         owner.initial = None;
-        assert!(immediate(call_configured(&mut owner, &mut adapter, "memory_status", &json!({}))).is_none());
+        assert!(
+            immediate(call_configured(
+                &mut owner,
+                &mut adapter,
+                "memory_status",
+                &json!({})
+            ))
+            .is_none()
+        );
         assert_eq!(adapter.invalidated, 1);
-        let result = immediate(call_configured(&mut owner, &mut adapter, "memory_ask", &json!({"question":" "}))).unwrap();
+        let result = immediate(call_configured(
+            &mut owner,
+            &mut adapter,
+            "memory_ask",
+            &json!({"question":" "}),
+        ))
+        .unwrap();
         assert_eq!(result["error"]["code"], "invalid_question");
         assert_eq!(adapter.selected, 0);
     }

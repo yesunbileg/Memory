@@ -408,7 +408,13 @@ mod tests {
                 .with_before_mutation(&admit_fixture);
             assert_eq!(publisher.publish("SEG-001", text, &[]).unwrap().len(), 1);
         }
-        let (header, body) = transport.docs.values().next().unwrap().split_once('\n').unwrap();
+        let (header, body) = transport
+            .docs
+            .values()
+            .next()
+            .unwrap()
+            .split_once('\n')
+            .unwrap();
         assert!(header.starts_with("Memory publication receipt "));
         assert_eq!(body, text);
         assert_eq!(transport.writes, 1);

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 // Versioned alongside the Python publication policy. SDK parity fixtures use
 // the Python constant and include both current and previous policy receipts.
-const MASKING_POLICY: i64 = 3;
+use memory_rust_catalog::outbound_receipts::{HISTORICAL_POLICY, RAW_POLICY};
 
 const BASIC_MAPPINGS: &str =
     "mappings AS (SELECT segment_id,source_id,revision FROM main.source_map)";
@@ -64,14 +64,16 @@ pub(super) fn counts(tx: &Transaction<'_>, schema_version: i64) -> Option<Value>
              AND r.segment_id=m.segment_id AND r.revision=m.revision
          JOIN main.outbound_revisions o ON o.segment_id=m.segment_id AND o.revision=m.revision
              AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
-         WHERE s.state!='retired' AND r.masking_policy=?1 AND r.remote_state='ready'
+         WHERE s.state!='retired' AND r.masking_policy IN (?1,?3) AND r.remote_state='ready'
            AND s.id NOT IN (SELECT value FROM json_each(?2))
            AND NOT EXISTS (SELECT 1 FROM main.sync_jobs h WHERE h.segment_id=s.id AND h.stage='missing')"
     );
     let (eligible, current): (u64, u64) = tx
-        .query_row(&sql, params![MASKING_POLICY, staged], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            &sql,
+            params![HISTORICAL_POLICY, staged, RAW_POLICY],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .ok()?;
     Some(json!({
         "schema_version": schema_version,

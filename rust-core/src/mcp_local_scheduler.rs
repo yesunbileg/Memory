@@ -111,7 +111,9 @@ impl<K: Clone + Eq + Hash, J, R> LocalScheduler<K, J, R> {
     }
 
     fn wait<'a>(&self, state: MutexGuard<'a, State<K, J, R>>) -> MutexGuard<'a, State<K, J, R>> {
-        self.changed.wait(state).expect("local MCP scheduler poisoned")
+        self.changed
+            .wait(state)
+            .expect("local MCP scheduler poisoned")
     }
 
     /// The capacity includes queued, running (even when cancelled), ready,
@@ -191,8 +193,10 @@ impl<K: Clone + Eq + Hash, J, R> LocalScheduler<K, J, R> {
         let mut state = self.lock();
         // Work is private, consumed once, and never releases its reservation
         // before completion. Check the exact token as an additional fence.
-        assert!(matches!(state.entries.get(&id), Some(Entry::Running(current))
-            if Arc::ptr_eq(&current.0, &token.0)));
+        assert!(
+            matches!(state.entries.get(&id), Some(Entry::Running(current))
+            if Arc::ptr_eq(&current.0, &token.0))
+        );
         state.running -= 1;
         if state.aborted || token.is_cancelled() {
             state.entries.remove(&id);
@@ -213,7 +217,10 @@ impl<K: Clone + Eq + Hash, J, R> LocalScheduler<K, J, R> {
             let result = if token.is_cancelled() {
                 None
             } else {
-                Some(catch_unwind(AssertUnwindSafe(|| execute(job, &token))).map_err(|_| WorkerPanic))
+                Some(
+                    catch_unwind(AssertUnwindSafe(|| execute(job, &token)))
+                        .map_err(|_| WorkerPanic),
+                )
             };
             self.complete(id, token, result);
         }
@@ -477,8 +484,10 @@ mod tests {
         let (c, cr) = mpsc::channel();
         assert_eq!(s.admit("a", ("a", ar)), Admission::Accepted);
         assert_eq!(s.admit("b", ("b", br)), Admission::Accepted);
-        let mut first = [started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            started_rx.recv_timeout(Duration::from_secs(5)).unwrap()];
+        let mut first = [
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
         first.sort_unstable();
         assert_eq!(first, ["a", "b"]);
         assert_eq!(s.admit("c", ("c", cr)), Admission::Accepted);
@@ -487,7 +496,10 @@ mod tests {
         assert_eq!(s.lock().running, 2);
         assert!(started_rx.try_recv().is_err());
         b.send(()).unwrap();
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "c");
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "c"
+        );
         let d = s.wait_ready().unwrap();
         assert_eq!((d.id, d.result), ("b", Ok(("b", false))));
         assert!(s.finish_delivery(&"b"));

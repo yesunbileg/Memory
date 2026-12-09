@@ -105,7 +105,8 @@ def test_real_publication_decision_and_stale_revision(binary, tmp_path, monkeypa
         segment = builder.build()[0]
         sid, old_revision = segment["id"], segment["revision"]
         snapshot = builder.render_outbound(sid)
-        assert synthetic_secret not in snapshot
+        assert second["messages"][0]["text"] in snapshot
+        assert "masking_policy: 4" in snapshot
         with store.connection:
             sha = save_outbound(store, sid, old_revision, snapshot)
         changed = copy.deepcopy(first)
@@ -127,36 +128,27 @@ def test_real_publication_decision_and_stale_revision(binary, tmp_path, monkeypa
         monkeypatch.setattr(_native_helpers, "bundled_helper", lambda _: None)
         expected = publication.published_message_counts(store, sources)
         assert expected == {second_id: 1}
-        actual_run = subprocess.run
         calls = []
+        compare_sections = publication._chat_sections
 
-        def run(args, **kwargs):
-            packet = json.loads(kwargs["input"])
-            assert args == [binary, "--render-masked-outbound"]
-            assert packet["old_sha256"] == sha
-            assert snapshot_sha256(packet["old_snapshot"]) == sha
-            assert synthetic_secret.encode() not in kwargs["input"]
-            result = actual_run(args, **kwargs)
-            assert result.returncode == 0 and not result.stderr
-            calls.append(json.loads(result.stdout))
-            return result
+        def forbidden(*args, **kwargs):
+            pytest.fail("raw snapshots must not enter the legacy policy-3 comparison helper")
+
+        def track(snapshot_text):
+            calls.append(snapshot_text)
+            return compare_sections(snapshot_text)
 
         monkeypatch.setattr(_native_helpers, "bundled_helper", lambda _: binary)
-        monkeypatch.setattr(
-            publication,
-            "subprocess",
-            SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
-        )
-        # A native success may not silently fall back to the Python scanner.
-        def forbidden(_):
-            pytest.fail("portable scanner ran despite native success")
-
-        monkeypatch.setattr(publication, "_chat_sections", forbidden)
+        monkeypatch.setattr(publication, "subprocess", SimpleNamespace(
+            run=forbidden, TimeoutExpired=subprocess.TimeoutExpired))
+        monkeypatch.setattr(publication, "_chat_sections", track)
         cache = {}
         assert publication.published_message_counts(store, sources, comparison_cache=cache) == expected
-        assert calls == [[second_id]]
+        assert len(calls) == 2
+        assert calls[0] == snapshot
+        assert calls[1] == builder.render_outbound(sid)
         assert publication.published_message_counts(store, sources, comparison_cache=cache) == expected
-        assert len(calls) == 1
+        assert len(calls) == 2
         with store.connection:
             current_sha = save_outbound(store, sid, row["revision"], builder.render_outbound(sid))
         current_view = {
@@ -167,4 +159,4 @@ def test_real_publication_decision_and_stale_revision(binary, tmp_path, monkeypa
             store.connection.execute("UPDATE segments SET revision=revision+1 WHERE id=?", (sid,))
         assert publication.published_message_counts(store, sources, comparison_cache=cache) == {}
         assert publication.published_message_counts(store, current_view) == {}
-        assert not cache and len(calls) == 1
+        assert not cache and len(calls) == 2

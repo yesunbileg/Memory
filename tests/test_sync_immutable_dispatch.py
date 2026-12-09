@@ -8,7 +8,7 @@ from test_sync import Remote
 
 from ai_memory import cold_archive, sync as sync_module
 from ai_memory.cli import sync_archive
-from ai_memory.privacy import MASKING_POLICY
+from ai_memory.outbound_policy import OUTBOUND_POLICY
 from ai_memory.segments import SegmentBuilder
 from ai_memory.store import Store
 from ai_memory.sync import SyncEngine
@@ -43,7 +43,7 @@ async def test_markdown_dispatch_rechecks_immutable_approval_after_inventory(
                            FROM outbound_revisions o JOIN sync_jobs j USING(segment_id,revision)"""
                     ).fetchone()
                     self.original_approval = tuple(snapshot[key] for key in ("masking_policy", "sha256", "snapshot"))
-                    assert snapshot["masking_policy"] == MASKING_POLICY
+                    assert snapshot["masking_policy"] == OUTBOUND_POLICY == 4
                     assert hashlib.sha256(snapshot["snapshot"]).hexdigest() == snapshot["sha256"]
                     assert snapshot["title"].endswith(f"-{snapshot['sha256'][:16]}.md")
                     if edit in {"missing", "missing-hybrid"}:

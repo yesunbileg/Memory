@@ -1,7 +1,7 @@
 //! Static, width-aware terminal view of one verified offline chronology page.
 
 use crate::{storage::ChronologicalPage, tui_progress::ProgressView};
-use std::fmt::Write;
+use unicode_width::UnicodeWidthChar;
 
 pub const MIN_WIDTH: usize = 32;
 pub const MAX_WIDTH: usize = 120;
@@ -12,23 +12,19 @@ pub const DEFAULT_WIDTH: usize = 80;
 pub fn render(page: &ChronologicalPage, width: usize, demo: Option<&ProgressView>) -> String {
     let width = width.clamp(MIN_WIDTH, MAX_WIDTH);
     let mut out = String::new();
-    writeln!(out, "Memory | offline backup preview").unwrap();
+    out.push_str("Memory | offline backup preview\n");
     write_wrapped(
         &mut out,
         "Metadata only. Newest first. Times in UTC.",
         width,
     );
-    writeln!(out).unwrap();
+    out.push('\n');
     if page.items.is_empty() {
-        writeln!(out, "No archived conversations.").unwrap();
+        out.push_str("No archived conversations.\n");
     }
     let wide = width >= 72 && !page.items.is_empty();
     if wide {
-        writeln!(
-            out,
-            "Conversation ID     UTC                          Messages  Revision"
-        )
-        .unwrap();
+        out.push_str("Conversation ID     UTC                          Messages  Revision\n");
     }
     for item in &page.items {
         let utc = utc_label(item.epoch_seconds);
@@ -38,12 +34,13 @@ pub fn render(page: &ChronologicalPage, width: usize, demo: Option<&ProgressView
                 item.id, utc, item.message_count, item.revision
             );
             if row.len() <= width {
-                writeln!(out, "{row}").unwrap();
+                out.push_str(&row);
+                out.push('\n');
                 continue;
             }
         }
         write_wrapped(&mut out, &item.id, width);
-        writeln!(out, "  {utc}").unwrap();
+        write_wrapped(&mut out, &format!("  {utc}"), width);
         write_wrapped(
             &mut out,
             &format!(
@@ -53,7 +50,7 @@ pub fn render(page: &ChronologicalPage, width: usize, demo: Option<&ProgressView
             width,
         );
     }
-    writeln!(out).unwrap();
+    out.push('\n');
     if page.has_more {
         write_wrapped(
             &mut out,
@@ -62,13 +59,13 @@ pub fn render(page: &ChronologicalPage, width: usize, demo: Option<&ProgressView
         );
     }
     if let Some(view) = demo {
-        writeln!(out, "DEMO ONLY: no live sync").unwrap();
+        out.push_str("DEMO ONLY: no live sync\n");
         write_wrapped(&mut out, &view.phase_label, width);
         for metric in &view.metrics {
             write_wrapped(&mut out, metric, width);
         }
     } else {
-        writeln!(out, "Live sync is not shown offline.").unwrap();
+        out.push_str("Live sync is not shown offline.\n");
     }
     out
 }
@@ -78,7 +75,10 @@ fn write_wrapped(out: &mut String, text: &str, width: usize) {
     let mut used = padding;
     out.extend(std::iter::repeat_n(' ', padding));
     for word in text.split_whitespace() {
-        let len = word.chars().count();
+        let len = word
+            .chars()
+            .map(|ch| ch.width().unwrap_or(0))
+            .sum::<usize>();
         if used > padding && used + 1 + len > width {
             out.push('\n');
             out.extend(std::iter::repeat_n(' ', padding));
@@ -89,12 +89,13 @@ fn write_wrapped(out: &mut String, text: &str, width: usize) {
             used += 1;
         }
         for ch in word.chars() {
-            if used == width {
+            let cells = ch.width().unwrap_or(0);
+            if used + cells > width {
                 out.push('\n');
                 used = 0;
             }
             out.push(ch);
-            used += 1;
+            used += cells;
         }
     }
     out.push('\n');

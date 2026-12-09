@@ -1,4 +1,4 @@
-//! Wheel-installed Mem launcher. Dispatch an admitted archive before any Python.
+//! Wheel-installed Mem launcher. Dispatch admitted native routes only.
 
 use crate::{chat_session, inline_reader, service_shell};
 use rustix::fs::{Mode, OFlags, open, openat};
@@ -8,11 +8,10 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
-    os::fd::AsRawFd,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    io::Read,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
 #[path = "enrollment_write.rs"]
@@ -21,8 +20,9 @@ mod enrollment_write;
 const RECEIPT_LIMIT: u64 = 512;
 const SERVICE_LIMIT: u64 = 4096;
 const SERVICE_UNREADABLE: &str =
-    "Isolated reader enrollment is unreadable; use mem --textual to bypass.";
-const SERVICE_INVALID: &str = "Isolated reader enrollment is invalid; use mem --textual to bypass.";
+    "Isolated reader enrollment is unreadable; check the enrollment before retrying.";
+const SERVICE_INVALID: &str =
+    "Isolated reader enrollment is invalid; check the enrollment before retrying.";
 const SERVICE_TTY: &str = "Isolated archive reading requires an interactive Linux terminal.";
 
 #[derive(Deserialize)]
@@ -72,8 +72,7 @@ fn state_base() -> Result<Option<PathBuf>, ()> {
         Some(path) if path.is_absolute() => Ok(Some(path)),
         Some(_) => Err(()),
         // Native admission never discovers a hidden home through passwd/NSS.
-        // Without an explicit HOME/XDG, keep the ordinary compatibility UI,
-        // which does not repeat the native receipt admission.
+        // Without an explicit HOME/XDG, do not discover hidden enrollment.
         None => Ok(None),
     }
 }
@@ -249,11 +248,6 @@ pub(super) fn trusted_shim(shim: &Path) -> bool {
     })
 }
 
-fn installed_shim(this: &Path) -> Option<PathBuf> {
-    let shim = this.with_file_name("mem-python");
-    trusted_shim(&shim).then_some(shim)
-}
-
 fn private_owner_request(args: &[OsString], mode: &str) -> Option<PathBuf> {
     if args.iter().filter(|arg| *arg == mode).count() != 1 {
         return None;
@@ -281,49 +275,28 @@ fn ordinary_archive(args: &[OsString]) -> Option<PathBuf> {
         _ => return None,
     };
     let input = PathBuf::from(raw);
-    if input.as_os_str().is_empty() || input.as_os_str().as_bytes().starts_with(b"~")
+    if input.as_os_str().is_empty()
+        || input.as_os_str().as_bytes().starts_with(b"~")
         || input.components().any(|part| part == Component::ParentDir)
     {
         return None;
     }
-    let full = if input.is_absolute() { input } else { env::current_dir().ok()?.join(input) };
+    let full = if input.is_absolute() {
+        input
+    } else {
+        env::current_dir().ok()?.join(input)
+    };
     let path: PathBuf = full.components().collect();
     // Decline symlinks and unknown path spellings before accepting an input.
     (path.canonicalize().ok()? == path && path.to_str().is_some()).then_some(path)
 }
 
-pub(super) fn finish_handoff(owner: &chat_session::LocalOwner, line: &serde_json::Value) -> Result<(), &'static str> {
-    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-    use rustix::io::{FdFlags, fcntl_setfd};
-    const ERROR: &str = "compatibility_action_not_started";
-    owner.check().map_err(|_| ERROR)?;
-    let shim = owner.shim.as_deref().filter(|path| trusted_shim(path)).ok_or(ERROR)?;
-    let path = owner.path.to_str().ok_or(ERROR)?;
-    let version = if owner.allow_idle_auto && owner.read(chat_session::idle_auto_enabled).map_err(|_| ERROR)? {
-        2
-    } else {
-        1
-    };
-    let packet = serde_json::to_vec(&serde_json::json!({
-        "version": version, "path": path, "dev": owner.identity.0, "ino": owner.identity.1,
-        "instance": owner.instance, "binding": owner.sync_binding, "input": line,
-    })).map_err(|_| ERROR)?;
-    if packet.len() > 32_768 { return Err(ERROR); }
-    let mut file = File::from(memfd_create(
-        "memory-tui-handoff", MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
-    ).map_err(|_| ERROR)?);
-    file.write_all(&packet).map_err(|_| ERROR)?;
-    file.seek(SeekFrom::Start(0)).map_err(|_| ERROR)?;
-    fcntl_add_seals(&file, SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE)
-        .map_err(|_| ERROR)?;
-    fcntl_setfd(&file, FdFlags::empty()).map_err(|_| ERROR)?;
-    // This replaces the now-clean native terminal. No shell, query in argv,
-    // alternate archive, or second replay on return is permitted.
-    let _error = Command::new(shim).arg("--native-command-handoff")
-        .arg(file.as_raw_fd().to_string()).arg("--db").arg(path)
-        .env_remove("PYTHONPATH").env_remove("PYTHONHOME").env("PYTHONSAFEPATH", "1")
-        .exec();
-    Err(ERROR)
+pub(super) fn finish_handoff(
+    owner: &chat_session::LocalOwner,
+    _line: &serde_json::Value,
+) -> Result<(), &'static str> {
+    owner.check()?;
+    Err("native_action_unsupported; no action was submitted")
 }
 
 pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
@@ -331,12 +304,21 @@ pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
     if executable.file_name() != Some(OsStr::new("mem")) {
         return None;
     }
+    if args == ["--offline-help-view"] {
+        return None; // handled by the native terminal entry point
+    }
+    if args == ["--help"] || args == ["-h"] {
+        println!(
+            "mem [--db PATH] [--local-browse | --native-prompt-sync | --native-prompt-pilot | --rust-archive]"
+        );
+        return Some(ExitCode::SUCCESS);
+    }
     if let Some(code) = enrollment_write::dispatch(args) {
         return Some(code);
     }
     if let Some(archive) = private_owner_request(args, "--local-browse") {
         return Some(report(if terminal_ok() {
-            chat_session::run_owner(archive, installed_shim(&executable))
+            chat_session::run_owner(archive)
         } else {
             Err("local_browse_requires_tty")
         }));
@@ -344,14 +326,14 @@ pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
     // Explicit only: the limited prompt cannot replace the full command set.
     if let Some(archive) = private_owner_request(args, "--native-prompt-sync") {
         return Some(report(if terminal_ok() {
-            chat_session::run_sync_prompt(archive, installed_shim(&executable))
+            chat_session::run_sync_prompt(archive)
         } else {
             Err("native_prompt_sync_requires_tty")
         }));
     }
     if let Some(archive) = private_owner_request(args, "--native-prompt-pilot") {
         return Some(report(if terminal_ok() {
-            chat_session::run_prompt_pilot(archive, installed_shim(&executable))
+            chat_session::run_prompt_pilot(archive)
         } else {
             Err("native_prompt_pilot_requires_tty")
         }));
@@ -382,7 +364,7 @@ pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
         }
     }
     // The explicit socket path already uses this same authenticated reader.
-    // Preserve argparse for setup, unknown flags, and the explicit help path.
+    // Refuse unsupported flags instead of launching another implementation.
     if matches!(args, [verb, _, uid, _, instance, _, rest @ ..]
         if verb == "--isolated-socket" && uid == "--isolated-service-uid"
         && instance == "--isolated-archive-id" && !rest.is_empty())
@@ -396,19 +378,16 @@ pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
             Err(SERVICE_TTY)
         }));
     }
-    if terminal_ok() && inline_reader::size().is_ok_and(|(w, h)| w >= 32 && h >= 12) {
-        if let (Some(archive), Some(shim)) = (ordinary_archive(args), installed_shim(&executable)) {
-            if let Some(result) = chat_session::run_ordinary_prompt(archive, shim) {
+    // size() reserves the last physical terminal column. A 32-column
+    // terminal therefore has 31 usable cells; local input needs no shim.
+    if terminal_ok() && inline_reader::size().is_ok_and(|(w, h)| w >= 31 && h >= 12) {
+        if let Some(archive) = ordinary_archive(args) {
+            if let Some(result) = chat_session::run_ordinary_prompt(archive) {
                 return Some(report(result));
             }
         }
     }
-    // Determine the compatibility destination from the installed executable,
-    // never PATH, the current directory, the archive, or chosen config.
-    if let Some(shim) = installed_shim(&executable) {
-        let _error = Command::new(shim).args(args).exec();
-    }
-    eprintln!("mem: installed compatibility command unavailable; reinstall the wheel.");
+    eprintln!("mem: native_startup_unsupported; use --help for native routes.");
     Some(ExitCode::FAILURE)
 }
 

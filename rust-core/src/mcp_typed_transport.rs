@@ -112,7 +112,11 @@ impl std::hash::Hash for PublicId {
 }
 
 pub(super) fn public_error<'a>(id: &'a PublicId, code: i32, message: &str) -> PublicResponse<'a> {
-    PublicResponse::Error { jsonrpc: "2.0", id, error: json!({"code":code,"message":message}) }
+    PublicResponse::Error {
+        jsonrpc: "2.0",
+        id,
+        error: json!({"code":code,"message":message}),
+    }
 }
 
 pub(super) fn public_id(raw: Option<&&RawValue>) -> Result<Option<PublicId>, ()> {
@@ -160,7 +164,10 @@ pub(super) enum PublicResponse<'a> {
 }
 
 // Mirror gateway.py's CallToolResult field order and json.dumps text.
-fn unknown_tool_reply(id: &PublicId, error: &mcp_input::ValidationError) -> serde_json::Result<Box<RawValue>> {
+fn unknown_tool_reply(
+    id: &PublicId,
+    error: &mcp_input::ValidationError,
+) -> serde_json::Result<Box<RawValue>> {
     let code = serde_json::to_string(error.code)?;
     let message = serde_json::to_string(error.message)?;
     let text = format!(r#"{{"error": {{"code": {code}, "message": {message}}}}}"#);
@@ -169,7 +176,11 @@ fn unknown_tool_reply(id: &PublicId, error: &mcp_input::ValidationError) -> serd
         serde_json::to_string(&text)?,
     );
     let result = RawValue::from_string(payload)?;
-    serde_json::value::to_raw_value(&PublicResult { jsonrpc: "2.0", id, result: &result })
+    serde_json::value::to_raw_value(&PublicResult {
+        jsonrpc: "2.0",
+        id,
+        result: &result,
+    })
 }
 
 fn tool_failure<'a>(id: &'a PublicId, code: &str, message: &str) -> PublicResponse<'a> {
@@ -354,9 +365,9 @@ fn owns_tasks_list(method: &str, params: &Value) -> bool {
     method == "tasks/list"
         && (params.is_null()
             || params.as_object().is_some_and(|fields| {
-                fields.iter().all(|(name, value)| {
-                    name == "cursor" && (value.is_null() || value.is_string())
-                })
+                fields
+                    .iter()
+                    .all(|(name, value)| name == "cursor" && (value.is_null() || value.is_string()))
             }))
 }
 
@@ -372,11 +383,26 @@ impl NativeUnsupportedControls {
         // The pinned SDK accepts these exact level strings. Other request
         // shapes remain with its classifier, and no logging capability is
         // implied by this native Method not found response.
-        if self.logging_set_level && method == "logging/setLevel"
+        if self.logging_set_level
+            && method == "logging/setLevel"
             && params.as_object().is_some_and(|fields| {
-                fields.len() == 1 && fields.get("level").and_then(Value::as_str).is_some_and(|level| {
-                    matches!(level, "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency")
-                })
+                fields.len() == 1
+                    && fields
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .is_some_and(|level| {
+                            matches!(
+                                level,
+                                "debug"
+                                    | "info"
+                                    | "notice"
+                                    | "warning"
+                                    | "error"
+                                    | "critical"
+                                    | "alert"
+                                    | "emergency"
+                            )
+                        })
             })
         {
             return true;
@@ -614,6 +640,7 @@ struct Front {
     state: Mutex<Pending>,
     changed: Condvar,
     configured_handler: Option<Arc<configured_dispatch::Handler>>,
+    native_only: bool,
 }
 
 enum Admission {
@@ -627,8 +654,21 @@ impl Front {
         self.state.lock().map_err(|_| io::Error::other("pending"))
     }
 
+    fn lock_configured_admission(&self) -> io::Result<MutexGuard<'_, Pending>> {
+        let state = self.lock()?;
+        if !state.configured.emitting() {
+            return Ok(state);
+        }
+        // The client may have read the terminal line before the writer records
+        // Emitted. Synchronize with that write, not with provider cleanup.
+        // Match the writer's stdout -> state lock order.
+        drop(state);
+        let _output = io::stdout().lock();
+        self.lock()
+    }
+
     fn owns_configured(&self, id: &PublicId) -> io::Result<bool> {
-        let mut state = self.lock()?;
+        let mut state = self.lock_configured_admission()?;
         state.configured.retire();
         Ok(state.configured.owns(id))
     }
@@ -640,8 +680,12 @@ impl Front {
         name: String,
         arguments: serde_json::Map<String, Value>,
     ) -> io::Result<Admission> {
-        if let Some(handler) = self.configured_handler.as_ref().filter(|_| configured_dispatch::handles(&name)) {
-            let mut state = self.lock()?;
+        if let Some(handler) = self
+            .configured_handler
+            .as_ref()
+            .filter(|_| self.native_only || configured_dispatch::handles(&name))
+        {
+            let mut state = self.lock_configured_admission()?;
             if state.calls.values().any(|entry| entry.id == *id) {
                 return Ok(Admission::Invalid);
             }
@@ -651,7 +695,11 @@ impl Front {
             // A known tool in configured mode never falls through to the
             // legacy peer after refusal, cancellation or an uncertain result.
             return Ok(state.configured.admit(
-                id, Arc::clone(handler), name, arguments, configured_dispatch::TIMEOUT,
+                id,
+                Arc::clone(handler),
+                name,
+                arguments,
+                configured_dispatch::TIMEOUT,
             ));
         }
         let arguments = Value::Object(arguments);
@@ -665,9 +713,13 @@ impl Front {
         } else {
             None
         };
-        self.admit_entry(id, false, started, unknown, |token| {
-            json!({"op":"call", "token":token, "name":name, "arguments":arguments})
-        })
+        self.admit_entry(
+            id,
+            false,
+            started,
+            unknown,
+            |token| json!({"op":"call", "token":token, "name":name, "arguments":arguments}),
+        )
     }
 
     fn admit(
@@ -688,11 +740,19 @@ impl Front {
         params: &Value,
         native_controls: NativeUnsupportedControls,
     ) -> io::Result<Admission> {
-        let frame = |token| json!({
-            "op":"classify","token":token,"method":method,"params":params,
-        });
+        let frame = |token| {
+            json!({
+                "op":"classify","token":token,"method":method,"params":params,
+            })
+        };
         if native_controls.owns(method, params) {
-            self.admit_entry(id, true, started, Some(NativeReply::UnsupportedControl), frame)
+            self.admit_entry(
+                id,
+                true,
+                started,
+                Some(NativeReply::UnsupportedControl),
+                frame,
+            )
         } else {
             self.admit(id, true, started, frame)
         }
@@ -872,7 +932,9 @@ fn configured_output(front: &Front) -> io::Result<()> {
                 emission.write(&mut output)?;
                 front.lock()?.configured.emitted();
             } else if let Some(token) = state.ready_native.pop_front() {
-                let entry = state.calls.get_mut(&token)
+                let entry = state
+                    .calls
+                    .get_mut(&token)
                     .ok_or_else(|| io::Error::other("unpaired native result"))?;
                 entry.emitting = true;
                 let id = entry.id.clone();
@@ -1084,6 +1146,15 @@ fn public(
                 if initialized
                     && !matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") =>
             {
+                if front.native_only {
+                    let response = if native_controls.owns(method, params) {
+                        unsupported(id)
+                    } else {
+                        invalid(id)
+                    };
+                    send(&mut io::stdout().lock(), &response)?;
+                    continue;
+                }
                 // Non-native envelopes still need the pinned SDK's exact
                 // method-specific validation. The peer returns one Boolean.
                 match front.admit_control(id, started, method, params, native_controls)? {
@@ -1141,11 +1212,14 @@ pub(super) fn run_peer(
     let writer_peer = peer.try_clone()?;
     let configured_mode = configured.is_some();
     let native_controls = NativeUnsupportedControls {
-        list: configured_mode && init["capabilities"]["tasks"].is_null()
+        list: configured_mode
+            && init["capabilities"]["tasks"].is_null()
             && startup["native_tasks_list"] == true,
-        by_id: configured_mode && init["capabilities"]["tasks"].is_null()
+        by_id: configured_mode
+            && init["capabilities"]["tasks"].is_null()
             && startup["native_task_id_controls"] == true,
-        logging_set_level: configured_mode && init["capabilities"]["logging"].is_null()
+        logging_set_level: configured_mode
+            && init["capabilities"]["logging"].is_null()
             && startup["native_logging_set_level"] == true,
     };
     let front = Arc::new(Front {
@@ -1157,7 +1231,8 @@ pub(super) fn run_peer(
     // Tools are fixed by the private boot frame for this connection. Retain
     // one validated serialization rather than clone the schema on every page.
     let (init, tools) = (init.clone(), serde_json::value::to_raw_value(tools)?);
-    if configured_mode && startup.get("trusted_python").is_some()
+    if configured_mode
+        && startup.get("trusted_python").is_some()
         && std::env::var_os("AI_MEMORY_TRACE").as_deref() == Some("1".as_ref())
     {
         eprintln!("{}", r#"{"stage":"rust_configured_launcher_ready"}"#);
@@ -1173,7 +1248,14 @@ pub(super) fn run_peer(
         })?;
     }
     thread::spawn(move || {
-        let _ = public(io::stdin().lock(), &public_state, init, &tools, profiling, native_controls);
+        let _ = public(
+            io::stdin().lock(),
+            &public_state,
+            init,
+            &tools,
+            profiling,
+            native_controls,
+        );
         public_state.close();
         let _ = peer.shutdown(Shutdown::Write);
     });
@@ -1211,7 +1293,12 @@ fn read_replies(
                 let entry = state
                     .calls
                     .get(&token)
-                    .filter(|entry| entry.active && !entry.classify && !entry.emitting && entry.native_reply.is_none())
+                    .filter(|entry| {
+                        entry.active
+                            && !entry.classify
+                            && !entry.emitting
+                            && entry.native_reply.is_none()
+                    })
                     .ok_or_else(|| io::Error::other("private manifest without a tool"))?;
                 // Cancellation is recorded under this same lock. Reclaim all
                 // abandoned allocations before admitting another manifest.
@@ -1333,6 +1420,43 @@ fn read_replies(
     Ok(())
 }
 
+// The native startup owner supplies a qualified handler directly. Reuse
+// the exact-ID reader, single-flight scheduler and publication commit point;
+// there is no private SDK peer, bootstrap, or replay path.
+pub(super) fn run_native(handler: Arc<configured_dispatch::Handler>) -> io::Result<()> {
+    let contract: Value = serde_json::from_str(include_str!("mcp_ordinary_local_contract.json"))?;
+    let init = contract["initialize"].clone();
+    let tools = serde_json::value::to_raw_value(&contract["tools"])?;
+    let front = Arc::new(Front {
+        configured_handler: Some(handler),
+        native_only: true,
+        ..Front::default()
+    });
+    let reader_state = front.clone();
+    let reader = thread::Builder::new().spawn(move || {
+        let result = public(
+            io::stdin().lock(),
+            &reader_state,
+            init,
+            &tools,
+            false,
+            NativeUnsupportedControls {
+                list: true,
+                by_id: true,
+                logging_set_level: true,
+            },
+        );
+        reader_state.close();
+        result
+    })?;
+    let result = configured_output(&front);
+    settle_configured(&front)?;
+    result?;
+    reader
+        .join()
+        .map_err(|_| io::Error::other("native MCP reader failed"))?
+}
+
 pub(super) fn serve(trace_fd: Option<i32>) -> ExitCode {
     serve_with(trace_fd, None)
 }
@@ -1370,27 +1494,55 @@ mod tests {
 
     #[test]
     fn configured_front_uses_same_id_space_without_private_replay() {
-        let handler: Arc<configured_dispatch::Handler> = Arc::new(|_, _, _| Ok(configured_dispatch::HandlerResult { value: json!({"content":[]}), publication: None }));
-        let front = Front { configured_handler: Some(handler), ..Front::default() };
+        let handler: Arc<configured_dispatch::Handler> = Arc::new(|_, _, _| {
+            Ok(configured_dispatch::HandlerResult {
+                value: json!({"content":[]}),
+                publication: None,
+            })
+        });
+        let front = Front {
+            configured_handler: Some(handler),
+            ..Front::default()
+        };
         let one = PublicId::Text("1".into());
         let two = PublicId::Text("2".into());
-        assert!(matches!(front.admit_tool(&one, None, "memory_status".into(), Default::default()).unwrap(), Admission::Accepted));
-        assert!(matches!(front.admit_tool(&two, None, "memory_ask".into(), Default::default()).unwrap(), Admission::Full));
-        assert!(matches!(front.admit(&one, true, None, |_| json!({})).unwrap(), Admission::Invalid));
+        assert!(matches!(
+            front
+                .admit_tool(&one, None, "memory_status".into(), Default::default())
+                .unwrap(),
+            Admission::Accepted
+        ));
+        assert!(matches!(
+            front
+                .admit_tool(&two, None, "memory_ask".into(), Default::default())
+                .unwrap(),
+            Admission::Full
+        ));
+        assert!(matches!(
+            front.admit(&one, true, None, |_| json!({})).unwrap(),
+            Admission::Invalid
+        ));
         assert!(front.cancel(&one).unwrap().is_none());
         let mut state = front.lock().unwrap();
         assert!(state.tooling.is_empty() && state.cancels.is_empty());
         let reply = state.configured.poll().expect("cancelled ticket");
         let mut wire = Vec::new();
         reply.write(&mut wire).unwrap();
-        assert!(String::from_utf8(wire).unwrap().contains("Request cancelled"));
+        assert!(
+            String::from_utf8(wire)
+                .unwrap()
+                .contains("Request cancelled")
+        );
         state.configured.emitted();
     }
 
     #[test]
     fn configured_unknown_preserves_legacy_admission_and_cancels_without_peer() {
         let handler: Arc<configured_dispatch::Handler> = Arc::new(|_, _, _| panic!("no provider"));
-        let front = Front { configured_handler: Some(handler), ..Front::default() };
+        let front = Front {
+            configured_handler: Some(handler),
+            ..Front::default()
+        };
         let id = PublicId::Integer(RawValue::from_string("90071992547409930000".into()).unwrap());
         let tool = || "private-input".to_owned();
         let queued = || front.admit_tool(&id, None, tool(), Default::default());
@@ -1405,7 +1557,9 @@ mod tests {
         // The next writer frame is the following legacy sibling, never the
         // rejected tool. Drive the queue without starting a socket or worker.
         let sibling = PublicId::Text("sibling".into());
-        front.admit(&sibling, false, None, |_| json!({"op":"test"})).unwrap();
+        front
+            .admit(&sibling, false, None, |_| json!({"op":"test"}))
+            .unwrap();
         assert_eq!(front.next().unwrap().unwrap(), b"{\"op\":\"test\"}\n");
         assert!(front.cancel(&id).unwrap().is_none());
         let mut state = front.lock().unwrap();
@@ -1425,12 +1579,23 @@ mod tests {
 
     #[test]
     fn configured_tasks_own_only_negotiated_canonical_requests() {
-        let controls = NativeUnsupportedControls { list: true, by_id: true, ..Default::default() };
+        let controls = NativeUnsupportedControls {
+            list: true,
+            by_id: true,
+            ..Default::default()
+        };
         let task = json!({"taskId": "opaque"});
         for method in ["tasks/get", "tasks/result", "tasks/cancel"] {
             assert!(controls.owns(method, &task));
             assert!(!NativeUnsupportedControls::default().owns(method, &task));
-            assert!(!NativeUnsupportedControls { list: true, by_id: false, ..Default::default() }.owns(method, &task));
+            assert!(
+                !NativeUnsupportedControls {
+                    list: true,
+                    by_id: false,
+                    ..Default::default()
+                }
+                .owns(method, &task)
+            );
             for params in [
                 Value::Null,
                 json!({}),
@@ -1444,12 +1609,20 @@ mod tests {
         }
         assert!(!controls.owns("tasks/unknown", &task));
         for method in ["tasks/list", "tasks/get", "tasks/result", "tasks/cancel"] {
-            let request = if method == "tasks/list" { json!({"cursor": "opaque"}) } else { task.clone() };
+            let request = if method == "tasks/list" {
+                json!({"cursor": "opaque"})
+            } else {
+                task.clone()
+            };
             assert_canonical_tasks_queue(controls, method, &request);
         }
     }
 
-    fn assert_canonical_tasks_queue(controls: NativeUnsupportedControls, method: &str, request: &Value) {
+    fn assert_canonical_tasks_queue(
+        controls: NativeUnsupportedControls,
+        method: &str,
+        request: &Value,
+    ) {
         let front = Front::default();
         let id = PublicId::Integer(RawValue::from_string("90071992547409930000".into()).unwrap());
         let sibling = PublicId::Text("90071992547409930000".into());
@@ -1460,16 +1633,22 @@ mod tests {
 
         front.lock().unwrap().controls_count = MAX_CONTROLS;
         assert!(matches!(
-            front.admit_control(&id, None, method, request, controls).unwrap(),
+            front
+                .admit_control(&id, None, method, request, controls)
+                .unwrap(),
             Admission::Full
         ));
         front.lock().unwrap().controls_count = 0;
         assert!(matches!(
-            front.admit_control(&id, None, method, request, controls).unwrap(),
+            front
+                .admit_control(&id, None, method, request, controls)
+                .unwrap(),
             Admission::Accepted
         ));
         assert!(matches!(
-            front.admit_control(&id, None, method, request, controls).unwrap(),
+            front
+                .admit_control(&id, None, method, request, controls)
+                .unwrap(),
             Admission::Invalid
         ));
         assert!(front.cancel(&id).unwrap().is_none());
@@ -1477,7 +1656,9 @@ mod tests {
         // The same-spelling string ID can proceed through the private SDK
         // because its shape is not owned by the native control slice.
         assert!(matches!(
-            front.admit_control(&sibling, None, method, &bad_cursor, controls).unwrap(),
+            front
+                .admit_control(&sibling, None, method, &bad_cursor, controls)
+                .unwrap(),
             Admission::Accepted
         ));
         let private: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
@@ -1491,50 +1672,98 @@ mod tests {
         let entry = state.calls.get(&token).unwrap();
         assert!(entry.id == id);
         assert!(entry.classify && !entry.cancelled);
-        assert!(matches!(entry.native_reply, Some(NativeReply::UnsupportedControl)));
+        assert!(matches!(
+            entry.native_reply,
+            Some(NativeReply::UnsupportedControl)
+        ));
         let mut wire = Vec::new();
         send(&mut wire, &unsupported(&entry.id)).unwrap();
         assert_eq!(
             std::str::from_utf8(&wire).unwrap(),
-            concat!(r#"{"jsonrpc":"2.0","id":90071992547409930000,"error":{"code":-32601,"message":"Method not found"}}"#, "\n"),
+            concat!(
+                r#"{"jsonrpc":"2.0","id":90071992547409930000,"error":{"code":-32601,"message":"Method not found"}}"#,
+                "\n"
+            ),
         );
     }
 
     #[test]
     fn configured_logging_owns_only_certified_canonical_levels() {
-        let controls = NativeUnsupportedControls { logging_set_level: true, ..Default::default() };
-        for level in ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"] {
+        let controls = NativeUnsupportedControls {
+            logging_set_level: true,
+            ..Default::default()
+        };
+        for level in [
+            "debug",
+            "info",
+            "notice",
+            "warning",
+            "error",
+            "critical",
+            "alert",
+            "emergency",
+        ] {
             let params = json!({"level": level});
             assert!(controls.owns("logging/setLevel", &params));
             assert!(!NativeUnsupportedControls::default().owns("logging/setLevel", &params));
             assert!(!controls.owns("logging/other", &params));
         }
-        for params in [Value::Null, json!({}), json!({"level": 7}), json!({"level": "WARN"}),
-            json!({"level": "debug", "_meta": {}}), json!({"level": "warning", "unknown": true})] {
+        for params in [
+            Value::Null,
+            json!({}),
+            json!({"level": 7}),
+            json!({"level": "WARN"}),
+            json!({"level": "debug", "_meta": {}}),
+            json!({"level": "warning", "unknown": true}),
+        ] {
             assert!(!controls.owns("logging/setLevel", &params));
         }
         let front = Front::default();
         let id = PublicId::Text("logging".into());
         let params = json!({"level": "warning"});
-        assert!(matches!(front.admit_control(&id, None, "logging/setLevel", &params, controls).unwrap(), Admission::Accepted));
+        assert!(matches!(
+            front
+                .admit_control(&id, None, "logging/setLevel", &params, controls)
+                .unwrap(),
+            Admission::Accepted
+        ));
         // Drive the existing shared control queue with a legacy sibling.
         // The next private frame must belong to the sibling, not logging.
         let sibling = PublicId::Text("legacy".into());
-        assert!(matches!(front.admit_control(&sibling, None, "logging/setLevel", &json!({"level": 7}), controls).unwrap(), Admission::Accepted));
+        assert!(matches!(
+            front
+                .admit_control(
+                    &sibling,
+                    None,
+                    "logging/setLevel",
+                    &json!({"level": 7}),
+                    controls
+                )
+                .unwrap(),
+            Admission::Accepted
+        ));
         let private: Value = serde_json::from_slice(&front.next().unwrap().unwrap()).unwrap();
         assert_eq!(private["op"], "classify");
         assert_eq!(private["params"], json!({"level": 7}));
         let mut state = front.lock().unwrap();
         let token = state.ready_native.pop_front().unwrap();
         assert!(state.calls[&token].id == id);
-        assert!(matches!(state.calls[&token].native_reply, Some(NativeReply::UnsupportedControl)));
+        assert!(matches!(
+            state.calls[&token].native_reply,
+            Some(NativeReply::UnsupportedControl)
+        ));
     }
 
     #[test]
     fn ordinary_front_keeps_existing_private_tool_admission() {
         let front = Front::default();
         let id = PublicId::Text("ordinary".into());
-        assert!(matches!(front.admit_tool(&id, None, "memory_status".into(), Default::default()).unwrap(), Admission::Accepted));
+        assert!(matches!(
+            front
+                .admit_tool(&id, None, "memory_status".into(), Default::default())
+                .unwrap(),
+            Admission::Accepted
+        ));
         let frame = front.next().unwrap().unwrap();
         let private: Value = serde_json::from_slice(&frame).unwrap();
         assert_eq!(private["op"], "call");

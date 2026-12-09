@@ -120,10 +120,15 @@ def test_authenticated_ingest_preserves_raw_text_and_enables_publication(running
     assert "DO NOT IMPORT" not in json.dumps(conversation)
 
 
-def test_direct_ingest_retains_legacy_identity_before_and_after_pairing(running_server):
+@pytest.mark.parametrize("legacy_archive", [False, True])
+def test_direct_ingest_retains_legacy_identity_before_and_after_pairing(running_server, legacy_archive):
     from ai_memory.store import Store
 
     server, database = running_server
+    if legacy_archive:
+        # Synthetic pre-identity archive fixture, never a real archive.
+        with Store(database) as store, store.connection:
+            store.connection.execute("DELETE FROM settings WHERE key='archive_instance_id'")
     packet = payload()
     assert "archive_instance_id" not in packet
     assert "capturePrincipal" not in packet["conversations"][0]["metadata"]
@@ -133,10 +138,18 @@ def test_direct_ingest_retains_legacy_identity_before_and_after_pairing(running_
     before = archived(database)
     assert before[0]["account"] == "synthetic-account"
     with Store(database, existing=True) as store:
-        assert store.get_setting("archive_instance_id") is None
+        before_pairing = store.get_setting("archive_instance_id")
+        if legacy_archive:
+            assert before_pairing is None
+        else:
+            assert isinstance(before_pairing, str) and len(before_pairing) == 32
     status, _, body = request(server, path="/auth/check", data={})
     assert status == 200
     packet["archive_instance_id"] = json.loads(body)["archive_instance_id"]
+    with Store(database, existing=True) as store:
+        assert store.get_setting("archive_instance_id") == packet["archive_instance_id"]
+    if not legacy_archive:
+        assert packet["archive_instance_id"] == before_pairing
     status, _, body = request(server, data=packet)
     assert status == 200
     assert json.loads(body) == {"conversations": 1, "created": 0, "updated": 0, "unchanged": 1}

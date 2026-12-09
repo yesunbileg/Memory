@@ -154,6 +154,8 @@ def _sealed_native(path, uid, stack):
     import json
     import stat
 
+    from ._sealed_memfd import create_sealable_memfd
+
     managed = _private_directory(path.parent, uid, stack)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     runtime = os.open(path.name, flags, dir_fd=managed)
@@ -179,7 +181,7 @@ def _sealed_native(path, uid, stack):
     source, length = _file(bins, _NAME, uid, 0o500, size, stack)
     if length != size:
         raise ValueError
-    native = os.memfd_create(_NAME, os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+    native = create_sealable_memfd(_NAME)
     stack.callback(os.close, native)
     digest = hashlib.sha256()
     with os.fdopen(native, "wb", closefd=False) as output:
@@ -194,15 +196,16 @@ def _sealed_native(path, uid, stack):
         if source.read(1) or digest.hexdigest() != wanted:
             raise ValueError
     os.fchmod(native, 0o500)
-    fcntl.fcntl(
-        native,
-        # Linux fcntl ABI (some Python builds omit the header constants).
-        getattr(fcntl, "F_ADD_SEALS", 1033),
+    # Linux fcntl ABI (some Python builds omit the header constants).
+    seals = (
         getattr(fcntl, "F_SEAL_WRITE", 8)
         | getattr(fcntl, "F_SEAL_GROW", 4)
         | getattr(fcntl, "F_SEAL_SHRINK", 2)
-        | getattr(fcntl, "F_SEAL_SEAL", 1),
+        | getattr(fcntl, "F_SEAL_SEAL", 1)
     )
+    fcntl.fcntl(native, getattr(fcntl, "F_ADD_SEALS", 1033), seals)
+    if fcntl.fcntl(native, getattr(fcntl, "F_GET_SEALS", 1034)) & seals != seals:
+        raise OSError("native executable seals incomplete")
     return native
 
 
@@ -225,7 +228,6 @@ def _native(args):
     if (
         sys.platform != "linux"
         or os.uname().machine != "x86_64"
-        or not hasattr(os, "memfd_create")
         or os.geteuid() == 0
         or ("show" not in args and "status" not in args)
     ):

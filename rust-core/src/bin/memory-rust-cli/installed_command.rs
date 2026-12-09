@@ -1,5 +1,5 @@
 //! Native Linux entry point for the explicitly built wheel command.
-//! Compatibility is delegated to the wheel's sibling script, never PATH.
+//! Native installed dispatch; unadmitted requests fail closed.
 
 use std::{
     env,
@@ -26,24 +26,24 @@ mod automatic_idle;
 mod browser_connect;
 #[path = "docs_recovery.rs"]
 mod docs_recovery;
-#[path = "local_lifecycle_hook.rs"]
-mod local_lifecycle_hook;
-#[path = "migration_preview.rs"]
-mod migration_preview;
-#[path = "portable_restore.rs"]
-mod portable_restore;
-#[path = "local_preview.rs"]
-mod local_preview;
 #[path = "local_build.rs"]
 mod local_build;
-#[path = "protected_backup.rs"]
-mod protected_backup;
+#[path = "local_lifecycle_hook.rs"]
+mod local_lifecycle_hook;
+#[path = "local_preview.rs"]
+mod local_preview;
 #[path = "local_republish.rs"]
 mod local_republish;
 #[path = "local_sync.rs"]
 mod local_sync;
+#[path = "migration_preview.rs"]
+mod migration_preview;
+#[path = "portable_restore.rs"]
+mod portable_restore;
 #[path = "prompt_sync_handoff.rs"]
 mod prompt_sync_handoff;
+#[path = "protected_backup.rs"]
+mod protected_backup;
 
 enum Request {
     AutoDisable,
@@ -140,11 +140,16 @@ fn archive_home_path(path: &Path) -> Option<PathBuf> {
     let tail = explicit_current_home_tail(path)?;
     let home = PathBuf::from(env::var_os("HOME")?);
     if !home.is_absolute()
-        || home.components().any(|part| matches!(part, std::path::Component::ParentDir))
+        || home
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
     {
         return None;
     }
-    if tail.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+    if tail
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
         return None;
     }
     Some(home.join(tail).components().collect())
@@ -274,7 +279,14 @@ fn read_request(args: &[OsString]) -> Option<(PathBuf, Request)> {
     // Expand the archive path only for these owner-protected commands.
     let path = if matches!(
         read,
-        Request::Backup(_) | Request::Restore(_) | Request::CodexCollect(_) | Request::OpenCodeCollect(_) | Request::Preview(_) | Request::Republish(_) | Request::Build(_) | Request::ManualSync
+        Request::Backup(_)
+            | Request::Restore(_)
+            | Request::CodexCollect(_)
+            | Request::OpenCodeCollect(_)
+            | Request::Preview(_)
+            | Request::Republish(_)
+            | Request::Build(_)
+            | Request::ManualSync
     ) {
         archive_home_path(Path::new(&database))?
     } else if database.as_encoded_bytes().starts_with(b"~") {
@@ -363,7 +375,9 @@ fn private_init_metadata(meta: &fs::Metadata, uid: u32) -> bool {
 fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
     let (database, verb) = read_request(args)?;
     if let Request::Init { notebook, storage } = verb {
-        if installed_scope && notebook.is_none() && storage.is_none()
+        if installed_scope
+            && notebook.is_none()
+            && storage.is_none()
             && fs::symlink_metadata(&database).is_ok()
         {
             // An observed existing archive is not a fresh-create candidate.
@@ -448,7 +462,9 @@ fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
                 let this = env::current_exe().ok()?;
                 local_sync::run_first(&database, &this, rustix::process::geteuid().as_raw())
             })
-        } else { None };
+        } else {
+            None
+        };
     }
     if matches!(verb, Request::AutomaticIdle) {
         return if installed_scope {
@@ -578,11 +594,11 @@ fn try_native(args: &[OsString], installed_scope: bool) -> Option<ExitCode> {
 /// service endpoint is still authenticated independently by the MCP binary.
 pub fn isolated_mcp(args: &[OsString]) -> ExitCode {
     if let Ok(this) = env::current_exe() {
-        let helper = this.with_file_name("memory-rust-mcp-isolated");
         let uid = rustix::process::geteuid().as_raw();
-        if this.file_name().is_some_and(|name| name == "ai-memory") && trusted_script(&helper, uid)
-        {
-            let _error = Command::new(helper).args(args).exec();
+        if this.file_name().is_some_and(|name| name == "ai-memory") {
+            if let Some(helper) = mcp_helper(&this, uid) {
+                let _error = Command::new(helper).args(args).exec();
+            }
         }
     }
     eprintln!("ai-memory: installed isolated MCP command unavailable.");
@@ -639,103 +655,152 @@ fn trusted_mcp_elf(path: &Path, uid: u32) -> bool {
     })
 }
 
-fn native_local_mcp(this: &Path, uid: u32, args: &[OsString]) -> Option<ExitCode> {
-    let preference = env::var_os("AI_MEMORY_MCP_LOCAL_CANDIDATE");
-    let strict = preference.as_deref() == Some("1".as_ref());
-    if preference.is_some() && !strict {
-        return None;
-    }
-    let db = mcp_database(args, env::var_os("AI_MEMORY_DB"))?;
-    let helper = this.with_file_name("memory-rust-mcp-isolated");
-    let archive = (!db.as_os_str().is_empty()
-        && !db.as_os_str().as_encoded_bytes().starts_with(b"-"))
-    // Match the ordinary Store's current-home spelling before checking the
-    // same protected owner. A literal ~/ path may come from AI_MEMORY_DB
-    // or a quoted --db argument, where the invoking shell does not expand it.
-    // Named users and unsafe HOME/tail components remain compatibility-only.
-    .then(|| archive_home_path(&db).and_then(|path| absolute_file(&path).ok()))
-    .flatten()
-    .filter(|_| trusted_mcp_elf(&helper, uid));
-    if let Some(archive) = archive {
-        // Choose the runtime before consuming any MCP frame. Only the same
-        // protected Rust owner may admit the normal local route; configured
-        // or unsupported installations continue to their existing owner.
-        if !strict {
-            let admitted = Command::new(&helper)
-                .arg("--ordinary-local-check-v1")
-                .arg(&archive)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success());
-            if !admitted { return None; }
+// Prefer the canonical sibling; older native wheels use the isolated alias.
+fn mcp_helper(this: &Path, uid: u32) -> Option<PathBuf> {
+    let helper = this.with_file_name("memory-rust-mcp");
+    match fs::symlink_metadata(&helper) {
+        Ok(_) => trusted_mcp_elf(&helper, uid).then_some(helper),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let alias = this.with_file_name("memory-rust-mcp-isolated");
+            trusted_mcp_elf(&alias, uid).then_some(alias)
         }
-        // Recheck the archive on entry. No compatibility fallback after
-        // selecting native, even if the binding changes between processes.
-        let _error = Command::new(helper)
-            .arg("--ordinary-local-v1")
-            .arg(archive)
-            .exec();
-    } else if !strict {
-        return None;
+        Err(_) => None,
     }
-    eprintln!("ai-memory: installed native local MCP command unavailable.");
-    Some(ExitCode::from(78))
 }
 
-fn native_configured_mcp(this: &Path, uid: u32, args: &[OsString]) -> Option<ExitCode> {
-    if env::var_os("AI_MEMORY_MCP_LOCAL_CANDIDATE").is_some()
-        || env::var_os("AI_MEMORY_TYPED_PROFILE").is_some()
-        || env::var_os("PYTHONHOME").is_some()
-        || env::var_os("PYTHONPATH").is_some()
-        || env::var_os("AI_MEMORY_RUST_MCP_VALIDATOR").is_some_and(|p| Path::new(&p).is_absolute())
-        || [
-            "AI_MEMORY_MCP_ISOLATED_ENDPOINT",
-            "AI_MEMORY_MCP_ISOLATED_SERVICE_UID",
-            "AI_MEMORY_MCP_ISOLATED_ARCHIVE_ID",
-        ].iter().any(|name| env::var_os(name).is_some())
-    {
+fn default_mcp_storage() -> Option<PathBuf> {
+    let home = match env::var_os("NOTEBOOKLM_HOME").filter(|v| !v.is_empty()) {
+        Some(path) => {
+            let path = archive_home_path(Path::new(&path))?;
+            path.canonicalize().or_else(|_| absolute_file(&path)).ok()?
+        }
+        None => archive_home_path(Path::new("~"))?.join(".notebooklm"),
+    };
+    let profile = env::var("NOTEBOOKLM_PROFILE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let file = fs::File::open(home.join("config.json")).ok()?;
+            let mut data = Vec::new();
+            file.take(65537).read_to_end(&mut data).ok()?;
+            if data.len() > 65536 {
+                return None;
+            }
+            let config: serde_json::Value = serde_json::from_slice(&data).ok()?;
+            config
+                .get("default_profile")?
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "default".to_owned());
+    let mut parts = Path::new(&profile).components();
+    if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some() {
         return None;
     }
+    let root = home.join("profiles");
+    let root = root.canonicalize().unwrap_or(root);
+    let selected = root.join(&profile);
+    let selected = selected.canonicalize().unwrap_or(selected);
+    if !selected.starts_with(&root) || selected == root {
+        return None;
+    }
+    let storage = selected.join("storage_state.json");
+    let legacy = home.join("storage_state.json");
+    if profile == "default" && !storage.exists() && legacy.exists() {
+        Some(legacy)
+    } else {
+        Some(storage)
+    }
+}
+
+fn native_mcp(this: &Path, uid: u32, args: &[OsString]) -> Option<ExitCode> {
     let db = mcp_database(args, env::var_os("AI_MEMORY_DB"))?;
+    let refused = || {
+        eprintln!("ai-memory: installed native MCP command or archive unavailable.");
+        ExitCode::from(78)
+    };
+    let Some(helper) = mcp_helper(this, uid) else {
+        return Some(refused());
+    };
     if db.as_os_str().is_empty() || db.as_os_str().as_encoded_bytes().starts_with(b"-") {
-        return None;
+        return Some(refused());
     }
-    let archive = archive_home_path(&db).and_then(|p| absolute_file(&p).ok())?;
-    let native = this.with_file_name("memory-rust-mcp-isolated");
-    let sdk = this.with_file_name("ai-memory-mcp-sdk-bootstrap");
-    if !trusted_mcp_elf(&native, uid) || !trusted_script(&sdk, uid) {
-        return None;
+    let Some(archive) = archive_home_path(&db).and_then(|p| absolute_file(&p).ok()) else {
+        return Some(refused());
+    };
+    let preference = env::var_os("AI_MEMORY_MCP_LOCAL_CANDIDATE");
+    let strict = preference.as_deref() == Some(OsStr::new("1"));
+    let probe = |mode: &str, rest: &[&Path]| {
+        Command::new(&helper)
+            .arg(mode)
+            .arg(&archive)
+            .args(rest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if strict || (preference.is_none() && probe("--ordinary-local-check-v1", &[])) {
+        let _error = Command::new(&helper)
+            .arg("--ordinary-local-v1")
+            .arg(&archive)
+            .exec();
+        return Some(refused());
     }
-    let verdict = Command::new(&native)
-        .arg("--stdio-configured-installed-probe-v1")
-        .arg(&archive)
-        .arg(&sdk)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match verdict {
-        Ok(status) if status.code() == Some(79) => None,
-        Ok(status) if status.success() => {
-            let _ = Command::new(native)
-                .arg("--stdio-configured-installed-v1")
-                .arg(archive)
-                .arg(sdk)
+    // Historical third wire slot is inert; never supply an interpreter.
+    if let Some(storage) = default_mcp_storage() {
+        let inert = Path::new("/usr/bin/false");
+        if trusted_mcp_elf(inert, uid)
+            && probe("--stdio-configured-native-probe-v1", &[&storage, inert])
+        {
+            let _error = Command::new(&helper)
+                .arg("--stdio-configured-native-v1")
+                .arg(&archive)
+                .arg(storage)
+                .arg(inert)
                 .exec();
-            Some(ExitCode::FAILURE)
-        }
-        _ => {
-            eprintln!("Configured MCP archive unavailable. Check the archive and retry.");
-            Some(ExitCode::FAILURE)
         }
     }
+    Some(refused())
+}
+
+const INSTALLED_HELP: &str = "usage: ai-memory [-h] [--db PATH] COMMAND [ARGS...]\n\
+\nLossless AI archive → NotebookLM → MCP\n\
+\nOptions:\n\
+  -h, --help    Show this help message and exit\n\
+  --db PATH     Archive path (default: AI_MEMORY_DB or data/conversations.sqlite)\n\
+\nNative commands (some require installed native components or a configured archive):\n\
+  init, collect, preview, backup, restore, build, republish, sync,\n\
+  docs-recovery, auto, status, show, connect, mcp, hook, masking-migration-plan\n";
+
+fn installed_help_requested(args: &[OsString]) -> bool {
+    let tail = match args {
+        [flag, path, rest @ ..]
+            if flag == "--db" && !path.is_empty() && !path.as_bytes().starts_with(b"-") =>
+        {
+            rest
+        }
+        [flag, rest @ ..]
+            if flag
+                .as_bytes()
+                .strip_prefix(b"--db=")
+                .is_some_and(|path| !path.is_empty() && !path.starts_with(b"-")) =>
+        {
+            rest
+        }
+        _ => args,
+    };
+    matches!(tail, [flag] if flag == "--help" || flag == "-h")
 }
 
 pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     let this = env::current_exe().ok()?;
-    if this.file_name().is_some_and(|name| name == "memory-rust-cli") {
+    if this
+        .file_name()
+        .is_some_and(|name| name == "memory-rust-cli")
+    {
         if let Some(code) = migration_preview::try_owner(args) {
             return Some(code);
         }
@@ -743,35 +808,25 @@ pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     if this.file_name().is_none_or(|name| name != "ai-memory") {
         return None;
     }
-    let shim = this.with_file_name("ai-memory-python");
-    // A wheel installs these siblings in the same trust boundary. Never
-    // consult PATH, the current directory, or the chosen archive to execute.
-    let uid = rustix::process::geteuid().as_raw();
-    if let Some(code) = native_local_mcp(&this, uid, args) {
-        return Some(code);
+    if installed_help_requested(args) {
+        return Some(output(INSTALLED_HELP.as_bytes(), ExitCode::SUCCESS));
     }
-    if let Some(code) = native_configured_mcp(&this, uid, args) {
+    let uid = rustix::process::geteuid().as_raw();
+    if let Some(code) = native_mcp(&this, uid, args) {
         return Some(code);
     }
     if args == ["--native-prompt-sync-worker"] {
         return Some(prompt_sync_handoff::run(&this, uid));
     }
-    let acceptable = trusted_script(&shim, uid);
-    // The other installed binary identifies the full native wheel even if
-    // the compatibility script was removed. A copied standalone reader
-    // retains its protected-files-only contract.
-    let installed_scope =
-        acceptable || trusted_script(&this.with_file_name("memory-rust-mcp-isolated"), uid);
-    if installed_scope {
-        if acceptable {
-            let host = this.with_file_name("memory-rust-native-discovery");
-            if let Some(code) = browser_connect::try_run(args, &shim, &host, uid) {
-                return Some(code);
-            }
+    let installed_scope = mcp_helper(&this, uid).is_some();
+    let host = this.with_file_name("memory-rust-native-discovery");
+    if trusted_mcp_elf(&host, uid) {
+        if let Some(code) = browser_connect::try_run(args, &host, uid) {
+            return Some(code);
         }
-        if let Some(code) =
-            local_lifecycle_hook::try_run(args, acceptable.then_some(shim.as_path()))
-        {
+    }
+    if installed_scope {
+        if let Some(code) = local_lifecycle_hook::try_run(args, None) {
             return Some(code);
         }
         if let Some(code) = migration_preview::try_run(args) {
@@ -781,20 +836,17 @@ pub fn main_if_installed(args: &[OsString]) -> Option<ExitCode> {
     if let Some(code) = try_native(args, installed_scope) {
         return Some(code);
     }
-    if acceptable {
-        let _error = Command::new(&shim).args(args).exec();
-    } else if matches!(
-        args,
-        [mode, _, verb, ..] if (mode == "--db" || mode == "--snapshot")
-            && (verb == "show" || verb == "status")
-    ) {
-        // A separately copied native reader named ai-memory without the
-        // wheel's compatibility sibling retains its strict direct-reader
-        // argument and refusal contract rather than attempting a launch.
+    if !installed_scope
+        && matches!(
+            args,
+            [mode, _, verb, ..] if (mode == "--db" || mode == "--snapshot")
+                && (verb == "show" || verb == "status")
+        )
+    {
         return None;
     }
-    eprintln!("ai-memory: installed compatibility command unavailable; reinstall the wheel.");
-    Some(ExitCode::FAILURE)
+    eprintln!("ai-memory: unsupported native command, arguments, or archive configuration.");
+    Some(ExitCode::from(2))
 }
 
 #[cfg(test)]
@@ -846,8 +898,12 @@ mod init_tests {
     #[test]
     fn existing_init_requires_exact_private_regular_file() {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-        let directory = env::temp_dir().join(format!("memory-init-metadata-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let directory =
+            env::temp_dir().join(format!("memory-init-metadata-{}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -856,24 +912,47 @@ mod init_tests {
         }
         let _cleanup = Cleanup(directory.clone());
         let file = directory.join("archive.sqlite");
-        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         let uid = rustix::process::geteuid().as_raw();
-        assert!(private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid));
+        assert!(private_init_metadata(
+            &fs::symlink_metadata(&file).unwrap(),
+            uid
+        ));
         for mode in [0o400, 0o640, 0o700, 0o1600] {
             fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(!private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid));
+            assert!(!private_init_metadata(
+                &fs::symlink_metadata(&file).unwrap(),
+                uid
+            ));
         }
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid.wrapping_add(1)));
+        assert!(!private_init_metadata(
+            &fs::symlink_metadata(&file).unwrap(),
+            uid.wrapping_add(1)
+        ));
         let alias = directory.join("hardlink");
         fs::hard_link(&file, &alias).unwrap();
-        assert!(!private_init_metadata(&fs::symlink_metadata(&file).unwrap(), uid));
+        assert!(!private_init_metadata(
+            &fs::symlink_metadata(&file).unwrap(),
+            uid
+        ));
         fs::remove_file(alias).unwrap();
         let link = directory.join("symlink");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(!private_init_metadata(&fs::symlink_metadata(&link).unwrap(), uid));
-        assert!(!private_init_metadata(&fs::symlink_metadata(&directory).unwrap(), uid));
+        assert!(!private_init_metadata(
+            &fs::symlink_metadata(&link).unwrap(),
+            uid
+        ));
+        assert!(!private_init_metadata(
+            &fs::symlink_metadata(&directory).unwrap(),
+            uid
+        ));
     }
 
     #[test]

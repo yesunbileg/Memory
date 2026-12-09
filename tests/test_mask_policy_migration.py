@@ -20,6 +20,28 @@ def candidate(tmp_path):
         builder = SegmentBuilder(store)
         builder.build()
         SyncEngine(store, builder, None, tmp_path / "sync")._enqueue()
+        # This planner examines historical policy-3 evidence only. Construct a
+        # synthetic pre-upgrade archive, not a new policy-3 publication approval.
+        from ai_memory.outbound_policy import OUTBOUND_POLICY
+        from ai_memory.revisions import receipt_marker
+
+        assert OUTBOUND_POLICY == 4
+        with store.connection as db:
+            segment, revision, policy, raw = db.execute(
+                "SELECT segment_id,revision,masking_policy,snapshot FROM outbound_revisions"
+            ).fetchone()
+            assert policy == OUTBOUND_POLICY
+            current = receipt_marker(store, segment, revision, policy=OUTBOUND_POLICY)
+            historical = receipt_marker(store, segment, revision, policy=3)
+            snapshot = raw.replace(b"\nmasking_policy: 4\n", b"\nmasking_policy: 3\n", 1)
+            snapshot = snapshot.replace(current.encode(), historical.encode(), 1)
+            assert snapshot != raw and historical.encode() in snapshot
+            sha = hashlib.sha256(snapshot).hexdigest()
+            db.execute(
+                "UPDATE outbound_revisions SET masking_policy=3,sha256=?,snapshot=?",
+                (sha, snapshot),
+            )
+            db.execute("UPDATE sync_jobs SET title=?", (f"{segment}-r{revision}-{sha[:16]}.md",))
         yield store
 
 

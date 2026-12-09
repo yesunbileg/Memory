@@ -311,21 +311,32 @@ def test_expression_redaction_does_not_cross_into_other_arguments(text, expected
     assert find_sensitive(expected) == []
 
 
+@pytest.fixture
+def no_outbound_detectors(monkeypatch):
+    from ai_memory import clean_prose, privacy, segments
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("outbound invoked a privacy detector or masker")
+
+    for module, names in (
+        (privacy, ("find_sensitive", "redact_sensitive", "reject_unmasked_yaml_default", "has_unmasked_yaml_default")),
+        (segments, ("find_sensitive", "redact_sensitive", "mask_for_upload")),
+        (clean_prose, ("entropy_only",)),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, forbidden)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("text", "uploaded_text"),
+    "text",
     [
-        ('password = "SyntheticSecret987!" + suffix', 'password = "*******************" + suffix'),
-        ('password = "SyntheticSecret987!" == guess', 'password = "*******************" == guess'),
-        (
-            "password=Correct.Horse.Battery.Staple",
-            "password=" + "*" * len("Correct.Horse.Battery.Staple"),
-        ),
+        'password = "SyntheticSecret987!" + suffix',
+        'password = "SyntheticSecret987!" == guess',
+        "password=Correct.Horse.Battery.Staple",
     ],
 )
-async def test_expression_privacy_boundary_keeps_original_and_masks_or_blocks_upload(
-    tmp_path, text, uploaded_text
-):
+async def test_expression_upload_preserves_original_raw_bytes(tmp_path, text, no_outbound_detectors):
     from test_store import conversation
     from test_sync import Remote
 
@@ -343,16 +354,13 @@ async def test_expression_privacy_boundary_keeps_original_and_masks_or_blocks_up
         ).run_once()
 
         assert store.get_conversation(conversation_id)["messages"][0]["text"] == text
-        if uploaded_text is None:
-            assert result["blocked"]
-            assert remote.sources == {}
-            assert remote.operations == []
-        else:
-            assert not result["blocked"]
-            assert len(remote.sources) == 1
-            artifact = next(iter(remote.sources.values()))["text"]
-            assert uploaded_text in artifact
-            assert "SyntheticSecret987!" not in artifact
+        assert result["blocked"] == []
+        assert result["completed"] == 1
+        assert len(remote.sources) == 1
+        artifact = next(iter(remote.sources.values()))["text"]
+        assert text.encode() in artifact.encode()
+        assert [op[0] for op in remote.operations] == ["upload", "ready"]
+
 
 
 def test_static_template_literal_credential_is_redacted():
@@ -419,16 +427,10 @@ def test_multiline_mask_does_not_hide_an_unmasked_character():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        (
-            'password = "synthetic-only',
-            'password = "' + "*" * len("synthetic-only"),
-        ),
-        ('password = """synthetic\nonly"""', 'password = """*********\n****"""'),
-    ],
+    "text",
+    ['password = "synthetic-only', 'password = """synthetic\nonly"""'],
 )
-async def test_incomplete_and_multiline_values_obey_the_upload_boundary(tmp_path, text, expected):
+async def test_incomplete_and_multiline_values_upload_raw(tmp_path, text, no_outbound_detectors):
     from test_store import conversation
     from test_sync import Remote
 
@@ -449,17 +451,13 @@ async def test_incomplete_and_multiline_values_obey_the_upload_boundary(tmp_path
         ).run_once()
 
         assert store.get_conversation(conversation_id)["messages"][0]["text"] == text
-        if expected is None:
-            assert result["blocked"]
-            assert remote.sources == {}
-            assert remote.operations == []
-        else:
-            assert result["blocked"] == []
-            assert len(remote.sources) == 1
-            uploaded = next(iter(remote.sources.values()))["text"]
-            assert expected in uploaded
-            assert "Unrelated synthetic conversation" in uploaded
-            assert "synthetic\nonly" not in uploaded
+        assert result["blocked"] == []
+        assert result["completed"] == 1
+        assert len(remote.sources) == 1
+        uploaded = next(iter(remote.sources.values()))["text"]
+        assert text.encode() in uploaded.encode()
+        assert "Unrelated synthetic conversation" in uploaded
+        assert [op[0] for op in remote.operations] == ["upload", "ready"]
 
 
 @pytest.mark.parametrize(

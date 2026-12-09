@@ -535,9 +535,7 @@ mod tests {
     use std::path::PathBuf;
     impl Fixture {
         fn new() -> Self {
-            let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .canonicalize()
-                .unwrap();
+            let parent = super::super::test_fixture_parent(Path::new(env!("CARGO_MANIFEST_DIR")));
             loop {
                 let dir = parent.join(format!(
                     ".memory-provision-test-{}-{}",

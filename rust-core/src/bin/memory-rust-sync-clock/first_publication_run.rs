@@ -25,7 +25,6 @@ use super::{
     },
     finish_cleanup_wire::scoped_owner_transaction,
     first_publication_entry::read_reserved,
-    first_publication_policy::verified,
 };
 
 fn prompt_progress(
@@ -92,12 +91,8 @@ pub(super) fn run_reserved(
     }
     let verified_policy = match committed_policy {
         Some(matches) => matches,
-        None => verified(
-            &packet.python,
-            &owner.bytes,
-            &packet.sha256,
-            Instant::now() + Duration::from_secs(8),
-        ),
+        None => std::str::from_utf8(&owner.bytes)
+            .is_ok_and(|text| memory_rust_catalog::privacy::snapshot_sha256(text) == packet.sha256),
     };
     if !verified_policy || generation_of(db) != Some(generation) {
         return None;
@@ -157,7 +152,7 @@ pub(super) fn run_reserved(
                     .execute(
                         "UPDATE main.source_receipts SET verified_at=?1
                  WHERE source_id=?2 AND segment_id=?3 AND revision=?4
-                   AND masking_policy=3 AND sha256=?5 AND remote_state='ready'",
+                   AND masking_policy=4 AND sha256=?5 AND remote_state='ready'",
                         params![
                             verified_at,
                             prior.source_id,
@@ -218,7 +213,7 @@ pub(super) fn run_reserved(
         "version": 1, "archive": packet.archive, "device": packet.device, "inode": packet.inode,
         "job_id": packet.job_id, "segment": packet.segment, "revision": packet.revision,
         "title": packet.title, "snapshot_sha256": packet.sha256, "notebook_sha256": notebook_sha256,
-        "prior_sources": prior_json, "old_sources": old_json, "masking_policy": 3,
+        "prior_sources": prior_json, "old_sources": old_json, "masking_policy": 4,
     });
     let mut claim_fd = File::from(
         fs::memfd_create(

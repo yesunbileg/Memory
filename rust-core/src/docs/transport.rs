@@ -1,5 +1,7 @@
 use crate::docs::error::{DocsDiagnostic, DocsErrorCode, DocsWebError, Result};
-use crate::docs::protocol::{MultiCommand, ReceiptVerdict, submitted_receipt, validate_document_id};
+use crate::docs::protocol::{
+    MultiCommand, ReceiptVerdict, submitted_receipt, validate_document_id,
+};
 use serde_json::{Value, json};
 
 pub const MAX_INSPECT_BATCH: usize = 4;
@@ -142,8 +144,10 @@ pub trait DocsTransport {
             }
             Some("submitted") => match submitted_receipt(&result) {
                 ReceiptVerdict::Conflict => Err(DocsWebError::new(DocsErrorCode::DocsWebConflict)),
-                ReceiptVerdict::Uncertain => Err(DocsWebError::new(DocsErrorCode::DocsWebUncertain)
-                    .with_diagnostic(Some(DocsDiagnostic::SaveAckInvalid))),
+                ReceiptVerdict::Uncertain => {
+                    Err(DocsWebError::new(DocsErrorCode::DocsWebUncertain)
+                        .with_diagnostic(Some(DocsDiagnostic::SaveAckInvalid)))
+                }
                 ReceiptVerdict::Confirmed => {
                     let bytes = result
                         .get("bytes")
@@ -152,7 +156,9 @@ pub trait DocsTransport {
                     Ok(bytes as usize)
                 }
             },
-            _ => Err(DocsWebError::new(DocsErrorCode::DocsWebUncertain).with_diagnostic(diagnostic)),
+            _ => {
+                Err(DocsWebError::new(DocsErrorCode::DocsWebUncertain).with_diagnostic(diagnostic))
+            }
         }
     }
 }

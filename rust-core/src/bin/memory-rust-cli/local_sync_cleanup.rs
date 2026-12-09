@@ -8,7 +8,7 @@ use super::{
 use memory_rust_catalog::{
     archive_status,
     mcp_configured_inventory::observe_inventory,
-    mcp_configured_sdk_transport::{SdkTransport, TransportError},
+    mcp_configured_sdk_transport::TransportError,
     prompt_sync_binding::{CLEANUP_COMPLETED_EXIT, Packet},
     sync_queue::{Dispatch, Stage, dispatch, retry},
     valid_archive,
@@ -26,7 +26,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    env,
     os::unix::fs::MetadataExt,
     path::Path,
     process::ExitCode,
@@ -35,6 +34,26 @@ use std::{
 
 #[path = "local_sync_replacement_cleanup.rs"]
 mod replacement;
+
+// The cleanup state machine consumes only typed native provider evidence.
+// A production transport must authenticate the notebook and retain a single
+// verified session; absent that capability, refuse before provider effects.
+trait CleanupTransport {
+    fn cleanup_inventory(&mut self, sequence: u8) -> Result<Value, TransportError>;
+    fn cleanup_wait(&mut self) -> Result<(), TransportError>;
+    fn finish_cleanup(&mut self) -> Result<(), TransportError>;
+}
+
+fn open_native_cleanup(
+    _notebook: &str,
+    _storage: Option<&str>,
+    _source: &str,
+    _timeout: Duration,
+) -> Result<Box<dyn CleanupTransport>, TransportError> {
+    Err(TransportError::Provider(
+        "native_sync_transport_unavailable",
+    ))
+}
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const UNCERTAIN: &[u8] = b"{\"error\": {\"code\": \"native_cleanup_unconfirmed\", \"message\": \"Cleanup could not be confirmed. The archive is retained.\"}}\n";
@@ -328,12 +347,6 @@ pub(super) fn run_bound(path: &Path, packet: Option<&Packet>) -> Option<ExitCode
     let Ok(Some((workspace, work))) = paths else {
         return failed();
     };
-    // Never consult PATH, user settings, or a remote response to select Python.
-    let shim = env::current_exe().ok()?.with_file_name("ai-memory-python");
-    if !super::super::trusted_script(&shim, uid) {
-        return None;
-    }
-    let python = super::super::browser_connect::wheel_python(&shim, uid)?;
     let lock_leaf = suffix(leaf, ".sync.lock");
     let Some(lock) = open_lock(&parent, &lock_leaf, uid) else {
         return failed();
@@ -401,15 +414,19 @@ pub(super) fn run_bound(path: &Path, packet: Option<&Packet>) -> Option<ExitCode
         return failed();
     }
 
-    let mut session = match SdkTransport::open_cleanup(
-        &python,
+    let mut session = match open_native_cleanup(
         &job.notebook,
         job.storage.as_deref(),
         &job.source,
         Duration::from_secs(140),
     ) {
         Ok(value) => value,
-        Err(_) => return uncertain(),
+        Err(_) => {
+            return Some(output(
+                super::first_dispatch::NATIVE_UNAVAILABLE,
+                ExitCode::FAILURE,
+            ));
+        }
     };
     let first = session.cleanup_inventory(2).and_then(|data| {
         let observed = inventory(&data, &job.source).ok_or(TransportError::Uncertain)?;

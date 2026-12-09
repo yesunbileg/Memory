@@ -1,8 +1,6 @@
 use crate::docs::error::{DocsErrorCode, DocsWebError, ReconciliationObservation, Result};
 use crate::docs::protocol::{editor_commands, is_sha256_hex};
-use crate::docs::text_delta::{
-    docs_text, next_target, snapshot_sha256, text_edits,
-};
+use crate::docs::text_delta::{docs_text, next_target, snapshot_sha256, text_edits};
 use crate::docs::transport::DocsTransport;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -415,11 +413,7 @@ impl<'a, T: DocsTransport + ?Sized> DocumentJournal<'a, T> {
         if status == Some("ready") && received == Some(known.as_str()) {
             return Ok(true);
         }
-        if status == Some("changed")
-            && let Some(r) = received
-            && is_sha256_hex(r)
-            && r != known
-        {
+        if status == Some("changed") && received.is_some_and(|r| is_sha256_hex(r) && r != known) {
             return Ok(false);
         }
         Err(DocsWebError::new(DocsErrorCode::DocsWebUncertain))

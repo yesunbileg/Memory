@@ -9,7 +9,8 @@ fn horizontal(ch: char) -> bool {
 }
 
 fn value_char(ch: u8) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'~' | b'+' | b'/' | b'.' | b'=' | b'*' | b'-')
+    ch.is_ascii_alphanumeric()
+        || matches!(ch, b'_' | b'~' | b'+' | b'/' | b'.' | b'=' | b'*' | b'-')
 }
 
 fn header_value(line: &str) -> Option<Range<usize>> {
@@ -66,9 +67,17 @@ fn applied(text: &str, range: &Range<usize>) -> Option<bool> {
         return None;
     }
     let folded = context.to_ascii_lowercase();
-    Some(!["template", "placeholder", ".env.example", "fixture", "your_api_key_here"]
+    Some(
+        ![
+            "template",
+            "placeholder",
+            ".env.example",
+            "fixture",
+            "your_api_key_here",
+        ]
         .iter()
-        .any(|marker| folded.contains(*marker)))
+        .any(|marker| folded.contains(*marker)),
+    )
 }
 
 pub(crate) fn policy_ranges(text: &str) -> Option<Vec<(Range<usize>, bool)>> {

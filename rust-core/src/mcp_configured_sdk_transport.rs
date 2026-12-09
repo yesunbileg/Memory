@@ -1,5 +1,5 @@
 //! Concrete private SDK transport for one fenced configured MCP operation.
-//! The caller owns archive binding, masking, source selection and verification.
+//! The caller owns archive binding, raw question preparation, source selection and verification.
 //! No retry, provider discovery, account inference, or archive access here.
 
 use serde::Deserialize;
@@ -111,13 +111,16 @@ fn exchange_loop(
             input.write_all(&exchange.request).ok()?;
             input.flush().ok()?;
             let mut raw = Vec::new();
-            (&mut output).take((MAX_RESPONSE + 1) as u64)
-                .read_until(b'\n', &mut raw).ok()?;
+            (&mut output)
+                .take((MAX_RESPONSE + 1) as u64)
+                .read_until(b'\n', &mut raw)
+                .ok()?;
             if raw.len() > MAX_RESPONSE || raw.last() != Some(&b'\n') {
                 return None;
             }
             Some(raw)
-        })().ok_or(TransportError::Uncertain);
+        })()
+        .ok_or(TransportError::Uncertain);
         let stop = result.is_err();
         if exchange.result.send(result).is_err() || stop {
             break;
@@ -143,7 +146,9 @@ impl RequestControl {
         if timeout.is_zero() {
             return Err(TransportError::Uncertain);
         }
-        let deadline = Instant::now().checked_add(timeout).ok_or(TransportError::Uncertain)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(TransportError::Uncertain)?;
         Ok(Self(Arc::new(RequestState {
             cancelled: AtomicBool::new(false),
             deadline,
@@ -175,9 +180,16 @@ impl RequestControl {
 
     fn claim_child(&self) -> Result<(), TransportError> {
         self.check()?;
-        self.0.child_state.compare_exchange(
-            NOT_STARTED, SUPERVISING, Ordering::AcqRel, Ordering::Acquire,
-        ).map(|_| ()).map_err(|_| TransportError::Uncertain)
+        self.0
+            .child_state
+            .compare_exchange(
+                NOT_STARTED,
+                SUPERVISING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| TransportError::Uncertain)
     }
 
     fn shared(&self) -> Self {
@@ -205,13 +217,19 @@ impl<T: Send + 'static> RequestTicket<T> {
         let control = RequestControl::new(timeout)?;
         let worker = control.shared();
         let (send, result) = mpsc::sync_channel(1);
-        thread::Builder::new().spawn(move || {
-            let outcome = worker.check().and_then(|_| work(&worker));
-            // Do not publish a late result, even if a provider reply arrived.
-            let outcome = worker.check().and(outcome);
-            let _ = send.send(outcome);
-        }).map_err(|_| TransportError::Uncertain)?;
-        Ok(Self { control, result, consumed: false })
+        thread::Builder::new()
+            .spawn(move || {
+                let outcome = worker.check().and_then(|_| work(&worker));
+                // Do not publish a late result, even if a provider reply arrived.
+                let outcome = worker.check().and(outcome);
+                let _ = send.send(outcome);
+            })
+            .map_err(|_| TransportError::Uncertain)?;
+        Ok(Self {
+            control,
+            result,
+            consumed: false,
+        })
     }
 
     /// Called by the MCP reader on a matching cancellation notification.
@@ -293,9 +311,11 @@ fn supervise(
         let io_started = if let Some((input, output)) = pipes.filter(|_| active()) {
             let io_control = control.shared();
             let io_stop = Arc::clone(&stop);
-            thread::Builder::new().spawn(move || {
-                exchange_loop(input, output, requests, io_control, io_stop);
-            }).is_ok()
+            thread::Builder::new()
+                .spawn(move || {
+                    exchange_loop(input, output, requests, io_control, io_stop);
+                })
+                .is_ok()
         } else {
             false
         };
@@ -304,7 +324,11 @@ fn supervise(
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         reaped = true;
-                        return if status.success() { Ok(()) } else { Err(TransportError::Uncertain) };
+                        return if status.success() {
+                            Ok(())
+                        } else {
+                            Err(TransportError::Uncertain)
+                        };
                     }
                     Ok(None) => thread::sleep(POLL),
                     Err(_) => break,
@@ -317,17 +341,16 @@ fn supervise(
         reaped = child.wait().is_ok();
         Err(TransportError::Uncertain)
     })();
-    control.0.child_state.store(
-        if reaped { REAPED } else { REAP_FAILED }, Ordering::Release,
-    );
+    control
+        .0
+        .child_state
+        .store(if reaped { REAPED } else { REAP_FAILED }, Ordering::Release);
     let _ = exited.send(result);
 }
 
 // Both the pipe exchange and clean child exit use the same deadline. A
 // stalled pipe never prevents the independent supervisor from killing/reaping.
-fn receive_before<T>(
-    receive: &Receiver<T>, control: &RequestControl,
-) -> Result<T, TransportError> {
+fn receive_before<T>(receive: &Receiver<T>, control: &RequestControl) -> Result<T, TransportError> {
     loop {
         let wait = control.remaining()?.min(POLL);
         match receive.recv_timeout(wait) {
@@ -372,8 +395,10 @@ impl SdkTransport {
         storage_path: Option<&str>,
         control: &RequestControl,
     ) -> Result<Self, TransportError> {
-        if !trusted_python.is_absolute() || !trusted_python.is_file()
-            || notebook_id.trim().is_empty() || notebook_id.contains('\0')
+        if !trusted_python.is_absolute()
+            || !trusted_python.is_file()
+            || notebook_id.trim().is_empty()
+            || notebook_id.contains('\0')
             || storage_path.is_some_and(|s| s.is_empty() || s.contains('\0'))
         {
             return Err(TransportError::Uncertain);
@@ -382,16 +407,21 @@ impl SdkTransport {
         // Inherit the ordinary SDK environment (including configured profile
         // resolution), not a reconstructed cookie store or alternate identity.
         let mut command = Command::new(trusted_python);
-        command.args(["-I", "-m", "ai_memory.rust_mcp_provider_worker"])
+        command
+            .args(["-I", "-m", "ai_memory.rust_mcp_provider_worker"])
             .env_remove("AI_MEMORY_TRACE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut session = Self::start(command, control)?;
-        let response = session.call(1, "open", json!({
-            "version": 1, "sequence": 1, "op": "open",
-            "notebook_id": notebook_id, "storage_path": storage_path
-        }))?;
+        let response = session.call(
+            1,
+            "open",
+            json!({
+                "version": 1, "sequence": 1, "op": "open",
+                "notebook_id": notebook_id, "storage_path": storage_path
+            }),
+        )?;
         if response != Value::Bool(true) {
             return Err(TransportError::Uncertain);
         }
@@ -401,26 +431,39 @@ impl SdkTransport {
     /// One installed SDK context for the ordinary mapped cleanup run.
     /// The child cannot upload, delete, select a different source, or open SQLite.
     pub fn open_cleanup(
-        trusted_python: &Path, notebook: &str, storage: Option<&str>, source: &str,
+        trusted_python: &Path,
+        notebook: &str,
+        storage: Option<&str>,
+        source: &str,
         timeout: Duration,
     ) -> Result<Self, TransportError> {
-        if !trusted_python.is_absolute() || !trusted_python.is_file()
-            || notebook.trim().is_empty() || notebook.contains('\0')
+        if !trusted_python.is_absolute()
+            || !trusted_python.is_file()
+            || notebook.trim().is_empty()
+            || notebook.contains('\0')
             || storage.is_some_and(|s| s.is_empty() || s.contains('\0'))
-            || source.is_empty() || source.contains('\0')
+            || source.is_empty()
+            || source.contains('\0')
         {
             return Err(TransportError::Uncertain);
         }
         let control = RequestControl::new(timeout)?;
         let mut command = Command::new(trusted_python);
-        command.args(["-I", "-m", "ai_memory.rust_mcp_provider_worker"])
+        command
+            .args(["-I", "-m", "ai_memory.rust_mcp_provider_worker"])
             .env_remove("AI_MEMORY_TRACE")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         let mut session = Self::start(command, &control)?;
-        let response = session.call(1, "open_cleanup", json!({
-            "version": 1, "sequence": 1, "op": "open_cleanup",
-            "notebook_id": notebook, "storage_path": storage, "source": source,
-        }))?;
+        let response = session.call(
+            1,
+            "open_cleanup",
+            json!({
+                "version": 1, "sequence": 1, "op": "open_cleanup",
+                "notebook_id": notebook, "storage_path": storage, "source": source,
+            }),
+        )?;
         if response != Value::Bool(true) {
             return Err(TransportError::Uncertain);
         }
@@ -432,9 +475,13 @@ impl SdkTransport {
             self.stop();
             return Err(TransportError::Uncertain);
         }
-        let result = self.call(sequence, "cleanup_inventory", json!({
-            "version": 1, "sequence": sequence, "op": "cleanup_inventory"
-        }))?;
+        let result = self.call(
+            sequence,
+            "cleanup_inventory",
+            json!({
+                "version": 1, "sequence": sequence, "op": "cleanup_inventory"
+            }),
+        )?;
         if !result.is_array() {
             self.stop();
             return Err(TransportError::Uncertain);
@@ -444,9 +491,13 @@ impl SdkTransport {
 
     /// The SDK observes the source pinned at open; no source selection on wire.
     pub fn cleanup_wait(&mut self) -> Result<(), TransportError> {
-        let response = self.call(4, "cleanup_wait", json!({
-            "version": 1, "sequence": 4, "op": "cleanup_wait",
-        }))?;
+        let response = self.call(
+            4,
+            "cleanup_wait",
+            json!({
+                "version": 1, "sequence": 4, "op": "cleanup_wait",
+            }),
+        )?;
         if response == Value::Bool(true) {
             Ok(())
         } else {
@@ -461,9 +512,13 @@ impl SdkTransport {
             self.stop();
             return Err(TransportError::Uncertain);
         }
-        let response = self.call(sequence, "close", json!({
-            "version": 1, "sequence": sequence, "op": "close",
-        }))?;
+        let response = self.call(
+            sequence,
+            "close",
+            json!({
+                "version": 1, "sequence": sequence, "op": "close",
+            }),
+        )?;
         if response != Value::Bool(true) {
             self.stop();
             return Err(TransportError::Uncertain);
@@ -478,14 +533,29 @@ impl SdkTransport {
         let stop = Arc::new(AtomicBool::new(false));
         let supervisor_stop = Arc::clone(&stop);
         let supervisor_control = control.shared();
-        if thread::Builder::new().spawn(move || {
-            supervise(command, receive, supervisor_control, supervisor_stop, exit_send);
-        }).is_err() {
+        if thread::Builder::new()
+            .spawn(move || {
+                supervise(
+                    command,
+                    receive,
+                    supervisor_control,
+                    supervisor_stop,
+                    exit_send,
+                );
+            })
+            .is_err()
+        {
             // No child was spawned. Do not permit a second attempt.
             control.0.child_state.store(REAPED, Ordering::Release);
             return Err(TransportError::Uncertain);
         }
-        Ok(Self { control: control.shared(), stop, exited, requests: Some(send), phase: 0 })
+        Ok(Self {
+            control: control.shared(),
+            stop,
+            exited,
+            requests: Some(send),
+            phase: 0,
+        })
     }
 
     fn stop(&mut self) {
@@ -507,9 +577,13 @@ impl SdkTransport {
     /// For status or an early no-eligible-sources decision after inventory.
     /// The caller must finish successful inventory-only operations explicitly.
     pub fn finish(&mut self) -> Result<(), TransportError> {
-        let reply = self.call(3, "close", json!({
-            "version": 1, "sequence": 3, "op": "close"
-        }))?;
+        let reply = self.call(
+            3,
+            "close",
+            json!({
+                "version": 1, "sequence": 3, "op": "close"
+            }),
+        )?;
         if reply != Value::Bool(true) {
             self.stop();
             return Err(TransportError::Uncertain);
@@ -530,8 +604,13 @@ impl SdkTransport {
             }
             let (send, receive) = mpsc::sync_channel(1);
             self.control.check()?;
-            self.requests.as_ref().ok_or(TransportError::Uncertain)?
-                .try_send(Exchange { request, result: send })
+            self.requests
+                .as_ref()
+                .ok_or(TransportError::Uncertain)?
+                .try_send(Exchange {
+                    request,
+                    result: send,
+                })
                 .map_err(|_| TransportError::Uncertain)?;
             let raw = receive_before(&receive, &self.control)??;
             self.control.check()?;
@@ -549,9 +628,13 @@ impl SdkTransport {
 
     /// Fresh SDK inventory only; Rust still validates and applies observations.
     pub fn inventory(&mut self) -> Result<Value, TransportError> {
-        let result = self.call(2, "inventory", json!({
-            "version": 1, "sequence": 2, "op": "inventory"
-        }))?;
+        let result = self.call(
+            2,
+            "inventory",
+            json!({
+                "version": 1, "sequence": 2, "op": "inventory"
+            }),
+        )?;
         if !result.is_array() {
             self.stop();
             return Err(TransportError::Uncertain);
@@ -559,26 +642,33 @@ impl SdkTransport {
         Ok(result)
     }
 
-    /// The question MUST already have passed the Rust privacy gate, and IDs
+    /// The question MUST be validated original policy-4 text, and IDs
     /// MUST come from the fenced authorized source scope. No default/all IDs.
     pub fn ask(
         &mut self,
-        masked_question: &str,
+        raw_question: &str,
         source_ids: &[String],
         configured_prompt: bool,
     ) -> Result<Value, TransportError> {
-        if masked_question.trim().is_empty() || masked_question.chars().count() > 4000
+        if raw_question.trim().is_empty()
+            || raw_question.chars().count() > 4000
             || source_ids.is_empty()
-            || source_ids.iter().any(|id| id.is_empty() || id.contains('\0'))
+            || source_ids
+                .iter()
+                .any(|id| id.is_empty() || id.contains('\0'))
             || source_ids.iter().collect::<HashSet<_>>().len() != source_ids.len()
         {
             self.stop();
             return Err(TransportError::Uncertain);
         }
-        let result = self.call(3, "ask", json!({
-            "version": 1, "sequence": 3, "op": "ask", "question": masked_question,
-            "source_ids": source_ids, "configured_prompt": configured_prompt
-        }))?;
+        let result = self.call(
+            3,
+            "ask",
+            json!({
+                "version": 1, "sequence": 3, "op": "ask", "question": raw_question,
+                "source_ids": source_ids, "configured_prompt": configured_prompt
+            }),
+        )?;
         if !result.is_object() {
             self.stop();
             return Err(TransportError::Uncertain);
@@ -606,7 +696,10 @@ mod tests {
         assert_eq!(decode(raw, 2, "inventory"), Ok(json!([])));
         assert_eq!(decode(raw, 3, "ask"), Err(TransportError::Uncertain));
         let raw = br#"{"version":1,"sequence":2,"op":"inventory","payload":null,"error":"auth_required"}"#;
-        assert_eq!(decode(raw, 2, "inventory"), Err(TransportError::Provider("auth_required")));
+        assert_eq!(
+            decode(raw, 2, "inventory"),
+            Err(TransportError::Provider("auth_required"))
+        );
     }
 
     #[test]
@@ -617,7 +710,10 @@ mod tests {
             r#"{"version":1,"sequence":2,"sequence":2,"op":"inventory","payload":[],"error":null}"#,
             r#"{"version":1,"sequence":2,"op":"inventory","payload":[],"error":null,"extra":1}"#,
         ] {
-            assert_eq!(decode(raw.as_bytes(), 2, "inventory"), Err(TransportError::Uncertain));
+            assert_eq!(
+                decode(raw.as_bytes(), 2, "inventory"),
+                Err(TransportError::Uncertain)
+            );
         }
     }
     // These use only a local shell stand-in with a cleared environment, never
@@ -625,7 +721,8 @@ mod tests {
     #[cfg(unix)]
     fn fixture(script: &str) -> Command {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", script])
+        command
+            .args(["-c", script])
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -642,12 +739,20 @@ mod tests {
     "#;
 
     #[cfg(unix)]
-    fn fixture_open(command: Command, control: &RequestControl) -> Result<SdkTransport, TransportError> {
+    fn fixture_open(
+        command: Command,
+        control: &RequestControl,
+    ) -> Result<SdkTransport, TransportError> {
         let mut session = SdkTransport::start(command, control)?;
-        if session.call(1, "open", json!({
-            "version": 1, "sequence": 1, "op": "open",
-            "notebook_id": "synthetic", "storage_path": null
-        }))? != Value::Bool(true) {
+        if session.call(
+            1,
+            "open",
+            json!({
+                "version": 1, "sequence": 1, "op": "open",
+                "notebook_id": "synthetic", "storage_path": null
+            }),
+        )? != Value::Bool(true)
+        {
             return Err(TransportError::Uncertain);
         }
         Ok(session)
@@ -708,17 +813,24 @@ mod tests {
                     *'"source_ids":["only"]'*) ;;
                     *) exit 2 ;;
                 esac
+                case "$line" in
+                    *'"question":"  synthetic password = fixture-only 🧪é́\r\nEND ж  "'*) ;;
+                    *) exit 3 ;;
+                esac
                 printf '%s\n' '{"version":1,"sequence":3,"op":"ask","payload":{"answer":"fixture","references":[]},"error":null}'
             "#);
             let mut session = fixture_open(fixture(&script), control)?;
             assert!(SdkTransport::start(fixture("exit 9"), control).is_err());
             assert_eq!(session.inventory()?, json!([{"id":"only","ready":true}]));
-            let result = session.ask("masked fixture", &["only".into()], false)?;
+            let result = session.ask("  synthetic password = fixture-only 🧪é́\r\nEND ж  ", &["only".into()], false)?;
             assert!(session.ask("second", &["only".into()], false).is_err());
             assert!(SdkTransport::start(fixture("exit 9"), control).is_err());
             Ok(result)
         }).unwrap();
-        assert_eq!(result_of(&mut ticket), Ok(json!({"answer":"fixture","references":[]})));
+        assert_eq!(
+            result_of(&mut ticket),
+            Ok(json!({"answer":"fixture","references":[]}))
+        );
         assert_eq!(ticket.child_cleanup(), ChildCleanup::Complete);
     }
 
@@ -736,7 +848,8 @@ mod tests {
             // The child must be reaped even though this worker cannot Drop it.
             let _ = held.recv();
             session.finish()
-        }).unwrap();
+        })
+        .unwrap();
         reached.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(ticket.child_cleanup(), ChildCleanup::Running);
         ticket.cancel();
@@ -753,37 +866,49 @@ mod tests {
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::AtomicU64;
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("memory-sdk-ticket-{}-{}",
-            std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!(
+            "memory-sdk-ticket-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700).create(&root).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
         let _cleanup = Cleanup(root.clone());
         let marker = root.join("ask-received");
         let fixture_marker = marker.clone();
         let mut ticket = RequestTicket::spawn(Duration::from_secs(10), move |control| {
-            let script = format!("{OPEN_AND_INVENTORY}\n{}", r#"
+            let script = format!(
+                "{OPEN_AND_INVENTORY}\n{}",
+                r#"
                 IFS= read -r line || exit 1
                 printf '%s' '{"version":1'
                 printf '%s' "$$" > "$1"
                 IFS= read -r line || exit 1
-            "#);
+            "#
+            );
             let mut command = fixture(&script);
             command.arg("fixture").arg(fixture_marker);
             let mut session = fixture_open(command, control)?;
             session.inventory()?;
             session.ask("masked fixture", &["only".into()], false)
-        }).unwrap();
+        })
+        .unwrap();
         wait_until(|| std::fs::read_to_string(&marker).is_ok_and(|s| !s.is_empty()));
         let pid = std::fs::read_to_string(&marker).unwrap();
         ticket.cancel();
         assert_eq!(ticket.try_result(), Some(Err(TransportError::Uncertain)));
         wait_until(|| ticket.child_cleanup() == ChildCleanup::Complete);
         #[cfg(target_os = "linux")]
-        assert!(!Path::new("/proc").join(pid).exists(), "direct child not reaped");
+        assert!(
+            !Path::new("/proc").join(pid).exists(),
+            "direct child not reaped"
+        );
     }
 
     #[cfg(unix)]
@@ -798,7 +923,8 @@ mod tests {
             ready.send(()).unwrap();
             let _ = held.recv();
             session.finish()
-        }).unwrap();
+        })
+        .unwrap();
         reached.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(result_of(&mut ticket), Err(TransportError::Uncertain));
         wait_until(|| ticket.child_cleanup() == ChildCleanup::Complete);
@@ -817,12 +943,12 @@ mod tests {
             ready.send(()).unwrap();
             let _ = held.recv();
             session.finish()
-        }).unwrap();
+        })
+        .unwrap();
         reached.recv_timeout(Duration::from_secs(5)).unwrap();
         let state = Arc::clone(&ticket.control.0);
         drop(ticket);
         wait_until(|| state.child_state.load(Ordering::Acquire) == REAPED);
         release.send(()).unwrap();
     }
-
 }

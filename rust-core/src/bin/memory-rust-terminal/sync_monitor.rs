@@ -160,14 +160,21 @@ fn filter_progress_fields(data: &mut serde_json::Map<String, Value>) {
 }
 
 pub(super) fn is_live_child(pid: u32, worker: u32) -> bool {
-    let Some(stat) = File::open(format!("/proc/{pid}/stat")).ok().and_then(read_small) else { return false; };
-    let Some((_, fields)) = stat.rsplit_once(')') else { return false; };
+    let Some(stat) = File::open(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(read_small)
+    else {
+        return false;
+    };
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return false;
+    };
     let mut fields = fields.split_ascii_whitespace();
     !matches!(fields.next(), None | Some("Z" | "X"))
         && fields.next().and_then(|field| field.parse().ok()) == Some(worker)
 }
 
-pub(super) fn worker_owns(path: &Path, archive: (u64,u64), pid: u32) -> Option<()> {
+pub(super) fn worker_owns(path: &Path, archive: (u64, u64), pid: u32) -> Option<()> {
     let start = process_start(pid)?;
     let lock_path = companion(path, ".sync.lock");
     let lock = open_regular(&lock_path)?;
@@ -175,7 +182,8 @@ pub(super) fn worker_owns(path: &Path, archive: (u64,u64), pid: u32) -> Option<(
     owns_lock(pid, &lock)?;
     (matches_archive(path, archive)
         && matches_archive(&lock_path, lock_identity)
-        && process_start(pid).as_deref() == Some(start.as_str())).then_some(())
+        && process_start(pid).as_deref() == Some(start.as_str()))
+    .then_some(())
 }
 
 pub(super) fn activity(path: &Path, archive: (u64, u64)) -> Option<Value> {

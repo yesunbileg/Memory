@@ -21,7 +21,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-const POLICY: i64 = 3;
+const POLICY: i64 = crate::outbound_receipts::RAW_POLICY;
 const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
 const BASE: &str = include_str!("../../src/ai_memory/archive-schema-v1.sql");
 const REVISIONS: &str = include_str!("../../src/ai_memory/archive-schema-revisions.sql");
@@ -393,7 +393,7 @@ fn exact(
          WHERE j.id=?1 AND j.segment_id=?2 AND j.revision=?3 AND j.title=?4 AND j.new_source_id=?5
            AND j.stage=?6 AND j.failure_phase IS ?7 AND j.old_source_ids='[]'
            AND j.attempts=0 AND j.next_attempt=0 AND j.error IS NULL
-           AND o.masking_policy=3 AND o.sha256=?8 AND length(o.snapshot) BETWEEN 1 AND ?9
+           AND o.masking_policy=4 AND o.sha256=?8 AND length(o.snapshot) BETWEEN 1 AND ?9
            AND s.state IN ('open','sealed') AND s.content_hash<>''
            AND NOT EXISTS(SELECT 1 FROM main.segment_parents)
            AND NOT EXISTS(SELECT 1 FROM main.legacy_job_snapshots)
@@ -470,7 +470,7 @@ fn linked(tx: &Transaction<'_>, body: &BodyAcknowledgement) -> Option<bool> {
              JOIN main.outbound_revisions o USING(segment_id,revision)
              JOIN main.segments s ON s.id=j.segment_id AND s.revision=j.revision
              WHERE j.id=?1 AND j.segment_id=?2 AND j.revision=?3 AND j.title=?4 AND j.new_source_id=?5
-               AND j.stage='cleanup' AND j.old_source_ids='[]' AND r.masking_policy=3 AND r.remote_state='ready'
+               AND j.stage='cleanup' AND j.old_source_ids='[]' AND r.masking_policy=4 AND r.remote_state='ready'
                AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256 AND r.sha256=?6
                AND s.state IN ('open','sealed') AND s.content_hash<>'')",
         params![body.job_id,body.segment,body.revision,body.title,body.source_id,body.snapshot_sha256],
@@ -828,7 +828,7 @@ fn replacement_exact(
           WHERE j.id=?1 AND j.segment_id=?2 AND j.revision=?3 AND j.title=?4 AND j.new_source_id=?5
             AND j.stage=?6 AND j.failure_phase IS ?7 AND j.old_source_ids=?8
             AND j.attempts=0 AND j.next_attempt=0 AND j.error IS NULL
-            AND o.masking_policy=3 AND o.sha256=?9 AND typeof(o.snapshot)='blob'
+            AND o.masking_policy=4 AND o.sha256=?9 AND typeof(o.snapshot)='blob'
             AND length(o.snapshot) BETWEEN 1 AND ?10
             AND s.state IN ('open','sealed') AND s.content_hash<>''
             AND (SELECT count(*) FROM main.sync_jobs)=2
@@ -931,7 +931,7 @@ fn complete_replacement_in_scope(
         }
         update_one(tx,
             "INSERT INTO main.source_receipts(source_id,segment_id,revision,masking_policy,sha256,verified_at,remote_state)
-             VALUES(?1,?2,?3,3,?4,?5,'ready')",
+             VALUES(?1,?2,?3,4,?4,?5,'ready')",
             params![body.source_id,body.segment,body.revision,body.snapshot_sha256,
                 now().ok_or(CompletionError::Unconfirmed)?])?;
         update_one(
@@ -1081,7 +1081,7 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO outbound_revisions VALUES('SEG-001',1,3,?1,?2)",
+                "INSERT INTO outbound_revisions VALUES('SEG-001',1,4,?1,?2)",
                 params![digest, bytes],
             )
             .unwrap();
@@ -1267,7 +1267,7 @@ mod tests {
             )
             .unwrap();
             f.db.execute(
-                "INSERT INTO outbound_revisions VALUES('SEG-002',1,3,?1,?2)",
+                "INSERT INTO outbound_revisions VALUES('SEG-002',1,4,?1,?2)",
                 params![digest, body],
             )
             .unwrap();
@@ -1279,7 +1279,7 @@ mod tests {
             )
             .unwrap();
             f.db.execute(
-                "INSERT INTO source_receipts VALUES('source-old','SEG-002',1,3,?1,17.125,'ready')",
+                "INSERT INTO source_receipts VALUES('source-old','SEG-002',1,4,?1,17.125,'ready')",
                 [&digest],
             )
             .unwrap();
@@ -1388,19 +1388,19 @@ mod tests {
         for revision in [1, 2] {
             let marker = crate::local_archive_build::receipt(&f.db, "SEG-001", revision).unwrap();
             let raw = format!(
-                "---\nschema: 1\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\nSynthetic revision {revision}\n"
+                "---\nschema: 1\nsegment_id: SEG-001\nmasking_policy: 4\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\nSynthetic revision {revision}\n"
             );
             let sha = format!("{:x}", Sha256::digest(&raw));
             let title = format!("SEG-001-r{revision}-{}.md", &sha[..16]);
             f.db.execute(
-                "INSERT INTO outbound_revisions VALUES('SEG-001',?1,3,?2,?3)",
+                "INSERT INTO outbound_revisions VALUES('SEG-001',?1,4,?2,?3)",
                 params![revision, sha, raw.as_bytes()],
             )
             .unwrap();
             if revision == 1 {
                 f.db.execute("INSERT INTO sync_jobs(id,segment_id,revision,title,stage,new_source_id,prior_source_ids)
                    VALUES(1,'SEG-001',1,?1,'done','old-source','[]')", [title]).unwrap();
-                f.db.execute("INSERT INTO source_receipts VALUES('old-source','SEG-001',1,3,?1,42.125,'ready')", [sha]).unwrap();
+                f.db.execute("INSERT INTO source_receipts VALUES('old-source','SEG-001',1,4,?1,42.125,'ready')", [sha]).unwrap();
                 f.db.execute("INSERT INTO registered_sources VALUES('old-source')", [])
                     .unwrap();
             } else {

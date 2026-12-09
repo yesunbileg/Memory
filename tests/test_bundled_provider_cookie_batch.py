@@ -46,6 +46,7 @@ def _packet(request):
     return b"PCM1" + struct.pack("<I", len(provider)) + provider + _cookie_packet(cookie_tail)
 
 
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_one_child_produces_union_of_provider_cookie_and_other_rules(monkeypatch, tmp_path):
     helper = tmp_path / "memory-rust-sync-clock"
     helper.touch()
@@ -77,6 +78,7 @@ def test_one_child_produces_union_of_provider_cookie_and_other_rules(monkeypatch
 
 
 @pytest.mark.parametrize("bad", ["provider", "cookie", "length", "timeout", "trailer"])
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_malformed_pair_cannot_discard_independent_masks(monkeypatch, tmp_path, bad):
     helper = tmp_path / "memory-rust-sync-clock"
     helper.touch()

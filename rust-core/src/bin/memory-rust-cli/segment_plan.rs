@@ -93,7 +93,9 @@ fn incremental(r: IncrementalRequest) -> Result<Receipt, ()> {
         .refresh_rows
         .iter()
         .enumerate()
-        .filter_map(|(slot, fact)| (fact.dirty || (fact.open && append_to_existing)).then_some(slot))
+        .filter_map(|(slot, fact)| {
+            (fact.dirty || (fact.open && append_to_existing)).then_some(slot)
+        })
         .collect();
     Ok(Receipt::V3 {
         version: 3,

@@ -9,7 +9,8 @@ import sqlite3
 import subprocess
 from contextlib import ExitStack, contextmanager, suppress
 
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
 from .rust_catalog import _BridgeError
 from .rust_sync_attempt_binding import AttemptBinding
 from .rust_sync_finish_cleanup import _MAX_PACKET, _private, _seal_packet, borrow_archive_writer
@@ -182,7 +183,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None, *,
         return not bound or attempt_binding.valid(committed=True)
 
     if (
-        MASKING_POLICY != 3
+        OUTBOUND_POLICY != 4
         or job["stage"] != "pending"
         or job["new_source_id"] is not None
         or job["old_source_ids"] != "[]"
@@ -237,7 +238,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None, *,
             prior_sources=prior_json,
             snapshot_sha256=sha,
             notebook_sha256=notebook,
-            masking_policy=MASKING_POLICY,
+            masking_policy=OUTBOUND_POLICY,
         ),
         separators=(",", ":"),
     ).encode("ascii")
@@ -284,7 +285,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None, *,
                         job["title"],
                         old_json,
                         prior_json,
-                        MASKING_POLICY,
+                        OUTBOUND_POLICY,
                         sha,
                         raw,
                     ),
@@ -382,7 +383,7 @@ def claim_markdown(store, job, raw, sha, old, prior, notebook_id, pool=None, *,
                             prior_json,
                             failure,
                             "finalize_uncertain" if failure is not None else None,
-                            MASKING_POLICY,
+                            OUTBOUND_POLICY,
                             sha,
                             raw,
                         ),

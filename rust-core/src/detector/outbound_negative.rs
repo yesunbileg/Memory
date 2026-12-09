@@ -62,7 +62,7 @@ pub fn policy_sources_match(privacy: &[u8], worker: &[u8]) -> bool {
         && format!("{:x}", Sha256::digest(worker)) == WORKER_SHA256
 }
 
-fn audited_policy() -> bool {
+pub(crate) fn audited_policy() -> bool {
     // Coupled to the complete portable oracle, not just its detector grammar
     // fingerprint: changing either source requires a new audit of this subset.
     static EXACT: OnceLock<bool> = OnceLock::new();
@@ -162,7 +162,19 @@ pub(crate) fn clear_field(text: &str) -> bool {
         && negative(text)
 }
 
+// The same audited non-entropy exclusions, with the entropy family left to
+// its exact bounded scanner. This is a scope proof, not a clean verdict.
+pub(crate) fn non_entropy_field(text: &str) -> bool {
+    !text.contains(['`', '"', '\'', '[', ']'])
+        && !text.split('\n').any(|line| line.starts_with([' ', '\t']))
+        && negative_impl(text, false)
+}
+
 fn negative(text: &str) -> bool {
+    negative_impl(text, true)
+}
+
+fn negative_impl(text: &str, check_entropy: bool) -> bool {
     if text.len() > MAX_BYTES
         || !audited_policy()
         || text.chars().any(|ch| !scalar(ch))
@@ -202,6 +214,9 @@ fn negative(text: &str) -> bool {
         }
     }
 
+    if !check_entropy {
+        return true;
+    }
     // Conservative superset of actual Python entropy hits. Scan maximal
     // ASCII token runs, including underscores. Never guess entropy, path
     // exemptions or rounding. Exact hex/hyphen-only runs are excluded by

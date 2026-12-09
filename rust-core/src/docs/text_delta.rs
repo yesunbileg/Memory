@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 #[path = "../bin/memory-rust-docs/mark_ranges.rs"]
 mod mark_ranges;
 
-use mark_ranges::is_mark;
 pub use mark_ranges::UNICODE_VERSION as MARK_UNICODE_VERSION;
+use mark_ranges::is_mark;
 
 pub const DOCS_LIMIT: usize = 1_000_000;
 pub const INDEX_RECEIPT_PREFIX: &str = "Memory publication receipt ";

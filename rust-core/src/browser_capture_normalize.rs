@@ -321,11 +321,11 @@ fn canonical_dot_projection(raw: &Value) -> bool {
         })
 }
 
-// A second parser for the narrower no-Python write route. Unlike the
-// compatibility parser, this normal serde DTO rejects duplicate named
-// fields and does not accept any unknown or role/privacy-bearing extension.
+// A second parser for the narrower no-Python write route. It rejects
+// duplicate named fields and unknown conversation/message extensions.
+// The Python ingest contract ignores additional top-level envelope fields;
+// they cannot influence account selection or visible message projection.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 #[allow(dead_code)] // These types are checked by serde, not read afterwards.
 struct DirectDotPacket {
     source: String,
@@ -389,7 +389,6 @@ pub fn normalize_direct_dot_capture(body: &[u8]) -> Option<Vec<Value>> {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct DirectChatGptPacket {
     source: String,
@@ -422,6 +421,7 @@ struct DirectChatGptMessage {
     created_at: Option<i64>,
     model: Option<String>,
     metadata: DirectChatGptMessageMetadata,
+    #[serde(default, deserialize_with = "null_or_empty_parts")]
     parts: Vec<DirectVisiblePart>,
 }
 
@@ -446,6 +446,15 @@ enum DirectVisiblePart {
         text: String,
         visibility: String,
     },
+}
+
+// JSON null and a missing parts field both select the legacy content string.
+fn null_or_empty_parts<'de, D>(deserializer: D) -> Result<Vec<DirectVisiblePart>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <Option<Vec<DirectVisiblePart>> as serde::Deserialize>::deserialize(deserializer)
+        .map(Option::unwrap_or_default)
 }
 
 fn stable_ascii_id(value: &str) -> bool {
@@ -481,7 +490,11 @@ fn chatgpt_workspace_source(source: &str, account: &str) -> bool {
 // two in a source message. Unknown or richer projections keep compatibility.
 fn canonical_chatgpt_parts(message: &DirectChatGptMessage) -> bool {
     use DirectVisiblePart::{Text, Thinking};
-    if message.parts.is_empty() || message.parts.len() > MAX_PARTS_PER_MESSAGE {
+    if message.parts.is_empty() {
+        // Python normalizes the content field when no parts are present.
+        return !message.content.is_empty();
+    }
+    if message.parts.len() > MAX_PARTS_PER_MESSAGE {
         return false;
     }
     if matches!(message.parts.first(), Some(Thinking { .. })) {
@@ -569,7 +582,6 @@ pub fn normalize_direct_chatgpt_capture(body: &[u8]) -> Option<Vec<Value>> {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct DirectClaudePacket {
     source: String,
@@ -611,6 +623,7 @@ struct DirectClaudeMessage {
     created_at: Option<i64>,
     model: Option<String>,
     metadata: DirectDotMessageMetadata,
+    #[serde(default, deserialize_with = "null_or_empty_parts")]
     parts: Vec<DirectVisiblePart>,
 }
 
@@ -663,16 +676,17 @@ pub fn normalize_direct_claude_capture(body: &[u8]) -> Option<Vec<Value>> {
             if !matches!(message.role.as_str(), "user" | "assistant")
                 || !stable_ascii_id(&message.metadata.id)
                 || !source_ids.insert(message.metadata.id.as_str())
-                || message.parts.is_empty()
+                || (message.parts.is_empty() && message.content.is_empty())
                 || message.parts.len() > MAX_PARTS_PER_MESSAGE
-                || !message.content.bytes().eq(message
-                    .parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        Text { text, .. } => Some(text.as_str()),
-                        Thinking { .. } => None,
-                    })
-                    .flat_map(str::bytes))
+                || (!message.parts.is_empty()
+                    && !message.content.bytes().eq(message
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            Text { text, .. } => Some(text.as_str()),
+                            Thinking { .. } => None,
+                        })
+                        .flat_map(str::bytes)))
             {
                 return None;
             }
@@ -707,7 +721,6 @@ pub fn normalize_direct_claude_capture(body: &[u8]) -> Option<Vec<Value>> {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DirectGeminiPacket {
     source: String,
     adapter: String,
@@ -746,6 +759,7 @@ struct DirectGeminiMessage {
     created_at: Option<i64>,
     model: Option<String>,
     metadata: DirectChatGptMessageMetadata,
+    #[serde(default, deserialize_with = "null_or_empty_parts")]
     parts: Vec<DirectVisiblePart>,
 }
 
@@ -795,7 +809,7 @@ impl OrdinaryGeminiCapture {
 pub fn normalize_direct_gemini_capture(body: &[u8]) -> Option<OrdinaryGeminiCapture> {
     let shape: DirectGeminiPacket = serde_json::from_slice(body).ok()?;
     let account = &shape.conversations.first()?.metadata.account_id;
-    if shape.adapter != "gemini"
+    if !matches!(shape.adapter.as_str(), "gemini" | "gemini-web")
         || shape.source != "gemini-web"
         || shape.conversations.len() > MAX_RECORDS
         || shape.archive_instance_id.len() != 32
@@ -834,8 +848,13 @@ pub fn normalize_direct_gemini_capture(body: &[u8]) -> Option<OrdinaryGeminiCapt
                         .is_ok_and(|n| (1..=9_007_199_254_740_991).contains(&n))
             });
             replay_only |= positional;
-            let [DirectVisiblePart::Text { id, text }] = message.parts.as_slice() else {
-                return None;
+            let visible_text = match message.parts.as_slice() {
+                [DirectVisiblePart::Text { id, text }] => {
+                    canonical_part_id(id) && !text.is_empty() && *text == message.content
+                }
+                // Never broaden first-write admission for positional IDs.
+                [] if !positional => !message.content.is_empty(),
+                _ => false,
             };
             if !matches!(role, "user" | "assistant")
                 || message.role != role
@@ -844,9 +863,7 @@ pub fn normalize_direct_gemini_capture(body: &[u8]) -> Option<OrdinaryGeminiCapt
                 || message.model.is_some()
                 || message.metadata.kind.is_some()
                 || !messages.insert(&message.metadata.id)
-                || !canonical_part_id(id)
-                || text.is_empty()
-                || *text != message.content
+                || !visible_text
             {
                 return None;
             }
@@ -872,7 +889,7 @@ fn complete_paired_positions(record: &DirectGeminiConversation) -> bool {
     // a completeness bit. Restrict first writes to this unambiguous paired
     // projection and never use it to reconcile existing archived positions.
     record.updated_at.is_some_and(|ms| ms > 0)
-        && record.messages.len().is_multiple_of(2)
+        && record.messages.len() % 2 == 0
         && record.messages.iter().enumerate().all(|(index, message)| {
             let role = if index % 2 == 0 { "user" } else { "assistant" };
             message.metadata.id == format!("record:{}:{role}", index / 2 + 1)
@@ -885,12 +902,19 @@ pub fn normalize_basic_capture(packet: &Value) -> Option<Vec<Value>> {
     normalize_capture_scoped(packet, false)
 }
 
+/// Isolated service receives normalized rows and independently enforces its
+/// own writer admission. Unlike the ordinary writer it accepts both Gemini
+/// adapter aliases and legacy account keys without fabricating principals.
+pub fn normalize_isolated_capture(packet: &Value) -> Option<Vec<Value>> {
+    normalize_capture_scoped(packet, true)
+}
+
 fn normalize_capture_scoped(packet: &Value, direct_gemini: bool) -> Option<Vec<Value>> {
     let adapter = packet.get("adapter")?.as_str()?;
     let platform = match adapter {
         "chatgpt-web" | "dot-web" => "chatgpt",
         "claude-web" => "claude",
-        "gemini" if direct_gemini => "gemini",
+        "gemini" | "gemini-web" if direct_gemini => "gemini",
         _ => return None,
     };
     let source = packet.get("source")?.as_str()?;

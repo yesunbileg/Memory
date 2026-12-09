@@ -242,7 +242,11 @@ pub(super) fn paste_normal_line(input: &mut impl Read) -> io::Result<Option<Stri
     paste_fragment(input, true, 16_000)
 }
 
-fn paste_fragment(input: &mut impl Read, first_only: bool, limit: usize) -> io::Result<Option<String>> {
+fn paste_fragment(
+    input: &mut impl Read,
+    first_only: bool,
+    limit: usize,
+) -> io::Result<Option<String>> {
     const END: &[u8] = b"\x1b[201~";
     let mut bytes = Vec::new();
     let mut matched = 0;
@@ -545,7 +549,13 @@ impl Mode {
     }
 }
 
-fn paint(mut out: &mut impl Write, input: &Request, search: &Search, geo: Geometry, mode: Mode) -> io::Result<()> {
+fn paint(
+    mut out: &mut impl Write,
+    input: &Request,
+    search: &Search,
+    geo: Geometry,
+    mode: Mode,
+) -> io::Result<()> {
     let edge = "-".repeat(geo.width - 2);
     write!(
         out,
@@ -641,7 +651,12 @@ pub fn run(request_fd: &str, choice_fd: &str, mode: Mode) -> Result<(), &'static
     let _screen = Terminal::enter()?;
     let _mouse = Mouse::enable().map_err(|_| "archive_picker_output_unavailable")?;
     let _paste = BracketPaste::enable().map_err(|_| "archive_picker_output_unavailable")?;
-    let selected = select(&input, mode, &mut io::stdin().lock(), &mut io::stdout().lock())?;
+    let selected = select(
+        &input,
+        mode,
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+    )?;
     let reply = serde_json::to_vec(&Response {
         version: 1,
         selected,
@@ -717,7 +732,8 @@ fn select(
     let selected = loop {
         search.scroll(geo.count);
         if dirty {
-            paint(out, input, &search, geo, mode).map_err(|_| "archive_picker_output_unavailable")?;
+            paint(out, input, &search, geo, mode)
+                .map_err(|_| "archive_picker_output_unavailable")?;
         }
         let key = read_key(stdin).map_err(|_| "archive_picker_input_unavailable")?;
         match key {

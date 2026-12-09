@@ -49,17 +49,28 @@ fn transition(
     input: &Request,
     checkpoint_only: bool,
     adopted_notebook: Option<&str>,
-    scoped: Option<(&mut Connection, &mut dyn FnMut(&Transaction<'_>) -> Option<bool>)>,
+    scoped: Option<(
+        &mut Connection,
+        &mut dyn FnMut(&Transaction<'_>) -> Option<bool>,
+    )>,
 ) -> Option<&'static str> {
     let observed = f64::from_bits(input.observed_bits);
     let deadline = f64::from_bits(input.retry_bits);
     if !matches!(
-        (input.version, input.resume.is_some(), input.binding.is_some(), adopted_notebook),
+        (
+            input.version,
+            input.resume.is_some(),
+            input.binding.is_some(),
+            adopted_notebook
+        ),
         (1, false, false, _) | (2, true, false, None) | (3 | 4, false, true, None)
-    )
-        || (input.resume.is_some() && (checkpoint_only || adopted_notebook.is_some()
-            || input.masking_policy != 3 || input.old_sources != "[]"
-            || input.mapped_source.is_some() || input.prior_sources.is_none()))
+    ) || (input.resume.is_some()
+        && (checkpoint_only
+            || adopted_notebook.is_some()
+            || !known_policy(input.masking_policy)
+            || input.old_sources != "[]"
+            || input.mapped_source.is_some()
+            || input.prior_sources.is_none()))
         || input.job_id < 1
         || input.revision < 1
         || !known_policy(input.masking_policy)
@@ -71,16 +82,17 @@ fn transition(
         || !observed.is_finite()
         || observed < 0.0
         || input.mapped_source.is_some() != input.mapped_revision.is_some()
-        || (input.resume.is_none() && !matches!(
-            (
-                input.status.as_str(),
-                input.failure_phase.as_deref(),
-                checkpoint_only
-            ),
-            ("ready", None, false)
-                | ("processing", Some("finalize_uncertain"), false)
-                | ("processing", Some("readiness"), true)
-        ))
+        || (input.resume.is_none()
+            && !matches!(
+                (
+                    input.status.as_str(),
+                    input.failure_phase.as_deref(),
+                    checkpoint_only
+                ),
+                ("ready", None, false)
+                    | ("processing", Some("finalize_uncertain"), false)
+                    | ("processing", Some("readiness"), true)
+            ))
         || (input.version == 4) != scoped.is_some()
     {
         return None;
@@ -120,12 +132,14 @@ fn transition(
                 }
             }
         }
-        let tagged: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.checkpoints
+        let tagged: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.checkpoints
               WHERE key='markdown-attempt-binding:'||?1)",
-            [input.job_id],
-            |r| r.get(0),
-        ).ok()?;
+                [input.job_id],
+                |r| r.get(0),
+            )
+            .ok()?;
         if tagged != input.resume.is_some() {
             return Some(false);
         }
@@ -269,21 +283,22 @@ fn transition(
 
 pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
     let mut input: Request = read_request(fd, "/memfd:memory-link-ready (deleted)")?;
-    let status =
-        if input.resume.is_none() && input.status == "processing"
-            && input.failure_phase.as_deref() == Some("readiness") {
-            match transition(&input, true, None, None)? {
-                "committed" => {
-                    input.status = "ready".to_owned();
-                    input.failure_phase = None;
-                    input.error = None;
-                    transition(&input, false, None, None)?
-                }
-                conflict => conflict,
+    let status = if input.resume.is_none()
+        && input.status == "processing"
+        && input.failure_phase.as_deref() == Some("readiness")
+    {
+        match transition(&input, true, None, None)? {
+            "committed" => {
+                input.status = "ready".to_owned();
+                input.failure_phase = None;
+                input.error = None;
+                transition(&input, false, None, None)?
             }
-        } else {
-            transition(&input, false, None, None)?
-        };
+            conflict => conflict,
+        }
+    } else {
+        transition(&input, false, None, None)?
+    };
     writeln!(output, "{{\"status\":\"{status}\",\"version\":1}}").ok()?;
     output.flush().ok()
 }
@@ -297,16 +312,22 @@ pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()>
     let mut db = open_scoped_owner(&input.archive, input.device, input.inode)?;
     let mut start = None;
     let current = |tx: &Transaction<'_>| {
-        tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0)).ok()
+        tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+            .ok()
     };
-    let checkpoint = input.status == "processing"
-        && input.failure_phase.as_deref() == Some("readiness");
-    let first = transition(&input, checkpoint, None, Some((&mut db, &mut |tx| {
-        start = Some(current(tx)?);
-        out.write_all(b"P").ok()?;
-        out.flush().ok()?;
-        Some(gate.recv_timeout(Duration::from_secs(1)).ok()? == b'C')
-    })))?;
+    let checkpoint =
+        input.status == "processing" && input.failure_phase.as_deref() == Some("readiness");
+    let first = transition(
+        &input,
+        checkpoint,
+        None,
+        Some((&mut db, &mut |tx| {
+            start = Some(current(tx)?);
+            out.write_all(b"P").ok()?;
+            out.flush().ok()?;
+            Some(gate.recv_timeout(Duration::from_secs(1)).ok()? == b'C')
+        })),
+    )?;
     if first != "committed" {
         return None;
     }
@@ -316,9 +337,12 @@ pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()>
         input.status = "ready".to_owned();
         input.failure_phase = None;
         input.error = None;
-        let status = transition(&input, false, None, Some((&mut db, &mut |tx| {
-            Some(Some(current(tx)?) == start)
-        })))?;
+        let status = transition(
+            &input,
+            false,
+            None,
+            Some((&mut db, &mut |tx| Some(Some(current(tx)?) == start))),
+        )?;
         if status != "committed" {
             return None;
         }
@@ -328,7 +352,9 @@ pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()>
     if gate.recv_timeout(Duration::from_secs(1)).ok()? != b'F' {
         return None;
     }
-    let generation: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0)).ok()?;
+    let generation: i64 = db
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .ok()?;
     if start != Some(generation) {
         return None;
     }
@@ -345,7 +371,9 @@ pub(super) fn adopt_followup(
     notebook_sha: &str,
 ) -> Option<&'static str> {
     let input: Request = read_request(fd, "/memfd:memory-link-ready (deleted)")?;
-    if input.version != 1 || input.resume.is_some() || input.archive != archive
+    if input.version != 1
+        || input.resume.is_some()
+        || input.archive != archive
         || (input.device, input.inode) != identity
         || input.job_id != job_id
         || input.source != source

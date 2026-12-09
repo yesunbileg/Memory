@@ -179,7 +179,7 @@ fn verify_reply(stdout: &[u8], descriptor: &Path, browser: &str, operation: Oper
     }
 }
 
-pub(super) fn try_run(argv: &[OsString], shim: &Path, helper: &Path, uid: u32) -> Option<ExitCode> {
+pub(super) fn try_run(argv: &[OsString], helper: &Path, uid: u32) -> Option<ExitCode> {
     let Args {
         archive,
         profile,
@@ -196,7 +196,11 @@ pub(super) fn try_run(argv: &[OsString], shim: &Path, helper: &Path, uid: u32) -
     {
         return None;
     }
-    let python = wheel_python(shim, uid)?;
+    // Old registration wire slot is inert, including on launcher refusal.
+    let inert = Path::new("/usr/bin/false");
+    if !super::trusted_mcp_elf(inert, uid) {
+        return None;
+    }
     let archive = archive
         .unwrap_or_else(|| {
             env::var_os("AI_MEMORY_DB")
@@ -286,7 +290,7 @@ pub(super) fn try_run(argv: &[OsString], shim: &Path, helper: &Path, uid: u32) -
         .arg(operation.wire())
         .arg(helper)
         .arg(digest)
-        .arg(python)
+        .arg(inert)
         .arg(archive)
         .arg(&extension)
         .arg(&browser)

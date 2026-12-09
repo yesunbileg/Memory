@@ -28,7 +28,7 @@ DISCORDAPP = "https://discordapp.com/api/webhooks/45/a"
 PATTERN = privacy.PATTERNS["webhook"]
 
 
-def _request(text, **changes):
+def _request(text, /, **changes):
     packet = {
         "version": 7,
         "operation": "policy3_webhook_spans",

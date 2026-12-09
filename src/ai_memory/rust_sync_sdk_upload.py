@@ -13,6 +13,7 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
+from ._sealed_memfd import create_sealable_memfd
 from .notebook import NotebookLMAdapter
 
 _MAX_LINE = 8192
@@ -96,6 +97,10 @@ def _request(stream, resident=None, initial=None):
     return frame
 
 
+def _create_sealable_memfd():
+    return create_sealable_memfd("ai-memory-approved-upload")
+
+
 def _snapshot(stream, fd, size, sha256):
     digest = hashlib.sha256()
     remaining = size
@@ -110,6 +115,8 @@ def _snapshot(stream, fd, size, sha256):
     if digest.hexdigest() != sha256:
         raise ValueError("snapshot digest mismatch")
     fcntl.fcntl(fd, getattr(fcntl, 'F_ADD_SEALS', 1033), _SEALS)
+    if fcntl.fcntl(fd, getattr(fcntl, 'F_GET_SEALS', 1034)) & _SEALS != _SEALS:
+        raise OSError("snapshot seals incomplete")
     os.lseek(fd, 0, os.SEEK_SET)
 
 
@@ -141,9 +148,10 @@ async def _exchange(stream, output, adapter_factory=NotebookLMAdapter, *, reside
         # registration callback returns to start the upload until then.
         granted = True
 
-    fd = os.memfd_create("ai-memory-approved-upload", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    fd = None
     adapter = None
     try:
+        fd = _create_sealable_memfd()
         _snapshot(stream, fd, request["size"], request["sha256"])
         storage = request["storage_path"]
         adapter = resident_adapter
@@ -167,7 +175,8 @@ async def _exchange(stream, output, adapter_factory=NotebookLMAdapter, *, reside
         if adapter is not None and resident is None:
             with suppress(Exception):
                 await adapter.close()
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _write_inventory(output, kind, request_id, sources, *, source_id=None):

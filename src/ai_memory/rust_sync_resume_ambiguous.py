@@ -7,7 +7,7 @@ integration notes for the internal read-only capability interface.
 """
 import json
 
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .privacy import snapshot_sha256
 from .rust_catalog import _invalid_constant, _unique_keys
 from .rust_sync_finish_cleanup import borrow_archive_writer
 from .rust_sync_link_ready import link_ready_source
@@ -39,7 +39,7 @@ def _session_identity(session):
 
 def _capture(store, job):
     db = store.connection
-    if db.in_transaction or MASKING_POLICY != 3 or job["old_source_ids"] != "[]":
+    if db.in_transaction or job["old_source_ids"] != "[]":
         return None
     if not _id(job["new_source_id"]) or job["prior_source_ids"] is None:
         return None
@@ -47,15 +47,15 @@ def _capture(store, job):
     if row is None or dict(row) != job:
         return None
     snap = db.execute(
-        """SELECT o.snapshot,o.sha256 FROM outbound_revisions o JOIN segments s
+        """SELECT o.snapshot,o.sha256,o.masking_policy FROM outbound_revisions o JOIN segments s
                ON s.id=o.segment_id AND s.revision=o.revision
-           WHERE o.segment_id=? AND o.revision=? AND o.masking_policy=3
+           WHERE o.segment_id=? AND o.revision=? AND o.masking_policy IN (3,4)
              AND s.state IN ('open','sealed') AND s.content_hash<>''""",
         (job["segment_id"], job["revision"]),
     ).fetchone()
     if snap is None or type(snap[0]) is not bytes or not snap[0]:
         return None
-    raw, sha = snap
+    raw, sha, policy = snap
     if snapshot_sha256(raw) != sha or job["title"] != f'{job["segment_id"]}-r{job["revision"]}-{sha[:16]}.md':
         return None
     raw.decode("utf-8")
@@ -68,11 +68,11 @@ def _capture(store, job):
         if found is None or not isinstance(found[0], str) or len(found[0]) > 8192:
             return None
         settings[key] = found[0]
-    return raw, sha, marker[0], settings
+    return raw, sha, marker[0], settings, policy
 
 
 def _binding(capture, job, identity):
-    _, sha, marker_raw, settings = capture
+    _, sha, marker_raw, settings, policy = capture
     if identity is None:
         return None
     instance = _json(settings["archive_instance_id"])
@@ -83,7 +83,7 @@ def _binding(capture, job, identity):
         return None
     expected = dict(version=1, archive_instance=instance, job_id=job["id"],
         segment=job["segment_id"], revision=job["revision"], title=job["title"],
-        masking_policy=3, snapshot_sha256=sha, issuer=identity["issuer"],
+        masking_policy=policy, snapshot_sha256=sha, issuer=identity["issuer"],
         account_subject=identity["subject"], notebook_id=identity["notebook"])
     if type(marker) is not dict or marker != expected or any(type(marker[k]) is not int for k in ("version", "job_id", "revision", "masking_policy")):
         return None
@@ -106,7 +106,7 @@ async def resume_known_source(store, job, session_scope, *, adopted):
         capture = _capture(store, job)
         if capture is None:
             return False
-        raw, sha, _, _ = capture
+        raw, sha, _, _, _ = capture
         # The context manager must borrow the existing proved session, not
         # authenticate a new account or release/reacquire the archive lock.
         async with session_scope() as session:

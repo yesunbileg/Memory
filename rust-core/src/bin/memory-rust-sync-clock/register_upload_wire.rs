@@ -51,13 +51,18 @@ pub(super) fn valid_id(id: &str) -> bool {
         && bytes.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-fn register(input: &Request, notebook_sha: Option<&str>,
-    attempt_binding: Option<&super::claim_markdown_wire::AttemptBinding>) -> Option<&'static str> {
+fn register(
+    input: &Request,
+    notebook_sha: Option<&str>,
+    attempt_binding: Option<&super::claim_markdown_wire::AttemptBinding>,
+) -> Option<&'static str> {
     register_with(None, input, notebook_sha, attempt_binding, |_| Some(true))
 }
 
 fn register_with(
-    database: Option<&mut Connection>, input: &Request, notebook_sha: Option<&str>,
+    database: Option<&mut Connection>,
+    input: &Request,
+    notebook_sha: Option<&str>,
     attempt_binding: Option<&super::claim_markdown_wire::AttemptBinding>,
     verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
 ) -> Option<&'static str> {
@@ -87,13 +92,25 @@ fn register_with(
         return None;
     }
     let mutate = |tx: &Transaction<'_>| {
-        if !verify(tx)? { return Some(false); }
+        if !verify(tx)? {
+            return Some(false);
+        }
         let bound = match attempt_binding {
-            Some(binding) => binding.matches_claim(input.job_id, &input.segment, input.revision,
-                &input.title, &input.snapshot_sha256)? && binding.current(tx, input.job_id, true)?,
+            Some(binding) => {
+                binding.matches_claim(
+                    input.job_id,
+                    &input.segment,
+                    input.revision,
+                    &input.title,
+                    &input.snapshot_sha256,
+                    input.masking_policy,
+                )? && binding.current(tx, input.job_id, true)?
+            }
             None => super::claim_markdown_wire::unbound(tx, input.job_id)?,
         };
-        if !bound { return Some(false); }
+        if !bound {
+            return Some(false);
+        }
         if let Some(expected) = notebook_sha {
             let current = super::claim_markdown_wire::notebook_digest(tx)?;
             if current != expected
@@ -191,9 +208,9 @@ fn register_with(
         Some(true)
     };
     match database {
-        Some(database) => scoped_owner_transaction(
-            database, &input.archive, input.device, input.inode, mutate,
-        ),
+        Some(database) => {
+            scoped_owner_transaction(database, &input.archive, input.device, input.inode, mutate)
+        }
         None => owner_transaction(&input.archive, input.device, input.inode, mutate),
     }
 }
@@ -206,25 +223,31 @@ pub(super) fn register_first_claim(
     source: &str,
     verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
 ) -> Option<&'static str> {
-    register_with(Some(database), &Request {
-        version: 1,
-        archive: claim.archive.clone(),
-        device: claim.device,
-        inode: claim.inode,
-        job_id: claim.job_id,
-        segment: claim.segment.clone(),
-        revision: claim.revision,
-        title: claim.title.clone(),
-        submitted_name: claim.title.clone(),
-        source: source.into(),
-        old_sources: claim.old_sources.clone(),
-        prior_sources: claim.prior_sources.clone(),
-        snapshot_sha256: claim.snapshot_sha256.clone(),
-        masking_policy: claim.masking_policy,
-        attempts: 0,
-        retry_bits: 0f64.to_bits(),
-        error: None,
-    }, Some(&claim.notebook_sha256), None, verify)
+    register_with(
+        Some(database),
+        &Request {
+            version: 1,
+            archive: claim.archive.clone(),
+            device: claim.device,
+            inode: claim.inode,
+            job_id: claim.job_id,
+            segment: claim.segment.clone(),
+            revision: claim.revision,
+            title: claim.title.clone(),
+            submitted_name: claim.title.clone(),
+            source: source.into(),
+            old_sources: claim.old_sources.clone(),
+            prior_sources: claim.prior_sources.clone(),
+            snapshot_sha256: claim.snapshot_sha256.clone(),
+            masking_policy: claim.masking_policy,
+            attempts: 0,
+            retry_bits: 0f64.to_bits(),
+            error: None,
+        },
+        Some(&claim.notebook_sha256),
+        None,
+        verify,
+    )
 }
 
 pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {

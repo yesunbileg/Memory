@@ -30,3 +30,25 @@ def isolate_mask_helpers(monkeypatch):
         module = getattr(privacy, name)
         if hasattr(module, "bundled_helper"):
             monkeypatch.setattr(module, "bundled_helper", lambda _name: None)
+
+
+@pytest.fixture
+def qualified_local_mask_protocol(monkeypatch):
+    """Exercise fake native packets under their pinned CPython 3.12 route.
+
+    Only module-local runtime qualification is simulated; the real Unicode
+    oracle, packet validation, local masking, and unsupported-runtime fallback
+    remain independent. No production interpreter or outbound path is changed.
+    """
+    from ai_memory import rust_cookie_guard, rust_provider_url, rust_yaml_guard
+
+    class QualifiedRuntime:
+        def __init__(self, original):
+            self._original = original
+            self.version_info = (3, 12, 0, "final", 0)
+
+        def __getattr__(self, name):
+            return getattr(self._original, name)
+
+    for module in (rust_cookie_guard, rust_provider_url, rust_yaml_guard):
+        monkeypatch.setattr(module, "sys", QualifiedRuntime(module.sys))

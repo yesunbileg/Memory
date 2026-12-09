@@ -3,8 +3,13 @@
 use super::{MAX_JSON_BYTES, project_value};
 use crate::CatalogResult;
 use rusqlite::Transaction;
-use serde_json::Value;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor},
+};
+use serde_json::{Value, value::RawValue};
 use std::io::{self, Write};
+use std::{collections::BTreeMap, fmt};
 
 const TOO_LARGE: &str = "show_too_large";
 const UNSUPPORTED: &str = "unsupported_show_layout";
@@ -27,33 +32,41 @@ impl Write for Output {
 
 #[derive(Clone, Copy)]
 enum Layout<'a> {
-    Chat(&'a [String], &'a [String]),
+    Chat(&'a [String], &'a [String], &'a str, &'a [String]),
     Message(&'a [String]),
-    Alternate,
-    AlternateMessage,
     Plain,
 }
 
-const ALTERNATE_FIELDS: &[&str] = &[
-    "title",
-    "project",
-    "created_at",
-    "updated_at",
-    "source_url",
-    "models",
-    "messages",
-];
+// serde_json::Value sorts object keys in this crate. Stored JSON must instead
+// retain the original Python insertion order, including nested objects and
+// the last value of a duplicate key in its original position.
+struct OrderedObject<'a>(Vec<(String, &'a RawValue)>);
 
-const ALTERNATE_MESSAGE_FIELDS: &[&str] = &[
-    "native_id",
-    "sequence",
-    "role",
-    "kind",
-    "text",
-    "timestamp",
-    "updated_at",
-    "model",
-];
+impl<'de> Deserialize<'de> for OrderedObject<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor;
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = OrderedObject<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a stored JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Vec::<(String, &'de RawValue)>::new();
+                let mut positions = BTreeMap::<String, usize>::new();
+                while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                    if let Some(&index) = positions.get(&key) {
+                        fields[index].1 = value;
+                    } else {
+                        positions.insert(key.clone(), fields.len());
+                        fields.push((key, value));
+                    }
+                }
+                Ok(OrderedObject(fields))
+            }
+        }
+        d.deserialize_map(ObjectVisitor)
+    }
+}
 
 fn append(out: &mut Output, value: &[u8]) -> CatalogResult<()> {
     out.write_all(value).map_err(|_| TOO_LARGE)
@@ -88,42 +101,66 @@ fn key(out: &mut Output, name: &str) -> CatalogResult<()> {
 
 fn child_layout<'a>(layout: Layout<'a>, name: &str) -> Layout<'a> {
     match (layout, name) {
-        (Layout::Chat(_, messages), "messages") => Layout::Message(messages),
-        (Layout::Chat(_, _), "snapshot_conflicts") => Layout::Alternate,
-        (Layout::Alternate, "messages") => Layout::AlternateMessage,
+        (Layout::Chat(_, messages, _, _), "messages") => Layout::Message(messages),
         _ => Layout::Plain,
     }
 }
 
-enum Names<'a> {
-    Columns(&'a [String]),
-    Generated(&'static [&'static str]),
+fn pretty_stored(out: &mut Output, source: &str, depth: usize) -> CatalogResult<()> {
+    let raw: &RawValue = serde_json::from_str(source).map_err(|_| UNSUPPORTED)?;
+    pretty_raw(out, raw, depth)
 }
 
-impl Names<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Columns(names) => names.len(),
-            Self::Generated(names) => names.len(),
-        }
+fn pretty_raw(out: &mut Output, raw: &RawValue, depth: usize) -> CatalogResult<()> {
+    if depth > 16 {
+        return Err(UNSUPPORTED);
     }
-
-    fn at(&self, index: usize) -> &str {
-        match self {
-            Self::Columns(names) => &names[index],
-            Self::Generated(names) => names[index],
+    match raw.get().as_bytes().first() {
+        Some(b'{') => {
+            let OrderedObject(fields) = serde_json::from_str(raw.get()).map_err(|_| UNSUPPORTED)?;
+            append(out, b"{")?;
+            for (i, (name, value)) in fields.iter().enumerate() {
+                piece(out, depth + 1, i)?;
+                key(out, name)?;
+                pretty_raw(out, value, depth + 1)?;
+            }
+            if !fields.is_empty() {
+                append(out, b"\n")?;
+                indent(out, depth)?;
+            }
+            append(out, b"}")
         }
+        Some(b'[') => {
+            let items: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(|_| UNSUPPORTED)?;
+            append(out, b"[")?;
+            for (i, value) in items.iter().enumerate() {
+                piece(out, depth + 1, i)?;
+                pretty_raw(out, value, depth + 1)?;
+            }
+            if !items.is_empty() {
+                append(out, b"\n")?;
+                indent(out, depth)?;
+            }
+            append(out, b"]")
+        }
+        _ => scalar(
+            out,
+            &serde_json::from_str(raw.get()).map_err(|_| UNSUPPORTED)?,
+        ),
     }
 }
 
-fn ordered_names(layout: Layout<'_>) -> CatalogResult<Names<'_>> {
-    match layout {
-        Layout::Chat(conversation, _) => Ok(Names::Columns(conversation)),
-        Layout::Message(names) => Ok(Names::Columns(names)),
-        Layout::Alternate => Ok(Names::Generated(ALTERNATE_FIELDS)),
-        Layout::AlternateMessage => Ok(Names::Generated(ALTERNATE_MESSAGE_FIELDS)),
-        Layout::Plain => Err(UNSUPPORTED),
+fn pretty_conflicts(out: &mut Output, conflicts: &[String], depth: usize) -> CatalogResult<()> {
+    append(out, b"[")?;
+    for (i, source) in conflicts.iter().enumerate() {
+        piece(out, depth + 1, i)?;
+        pretty_stored(out, source, depth + 1)?;
     }
+    if !conflicts.is_empty() {
+        append(out, b"\n")?;
+        indent(out, depth)?;
+    }
+    append(out, b"]")
 }
 
 fn pretty(out: &mut Output, value: &Value, layout: Layout<'_>, depth: usize) -> CatalogResult<()> {
@@ -142,14 +179,25 @@ fn pretty(out: &mut Output, value: &Value, layout: Layout<'_>, depth: usize) -> 
         }
         Value::Object(values) => {
             append(out, b"{")?;
-            let names = ordered_names(layout)?;
+            let names = match layout {
+                Layout::Chat(conversation, _, _, _) => conversation,
+                Layout::Message(names) => names,
+                Layout::Plain => return Err(UNSUPPORTED),
+            };
             let mut count = 0;
-            for index in 0..names.len() {
-                let name = names.at(index);
+            for name in names {
                 if let Some(value) = values.get(name) {
                     piece(out, depth + 1, count)?;
                     key(out, name)?;
-                    pretty(out, value, child_layout(layout, name), depth + 1)?;
+                    match (layout, name.as_str()) {
+                        (Layout::Chat(_, _, models, _), "models") => {
+                            pretty_stored(out, models, depth + 1)?
+                        }
+                        (Layout::Chat(_, _, _, conflicts), "snapshot_conflicts") => {
+                            pretty_conflicts(out, conflicts, depth + 1)?
+                        }
+                        _ => pretty(out, value, child_layout(layout, name), depth + 1)?,
+                    }
                     count += 1;
                 }
             }
@@ -183,7 +231,12 @@ pub fn project(tx: &Transaction<'_>, id: &str) -> CatalogResult<Vec<u8>> {
     pretty(
         &mut encoded,
         &projection.value,
-        Layout::Chat(&conversation, &messages),
+        Layout::Chat(
+            &conversation,
+            &messages,
+            &projection.models_json,
+            &projection.conflicts_json,
+        ),
         0,
     )?;
     append(&mut encoded, b"\n")?;

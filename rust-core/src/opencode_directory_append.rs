@@ -4,14 +4,26 @@ use super::{NO, membership::Admission};
 use crate::import_writer::{Result, storage};
 use rusqlite::{Transaction, params};
 
-pub(super) fn admit(tx: &Transaction<'_>, key: &str, target: &str, saved: bool) -> Result<Admission> {
+pub(super) fn admit(
+    tx: &Transaction<'_>,
+    key: &str,
+    target: &str,
+    saved: bool,
+) -> Result<Admission> {
     if !saved || !key.starts_with("opencode:local:") || key.len() > 8192 + 128 {
         return Err(NO);
     }
     // No guessed per-session membership or new receipt spelling. One directory
     // receipt owns the entire existing archive, including every message version.
-    let (valid, messages, versions, first, last): (bool, usize, usize, Option<usize>, Option<usize>) = tx.query_row(
-        "SELECT (SELECT count(*) FROM main.conversations)=1
+    let (valid, messages, versions, first, last): (
+        bool,
+        usize,
+        usize,
+        Option<usize>,
+        Option<usize>,
+    ) = tx
+        .query_row(
+            "SELECT (SELECT count(*) FROM main.conversations)=1
           AND EXISTS(SELECT 1 FROM main.conversations WHERE id=?2
               AND platform='opencode' AND account='local' AND revision>=1)
           AND EXISTS(SELECT 1 FROM main.checkpoints WHERE key=?1 AND typeof(value)='text'
@@ -24,11 +36,23 @@ pub(super) fn admit(tx: &Transaction<'_>, key: &str, target: &str, saved: bool) 
           count(m.id), count(p.key), min(m.sequence), max(m.sequence)
           FROM main.messages m LEFT JOIN main.checkpoints p ON p.key='message-version:'||m.id
           WHERE m.conversation_id=?2",
-        params![key,target], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
-    ).map_err(storage)?;
-    if !valid || messages == 0 || messages > 262_144 || versions != messages
-        || first != Some(1) || last != Some(messages) {
+            params![key, target],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(storage)?;
+    if !valid
+        || messages == 0
+        || messages > 262_144
+        || versions != messages
+        || first != Some(1)
+        || last != Some(messages)
+    {
         return Err(NO);
     }
-    Ok(Admission { new_donor: false, needs_binding: false, messages, versions })
+    Ok(Admission {
+        new_donor: false,
+        needs_binding: false,
+        messages,
+        versions,
+    })
 }

@@ -148,7 +148,9 @@ def _seal_verifier(path: Path, expected: str) -> int:
     """Copy only a separately pinned trusted ELF into an immutable executable FD."""
     import fcntl
 
-    if not path.is_absolute() or not hasattr(os, "memfd_create"):
+    from ._sealed_memfd import create_sealable_memfd
+
+    if not path.is_absolute() or sys.platform != "linux":
         raise RuntimeTrustError("runtime_native_verifier_unavailable")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     source = os.open(path, flags)
@@ -164,7 +166,7 @@ def _seal_verifier(path: Path, expected: str) -> int:
             or not 4 <= before.st_size <= _MAX_BINARY
         ):
             raise RuntimeTrustError("runtime_native_verifier_unavailable")
-        native = os.memfd_create("memory-runtime-verify", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        native = create_sealable_memfd("memory-runtime-verify")
         with (
             os.fdopen(source, "rb", closefd=False) as src,
             os.fdopen(native, "w+b", closefd=False) as copy,

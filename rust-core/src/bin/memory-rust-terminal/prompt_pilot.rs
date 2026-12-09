@@ -9,20 +9,24 @@ use crate::{
     help_frame::HelpView,
     inline_reader::{Terminal, size},
     local_flow::wrap,
-    provider_picker::Mouse, setup_form,
+    provider_picker::Mouse,
+    setup_form,
 };
 use memory_rust_catalog::terminal_chat::{
     ArchiveCommand, ChatNavigator, Key as ArchiveKey, Provider,
 };
-use std::{io::{self, Write}, time::{Duration, Instant}};
+use std::{
+    io::{self, Write},
+    time::{Duration, Instant},
+};
 use unicode_width::UnicodeWidthChar;
 
-#[path = "prompt_setup.rs"]
-mod prompt_setup;
-#[path = "prompt_connect.rs"]
-mod prompt_connect;
 #[path = "prompt_auto.rs"]
 mod prompt_auto;
+#[path = "prompt_connect.rs"]
+mod prompt_connect;
+#[path = "prompt_setup.rs"]
+mod prompt_setup;
 
 const MAX_DRAFT: usize = 512;
 const IO: &str = "native_prompt_pilot_io";
@@ -291,8 +295,10 @@ impl AutoDraft {
 fn connection_rows(owner: &LocalOwner) -> Result<Vec<String>, &'static str> {
     if owner.sync_binding.is_some() {
         owner.check()?;
-        return Ok(vec!["NotebookLM configured (not verified)".into(),
-                       "/sync · /stop · Use ordinary mem for setup".into()]);
+        return Ok(vec![
+            "NotebookLM configured (not verified)".into(),
+            "/sync · /stop · Use ordinary mem for setup".into(),
+        ]);
     }
     owner.read(|tx| crate::chat_session::local_connection_rows(tx, Some(&owner.path)))
 }
@@ -381,19 +387,24 @@ pub(super) fn run(owner: &LocalOwner) -> Result<(), &'static str> {
 }
 
 pub(super) fn run_normal(
-    owner: &LocalOwner, handoff: &mut Option<serde_json::Value>,
+    owner: &LocalOwner,
+    handoff: &mut Option<serde_json::Value>,
 ) -> Result<(), &'static str> {
     run_inner(owner, Some(handoff))
 }
 
 fn run_inner(
-    owner: &LocalOwner, mut handoff: Option<&mut Option<serde_json::Value>>,
+    owner: &LocalOwner,
+    mut handoff: Option<&mut Option<serde_json::Value>>,
 ) -> Result<(), &'static str> {
     let _terminal = Terminal::enter()?;
     let _paste = BracketPaste::enable().map_err(|_| IO)?;
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
-    let mut editor = Editor { regular: handoff.is_some(), ..Editor::default() };
+    let mut editor = Editor {
+        regular: handoff.is_some(),
+        ..Editor::default()
+    };
     let mut banner = if handoff.is_some() {
         String::from("Memory · /chats · /sync · /setup · /help")
     } else if owner.sync_binding.is_some() {
@@ -454,7 +465,10 @@ fn run_inner(
             } else if let Some((offset, selected, configured)) = flow.as_mut() {
                 let lines = owner.read(|tx| {
                     crate::local_flow::admitted_flow_rows(
-                        tx, width.saturating_sub(1), false, owner.sync_binding.is_none(),
+                        tx,
+                        width.saturating_sub(1),
+                        false,
+                        owner.sync_binding.is_none(),
                     )
                 })?;
                 let page = height.saturating_sub(4).max(1);
@@ -519,7 +533,11 @@ fn run_inner(
                 out.flush().map_err(|_| IO)?;
                 previous_size = Some(dimensions);
             } else {
-                let heading = if handoff.is_some() { "Memory" } else { "Memory | native prompt pilot" };
+                let heading = if handoff.is_some() {
+                    "Memory"
+                } else {
+                    "Memory | native prompt pilot"
+                };
                 write!(out, "\x1b[H\x1b[2J\x1b[1m{heading}\x1b[0m\r\n").map_err(|_| IO)?;
                 for line in dashboard
                     .iter()
@@ -562,7 +580,9 @@ fn run_inner(
         if sync.visible() {
             match event {
                 Key::Cancel | Key::Eof | Key::Text('q') => sync.hide(),
-                Key::Paste => { let _ = paste_first_line(&mut input).map_err(|_| IO)?; }
+                Key::Paste => {
+                    let _ = paste_first_line(&mut input).map_err(|_| IO)?;
+                }
                 _ => {}
             }
             continue;
@@ -677,12 +697,13 @@ fn run_inner(
                             if handoff.is_some() && !sync.active() {
                                 configured_connection = Some(prompt_connect::View::new()?);
                             } else {
-                                banner = "Stop or finish the current /sync before switching views.".into();
+                                banner = "Stop or finish the current /sync before switching views."
+                                    .into();
                             }
                         }
                         (true, 2) => {
                             dashboard.clear();
-                            banner = sync.start(owner);
+                            banner = sync.start(owner)?;
                         }
                         (_, 1) => {
                             archive = Some(prompt_scoped_archive(
@@ -836,12 +857,13 @@ fn run_inner(
                     paste_normal_line(&mut input)
                 } else {
                     paste_first_line(&mut input)
-                }.map_err(|_| IO)?;
+                }
+                .map_err(|_| IO)?;
                 match pasted {
                     Some(line) => editor.insert(line.chars()),
                     None => editor.invalid = true,
                 }
-            },
+            }
             Key::Apply => {
                 if palette_selection.is_none() && editor.invalid {
                     editor.submit();
@@ -914,7 +936,11 @@ fn run_inner(
                     dashboard.clear();
                     banner = format!(
                         "Auto sync {} · /auto on | /auto off",
-                        if enabled { "асаалттай" } else { "унтраалттай" }
+                        if enabled {
+                            "асаалттай"
+                        } else {
+                            "унтраалттай"
+                        }
                     );
                     continue;
                 }
@@ -962,8 +988,10 @@ fn run_inner(
                 // The ordinary configured Connections view is a local read.
                 // Preserve the explicit textual escape hatch and the active
                 // sync guard; only selected actions may invoke an adapter.
-                if handoff.is_some() && owner.sync_binding.is_some()
-                    && (name.eq_ignore_ascii_case("/connect") || name.eq_ignore_ascii_case("/status"))
+                if handoff.is_some()
+                    && owner.sync_binding.is_some()
+                    && (name.eq_ignore_ascii_case("/connect")
+                        || name.eq_ignore_ascii_case("/status"))
                     && !args.eq_ignore_ascii_case("textual")
                 {
                     if sync.active() {
@@ -1000,16 +1028,41 @@ fn run_inner(
                     previous_size = None;
                     continue;
                 }
+                // An admitted unbound archive cannot answer provider questions.
+                // Textual reports this locally; do not launch another UI or
+                // dispatch any provider operation for the edited question.
+                if handoff.is_some() && owner.sync_binding.is_none() && !name.starts_with('/') {
+                    dashboard.clear();
+                    banner = "NotebookLM тохируулаагүй байна. /setup ажиллуулна уу.".into();
+                    continue;
+                }
+                if handoff.is_some()
+                    && owner.sync_binding.is_none()
+                    && name.starts_with('/')
+                    && name.trim_start_matches('/').eq_ignore_ascii_case("stop")
+                    && !sync.active()
+                {
+                    dashboard.clear();
+                    banner = "Зогсоох ажил алга".into();
+                    continue;
+                }
                 if let Some(selected_handoff) = handoff.as_deref_mut() {
-                    if name.eq_ignore_ascii_case("/setup") && args.is_empty()
-                        && owner.sync_binding.is_none() && !sync.active()
+                    // Textual delegates an unconfigured /sync to setup.
+                    // Keep the draft and cancellation under the native owner.
+                    if (name.eq_ignore_ascii_case("/setup") && args.is_empty()
+                        || name.eq_ignore_ascii_case("/sync"))
+                        && owner.sync_binding.is_none()
+                        && !sync.active()
                     {
-                        if let Ok(selection) = setup_form::select_archive(&owner.path, Some(owner)) {
-                            match setup_form::run(selection, Some(owner), "", &mut input, &mut out) {
+                        if let Ok(selection) = setup_form::select_archive(&owner.path, Some(owner))
+                        {
+                            match setup_form::run(selection, Some(owner), "", &mut input, &mut out)
+                            {
                                 Ok(Some(draft)) => {
                                     owner.check()?;
                                     draft.archive.verify(Some(owner))?;
-                                    *selected_handoff = Some(serde_json::json!({"setup":draft.fields,
+                                    *selected_handoff =
+                                        Some(serde_json::json!({"setup":draft.fields,
                                         "settings":draft.archive.settings_fingerprint()?}));
                                     return Ok(());
                                 }
@@ -1024,28 +1077,52 @@ fn run_inner(
                     // Textual command once. Keep all locally owned UI and
                     // sync lifecycle in the native process.
                     let legacy = (!name.starts_with('/')
-                        || matches!(name, "/setup" | "/login" | "/docs-connect" | "/check"
-                            | "/connect" | "/status" | "/dashboard" | "/flow" | "/auto"))
+                        || matches!(
+                            name,
+                            "/setup"
+                                | "/login"
+                                | "/docs-connect"
+                                | "/check"
+                                | "/connect"
+                                | "/status"
+                                | "/flow"
+                                | "/auto"
+                        ))
                         || (name == "/sync" && (owner.sync_binding.is_none() || !args.is_empty()));
                     if legacy || (name == "/textual" && args.is_empty()) {
                         if sync.active() {
-                            banner = "Stop or finish the current /sync before switching views.".into();
+                            banner =
+                                "Stop or finish the current /sync before switching views.".into();
                             continue;
                         }
-                        *selected_handoff = Some(serde_json::json!(if name == "/textual" { String::new() } else { cmd }));
+                        *selected_handoff = Some(serde_json::json!(if name == "/textual" {
+                            String::new()
+                        } else {
+                            cmd
+                        }));
                         return Ok(());
                     }
                 }
                 match (name, args) {
-                    (name, "") if name.eq_ignore_ascii_case("/sync") && owner.sync_binding.is_some() => {
+                    (name, "")
+                        if name.eq_ignore_ascii_case("/sync") && owner.sync_binding.is_some() =>
+                    {
                         dashboard.clear();
-                        banner = sync.start(owner);
+                        banner = sync.start(owner)?;
                     }
-                    (name, "") if name.eq_ignore_ascii_case("/stop") && owner.sync_binding.is_some() => {
+                    // Textual find_cmd strips leading slashes and cmd_stop
+                    // ignores arguments. Never send an owned stop to a fallback.
+                    (name, _)
+                        if name.starts_with('/')
+                            && name.trim_start_matches('/').eq_ignore_ascii_case("stop")
+                            && owner.sync_binding.is_some() =>
+                    {
                         dashboard.clear();
                         banner = sync.stop();
                     }
-                    (name, _) if name.eq_ignore_ascii_case("/sync") && owner.sync_binding.is_some() => {
+                    (name, _)
+                        if name.eq_ignore_ascii_case("/sync") && owner.sync_binding.is_some() =>
+                    {
                         banner = "Use /sync without arguments; other modes: ordinary mem.".into();
                     }
                     ("/auto", _) if owner.sync_binding.is_some() => {
@@ -1107,7 +1184,9 @@ fn run_inner(
                     }
                     (name, args) if name.eq_ignore_ascii_case("/help") => {
                         if args.eq_ignore_ascii_case("textual") {
-                            banner = "Open mem --textual for the Textual help view.".into();
+                            banner =
+                                "Textual help is unavailable; use /help for the native help view."
+                                    .into();
                         } else {
                             help =
                                 Some((HelpView::local(width)?, Mouse::enable().map_err(|_| IO)?));
@@ -1143,8 +1222,7 @@ fn run_inner(
                         active_chat = None;
                         dashboard = owner.read(SnapshotSummary::new)?.dashboard(true);
                         dashboard[0] = "Архивын төлөв".into();
-                        dashboard[1] =
-                            "Mode: private writable pilot; limited explicit effects".into();
+                        dashboard[1] = "Mode: private writable prompt; local archive counts".into();
                         dashboard.truncate(5);
                         banner.clear();
                     }

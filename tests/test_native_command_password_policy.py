@@ -1,4 +1,4 @@
-"""Synthetic default outbound masking, independent verification and replay."""
+"""Synthetic local masking, raw outbound and immutable replay."""
 import hashlib
 import json
 import os
@@ -99,7 +99,7 @@ def test_unsupported_inputs_and_family_isolation(binary, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', [None, 'omit', 'flip', 'digest', 'exit'])
-def test_default_outbound_mask_and_immutable_revision(binary, monkeypatch, tmp_path, fault):
+def test_local_mask_and_raw_immutable_revision(binary, monkeypatch, tmp_path, fault):
     text = FIXTURES[0]
     with monkeypatch.context() as portable:
         portable.setattr(rust_policy_batch, 'bundled_helper', lambda _: None)
@@ -139,13 +139,14 @@ def test_default_outbound_mask_and_immutable_revision(binary, monkeypatch, tmp_p
 
         monkeypatch.setattr(rust_policy_batch, 'bundled_helper', lambda _: binary)
         monkeypatch.setattr(rust_policy_batch, 'subprocess', SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired))
-        # The normal outbound caller must take the native route, or safely
-        # reclassify on malformed replies, without changing immutable bytes.
+        # Local masking still independently verifies malformed helper replies.
         assert mask_for_upload(text) == expected
+        assert calls.count([LABEL]) >= 1
+        before_outbound = list(calls)
         outbound = builder.render_outbound(segment)
-        assert calls.count([LABEL]) >= 2
-        assert outbound == prior and expected in outbound
-        assert not privacy.find_sensitive(outbound)
+        assert calls == before_outbound
+        assert outbound == prior and text in outbound
+        assert "masking_policy: 4" in outbound
         assert store.get_conversation(key)['messages'][0]['text'] == text
         assert save_outbound(store, segment, rev, outbound) == sha
         assert tuple(store.connection.execute('SELECT * FROM outbound_revisions').fetchone()) == previous

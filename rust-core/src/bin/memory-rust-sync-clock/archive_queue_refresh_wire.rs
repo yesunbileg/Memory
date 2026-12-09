@@ -208,7 +208,7 @@ fn admission(tx: &Transaction<'_>, request: &AdmissionRequest) -> Option<Value> 
     // finalize uncertainty and historical cutover. A01 already rejects
     // archives with cold plans or Docs/cutover state, so no provisional
     // lineage or Docs recovery is interpreted in this ordinary route.
-    let lineage_held = !local_only && tentative && holds_new_claim(tx, &r.segment, 3).ok()?;
+    let lineage_held = !local_only && tentative && holds_new_claim(tx, &r.segment, 4).ok()?;
     let review_required = error.as_deref() == Some("docs_web_reconciliation_required");
     let uncertain_doc = error.as_deref() == Some("docs_web_uncertain");
     // The ordinary scope has no Docs journal. An uncertain Docs error must
@@ -428,7 +428,8 @@ fn recovery_state(tx: &Transaction<'_>, input: &RunResultRequest) -> Option<Reco
         || attempts < 0
         || !deadline.is_finite()
         || deadline < 0.0
-        || policy != Some(3)
+        // Observe historical policy 3 without relabeling it; fresh claims use 4.
+        || !matches!(policy, Some(3 | 4))
         || sha.as_deref() != Some(input.snapshot_sha256.as_str())
         || !raw.is_some_and(|bytes| {
             !bytes.is_empty() && format!("{:x}", Sha256::digest(&bytes)) == input.snapshot_sha256
@@ -445,6 +446,7 @@ fn recovery_state(tx: &Transaction<'_>, input: &RunResultRequest) -> Option<Reco
                 r.revision,
                 &input.title,
                 &input.snapshot_sha256,
+                policy?,
             )?
             || !binding.current(tx, r.job_id, true)?
         {
@@ -496,15 +498,15 @@ fn recovery_state(tx: &Transaction<'_>, input: &RunResultRequest) -> Option<Reco
                 EXISTS(SELECT 1 FROM main.checkpoints WHERE key='source-adoption:'||?1 AND value='discovered'),
                 EXISTS(SELECT 1 FROM main.source_map WHERE source_id=?1 AND segment_id=?2 AND revision=?3),
                 EXISTS(SELECT 1 FROM main.source_receipts WHERE source_id=?1 AND segment_id=?2 AND revision=?3
-                    AND masking_policy=3 AND sha256=?4 AND remote_state='ready'
+                    AND masking_policy=?6 AND sha256=?4 AND remote_state='ready'
                     AND typeof(verified_at) IN ('real','integer') AND verified_at>=0
                     AND verified_at<=1.7976931348623157e308),
                 EXISTS(SELECT 1 FROM main.sync_jobs WHERE new_source_id=?1 AND id<>?5)
                 OR EXISTS(SELECT 1 FROM main.source_map WHERE source_id=?1 AND (segment_id<>?2 OR revision<>?3))
                 OR EXISTS(SELECT 1 FROM main.source_receipts WHERE source_id=?1 AND
-                    (segment_id<>?2 OR revision<>?3 OR masking_policy<>3 OR sha256<>?4 OR remote_state<>'ready'))
+                    (segment_id<>?2 OR revision<>?3 OR masking_policy<>?6 OR sha256<>?4 OR remote_state<>'ready'))
                 OR EXISTS(SELECT 1 FROM main.checkpoints WHERE key='docs-link-ownership:'||?1)",
-        params![source,r.segment,r.revision,input.snapshot_sha256,r.job_id],
+        params![source,r.segment,r.revision,input.snapshot_sha256,r.job_id,policy?],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
     ).ok()?;
     if collision || (registered && adopted) || mapped != attested {

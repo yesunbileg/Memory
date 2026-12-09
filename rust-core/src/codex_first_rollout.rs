@@ -145,13 +145,20 @@ impl ClosedSource {
             .map_err(|_| NO)?,
         );
 
-        Ok(Self { path, file, directory_root: None })
+        Ok(Self {
+            path,
+            file,
+            directory_root: None,
+        })
     }
 
     fn receipt_key(&self) -> Result<String> {
         if let Some(root) = &self.directory_root {
             let relative = self.path.file_name().and_then(|p| p.to_str()).ok_or(NO)?;
-            return Ok(format!("codex:local:{}:{relative}", root.to_str().ok_or(NO)?));
+            return Ok(format!(
+                "codex:local:{}:{relative}",
+                root.to_str().ok_or(NO)?
+            ));
         }
         Ok(format!("codex:local:{}", self.path.to_str().ok_or(NO)?))
     }
@@ -599,9 +606,9 @@ fn read_exact_replay(
 fn replay_verdict(result: Result<()>) -> Result<ExactCodexReplay> {
     match result {
         Ok(()) => Ok(ExactCodexReplay::VerifiedUnchanged),
-        Err(DetachedImportError::RequiresReconciliation | DetachedImportError::UnsupportedState) => {
-            Ok(ExactCodexReplay::NeedsLegacy)
-        }
+        Err(
+            DetachedImportError::RequiresReconciliation | DetachedImportError::UnsupportedState,
+        ) => Ok(ExactCodexReplay::NeedsLegacy),
         Err(error) => Err(error),
     }
 }
@@ -693,8 +700,16 @@ fn append_exact(
     records: &[Value],
     scoped: bool,
 ) -> Result<Value> {
-    append_with_index(tx, file_key, metadata_key, old_fingerprint, new_fingerprint, records,
-        scoped, None)
+    append_with_index(
+        tx,
+        file_key,
+        metadata_key,
+        old_fingerprint,
+        new_fingerprint,
+        records,
+        scoped,
+        None,
+    )
 }
 
 pub(super) fn append_indexed(
@@ -707,8 +722,16 @@ pub(super) fn append_indexed(
     receipt: &str,
 ) -> Result<Value> {
     scoped_source_checkpoints(tx)?;
-    append_with_index(tx, file_key, metadata_key, old_fingerprint, new_fingerprint, records,
-        true, Some(receipt))
+    append_with_index(
+        tx,
+        file_key,
+        metadata_key,
+        old_fingerprint,
+        new_fingerprint,
+        records,
+        true,
+        Some(receipt),
+    )
 }
 
 fn append_with_index(
@@ -723,7 +746,9 @@ fn append_with_index(
 ) -> Result<Value> {
     let valid_fingerprint = |value: &str| {
         value.len() == 64
-            && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
     if !valid_fingerprint(old_fingerprint)
         || !valid_fingerprint(new_fingerprint)
@@ -757,7 +782,10 @@ fn append_with_index(
         .optional()
         .map_err(storage)?
         .ok_or(NO)?;
-    let next_revision = revision.checked_add(1).filter(|_| revision >= 1).ok_or(NO)?;
+    let next_revision = revision
+        .checked_add(1)
+        .filter(|_| revision >= 1)
+        .ok_or(NO)?;
     // A longer capture with the same maximum clock is still a suffix, but
     // must not hide a backdated message. Admit canonical UTC clocks only.
     let old = old_clock.as_deref().and_then(utc_millis).ok_or(NO)?;
@@ -792,8 +820,14 @@ fn append_with_index(
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM main.checkpoints WHERE key=?1)")
         .map_err(storage)?;
     for m in &c.messages[count..] {
-        for key in [format!("codex-message-rank:{}", m.id), format!("message-version:{}", m.id)] {
-            if exists.query_row([key], |r| r.get::<_, bool>(0)).map_err(storage)? {
+        for key in [
+            format!("codex-message-rank:{}", m.id),
+            format!("message-version:{}", m.id),
+        ] {
+            if exists
+                .query_row([key], |r| r.get::<_, bool>(0))
+                .map_err(storage)?
+            {
                 return Err(NO);
             }
         }
@@ -824,11 +858,12 @@ fn append_with_index(
             receipt(&format!("message-version:{}", m.id), clock)?;
         }
     }
-    let changed = tx.execute(
-        "UPDATE main.conversations SET updated_at=?2,revision=?3 WHERE id=?1 AND revision=?4",
-        params![c.id, c.updated_at, next_revision, revision],
-    )
-    .map_err(storage)?;
+    let changed = tx
+        .execute(
+            "UPDATE main.conversations SET updated_at=?2,revision=?3 WHERE id=?1 AND revision=?4",
+            params![c.id, c.updated_at, next_revision, revision],
+        )
+        .map_err(storage)?;
     if changed != 1 {
         return Err(NO);
     }
@@ -1172,15 +1207,19 @@ impl DirectorySource {
         // fingerprint only for a direct child. Never accept a caller key.
         if source.parent() != Some(self.root.as_path())
             || self.root.canonicalize().ok().as_deref() != Some(self.root.as_path())
-            || self.root.ancestors().any(|p| matches!(
-                p.file_name().and_then(|n| n.to_str()), Some("sessions" | "archived_sessions")
-            ))
+            || self.root.ancestors().any(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("sessions" | "archived_sessions")
+                )
+            })
         {
             return Err(NO);
         }
         private_ancestors(&self.root)?;
         let meta = fs::symlink_metadata(&self.root).map_err(|_| NO)?;
-        if !meta.is_dir() || meta.uid() != geteuid().as_raw()
+        if !meta.is_dir()
+            || meta.uid() != geteuid().as_raw()
             || meta.mode() & 0o7777 != 0o700
             || (meta.dev(), meta.ino()) != (self.device, self.inode)
         {
@@ -1448,7 +1487,11 @@ fn select_ordinary_codex_source(source: &Path) -> Result<(PathBuf, Option<Ordina
         return Err(NO);
     }
     let directory = OrdinaryDirectory {
-        proof: DirectorySource { root: root.clone(), device: metadata.dev(), inode: metadata.ino() },
+        proof: DirectorySource {
+            root: root.clone(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
         stamp: identity(&metadata),
     };
     let mut selected = None;
@@ -1573,7 +1616,9 @@ fn worker(fd: &str) -> Result<Value> {
     private_ancestors(request.source.parent().ok_or(NO)?)?;
     let mut source = ClosedSource::open(request.source.clone())?;
     if let Some(directory) = &request.directory {
-        if !request.scoped_local || request.configured_local.is_some() || request.replay_only
+        if !request.scoped_local
+            || request.configured_local.is_some()
+            || request.replay_only
             || request.fresh_only == request.append_from.is_some()
         {
             return Err(NO);
@@ -1714,9 +1759,12 @@ pub fn ordinary_cli_codex(
         let mut reader = Connection::open_with_flags(
             archive,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ).ok()?;
+        )
+        .ok()?;
         reader.busy_timeout(Duration::from_millis(250)).ok()?;
-        reader.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;").ok()?;
+        reader
+            .execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
+            .ok()?;
         reader.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline));
         let mut donor = open_ordinary_codex_source(&selected, directory.as_ref()).ok()?;
         let (fingerprint, sha256) = donor.witness().ok()?;
@@ -1724,9 +1772,7 @@ pub fn ordinary_cli_codex(
         match probe_open_codex_replay(&mut reader, &mut donor, &fingerprint, &sha256).ok()? {
             ExactCodexReplay::NeedsLegacy => {
                 reader.close().ok()?;
-                return ordinary_cli_append(
-                    owner, donor, (fingerprint, sha256), &verify_path,
-                );
+                return ordinary_cli_append(owner, donor, (fingerprint, sha256), &verify_path);
             }
             ExactCodexReplay::VerifiedUnchanged => {}
         }
@@ -1797,20 +1843,30 @@ fn ordinary_cli_append(
     let records = super::codex_rollout_decode::decode(&raw).ok()?;
     let file_key = donor.receipt_key().ok()?;
     let metadata_key = format!("codex-source-conversations:{file_key}");
-    let tx = owner.transaction_with_behavior(TransactionBehavior::Immediate).ok()?;
+    let tx = owner
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .ok()?;
     let checked = (|| -> Result<Value> {
         offline_state(&tx)?;
         unbound_scoped_state(&tx, true)?;
         scoped_source_checkpoints(&tx)?;
         verify_path()?;
-        let previous: Option<String> = tx.query_row(
-            "SELECT value FROM main.checkpoints WHERE key=?1",
-            [&file_key],
-            |row| row.get(0),
-        ).optional().map_err(storage)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT value FROM main.checkpoints WHERE key=?1",
+                [&file_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
         let report = append_exact(
-            &tx, &file_key, &metadata_key, &previous.ok_or(NO)?,
-            &binding.0, &records, true,
+            &tx,
+            &file_key,
+            &metadata_key,
+            &previous.ok_or(NO)?,
+            &binding.0,
+            &records,
+            true,
         )?;
         if donor.witness()? != binding {
             return Err(NO);
@@ -1845,8 +1901,7 @@ fn ordinary_cli_append(
 }
 
 fn report_bytes(result: &Value) -> std::result::Result<Vec<u8>, &'static str> {
-    let mut report =
-        serde_json::to_vec_pretty(result).map_err(|_| "codex_commit_unconfirmed")?;
+    let mut report = serde_json::to_vec_pretty(result).map_err(|_| "codex_commit_unconfirmed")?;
     report.push(b'\n');
     Ok(report)
 }

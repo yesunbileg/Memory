@@ -157,6 +157,17 @@ fn account_plan_reply(
 
 fn main() -> io::Result<()> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(unix)]
+    if args
+        .first()
+        .is_some_and(|mode| mode == "--codex-plugin-dispatch")
+    {
+        use memory_rust_catalog::codex_plugin::{START_FAILURE_MESSAGE, dispatch_from_environment};
+        // Fixed first-position mode: appended browser arguments cannot select dispatch.
+        let Err(_) = dispatch_from_environment(args.get(1).and_then(|mode| mode.to_str()));
+        eprintln!("{START_FAILURE_MESSAGE}");
+        std::process::exit(1);
+    }
     if args.len() == 1 && args[0] == "--native-discovery-protocol" {
         let mut output = io::stdout().lock();
         output.write_all(b"memory-rust-native-discovery-v1\n")?;

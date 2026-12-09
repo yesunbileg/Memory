@@ -1,4 +1,4 @@
-//! Restore a locally owned, closed v3 backup into a new private archive.
+//! Restore a locally owned, closed v2 or v3 backup into a new private archive.
 
 use memory_rust_catalog::{
     SCHEMA_VERSION, archive_status, backup_archive, restore_archive, storage,
@@ -189,7 +189,7 @@ pub(super) fn run(backup: &Path, destination: &Path) -> Option<ExitCode> {
     let schema: i64 = tx
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .ok()?;
-    if schema != SCHEMA_VERSION
+    if !matches!(schema, 2 | SCHEMA_VERSION)
         || tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema

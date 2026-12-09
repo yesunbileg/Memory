@@ -23,6 +23,7 @@ def test_stopping_sync_replaces_stale_batch_percentage(tmp_path, width):
     runner.write_text(
         """\
 import sys
+import time
 from pathlib import Path
 
 from ai_memory.store import Store
@@ -48,17 +49,28 @@ class OfflineApp(Mem):
             Step("NotebookLM", state="running", detail=_sync_phase_label(event), progress=event),
         ])
         self.push_screen(JobDialog(lambda: self.job))
-        self.set_timer(0.4, self.request_stop)
-        self.set_timer(0.8, self.finish)
+        # Observe actual periodic dialog refreshes rather than assuming
+        # both independent timers run on time under CPU contention.
+        self.deadline = time.monotonic() + 10
+        self.set_timer(0.1, self.request_stop)
 
     def request_stop(self):
-        assert "66%" in self.screen.query_one("#jbody").render().plain
-        assert "индексжихийг хүлээж" in self.screen.query_one("#jbody").render().plain
+        body = self.screen.query_one("#jbody").render().plain
+        if "66%" not in body or "индексжихийг хүлээж" not in body:
+            assert time.monotonic() < self.deadline, body
+            self.set_timer(0.1, self.request_stop)
+            return
         self.job.status = "stopping"
+        self.deadline = time.monotonic() + 10
+        self.set_timer(0.1, self.finish)
 
     def finish(self):
         body = self.screen.query_one("#jbody").render().plain
         bar = self.screen.query_one("#jbar").render().plain
+        if "Зогсоож байна" not in bar:
+            assert time.monotonic() < self.deadline, bar
+            self.set_timer(0.1, self.finish)
+            return
         assert "66%" not in body, body
         assert "индексжихийг хүлээж" not in body, body
         assert "Зогсоож байна" in bar, bar
@@ -84,7 +96,7 @@ print(result)
     os.close(child)
     output = bytearray()
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if not select.select([parent], [], [], 0.1)[0]:
                 continue

@@ -91,7 +91,9 @@ impl Provider {
 
 impl ArchiveCommand {
     pub fn decode(value: &[u8]) -> Option<Self> {
-        let raw = std::str::from_utf8(value).ok()?.trim();
+        let raw = std::str::from_utf8(value)
+            .ok()?
+            .trim_matches(python_whitespace);
         let command = raw.strip_prefix('/')?.trim_start_matches('/');
         let (name, query) = command.split_once(' ').unwrap_or((command, ""));
         Some(match name.to_ascii_lowercase().as_str() {
@@ -550,7 +552,12 @@ impl ChatNavigator {
                 |provider| format!("Memory | {} archived chats", provider.label()),
             )
         };
-        let mut lines = vec![header, "j/k: select  Enter: open  q: quit".to_owned()];
+        let shortcuts = if width < 33 {
+            "j/k: move  Enter: open  q: quit"
+        } else {
+            "j/k: select  Enter: open  q: quit"
+        };
+        let mut lines = vec![clip(&header, width), shortcuts.to_owned()];
         if self.chats.is_empty() {
             lines.push(if self.search_results {
                 "No matching conversations.".into()
@@ -572,7 +579,14 @@ impl ChatNavigator {
             if width >= 72 && !labeled {
                 lines.push("  Conversation        UTC                          Messages".into());
             }
-            let rows_per_chat = if labeled { 2 } else { 1 };
+            // A wrapped metadata row must not consume another chat's slot.
+            // Reserve two rows consistently when any narrow count cannot fit.
+            let split_metadata = !labeled
+                && width < 72
+                && self.chats.iter().any(|chat| {
+                    format!("> {}   {} messages", chat.id, chat.message_count).len() > width
+                });
+            let rows_per_chat = if labeled || split_metadata { 2 } else { 1 };
             let slots = (height - lines.len()) / rows_per_chat;
             let start = self
                 .selected
@@ -602,6 +616,9 @@ impl ChatNavigator {
                         utc_label(chat.epoch_seconds),
                         chat.message_count
                     ));
+                } else if split_metadata {
+                    lines.push(format!("{marker} {id}"));
+                    lines.push(format!("  {} messages", chat.message_count));
                 } else {
                     lines.push(format!("{marker} {id}   {} messages", chat.message_count));
                 }
@@ -769,9 +786,14 @@ fn clip(value: &str, width: usize) -> String {
 }
 
 fn render_reader(reader: &Reader, chat: &ChatRow, width: usize, height: usize) -> String {
+    let shortcuts = if width < 40 {
+        "j/k: msg  [/]: page  h: back  q"
+    } else {
+        "j/k: message  [/]: page  h: chats  q: quit"
+    };
     let mut lines = vec![
         "Memory | archived messages".to_owned(),
-        "j/k: message  [/]: page  h: chats  q: quit".to_owned(),
+        shortcuts.to_owned(),
         "u/d: scroll within message".to_owned(),
     ];
     if chat.labels.is_some() {
@@ -795,14 +817,23 @@ fn render_reader(reader: &Reader, chat: &ChatRow, width: usize, height: usize) -
             ));
         }
         let body = wrap(&message.text, width);
-        let slots = height - lines.len() - 1;
+        // Reserve the actual display rows, including wrapped headers and
+        // the footer. Otherwise the last body row can displace the hint.
+        let footer = if message.clipped {
+            "Message excerpt (text limit reached)."
+        } else {
+            "Scroll for more of this message."
+        };
+        let header_rows = lines
+            .iter()
+            .map(|line| wrap(line, width).len())
+            .sum::<usize>();
+        let slots = height.saturating_sub(header_rows + wrap(footer, width).len());
         let start = reader.body_scroll.min(body.len().saturating_sub(slots));
         let end = body.len().min(start + slots);
         lines.extend_from_slice(&body[start..end]);
-        if message.clipped {
-            lines.push("Message excerpt (text limit reached).".into());
-        } else if start != 0 || end < body.len() {
-            lines.push("Scroll for more of this message.".into());
+        if message.clipped || start != 0 || end < body.len() {
+            lines.push(footer.into());
         }
     } else if reader.pending.is_none() && !reader.failed {
         lines.push("No messages in this page.".into());
@@ -820,8 +851,10 @@ fn wrap(value: &str, width: usize) -> Vec<String> {
             col = 0;
         }
         if ch != '\n' && (cell != 0 || col > 0) {
-            lines.last_mut().unwrap().push(ch);
-            col += cell;
+            if let Some(line) = lines.last_mut() {
+                line.push(ch);
+                col += cell;
+            }
         }
     }
     lines

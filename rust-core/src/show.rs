@@ -117,6 +117,8 @@ struct Projection {
     value: Value,
     conversation_columns: Vec<String>,
     message_columns: Vec<String>,
+    models_json: String,
+    conflicts_json: Vec<String>,
 }
 
 fn project_value(tx: &Transaction<'_>, id: &str) -> CatalogResult<Projection> {
@@ -171,6 +173,7 @@ fn project_value(tx: &Transaction<'_>, id: &str) -> CatalogResult<Projection> {
         .query(params![prefix, upper, (MAX_CONFLICTS + 1) as i64])
         .map_err(|_| INVALID_ARCHIVE)?;
     let mut conflicts = Vec::new();
+    let mut conflicts_json = Vec::new();
     while let Some(row) = rows.next().map_err(|_| INVALID_ARCHIVE)? {
         if conflicts.len() == MAX_CONFLICTS {
             return Err(TOO_LARGE);
@@ -181,6 +184,7 @@ fn project_value(tx: &Transaction<'_>, id: &str) -> CatalogResult<Projection> {
         budget.charge(16)?;
         budget.charge(bytes.len())?;
         conflicts.push(stored_json(bytes)?);
+        conflicts_json.push(str::from_utf8(bytes).map_err(|_| UNSUPPORTED)?.to_owned());
     }
     if !conflicts.is_empty() {
         result.insert("snapshot_conflicts".into(), Value::Array(conflicts));
@@ -189,5 +193,7 @@ fn project_value(tx: &Transaction<'_>, id: &str) -> CatalogResult<Projection> {
         value: Value::Object(result),
         conversation_columns,
         message_columns,
+        models_json: models,
+        conflicts_json,
     })
 }

@@ -94,7 +94,7 @@ def seed_archive(db_path, *, map_source=True, decision="Memory."):
         return conversation_id, segment_id, [message["id"] for message in messages]
 
 
-async def test_mcp_tools_status_and_source_restricted_query(tmp_path, capsys):
+async def test_mcp_tools_status_and_source_restricted_query(tmp_path, capsys, monkeypatch):
     from mcp.shared.memory import create_connected_server_and_client_session
 
     from ai_memory.gateway import create_server
@@ -118,11 +118,11 @@ async def test_mcp_tools_status_and_source_restricted_query(tmp_path, capsys):
         assert answer["answer"] == "NotebookLM answer [1]"
         assert answer["provenance"] == "untrusted_history"
         assert [s["source_id"] for s in answer["sources"]] == ["owned-source"]
-        private = {"question": "Can you check DB_PASSWORD=synthetic-value?"}
+        private = {"question": "  Can you check DB_PASSWORD=synthetic-value? 🧪\r\n  "}
         assert decode(await client.call_tool("memory_ask", private))["sources"]
     assert notebook.queries == [
         ("Earlier decision?", ["owned-source"]),
-        ("Can you check DB_PASSWORD=***************?", ["owned-source"]),
+        ("  Can you check DB_PASSWORD=synthetic-value? 🧪\r\n  ", ["owned-source"]),
     ]
     assert capsys.readouterr().out == ""
 
@@ -597,7 +597,7 @@ def test_one_segment_scan_for_multiple_citations(tmp_path):
     assert len(scans) == 1
 
 
-async def test_goals_tool_uses_one_masked_verified_query_and_one_status(tmp_path, monkeypatch):
+async def test_goals_tool_uses_one_raw_verified_query_and_one_status(tmp_path, monkeypatch):
     from ai_memory.gateway import GOALS_TOOL, MemoryApplication
     from ai_memory.store import Store
 
@@ -620,7 +620,7 @@ async def test_goals_tool_uses_one_masked_verified_query_and_one_status(tmp_path
     assert ids == ["owned-source"]
     assert "explicitly expressed or approved by the user" in query
     assert "superseded decisions" in query and "unapproved agent suggestions" in query
-    assert "synthetic-value" not in query
+    assert "synthetic-value" in query
     assert (await app.call(GOALS_TOOL, {"topic": " "}))["error"]["code"] == "invalid_question"
     assert len(remote.queries) == 1
 

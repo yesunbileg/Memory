@@ -39,6 +39,7 @@ def helper(monkeypatch, tmp_path):
     return path
 
 
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_native_cookie_replacements_and_provider_overlay_preserve_exact_bytes(monkeypatch, helper):
     with monkeypatch.context() as context:
         context.setattr(rust_cookie_guard, "mask_cookie_tail", lambda *_: None)
@@ -75,6 +76,7 @@ def test_native_cookie_replacements_and_provider_overlay_preserve_exact_bytes(mo
 
 
 @pytest.mark.parametrize("bad", ["missing", "offset", "bad_count", "literal", "trailer", "timeout"])
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_bad_replacements_fall_back_exactly(monkeypatch, helper, bad):
     with monkeypatch.context() as context:
         context.setattr(rust_cookie_guard, "mask_cookie_tail", lambda *_: None)

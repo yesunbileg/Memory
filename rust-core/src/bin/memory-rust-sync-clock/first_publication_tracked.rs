@@ -638,7 +638,7 @@ mod tests {
             let sha = format!("{:x}", Sha256::digest(DATA));
             let title = format!("SEG-001-r1-{}.md", &sha[..16]);
             db.execute(
-                "INSERT INTO outbound_revisions VALUES('SEG-001',1,3,?1,?2)",
+                "INSERT INTO outbound_revisions VALUES('SEG-001',1,4,?1,?2)",
                 params![sha, DATA],
             )
             .unwrap();
@@ -671,7 +671,7 @@ mod tests {
                 "version":1, "archive":path,"device":meta.dev(),"inode":meta.ino(),
                 "job_id":1,"segment":"SEG-001","revision":1,"title":title,
                 "prior_sources":"[]","old_sources":"[]","snapshot_sha256":sha,
-                "notebook_sha256":notebook_digest(&db).unwrap(),"masking_policy":3,
+                "notebook_sha256":notebook_digest(&db).unwrap(),"masking_policy":4,
             });
             claim_fd.write_all(request.to_string().as_bytes()).unwrap();
             rx::fcntl_add_seals(

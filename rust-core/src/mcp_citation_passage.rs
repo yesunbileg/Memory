@@ -101,18 +101,29 @@ impl Snapshot {
             let data = row.get("passage")?;
             let candidate = bounded(data.get("candidate_body")?, MAX_BODY)?;
             *budget = budget.checked_sub(candidate.len())?;
-            if !quote.contains('*') && !candidate.contains(&quote) {
+            // Raw owner packets contain original bytes. Historical synthetic
+            // oracle packets are read-only compatibility, never scan requests.
+            let raw = data.get("raw_body");
+            if (raw.is_some() || !quote.contains('*')) && !candidate.contains(&quote) {
                 continue;
             }
-            let raw_masked = bounded(data.get("masked_body")?, MAX_BODY)?;
-            *budget = budget.checked_sub(raw_masked.len())?;
-            let body = normalize(raw_masked);
+            #[cfg(test)]
+            let original = raw.or_else(|| data.get("masked_body"));
+            #[cfg(not(test))]
+            let original = raw;
+            let original = bounded(original?, MAX_BODY)?;
+            *budget = budget.checked_sub(original.len())?;
+            let body = normalize(original);
             if !body.contains(&quote) {
                 continue;
             }
             if self.compact {
-                let compact = bounded(data.get("compact_heading")?, MAX_HEADING)?;
-                let block = format!("\n{compact}\n\n{raw_masked}\n");
+                let field = data.get("compact_heading")?;
+                if raw.is_some() && field.is_null() {
+                    continue; // unsupported structural clock: source-only citation
+                }
+                let compact = bounded(field, MAX_HEADING)?;
+                let block = format!("\n{compact}\n\n{original}\n");
                 *budget = budget.checked_sub(self.bytes.len())?;
                 let mut occurrences = self.bytes.match_indices(&block);
                 if let (Some((start, _)), None) = (occurrences.next(), occurrences.next()) {

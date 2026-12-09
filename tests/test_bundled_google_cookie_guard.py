@@ -20,6 +20,7 @@ def helper(monkeypatch, tmp_path):
     return executable
 
 
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_precise_native_hit_preserves_unicode_left_context(monkeypatch, helper):
     def invoke(args, **kwargs):
         assert args == [helper, "--validate-google-cookie"]

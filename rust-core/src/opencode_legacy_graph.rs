@@ -30,19 +30,38 @@ pub(in crate::import_writer) fn legacy_graph_image(
         directories.push((path.to_owned(), directory_stamp(path, false)?));
         Ok(())
     };
-    for dir in [projects, project, storage, session, info, &message_root, &part_root, &messages, &parts] {
+    for dir in [
+        projects,
+        project,
+        storage,
+        session,
+        info,
+        &message_root,
+        &part_root,
+        &messages,
+        &parts,
+    ] {
         watch(dir)?;
     }
     let mut remaining = MAX_BYTES;
     let mut stats = Vec::new();
     let mut content = Sha256::new_with_prefix(b"memory-opencode-legacy-json-graph-v1\0");
-    consume(source, append_witness(source, &mut remaining, &mut stats, &mut content, false)?)?;
+    consume(
+        source,
+        append_witness(source, &mut remaining, &mut stats, &mut content, false)?,
+    )?;
     for message in children(&messages, "msg_")? {
-        consume(&message, append_witness(&message, &mut remaining, &mut stats, &mut content, false)?)?;
+        consume(
+            &message,
+            append_witness(&message, &mut remaining, &mut stats, &mut content, false)?,
+        )?;
         let msg_parts = parts.join(name(&message, "msg_")?);
         watch(&msg_parts)?;
         for part in children(&msg_parts, "prt_")? {
-            consume(&part, append_witness(&part, &mut remaining, &mut stats, &mut content, false)?)?;
+            consume(
+                &part,
+                append_witness(&part, &mut remaining, &mut stats, &mut content, false)?,
+            )?;
         }
     }
     let mut stamps = Vec::new();
@@ -54,5 +73,8 @@ pub(in crate::import_writer) fn legacy_graph_image(
     }
     content.update(python_json(&json!(stamps), false)?.as_bytes());
     // The portable importer hashes exactly these ordered source stat tuples.
-    Ok((sha256(python_json(&json!(stats), false)?.as_bytes()), format!("{:x}", content.finalize())))
+    Ok((
+        sha256(python_json(&json!(stats), false)?.as_bytes()),
+        format!("{:x}", content.finalize()),
+    ))
 }

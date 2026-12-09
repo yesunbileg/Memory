@@ -269,6 +269,8 @@ async def test_normal_sync_uses_grouped_membership_without_changing_provider_pha
             )
             with Store(folder / "archive.sqlite") as store:
                 store.set_setting("receipt_key", "67" * 32)
+                # Both synthetic parity lanes represent the same logical archive.
+                store.set_setting("archive_instance_id", "ab" * 16)
                 _capture_many(store, 550)
                 builder = SegmentBuilder(store, target_words=1_200)
                 engine = SyncEngine(store, builder, remote, folder / "md")

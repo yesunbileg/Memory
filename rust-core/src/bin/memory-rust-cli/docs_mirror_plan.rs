@@ -86,9 +86,9 @@ fn classify(request: Request) -> Result<&'static [u8], ()> {
             if !hex(receipt, 24) {
                 return Err(());
             }
-            let exact = text
-                .strip_prefix(prefix.as_str())
-                .is_some_and(|body| format!("{:x}", Sha256::digest(body.as_bytes())) == written_hash);
+            let exact = text.strip_prefix(prefix.as_str()).is_some_and(|body| {
+                format!("{:x}", Sha256::digest(body.as_bytes())) == written_hash
+            });
             Ok(if exact { b"candidate\n" } else { b"blocked\n" })
         }
     }

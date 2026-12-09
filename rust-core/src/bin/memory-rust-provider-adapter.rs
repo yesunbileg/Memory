@@ -2,23 +2,23 @@
 use serde::Deserialize;
 use std::io::{self, Read, Write};
 
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-provider-adapter/docs_channel.rs"]
+mod docs_channel;
+#[path = "memory-rust-provider-adapter/docs_preflight.rs"]
+mod docs_preflight;
+#[path = "memory-rust-provider-adapter/docs_receipt.rs"]
+mod docs_receipt;
+#[path = "memory-rust-provider-adapter/docs_repair.rs"]
+mod docs_repair;
 #[path = "memory-rust-provider-adapter/inventory_read.rs"]
 mod inventory_read;
 #[path = "memory-rust-provider-adapter/readiness.rs"]
 mod readiness;
-#[path = "memory-rust-provider-adapter/upload_finalize.rs"]
-mod upload_finalize;
 #[path = "memory-rust-provider-adapter/setup_status.rs"]
 mod setup_status;
-#[path = "memory-rust-provider-adapter/docs_preflight.rs"]
-mod docs_preflight;
-#[path = "memory-rust-provider-adapter/docs_repair.rs"]
-mod docs_repair;
-#[path = "memory-rust-provider-adapter/docs_receipt.rs"]
-mod docs_receipt;
-#[cfg(target_os = "linux")]
-#[path = "memory-rust-provider-adapter/docs_channel.rs"]
-mod docs_channel;
+#[path = "memory-rust-provider-adapter/upload_finalize.rs"]
+mod upload_finalize;
 #[cfg(test)]
 use inventory_read::MAX_INPUT;
 use inventory_read::run;

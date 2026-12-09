@@ -2,7 +2,8 @@
 //! and the output commit point; the installed handler owns all policy and
 //! must return a complete, verified MCP CallToolResult (not an SDK answer).
 use super::{
-    Admission, MAX_LARGE_RESULT, PublicId, PublicResult, cancelled_reply, public_id, send, tool_failure,
+    Admission, MAX_LARGE_RESULT, PublicId, PublicResult, cancelled_reply, public_id, send,
+    tool_failure,
 };
 use memory_rust_catalog::mcp_configured_sdk_transport::{
     ChildCleanup, RequestControl, RequestTicket, TransportError,
@@ -11,7 +12,10 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, value::RawValue};
 use std::{
     io::{self, Write},
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,14 +30,19 @@ pub(crate) struct HandlerResult {
     pub(crate) publication: Option<PublicationGuard>,
 }
 
-pub(crate) type Handler = dyn Fn(&RequestControl, &str, Map<String, Value>)
-    -> Result<HandlerResult, TransportError> + Send + Sync + 'static;
+pub(crate) type Handler = dyn Fn(&RequestControl, &str, Map<String, Value>) -> Result<HandlerResult, TransportError>
+    + Send
+    + Sync
+    + 'static;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const POLL: Duration = Duration::from_millis(10);
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name, "memory_status" | "memory_ask" | "memory_ask_all_goals_requirements")
+    matches!(
+        name,
+        "memory_status" | "memory_ask" | "memory_ask_all_goals_requirements"
+    )
 }
 
 // The public reader uses its original exact-ID parser. Reject ambiguous
@@ -62,7 +71,9 @@ struct CancelParams<'a> {
     meta: Option<&'a RawValue>,
 }
 pub(super) fn cancellation_target(frame: &[u8]) -> Result<Option<PublicId>, ()> {
-    let Ok(envelope) = serde_json::from_slice::<Cancellation<'_>>(frame) else { return Ok(None); };
+    let Ok(envelope) = serde_json::from_slice::<Cancellation<'_>>(frame) else {
+        return Ok(None);
+    };
     if envelope.id || envelope.jsonrpc != "2.0" || envelope.method != "notifications/cancelled" {
         return Ok(None);
     }
@@ -85,7 +96,11 @@ impl Drop for Completion {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase { Pending, Emitting, Emitted }
+enum Phase {
+    Pending,
+    Emitting,
+    Emitted,
+}
 
 struct Slot {
     id: PublicId,
@@ -98,7 +113,10 @@ struct Slot {
 impl Slot {
     fn settled(&self) -> bool {
         self.worker_done.load(Ordering::Acquire)
-            && matches!(self.ticket.child_cleanup(), ChildCleanup::NotStarted | ChildCleanup::Complete)
+            && matches!(
+                self.ticket.child_cleanup(),
+                ChildCleanup::NotStarted | ChildCleanup::Complete
+            )
     }
 }
 
@@ -109,13 +127,27 @@ pub(super) struct Dispatch {
 
 impl Dispatch {
     pub(super) fn retire(&mut self) {
-        if self.slot.as_ref().is_some_and(|slot| slot.phase == Phase::Emitted && slot.settled()) {
+        if self
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.phase == Phase::Emitted && slot.settled())
+        {
             self.slot = None;
         }
     }
 
+    // The public ID lives only until its terminal response is written.
+    // The single-flight worker lease may outlive that response during cleanup.
     pub(super) fn owns(&self, id: &PublicId) -> bool {
-        self.slot.as_ref().is_some_and(|slot| slot.id == *id)
+        self.slot
+            .as_ref()
+            .is_some_and(|slot| slot.id == *id && slot.phase != Phase::Emitted)
+    }
+
+    pub(super) fn emitting(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_some_and(|slot| slot.phase == Phase::Emitting)
     }
 
     pub(super) fn settled(&self) -> bool {
@@ -123,12 +155,20 @@ impl Dispatch {
     }
 
     pub(super) fn admit(
-        &mut self, id: &PublicId, handler: Arc<Handler>, name: String,
-        arguments: Map<String, Value>, timeout: Duration,
+        &mut self,
+        id: &PublicId,
+        handler: Arc<Handler>,
+        name: String,
+        arguments: Map<String, Value>,
+        timeout: Duration,
     ) -> Admission {
         self.retire();
-        if self.owns(id) { return Admission::Invalid; }
-        if self.slot.is_some() { return Admission::Full; }
+        if self.owns(id) {
+            return Admission::Invalid;
+        }
+        if self.slot.is_some() {
+            return Admission::Full;
+        }
         let worker_done = Arc::new(AtomicBool::new(false));
         // Capture the guard before spawning, so it also drops if the ticket
         // never invokes the closure (cancelled before startup or spawn failure).
@@ -140,9 +180,15 @@ impl Dispatch {
             control.check()?;
             Ok(prepare(result))
         });
-        let Ok(ticket) = ticket else { return Admission::Full; };
+        let Ok(ticket) = ticket else {
+            return Admission::Full;
+        };
         self.slot = Some(Slot {
-            id: id.clone(), ticket, worker_done, phase: Phase::Pending, cancelled: false,
+            id: id.clone(),
+            ticket,
+            worker_done,
+            phase: Phase::Pending,
+            cancelled: false,
         });
         Admission::Accepted
     }
@@ -152,7 +198,11 @@ impl Dispatch {
     // Once the writer claims emission, cancellation is too late, matching the
     // existing typed frontend's commit point. Still reserve the exact ID.
     pub(super) fn cancel(&mut self, id: &PublicId) -> bool {
-        let Some(slot) = self.slot.as_mut().filter(|slot| slot.id == *id) else {
+        let Some(slot) = self
+            .slot
+            .as_mut()
+            .filter(|slot| slot.id == *id && slot.phase != Phase::Emitted)
+        else {
             return false;
         };
         if slot.phase == Phase::Pending && !slot.cancelled {
@@ -173,7 +223,9 @@ impl Dispatch {
     pub(super) fn poll(&mut self) -> Option<Emission> {
         self.retire();
         let slot = self.slot.as_mut()?;
-        if slot.phase != Phase::Pending { return None; }
+        if slot.phase != Phase::Pending {
+            return None;
+        }
         let result = slot.ticket.try_result()?;
         slot.phase = Phase::Emitting;
         let body = if slot.cancelled {
@@ -186,11 +238,18 @@ impl Dispatch {
                 Err(error) => Body::Failure(error),
             }
         };
-        Some(Emission { id: slot.id.clone(), body })
+        Some(Emission {
+            id: slot.id.clone(),
+            body,
+        })
     }
 
     pub(super) fn emitted(&mut self) {
-        if let Some(slot) = self.slot.as_mut().filter(|slot| slot.phase == Phase::Emitting) {
+        if let Some(slot) = self
+            .slot
+            .as_mut()
+            .filter(|slot| slot.phase == Phase::Emitting)
+        {
             slot.phase = Phase::Emitted;
         }
         self.retire();
@@ -208,25 +267,50 @@ impl Write for Bounded {
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-enum Prepared { Result(Box<RawValue>, Option<PublicationGuard>), Oversized, Invalid }
-fn prepare(HandlerResult { value: result, publication }: HandlerResult) -> Prepared {
-    if !result.is_object() { return Prepared::Invalid; }
+enum Prepared {
+    Result(Box<RawValue>, Option<PublicationGuard>),
+    Oversized,
+    Invalid,
+}
+fn prepare(
+    HandlerResult {
+        value: result,
+        publication,
+    }: HandlerResult,
+) -> Prepared {
+    if !result.is_object() {
+        return Prepared::Invalid;
+    }
     let mut bytes = Bounded(Vec::new());
     if serde_json::to_writer(&mut bytes, &result).is_err() {
         // Value serialization into this sink can only fail on the size bound.
         return Prepared::Oversized;
     }
-    match String::from_utf8(bytes.0).ok().and_then(|raw| RawValue::from_string(raw).ok()) {
+    match String::from_utf8(bytes.0)
+        .ok()
+        .and_then(|raw| RawValue::from_string(raw).ok())
+    {
         Some(raw) => Prepared::Result(raw, publication),
         None => Prepared::Invalid,
     }
 }
 
-enum Body { Result(Box<RawValue>, Option<PublicationGuard>), Cancelled, Oversized, Invalid, Failure(TransportError) }
-pub(super) struct Emission { id: PublicId, body: Body }
+enum Body {
+    Result(Box<RawValue>, Option<PublicationGuard>),
+    Cancelled,
+    Oversized,
+    Invalid,
+    Failure(TransportError),
+}
+pub(super) struct Emission {
+    id: PublicId,
+    body: Body,
+}
 impl Emission {
     pub(super) fn write(self, output: &mut impl Write) -> io::Result<()> {
         match self.body {
@@ -236,19 +320,53 @@ impl Emission {
                 // request witness must still be valid after serialization and
                 // any time spent queued behind other public output.
                 if publication.is_some_and(|verify| verify().is_err()) {
-                    return send(output, &tool_failure(&self.id, "unverified_sources",
-                        "The configured result could not be verified and was withheld."));
+                    return send(
+                        output,
+                        &tool_failure(
+                            &self.id,
+                            "unverified_sources",
+                            "The configured result could not be verified and was withheld.",
+                        ),
+                    );
                 }
-                send(output, &PublicResult { jsonrpc: "2.0", id: &self.id, result: &raw })
-            },
+                send(
+                    output,
+                    &PublicResult {
+                        jsonrpc: "2.0",
+                        id: &self.id,
+                        result: &raw,
+                    },
+                )
+            }
             Body::Cancelled => send(output, &cancelled_reply(&self.id)),
-            Body::Oversized => send(output, &tool_failure(&self.id, "mcp_result_too_large",
-                "This result exceeds the transport limit. Try a narrower request.")),
-            Body::Invalid => send(output, &tool_failure(&self.id, "mcp_result_invalid",
-                "The tool result could not be delivered.")),
-            Body::Failure(error) => send(output, &tool_failure(&self.id, error.code(),
-                if error.code() == "auth_required" { "Sign in to NotebookLM and retry." }
-                else { "The configured request did not return a verified result." })),
+            Body::Oversized => send(
+                output,
+                &tool_failure(
+                    &self.id,
+                    "mcp_result_too_large",
+                    "This result exceeds the transport limit. Try a narrower request.",
+                ),
+            ),
+            Body::Invalid => send(
+                output,
+                &tool_failure(
+                    &self.id,
+                    "mcp_result_invalid",
+                    "The tool result could not be delivered.",
+                ),
+            ),
+            Body::Failure(error) => send(
+                output,
+                &tool_failure(
+                    &self.id,
+                    error.code(),
+                    if error.code() == "auth_required" {
+                        "Sign in to NotebookLM and retry."
+                    } else {
+                        "The configured request did not return a verified result."
+                    },
+                ),
+            ),
         }
     }
 }
@@ -263,11 +381,20 @@ mod tests {
         let raw = serde_json::from_str::<&RawValue>(raw).unwrap();
         public_id(Some(&raw)).unwrap().unwrap()
     }
-    fn handler() -> Arc<Handler> { Arc::new(|_, _, _| Ok(HandlerResult { value: json!({"content":[]}), publication: None })) }
+    fn handler() -> Arc<Handler> {
+        Arc::new(|_, _, _| {
+            Ok(HandlerResult {
+                value: json!({"content":[]}),
+                publication: None,
+            })
+        })
+    }
     fn poll(dispatch: &mut Dispatch) -> Emission {
         let until = Instant::now() + Duration::from_secs(2);
         loop {
-            if let Some(emission) = dispatch.poll() { return emission; }
+            if let Some(emission) = dispatch.poll() {
+                return emission;
+            }
             assert!(Instant::now() < until, "ticket did not settle");
             thread::sleep(POLL);
         }
@@ -286,14 +413,26 @@ mod tests {
         String::from_utf8(output).unwrap()
     }
     fn admit(dispatch: &mut Dispatch, id: &PublicId, handler: Arc<Handler>) -> Admission {
-        dispatch.admit(id, handler, "memory_ask".into(), Map::new(), Duration::from_secs(5))
+        dispatch.admit(
+            id,
+            handler,
+            "memory_ask".into(),
+            Map::new(),
+            Duration::from_secs(5),
+        )
     }
 
     #[test]
     fn exact_notification_only_and_duplicate_fields_refused() {
         let number = "99999999999999999999999999999999999999";
-        let frame = format!(r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{number},"reason":"done","_meta":null}}}}"#);
-        assert!(cancellation_target(frame.as_bytes()).unwrap().is_some_and(|target| target == id(number)));
+        let frame = format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{number},"reason":"done","_meta":null}}}}"#
+        );
+        assert!(
+            cancellation_target(frame.as_bytes())
+                .unwrap()
+                .is_some_and(|target| target == id(number))
+        );
         for raw in [
             r#"{"jsonrpc":"2.0","method":"notifications/cancelled","id":null,"params":{"requestId":1}}"#,
             r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"requestId":2}}"#,
@@ -303,7 +442,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":5}}"#,
             r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"_meta":[]}}"#,
         ] {
-            assert!(cancellation_target(raw.as_bytes()).unwrap().is_none(), "{raw}");
+            assert!(
+                cancellation_target(raw.as_bytes()).unwrap().is_none(),
+                "{raw}"
+            );
         }
     }
 
@@ -313,7 +455,10 @@ mod tests {
         let numeric = id(number);
         let text = id(&format!("\"{number}\""));
         let mut d = Dispatch::default();
-        assert!(matches!(admit(&mut d, &numeric, handler()), Admission::Accepted));
+        assert!(matches!(
+            admit(&mut d, &numeric, handler()),
+            Admission::Accepted
+        ));
         assert!(!d.cancel(&text));
         let response = wire(poll(&mut d));
         assert!(response.contains(&format!("\"id\":{number}")));
@@ -325,7 +470,10 @@ mod tests {
     fn cancellation_wins_over_completed_but_unpublished_result() {
         let mut d = Dispatch::default();
         let zero = id("0");
-        assert!(matches!(admit(&mut d, &zero, handler()), Admission::Accepted));
+        assert!(matches!(
+            admit(&mut d, &zero, handler()),
+            Admission::Accepted
+        ));
         wait_settled(&d);
         assert!(!d.cancel(&id("\"0\"")));
         assert!(d.cancel(&id("-0")));
@@ -341,14 +489,18 @@ mod tests {
     #[test]
     fn single_flight_retains_cancelled_worker_until_it_leaves() {
         let mut d = Dispatch::default();
-        let one = id("1"); let two = id("2");
+        let one = id("1");
+        let two = id("2");
         let (entered, seen) = mpsc::sync_channel(1);
         let (release, hold) = mpsc::channel();
         let hold = std::sync::Mutex::new(hold);
         let slow: Arc<Handler> = Arc::new(move |_, _, _| {
             entered.send(()).unwrap();
             hold.lock().unwrap().recv().unwrap();
-            Ok(HandlerResult { value: json!({"content":[]}), publication: None })
+            Ok(HandlerResult {
+                value: json!({"content":[]}),
+                publication: None,
+            })
         });
         assert!(matches!(admit(&mut d, &one, slow), Admission::Accepted));
         seen.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -357,10 +509,18 @@ mod tests {
         assert!(d.cancel(&one));
         assert!(wire(poll(&mut d)).contains("Request cancelled"));
         d.emitted();
+        // A terminal wire response releases the public ID, not the worker lease.
+        assert!(!d.owns(&one));
+        assert!(!d.cancel(&one));
+        assert!(d.poll().is_none());
+        assert!(matches!(admit(&mut d, &one, handler()), Admission::Full));
         assert!(matches!(admit(&mut d, &two, handler()), Admission::Full));
         release.send(()).unwrap();
         wait_settled(&d);
-        assert!(matches!(admit(&mut d, &two, handler()), Admission::Accepted));
+        assert!(matches!(
+            admit(&mut d, &two, handler()),
+            Admission::Accepted
+        ));
         assert!(wire(poll(&mut d)).contains("\"result\""));
         d.emitted();
     }
@@ -376,11 +536,18 @@ mod tests {
             Ok(HandlerResult {
                 value: json!({"content":[{"text":"old archive secret marker"}]}),
                 publication: Some(Box::new(move || {
-                    if witness.load(Ordering::Acquire) { Err(TransportError::Uncertain) } else { Ok(()) }
+                    if witness.load(Ordering::Acquire) {
+                        Err(TransportError::Uncertain)
+                    } else {
+                        Ok(())
+                    }
                 })),
             })
         });
-        assert!(matches!(admit(&mut d, &request, guarded), Admission::Accepted));
+        assert!(matches!(
+            admit(&mut d, &request, guarded),
+            Admission::Accepted
+        ));
         wait_settled(&d);
         let emission = poll(&mut d);
         changed.store(true, Ordering::Release);
@@ -396,11 +563,16 @@ mod tests {
     fn cancelled_queued_guard_is_not_executed() {
         let mut d = Dispatch::default();
         let request = id("\"typed\"");
-        let guarded: Arc<Handler> = Arc::new(|_, _, _| Ok(HandlerResult {
-            value: json!({"content":[{"text":"old archive marker"}]}),
-            publication: Some(Box::new(|| panic!("cancelled guard must not execute"))),
-        }));
-        assert!(matches!(admit(&mut d, &request, guarded), Admission::Accepted));
+        let guarded: Arc<Handler> = Arc::new(|_, _, _| {
+            Ok(HandlerResult {
+                value: json!({"content":[{"text":"old archive marker"}]}),
+                publication: Some(Box::new(|| panic!("cancelled guard must not execute"))),
+            })
+        });
+        assert!(matches!(
+            admit(&mut d, &request, guarded),
+            Admission::Accepted
+        ));
         wait_settled(&d);
         assert!(d.cancel(&request));
         let response = wire(poll(&mut d));
@@ -422,16 +594,30 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             entered.send(()).unwrap();
             hold.lock().unwrap().recv().unwrap();
-            Ok(HandlerResult { value: json!({"content":[]}), publication: None })
+            Ok(HandlerResult {
+                value: json!({"content":[]}),
+                publication: None,
+            })
         });
-        assert!(matches!(d.admit(&id("9"), slow, "memory_status".into(), Map::new(),
-            Duration::from_millis(250)), Admission::Accepted));
+        assert!(matches!(
+            d.admit(
+                &id("9"),
+                slow,
+                "memory_status".into(),
+                Map::new(),
+                Duration::from_millis(250)
+            ),
+            Admission::Accepted
+        ));
         seen.recv_timeout(Duration::from_secs(2)).unwrap();
         let response = wire(poll(&mut d));
         assert!(response.contains("notebooklm_error"));
         assert!(!response.contains("Request cancelled"));
         d.emitted();
-        assert!(matches!(admit(&mut d, &id("10"), handler()), Admission::Full));
+        assert!(matches!(
+            admit(&mut d, &id("10"), handler()),
+            Admission::Full
+        ));
         release.send(()).unwrap();
         wait_settled(&d);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -440,8 +626,12 @@ mod tests {
 
     #[test]
     fn cancellation_after_emission_claim_does_not_create_second_response() {
-        let mut d = Dispatch::default(); let one = id("1");
-        assert!(matches!(admit(&mut d, &one, handler()), Admission::Accepted));
+        let mut d = Dispatch::default();
+        let one = id("1");
+        assert!(matches!(
+            admit(&mut d, &one, handler()),
+            Admission::Accepted
+        ));
         let committed = poll(&mut d);
         assert!(d.cancel(&one));
         assert!(wire(committed).contains("\"result\""));
@@ -451,7 +641,19 @@ mod tests {
 
     #[test]
     fn oversized_and_invalid_output_are_refused() {
-        assert!(matches!(prepare(HandlerResult { value: json!([]), publication: None }), Prepared::Invalid));
-        assert!(matches!(prepare(HandlerResult { value: json!({"content":"x".repeat(MAX_LARGE_RESULT)}), publication: None }), Prepared::Oversized));
+        assert!(matches!(
+            prepare(HandlerResult {
+                value: json!([]),
+                publication: None
+            }),
+            Prepared::Invalid
+        ));
+        assert!(matches!(
+            prepare(HandlerResult {
+                value: json!({"content":"x".repeat(MAX_LARGE_RESULT)}),
+                publication: None
+            }),
+            Prepared::Oversized
+        ));
     }
 }

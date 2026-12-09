@@ -248,14 +248,12 @@ def test_protected_wal_status_uses_committed_snapshot_only(native, tmp_path, sco
             if scope in {"current", "docs"}:
                 ordinary = installed_status(native, tmp_path, archive)
                 assert result(ordinary) == result(python)
-            if scope in {"local", "bound", "current", "docs"}:
+            if scope in {"local", "bound", "current", "docs", "mapped"}:
                 assert result(actual) == result(python)
             elif scope == "malformed":
                 assert actual.returncode == 1
                 assert json.loads(actual.stdout)["error"]["code"] == "native_status_unavailable"
                 assert actual.stderr == b""
-            else:
-                assert result(actual) == (1, SCOPE_UNPORTED, b"")
             assert b"SYNTHETIC_PRIVATE" not in actual.stdout
             assert [path.read_bytes() for path in paths[:2]] == before
             assert all(path.stat().st_mode & 0o777 == 0o400 for path in paths)
@@ -395,7 +393,12 @@ def test_retained_markdown_status(native, tmp_path, scope):
         assert payload["ready_conversations"] == 1
         assert payload["sync_status"] == ("pending" if scope == "pending" else "up_to_date")
     else:
-        assert result(actual) == (1, SCOPE_UNPORTED, b"")
+        expected = oracle(reference)
+        assert expected.returncode == 0, expected.stdout + expected.stderr
+        assert result(actual) == result(expected)
+        payload = json.loads(actual.stdout)
+        assert payload["ready_conversations"] == (1 if scope == "stale" else 0)
+        assert payload["last_verified_remote"]["eligible_sources"] == (1 if scope == "stale" else 0)
     assert b"SYNTHETIC_PRIVATE" not in actual.stdout
     assert (snapshot.read_bytes(), snapshot.stat().st_mode) == before
     assert not list(tmp_path.glob("snapshot.sqlite-*"))

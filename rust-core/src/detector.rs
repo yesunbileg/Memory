@@ -18,8 +18,8 @@ mod legacy_password;
 pub(crate) use legacy_password::{command_password_policy_ranges, pgpass_policy_ranges};
 mod literal_password;
 mod mongolian_prose;
-pub(crate) mod prose_negative;
 pub mod outbound_negative;
+pub(crate) mod prose_negative;
 mod python312_word_ranges;
 mod sql_password;
 mod subscript_password;
@@ -286,7 +286,10 @@ pub(crate) fn webhook_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanE
     }
     let mut candidates = Vec::new();
     webhook_spans(text, &mut candidates)?;
-    Ok(candidates.into_iter().map(|item| item.byte_range()).collect())
+    Ok(candidates
+        .into_iter()
+        .map(|item| item.byte_range())
+        .collect())
 }
 
 fn query_key_end(input: &str) -> Option<usize> {
@@ -336,13 +339,18 @@ fn credential_query_spans(text: &str, out: &mut Vec<Candidate>) -> Result<(), Sc
 
 /// Complete standalone query lexical candidates, without dropping short
 /// contextual literals or placeholders. The production owner qualifies them.
-pub(crate) fn credential_query_candidate_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError> {
+pub(crate) fn credential_query_candidate_ranges(
+    text: &str,
+) -> Result<Vec<Range<usize>>, ScanError> {
     if text.len() > MAX_INPUT_BYTES {
         return Err(ScanError::InputTooLarge);
     }
     let mut candidates = Vec::new();
     credential_query_spans(text, &mut candidates)?;
-    Ok(candidates.into_iter().map(|item| item.byte_range()).collect())
+    Ok(candidates
+        .into_iter()
+        .map(|item| item.byte_range())
+        .collect())
 }
 
 /// Exact scoped query-value matches except the policy's short contextual
@@ -572,7 +580,10 @@ pub(crate) fn jwt_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, ScanError
     }
     let mut candidates = Vec::new();
     jwt_spans(text, &mut candidates)?;
-    Ok(candidates.into_iter().map(|item| item.byte_range()).collect())
+    Ok(candidates
+        .into_iter()
+        .map(|item| item.byte_range())
+        .collect())
 }
 
 fn database_flag_span(line: &str) -> Option<Range<usize>> {
@@ -861,6 +872,44 @@ pub fn bounded_assignment_mask_ranges(text: &str) -> Result<Vec<Range<usize>>, S
         }
     }
     Ok(merged)
+}
+
+/// Policy-3 exemptions on the exact original context. The complete native
+/// gate only calls this within its admitted ASCII/Cyrillic grammar, whose
+/// casefold agrees with ASCII lowercasing for these ASCII context markers.
+pub(crate) fn value_requires_mask_at(text: &str, range: &Range<usize>) -> bool {
+    let value = &text[range.clone()];
+    if !yaml_guard::value_requires_mask(value) {
+        return false;
+    }
+    if ["password", "changeme", "test"]
+        .iter()
+        .any(|literal| value.eq_ignore_ascii_case(literal))
+    {
+        let left = text[..range.start]
+            .char_indices()
+            .rev()
+            .nth(159)
+            .map_or(0, |(i, _)| i);
+        let right = text[range.end..]
+            .char_indices()
+            .nth(100)
+            .map_or(text.len(), |(i, _)| range.end + i);
+        let context = text[left..right].to_ascii_lowercase();
+        if [
+            "template",
+            "placeholder",
+            ".env.example",
+            "fixture",
+            "your_api_key_here",
+        ]
+        .iter()
+        .any(|marker| context.contains(marker))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Advisory raw match locations for explicit classes. Python must still apply

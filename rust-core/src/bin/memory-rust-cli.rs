@@ -7,13 +7,13 @@
 mod live_show;
 #[cfg(target_os = "linux")]
 use memory_rust_catalog::show::live_show_pretty;
+#[path = "memory-rust-cli/docs_mirror_plan.rs"]
+mod docs_mirror_plan;
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-cli/installed_command.rs"]
 mod installed_command;
 #[path = "memory-rust-cli/segment_plan.rs"]
 mod segment_plan;
-#[path = "memory-rust-cli/docs_mirror_plan.rs"]
-mod docs_mirror_plan;
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-cli/service_read.rs"]
 mod service_read;
@@ -149,7 +149,10 @@ fn main() -> ExitCode {
     }
     if args == ["--native-launcher-protocol"] {
         #[cfg(target_os = "linux")]
-        return output(memory_rust_catalog::prompt_sync_binding::CLEANUP_LAUNCHER_PROTOCOL, ExitCode::SUCCESS);
+        return output(
+            memory_rust_catalog::prompt_sync_binding::CLEANUP_LAUNCHER_PROTOCOL,
+            ExitCode::SUCCESS,
+        );
         #[cfg(not(target_os = "linux"))]
         return output(b"ai-memory-native-launcher-v3\n", ExitCode::SUCCESS);
     }

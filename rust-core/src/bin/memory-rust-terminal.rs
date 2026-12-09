@@ -30,11 +30,11 @@ mod chat_session;
 #[path = "memory-rust-terminal/prompt_pilot.rs"]
 mod prompt_pilot;
 #[cfg(target_os = "linux")]
-#[path = "memory-rust-terminal/sync_worker.rs"]
-mod sync_worker;
-#[cfg(target_os = "linux")]
 #[path = "memory-rust-terminal/prompt_sync.rs"]
 mod prompt_sync;
+#[cfg(target_os = "linux")]
+#[path = "memory-rust-terminal/sync_worker.rs"]
+mod sync_worker;
 
 #[cfg(target_os = "linux")]
 #[path = "memory-rust-terminal/inline_reader.rs"]
@@ -320,8 +320,12 @@ fn main() -> ExitCode {
     if args.len() == 3
         && matches!(
             args[0].to_str(),
-            Some("--archive-search-v1" | "--command-palette-v1" | "--citation-picker-v1"
-                | "--citation-picker-v2")
+            Some(
+                "--archive-search-v1"
+                    | "--command-palette-v1"
+                    | "--citation-picker-v1"
+                    | "--citation-picker-v2"
+            )
         )
     {
         let mode = match args[0].to_str() {
@@ -425,7 +429,9 @@ fn main() -> ExitCode {
             .ok_or("invalid_configured_connect")
             .and_then(|(updates, result)| {
                 configured_connect::run(
-                    updates, result, args[0] != "--configured-connect-v1",
+                    updates,
+                    result,
+                    args[0] != "--configured-connect-v1",
                     args[0] == "--configured-flow-v2",
                 )
             });

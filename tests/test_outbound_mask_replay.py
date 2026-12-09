@@ -26,7 +26,14 @@ def test_outbound_field_bytes_and_privacy_receipt(case):
     assert has_unmasked_yaml_default(rendered) is case["publication_blocked"]
 
 
-def test_ordinary_segment_body_masks_each_original_message_without_mutating_archive(tmp_path):
+def test_ordinary_segment_body_preserves_each_original_message_without_mutating_archive(tmp_path, monkeypatch):
+    from ai_memory import segments
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("outbound scan/mask must not run")
+
+    for name in ("mask_for_upload", "redact_sensitive", "find_sensitive"):
+        monkeypatch.setattr(segments, name, forbidden)
     timestamped = conversation()
     initial = timestamped["messages"][0]
     cases = [
@@ -46,12 +53,11 @@ def test_ordinary_segment_body_masks_each_original_message_without_mutating_arch
         originals = store.get_conversation(archive_key)["messages"]
     for original, case in zip(originals, cases, strict=True):
         assert original["text"] == case["text"]
-        assert case["masked"] in outbound
-        assert case["text"] not in outbound
-    assert not find_sensitive(outbound)
+        assert case["text"] in outbound
+    assert "masking_policy: 4" in outbound
 
 
-def test_real_native_pair_is_used_by_ordinary_outbound_segment(tmp_path, monkeypatch):
+def test_ordinary_outbound_segment_bypasses_native_mask_pair(tmp_path, monkeypatch):
     supplied = os.environ.get("MEMORY_RUST_PROVIDER_COOKIE_TEST_BINARY")
     if not supplied:
         pytest.skip("build and supply bundled clock for ordinary native outbound rendering")
@@ -79,7 +85,6 @@ def test_real_native_pair_is_used_by_ordinary_outbound_segment(tmp_path, monkeyp
         observed.clear()
         outbound = builder.render_outbound(segment)
         assert store.get_conversation(key)["messages"][0]["text"] == raw
-    assert observed == [padding + source["masked"]]
-    assert padding + source["masked"] in outbound
-    assert raw not in outbound
-    assert not find_sensitive(outbound)
+    assert observed == []
+    assert raw in outbound
+    assert "masking_policy: 4" in outbound

@@ -566,7 +566,12 @@ fn change_cli_auto<T>(
         // Check before the UPDATE, while the same IMMEDIATE reservation
         // pins the inputs a committed enable would see. A due path can
         // hand off without dirtying SQLite pages or committing a setting.
-        if enable && memory_rust_catalog::archive_clock::deadline_when_enabled(&tx, memory_rust_catalog::outbound_receipts::RAW_POLICY) != Some(None) {
+        if enable
+            && memory_rust_catalog::archive_clock::deadline_when_enabled(
+                &tx,
+                memory_rust_catalog::outbound_receipts::RAW_POLICY,
+            ) != Some(None)
+        {
             return Ok(false);
         }
         tx.execute(
@@ -591,10 +596,12 @@ fn change_cli_auto<T>(
     Some((|| {
         let output = project(&tx)?;
         same_archive(path, uid, &observed, true)?;
-        tx.commit().map_err(|_| if enable {
-            "auto_enable_unconfirmed"
-        } else {
-            "auto_disable_unconfirmed"
+        tx.commit().map_err(|_| {
+            if enable {
+                "auto_enable_unconfirmed"
+            } else {
+                "auto_disable_unconfirmed"
+            }
         })?;
         same_archive(path, uid, &observed, true)?;
         Ok(output)

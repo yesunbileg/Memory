@@ -6,33 +6,33 @@ from pathlib import Path
 import pytest
 from test_store import conversation
 
-from ai_memory import rust_outbound_render
+from ai_memory import rust_raw_outbound
 from ai_memory.segments import SegmentBuilder
 from ai_memory.store import Store
 
 
 @pytest.mark.parametrize("schema", [1, 2])
-def test_masked_segment_ordinary_render_uses_rust(tmp_path, monkeypatch, schema):
+def test_raw_segment_ordinary_render_uses_rust(tmp_path, monkeypatch, schema):
     binary = os.environ.get("AI_MEMORY_RUST_NATIVE_TEST_BIN")
     if not binary:
         pytest.skip("requires the compiled native CLI")
     observed = []
-    saved = subprocess.run
+    saved = rust_raw_outbound._run_local_rust
     prefix = "sk-" + "SyntheticLongTokenX" * 3
     base = conversation()["messages"][0]
 
+    bodies = []
+
     def invoke(args, **kwargs):
-        assert args == [Path(binary), "--render-masked-outbound"]
-        assert prefix.encode() not in kwargs["input"]
+        assert args == [binary, "--render-raw-outbound"]
+        packet = json.loads(kwargs["request"])
+        assert packet["version"] == 4 and packet["schema"] == schema
+        assert [m["body"] for m in packet["messages"]] == bodies
         output = saved(args, **kwargs)
-        assert output.returncode == 0
-        assert output.stderr == b""
-        assert prefix.encode() not in output.stdout
-        if json.loads(kwargs["input"])["version"] != 6:
-            observed.append(output.stdout)
+        observed.append(output)
         return output
 
-    monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: None)
+    monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: None)
     with Store(tmp_path / "render.sqlite") as store:
         for c in range(2):
             source = conversation(external_id=f"fixture-{c}", title=f"Монгол 🌿 {c}")
@@ -45,13 +45,15 @@ def test_masked_segment_ordinary_render_uses_rust(tmp_path, monkeypatch, schema)
                 }
                 for i in range(10)
             ]
+            bodies.extend(m["text"] for m in source["messages"])
             store.ingest(source)
         builder = SegmentBuilder(store)
         seg = builder.build()[0]["id"]
         expected = builder.render_outbound(seg, schema=schema)
-        assert prefix not in expected
-        monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: Path(binary))
-        monkeypatch.setattr(subprocess, "run", invoke)
+        assert all(body in expected for body in bodies)
+        assert "masking_policy: 4" in expected
+        monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: Path(binary))
+        monkeypatch.setattr(rust_raw_outbound, "_run_local_rust", invoke)
         assert builder.render_outbound(seg, schema=schema) == expected
         assert observed == [expected.encode()]
 
@@ -71,10 +73,8 @@ def _renderer_binary():
     return Path(supplied).resolve()
 
 
-def test_normal_render_batches_unicode_negative_authority(tmp_path, monkeypatch):
-    import json
-
-    from ai_memory import segments
+def test_normal_raw_render_batches_unicode_without_scans(tmp_path, monkeypatch):
+    from ai_memory import privacy, segments
 
     binary = _renderer_binary()
     base = conversation()["messages"][0]
@@ -85,58 +85,46 @@ def test_normal_render_batches_unicode_negative_authority(tmp_path, monkeypatch)
         for i, text in enumerate(bodies)
     ]
     seen_packets = []
-    mask_calls = []
-    old_mask = segments.mask_for_upload
-    old_run = subprocess.run
+    old_run = rust_raw_outbound._run_local_rust
 
-    class Calls:
-        TimeoutExpired = subprocess.TimeoutExpired
+    def run(args, **kwargs):
+        assert args == [str(binary), "--render-raw-outbound"]
+        seen_packets.append(json.loads(kwargs["request"]))
+        return old_run(args, **kwargs)
 
-        @staticmethod
-        def run(args, **kwargs):
-            assert args == [binary, "--render-masked-outbound"]
-            assert b"synthetic-sensitive-value" not in kwargs["input"]
-            packet = json.loads(kwargs["input"])
-            if packet["version"] != 6:
-                seen_packets.append(packet)
-            return old_run(args, **kwargs)
+    def forbidden(*args, **kwargs):
+        pytest.fail("outbound invoked masking or sensitive-data scanning")
 
-    def mask(text):
-        mask_calls.append(text)
-        return old_mask(text)
-
-    monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: None)
+    monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: None)
     with Store(tmp_path / "unicode-prose.db") as store:
         archive_id = store.ingest(source)
         builder = SegmentBuilder(store)
         segment = builder.build()[0]["id"]
+        for module, name in ((segments, "mask_for_upload"), (segments, "redact_sensitive"),
+                             (segments, "find_sensitive"), (privacy, "redact_sensitive"),
+                             (privacy, "find_sensitive")):
+            monkeypatch.setattr(module, name, forbidden)
         original = builder.render_outbound(segment)
-        monkeypatch.setattr(rust_outbound_render, "bundled_helper", lambda _: binary)
-        monkeypatch.setattr(rust_outbound_render, "subprocess", Calls)
-        monkeypatch.setattr(segments, "mask_for_upload", mask)
+        assert all(body in original for body in bodies)
+        monkeypatch.setattr(rust_raw_outbound, "bundled_helper", lambda _: binary)
+        monkeypatch.setattr(rust_raw_outbound, "_run_local_rust", run)
         assert builder.render_outbound(segment).encode() == original.encode()
         assert [m["text"] for m in store.get_conversation(archive_id)["messages"]] == bodies
-
         assert len(seen_packets) == 1
         packet = seen_packets[0]
-        assert packet["version"] == 2 and packet["proof_policy"] == _BODY_ADMISSION
-        assert [m["body_admission"] for m in packet["messages"]] == (
-            ["prove_plain"] * 19 + ["owner_masked"]
-        )
-        assert not set(bodies[:-1]).intersection(mask_calls)
-        assert _RISKY_BODY in mask_calls
-        assert "synthetic-sensitive-value" not in original
+        assert packet["version"] == 4 and "proof_policy" not in packet
+        assert [m["body"] for m in packet["messages"]] == bodies
+        assert all("body_admission" not in m for m in packet["messages"])
 
-        # Old helpers reject a version they don't understand; Python masking
-        # and rendering still work and cannot use the rejected plaintext.
+        # A selected incompatible helper must not silently retry or fall back.
         def old_helper(args, **kwargs):
-            seen_packets.append(json.loads(kwargs["input"]))
-            return subprocess.CompletedProcess(args, 1, b"", b"")
+            seen_packets.append(json.loads(kwargs["request"]))
+            return b""
 
-        monkeypatch.setattr(Calls, "run", old_helper)
-        mask_calls.clear()
-        assert builder.render_outbound(segment).encode() == original.encode()
-        assert set(bodies).issubset(mask_calls)
+        monkeypatch.setattr(rust_raw_outbound, "_run_local_rust", old_helper)
+        with pytest.raises(rust_raw_outbound.RawOutboundRenderError):
+            builder.render_outbound(segment)
+        assert len(seen_packets) == 2
 
 
 def _packet(body):

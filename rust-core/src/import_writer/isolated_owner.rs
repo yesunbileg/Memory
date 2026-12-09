@@ -225,6 +225,7 @@ pub struct IsolatedOwner {
     paths: Paths,
     peer_uid: u32,
     bound_read: Option<bound_read::Scope>,
+    live_scope: Option<super::canonical_live::Scope>,
 }
 
 impl IsolatedOwner {
@@ -245,6 +246,71 @@ impl IsolatedOwner {
             return Err(DetachedImportError::OwnerRequired);
         }
         Self::open_browser_service_owned(root, uid, peer_uid)
+    }
+
+    /// Explicit local ingestion service for a preprovisioned, canonical WAL
+    /// archive, including existing publication history. Does not authorize
+    /// provider work, legacy-writer takeover, or ordinary browser dispatch.
+    pub fn open_live_writer_service(root: &Path, peer_uid: u32, expected: &str) -> Result<Self> {
+        let uid = geteuid().as_raw();
+        if !distinct_unprivileged(uid, peer_uid) || !valid_identity(expected) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        let paths = Paths::open(root, uid)?;
+        let scope = read_snapshot_with(
+            &paths,
+            |_| Ok(()),
+            |tx, _| super::canonical_live::Scope::capture(tx, expected),
+        )??;
+        let mut owner = Self::open_owned_paths(paths, peer_uid)?;
+        owner.live_scope = Some(scope);
+        Ok(owner)
+    }
+
+    /// The caller must independently authenticate the source and normalize a
+    /// default Store packet. Kernel peer credentials and the provisioned
+    /// owner lease are checked here; no generic transport route is enabled.
+    pub fn live_packet(
+        &mut self,
+        peer: &UnixStream,
+        archive_instance: &str,
+        normalized: &[Value],
+    ) -> Result<DetachedBrowserReceipt> {
+        self.authenticate_peer(peer)?;
+        let scope = self
+            .live_scope
+            .as_ref()
+            .ok_or(DetachedImportError::OwnerRequired)?;
+        if !scope.matches(archive_instance) || self.bound_read.is_some() {
+            return Err(DetachedImportError::UnsupportedArchive);
+        }
+        self.paths.check()?;
+        super::write_settings(&self.db, "wal")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let result = (|| {
+            scope.verify(&tx)?;
+            let receipt = super::apply_admitted_live_rows(&tx, archive_instance, normalized)?;
+            scope.verify(&tx)?;
+            self.paths.check()?;
+            Ok(receipt)
+        })();
+        let receipt = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback()
+                    .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+                return Err(error);
+            }
+        };
+        tx.commit()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        self.paths
+            .check()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        Ok(receipt)
     }
 
     fn open_browser_service_owned(root: &Path, uid: u32, peer_uid: u32) -> Result<Self> {
@@ -282,6 +348,7 @@ impl IsolatedOwner {
             paths,
             peer_uid,
             bound_read: Some(scope),
+            live_scope: None,
         })
     }
 
@@ -338,6 +405,7 @@ impl IsolatedOwner {
             db,
             peer_uid,
             bound_read: None,
+            live_scope: None,
         })
     }
 
@@ -445,7 +513,7 @@ impl IsolatedOwner {
         normalized: &[Value],
         before_path_recheck: impl FnOnce(),
     ) -> Result<DetachedBrowserReceipt> {
-        if self.bound_read.is_some() {
+        if self.bound_read.is_some() || self.live_scope.is_some() {
             return Err(DetachedImportError::UnsupportedState);
         }
         self.paths.check()?;
@@ -469,6 +537,45 @@ impl IsolatedOwner {
     }
 }
 
+// Test fixtures may live outside a shared checkout, but must pass the
+// same ancestor checks as production owner storage.
+#[cfg(test)]
+fn checked_test_fixture_parent(path: &Path) -> Option<PathBuf> {
+    let parent = path.canonicalize().ok()?;
+    let uid = geteuid().as_raw();
+    Paths::check_ancestors(&parent.join("synthetic-fixture"), uid).ok()?;
+    // The parent need not itself be 0700: each fixture atomically creates
+    // its own 0700 leaf. Require a directory writable by this test UID.
+    let meta = parent.symlink_metadata().ok()?;
+    (meta.uid() == uid && meta.mode() & 0o300 == 0o300).then_some(parent)
+}
+
+#[cfg(test)]
+pub(crate) fn test_fixture_parent(preferred: &Path) -> PathBuf {
+    if let Some(root) = std::env::var_os("MEMORY_TEST_PRIVATE_ROOT") {
+        return checked_test_fixture_parent(Path::new(&root))
+            .expect("MEMORY_TEST_PRIVATE_ROOT must have verified private ancestors");
+    }
+    // Shared checkouts and temporary HOME directories can be under writable
+    // ancestors. A Linux per-UID runtime directory provides an independent
+    // trusted parent, even if HOME is unset or deliberately isolated by CI.
+    // A normal 0755 home is also eligible if its ancestors pass the exact
+    // production check. Never use /tmp merely because the leaf is private.
+    let runtime = PathBuf::from("/run/user").join(geteuid().as_raw().to_string());
+    let home = std::env::home_dir();
+    let build_home = option_env!("HOME").map(Path::new);
+    [
+        Some(preferred),
+        home.as_deref(),
+        Some(runtime.as_path()),
+        build_home,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(checked_test_fixture_parent)
+    .expect("no trusted writable parent for private synthetic fixture")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,11 +592,7 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            // Use the Cargo workspace rather than /tmp (whose writable
-            // ancestor is deliberately ineligible for the service).
-            let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .canonicalize()
-                .unwrap();
+            let parent = test_fixture_parent(Path::new(env!("CARGO_MANIFEST_DIR")));
             let path = loop {
                 let path = parent.join(format!(
                     ".isolated-owner-test-{}-{}",
@@ -569,6 +672,35 @@ mod tests {
             .as_array()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn writable_ancestor_is_not_an_eligible_fixture_or_owner_root() {
+        let fixture = Fixture::new();
+        let shared = fixture.0.join("shared");
+        fs::DirBuilder::new().mode(0o700).create(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let private = shared.join("private");
+        fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        assert!(checked_test_fixture_parent(&private).is_none());
+        assert_eq!(
+            Paths::check_ancestors(&private, geteuid().as_raw()),
+            Err(DetachedImportError::OwnerRequired)
+        );
+        assert!(checked_test_fixture_parent(&fixture.0).is_some());
+    }
+
+    #[test]
+    fn trusted_nonprivate_parent_can_host_restrictive_fixture() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.join("normal-home");
+        fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(checked_test_fixture_parent(&parent), Some(parent.clone()));
+        let private = parent.join("private");
+        fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        assert_eq!(private.symlink_metadata().unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(Paths::check_ancestors(&private, geteuid().as_raw()), Ok(()));
     }
 
     #[test]
@@ -758,9 +890,7 @@ mod tests {
         assert_eq!(dir.canonicalize().unwrap(), dir);
         assert_eq!(
             dir.parent().unwrap(),
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .canonicalize()
-                .unwrap()
+            test_fixture_parent(Path::new(env!("CARGO_MANIFEST_DIR")))
         );
         assert!(
             dir.file_name()

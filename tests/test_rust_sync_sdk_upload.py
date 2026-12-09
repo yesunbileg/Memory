@@ -1,5 +1,8 @@
 """One-shot SDK sidecar exercised through the actual pinned SDK's MockTransport."""
 import asyncio
+import ctypes
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -9,8 +12,8 @@ import httpx
 import pytest
 from test_upload_registration import SOURCE_ID, synthetic_sdk
 
+from ai_memory import rust_sync_sdk_upload as upload
 from ai_memory.rust_sync_sdk_upload import _exchange
-
 
 REQUEST_ID = "ab" * 16
 NOTEBOOK_ID = "notebook-1"
@@ -36,9 +39,17 @@ def output_frames(output):
     return [json.loads(line) for line in output.getvalue().splitlines()]
 
 
+@pytest.fixture(params=["runtime", "libc"])
+def memfd_mode(monkeypatch, request):
+    # Force the missing-wrapper path even on builds providing it.
+    if request.param == "libc":
+        for name in ("memfd_create", "MFD_CLOEXEC", "MFD_ALLOW_SEALING"):
+            monkeypatch.delattr(os, name, raising=False)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", ["match", "wrong-source", "no-grant", "trailing", "lost-finalize", "wrong-bytes"])
-async def test_sdk_upload_wire_orders_durable_native_ack_before_real_sdk_body(monkeypatch, result):
+async def test_sdk_upload_wire_orders_durable_native_ack_before_real_sdk_body(monkeypatch, result, memfd_mode):
     monkeypatch.setattr("test_upload_registration.TITLE", TITLE)
     events = []
     output = io.BytesIO()
@@ -54,6 +65,21 @@ async def test_sdk_upload_wire_orders_durable_native_ack_before_real_sdk_body(mo
             raise httpx.ReadError("synthetic loss")
 
     adapter, _ = synthetic_sdk(monkeypatch, events, pause_start=prove_gate, after_finalize=finalize)
+
+    original = adapter.upload_tracked
+
+    async def sealed_upload(path, title, record):
+        fd = int(path.name)
+        assert fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
+        assert fcntl.fcntl(fd, getattr(fcntl, "F_GET_SEALS", 1034)) & 15 == 15
+        assert os.pread(fd, len(DATA) + 1, 0) == DATA
+        with pytest.raises(PermissionError):
+            os.pwrite(fd, b"x", 0)
+        with pytest.raises(PermissionError):
+            os.ftruncate(fd, 0)
+        return await original(path, title, record)
+
+    monkeypatch.setattr(adapter, "upload_tracked", sealed_upload)
 
     def factory(notebook_id, storage):
         assert (notebook_id, storage) == (NOTEBOOK_ID, None)
@@ -89,7 +115,7 @@ async def test_invalid_header_never_constructs_sdk():
 
 
 @pytest.mark.asyncio
-async def test_real_pipe_registration_cannot_start_sdk_without_grant_and_eof(monkeypatch):
+async def test_real_pipe_registration_cannot_start_sdk_without_grant_and_eof(monkeypatch, memfd_mode):
     monkeypatch.setattr("test_upload_registration.TITLE", TITLE)
     events = []
     adapter, _ = synthetic_sdk(monkeypatch, events)
@@ -129,7 +155,7 @@ async def test_real_pipe_registration_cannot_start_sdk_without_grant_and_eof(mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("same_inventory", [True, False])
-async def test_resident_transition_reuses_verified_adapter_without_reconnect(monkeypatch, same_inventory):
+async def test_resident_transition_reuses_verified_adapter_without_reconnect(monkeypatch, same_inventory, memfd_mode):
     from ai_memory.rust_sync_sdk_upload import _resident_exchange
 
     monkeypatch.setattr("test_upload_registration.TITLE", TITLE)
@@ -168,3 +194,93 @@ async def test_resident_transition_reuses_verified_adapter_without_reconnect(mon
         assert events == []
         assert [r["kind"] for r in output_frames(output)] == ["inventory_complete"]
     assert calls == [(NOTEBOOK_ID, None)]
+
+
+def test_memfd_prefers_native_wrapper_and_passes_linux_flags(monkeypatch):
+    calls = []
+
+    def native(name, flags):
+        calls.append((name, flags))
+        return 123
+
+    def unexpected_libc(*_args, **_kwargs):
+        pytest.fail("libc fallback invoked with a native wrapper present")
+
+    monkeypatch.setattr(os, "memfd_create", native, raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", unexpected_libc)
+    assert upload._create_sealable_memfd() == 123
+    assert calls == [("ai-memory-approved-upload", 3)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["native-error", "missing-symbol", "libc-error"])
+async def test_memfd_allocation_failure_is_unconfirmed_without_sdk(monkeypatch, failure):
+    def native(*_):
+        raise OSError(errno.EMFILE, "synthetic native failure")
+
+    class FailedCreate:
+        def __call__(self, name, flags):
+            assert name == b"ai-memory-approved-upload"
+            assert flags == 3
+            ctypes.set_errno(errno.EMFILE)
+            return -1
+
+    class FailedLibc:
+        memfd_create = FailedCreate()
+
+    if failure == "native-error":
+        monkeypatch.setattr(os, "memfd_create", native, raising=False)
+
+        def unexpected_libc(*_args, **_kwargs):
+            pytest.fail("native allocation failure must not trigger fallback")
+
+        monkeypatch.setattr(ctypes, "CDLL", unexpected_libc)
+    else:
+        monkeypatch.delattr(os, "memfd_create", raising=False)
+        monkeypatch.setattr(
+            ctypes, "CDLL",
+            lambda *_args, **_kwargs: object() if failure == "missing-symbol" else FailedLibc(),
+        )
+
+    def never(*_):
+        pytest.fail("SDK constructed without a sealed snapshot")
+
+    output = io.BytesIO()
+    await _exchange(input_stream(), output, never)
+    assert output_frames(output) == [{"kind": "unconfirmed", "request_id": REQUEST_ID}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["add-seals", "missing-seals", "get-seals"])
+async def test_memfd_seal_failure_closes_fd_before_sdk(monkeypatch, failure, memfd_mode):
+    created = []
+    create = upload._create_sealable_memfd
+    real_fcntl = fcntl.fcntl
+
+    def tracked_create():
+        fd = create()
+        created.append(fd)
+        return fd
+
+    def broken_fcntl(fd, op, *args):
+        if op == getattr(fcntl, "F_ADD_SEALS", 1033) and failure == "add-seals":
+            raise OSError(errno.EPERM, "synthetic seal failure")
+        if op == getattr(fcntl, "F_GET_SEALS", 1034):
+            if failure == "get-seals":
+                raise OSError(errno.EINVAL, "synthetic seal query failure")
+            if failure == "missing-seals":
+                return 0
+        return real_fcntl(fd, op, *args)
+
+    def never(*_):
+        pytest.fail("SDK constructed without verified seals")
+
+    monkeypatch.setattr(upload, "_create_sealable_memfd", tracked_create)
+    monkeypatch.setattr(fcntl, "fcntl", broken_fcntl)
+    output = io.BytesIO()
+    await _exchange(input_stream(), output, never)
+    assert output_frames(output) == [{"kind": "unconfirmed", "request_id": REQUEST_ID}]
+    assert len(created) == 1
+    with pytest.raises(OSError) as exc:
+        os.fstat(created[0])
+    assert exc.value.errno == errno.EBADF

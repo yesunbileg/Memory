@@ -1,9 +1,7 @@
-//! Staged local port of deterministic rendering, not an outbound publication path.
-//!
-//! Credential recognition and residual verification remain the responsibility of the
-//! production masking oracle. A span plan is not a detector or an upload authorization.
-//! SQL membership/metadata snapshot selection, timezone conversion, receipts,
-//! and revision writes remain in Python. No API in this module reads files or transmits.
+//! Deterministic Markdown framing for raw policy 4 and historical policy 3.
+//! Policy-4 rendering has no classifier, masking oracle, or recovery callback.
+//! The caller owns authorized membership, timezone conversion, authenticated
+//! scope, receipt validation and revision writes. Rendering never transmits.
 
 mod owner_wire;
 pub use owner_wire::{MAX_OWNER_PACKET, render_masked_owner_packet, render_raw_owner_packet};
@@ -17,12 +15,13 @@ const MAX_SPANS: usize = 100_000;
 const MAX_RENDER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RENDER_ITEMS: usize = 500_000;
 const MASKING_POLICY: usize = 3;
+const RAW_OUTBOUND_POLICY: usize = 4;
 
 /// Sanitized marker for an unavailable or failed production oracle.
 #[derive(Clone, Copy)]
 pub struct OracleFailure;
 
-/// One field masked and checked by the caller-supplied production oracle.
+/// Historical policy-3 field checked by the caller-supplied oracle.
 /// Deliberately has no raw-field constructor or Debug implementation.
 pub struct MaskedText(String);
 
@@ -32,10 +31,28 @@ impl MaskedText {
     }
 }
 
+impl AsRef<str> for MaskedText {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 /// Match privacy._mask_spans for Python Unicode code-point ranges, not bytes or UTF-16.
 fn apply_codepoint_spans(text: &str, spans: Vec<Range<usize>>) -> Result<String, OracleFailure> {
     let chars = text.chars().count();
     apply_spans(text.len(), text.chars().enumerate(), spans, |i| i <= chars)
+}
+
+/// Strict span application for a complete native plan. Unlike the legacy
+/// rendering adapter, errors are not replaced with a publishable placeholder.
+pub(crate) fn mask_exact_byte_spans(
+    text: &str,
+    spans: Vec<Range<usize>>,
+) -> Result<String, OracleFailure> {
+    if text.len() > MAX_FIELD_BYTES {
+        return Err(OracleFailure);
+    }
+    apply_byte_spans(text, spans)
 }
 
 /// Apply a native detector's UTF-8 ranges without constructing a code-point lookup
@@ -229,6 +246,16 @@ pub fn compact_message_heading(
     Ok(mask_for_upload(&heading, spans, finds_secret))
 }
 
+/// Policy-4 structural heading formatting, without invoking any masking oracle.
+pub fn compact_raw_message_heading(
+    role: &str,
+    platform: &str,
+    kind: &str,
+    clock: Option<CompactClock>,
+) -> Result<String, RenderError> {
+    compact_heading_text(role, platform, kind, clock)
+}
+
 /// Formatting only: this result is not MaskedText or outbound authorization.
 fn compact_heading_text(
     role: &str,
@@ -276,34 +303,34 @@ fn compact_heading_text(
     Ok(heading)
 }
 
-pub struct ConversationMeta {
+pub struct ConversationMeta<T = MaskedText> {
     /// Structural local ID, not an external account or provider identifier.
     pub id: String,
-    pub platform: Option<MaskedText>,
-    pub title: Option<MaskedText>,
-    pub models: Vec<MaskedText>,
-    pub created_at: Option<MaskedText>,
-    pub updated_at: Option<MaskedText>,
+    pub platform: Option<T>,
+    pub title: Option<T>,
+    pub models: Vec<T>,
+    pub created_at: Option<T>,
+    pub updated_at: Option<T>,
 }
 
-pub struct OutboundMessage {
+pub struct OutboundMessage<T = MaskedText> {
     pub conversation_id: String,
     pub sequence: u64,
     /// Checked owner heading; schema-2 callers may use compact_message_heading.
-    pub heading: MaskedText,
-    pub body: MaskedText,
+    pub heading: T,
+    pub body: T,
 }
 
-pub struct OutboundSegment {
+pub struct OutboundSegment<T = MaskedText> {
     pub schema: OutboundSchema,
     pub segment_id: String,
     /// Existing Python-produced outbound marker. Never supply the HMAC key.
     pub receipt: String,
     /// Output limit is additionally clamped by this module's fixed hard ceiling.
     pub max_bytes: usize,
-    pub metadata: Vec<ConversationMeta>,
+    pub metadata: Vec<ConversationMeta<T>>,
     /// In persisted segment_membership position order, not by conversation.
-    pub messages: Vec<OutboundMessage>,
+    pub messages: Vec<OutboundMessage<T>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,30 +390,24 @@ impl Lines {
         self.scalar(text)
     }
 
-    fn metadata(&mut self, data: &ConversationMeta) -> Result<(), RenderError> {
+    fn metadata<T: AsRef<str>>(&mut self, data: &ConversationMeta<T>) -> Result<(), RenderError> {
         self.line("## ")?;
         self.piece(&data.id)?;
         self.line("")?;
         self.line("```yaml")?;
         self.field("conversation_id", Some(&data.id))?;
-        self.field("platform", data.platform.as_ref().map(MaskedText::as_str))?;
-        self.field("title", data.title.as_ref().map(MaskedText::as_str))?;
+        self.field("platform", data.platform.as_ref().map(AsRef::as_ref))?;
+        self.field("title", data.title.as_ref().map(AsRef::as_ref))?;
         self.line("models: [")?;
         for (index, model) in data.models.iter().enumerate() {
             if index != 0 {
                 self.piece(", ")?;
             }
-            self.scalar(Some(model.as_str()))?;
+            self.scalar(Some(model.as_ref()))?;
         }
         self.piece("]")?;
-        self.field(
-            "created_at",
-            data.created_at.as_ref().map(MaskedText::as_str),
-        )?;
-        self.field(
-            "updated_at",
-            data.updated_at.as_ref().map(MaskedText::as_str),
-        )?;
+        self.field("created_at", data.created_at.as_ref().map(AsRef::as_ref))?;
+        self.field("updated_at", data.updated_at.as_ref().map(AsRef::as_ref))?;
         self.line("```")?;
         self.line("")
     }
@@ -400,8 +421,14 @@ pub fn render_outbound(segment: &OutboundSegment) -> Result<String, RenderError>
     render_outbound_framing(segment, MASKING_POLICY)
 }
 
-fn render_outbound_framing(
-    segment: &OutboundSegment,
+/// Render original policy-4 fields directly. The historical policy-3 type is
+/// deliberately not accepted here; no oracle, detector, or fallback is called.
+pub fn render_policy4_outbound(segment: &OutboundSegment<String>) -> Result<String, RenderError> {
+    render_outbound_framing(segment, RAW_OUTBOUND_POLICY)
+}
+
+fn render_outbound_framing<T: AsRef<str>>(
+    segment: &OutboundSegment<T>,
     outbound_policy: usize,
 ) -> Result<String, RenderError> {
     if segment.messages.len() > MAX_RENDER_ITEMS || segment.metadata.len() > MAX_RENDER_ITEMS {
@@ -430,7 +457,7 @@ fn render_outbound_framing(
             return Err(RenderError::InvalidStructure);
         }
     }
-    let mut grouped = HashMap::<&str, Vec<&OutboundMessage>>::new();
+    let mut grouped = HashMap::<&str, Vec<&OutboundMessage<T>>>::new();
     for message in &segment.messages {
         if !metadata.contains_key(message.conversation_id.as_str()) {
             return Err(RenderError::MissingMetadata);
@@ -484,9 +511,9 @@ fn render_outbound_framing(
             lines.metadata(metadata.get(id).ok_or(RenderError::MissingMetadata)?)?;
             previous = Some(id);
         }
-        lines.line(row.heading.as_str())?;
+        lines.line(row.heading.as_ref())?;
         lines.line("")?;
-        lines.line(row.body.as_str())?;
+        lines.line(row.body.as_ref())?;
         lines.line("")?;
         if segment.schema == OutboundSchema::V1 {
             lines.line("---")?;

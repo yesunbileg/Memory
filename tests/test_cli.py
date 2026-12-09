@@ -411,7 +411,7 @@ def test_sync_publishes_all_archived_chats(tmp_path, monkeypatch, capsys):
         assert "SyntheticPass987654!" in store.get_conversation(second_id)["messages"][0]["text"]
     outbound = next(iter(remote.sources.values()))["text"]
     assert "first body" in outbound and "second body" in outbound
-    assert "SyntheticPass987654!" not in outbound
+    assert "second body password = 'SyntheticPass987654!'" in outbound
 
     before = len(remote.operations)
     assert main(["--db", str(db), "sync"]) == 0

@@ -45,6 +45,28 @@ pub(super) fn snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Va
     local_status(archive_status::snapshot(tx, counts)?)
 }
 
+// Ordinary unbound status may include the importer's validated, opaque
+// diagnostics. Reuse the stricter CLI diagnostic projection in the same
+// pinned transaction, never a new archive or a compatibility replay.
+#[cfg(target_os = "linux")]
+pub(super) fn ordinary_snapshot(tx: &Transaction<'_>, counts: CatalogCounts) -> Option<Value> {
+    if let Some(status) = snapshot(tx, counts) {
+        return Some(status);
+    }
+    if counts.mapped_sources != 0 {
+        return None;
+    }
+    let raw = archive_status::cli_pretty(tx, true).ok()?;
+    let status: Value = serde_json::from_slice(&raw).ok()?;
+    if status.get("notebook_configured") != Some(&Value::Bool(false))
+        || status.get("google_docs").is_some()
+        || status.get("import_failures")?.as_array()?.is_empty()
+    {
+        return None;
+    }
+    local_status(status)
+}
+
 pub(super) fn local_status(mut status: Value) -> Option<Value> {
     let status = status.as_object_mut()?;
     let mut actions = vec!["Configure the notebook with ai-memory init."];

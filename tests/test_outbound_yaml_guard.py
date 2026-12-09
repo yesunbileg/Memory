@@ -3,15 +3,18 @@ import json
 import pytest
 from test_store import conversation
 from test_sync import Remote
-from test_web_docs_sync import Docs
+from test_web_docs_sync import Docs, Notebook
+from test_privacy import no_outbound_detectors
 
 from ai_memory.preview import preview
-from ai_memory.privacy import has_unmasked_yaml_default
+from ai_memory.privacy import has_unmasked_yaml_default, snapshot_sha256
+from ai_memory.outbound_policy import OUTBOUND_POLICY
 from ai_memory.segments import SegmentBuilder
 from ai_memory.store import Store
 from ai_memory.sync import SyncEngine
 from ai_memory.web_docs_journal import DocumentJournal
-from ai_memory.web_docs_publication import DocsPublisher
+from ai_memory.web_docs_publication import DocsPublisher, enable_web_docs
+from ai_memory.web_docs_transport import DocsReconciliationRequired
 
 _SAMPLE = "fictional phrase only"
 
@@ -22,58 +25,77 @@ def yaml_example(ending, literal):
     )
 
 
-class NoWrites:
-    def __getattr__(self, name):
-        raise AssertionError(f"Unexpected provider operation: {name}")
-
-
 @pytest.mark.parametrize("ending", ["\n", "\r\n"])
-async def test_legacy_mask_gaps_are_not_previewed_or_uploaded(tmp_path, ending):
+async def test_yaml_defaults_are_previewed_and_uploaded_raw(tmp_path, ending, no_outbound_detectors):
     remote = Remote()
     with Store(tmp_path / "archive.sqlite") as store:
         entry = conversation()
-        entry["messages"][0]["text"] = yaml_example(ending, _SAMPLE)
-        store.ingest(entry)
-        cid = store.connection.execute("SELECT id FROM conversations").fetchone()[0]
+        payload = yaml_example(ending, _SAMPLE)
+        entry["messages"][0]["text"] = payload
+        cid = store.ingest(entry)
         (row,) = preview(store, cid)["segments"]
-        assert row["blocked"] and row["text"] is None
-        builder = SegmentBuilder(store)
-        result = await SyncEngine(store, builder, remote, tmp_path / "out").run_once()
-        assert result["completed"] == 0
-        assert {failure["reason"] for failure in result["blocked"]} == {"SensitiveData"}
-        assert remote.operations == []
+        assert not row["blocked"]
+        assert row["masking_policy"] == OUTBOUND_POLICY == 4
+        assert payload.encode() in row["text"].encode()
+        assert row["sha256"] == snapshot_sha256(row["text"])
+        result = await SyncEngine(store, SegmentBuilder(store), remote, tmp_path / "out").run_once()
+        assert result["completed"] == 1 and result["blocked"] == []
+        assert [op[0] for op in remote.operations] == ["upload", "ready"]
+        artifact = next(iter(remote.sources.values()))["text"]
         snapshot = store.connection.execute(
-            "SELECT masking_policy FROM outbound_revisions"
+            "SELECT masking_policy, snapshot, sha256 FROM outbound_revisions"
         ).fetchone()
-        assert snapshot[0] == 3
-        assert _SAMPLE in store.connection.execute("SELECT text FROM messages").fetchone()[0]
+        assert snapshot[0] == OUTBOUND_POLICY
+        assert snapshot[1] == artifact.encode()
+        assert snapshot[2] == snapshot_sha256(artifact)
+        assert artifact.encode() == row["text"].encode()
+        assert store.get_conversation(cid)["messages"][0]["text"] == payload
 
 
-async def test_docs_keeps_unsafe_retry_checkpoint_without_replaying_it(tmp_path):
+async def test_docs_keeps_unconfirmed_raw_retry_checkpoint_without_replaying_it(
+    tmp_path, no_outbound_detectors
+):
+    docs = Docs()
+    doc = await docs.create("Synthetic")
+    docs.documents[doc] = "previous"
     with Store(tmp_path / "archive.sqlite") as store:
-        journal = DocumentJournal(store, NoWrites(), "synthetic-document")
-        unsafe = {
+        journal = DocumentJournal(store, docs, doc)
+        retained = {
             "text": "previous",
             "pending": {"id": "atomic-write", "text": yaml_example("\n", _SAMPLE)},
         }
-        raw = json.dumps(unsafe)
+        raw = json.dumps(retained)
         with store.connection as db:
             db.execute("INSERT INTO checkpoints VALUES(?, ?)", (journal.key, raw))
-        with pytest.raises(RuntimeError, match="credential defaults"):
+        with pytest.raises(DocsReconciliationRequired) as refused:
             await journal.sync("safe latest text")
+        assert refused.value.observation == "prior_revision"
         saved = store.connection.execute(
             "SELECT value FROM checkpoints WHERE key=?", (journal.key,)
         ).fetchone()
         assert saved[0] == raw
+        assert docs.documents[doc] == "previous"
+        assert docs.writes == []
 
 
-async def test_docs_rejects_unsafe_full_model_before_publication(tmp_path):
+async def test_docs_publishes_raw_full_model(tmp_path, no_outbound_detectors):
     with Store(tmp_path / "archive.sqlite") as store:
-        before = tuple(store.connection.iterdump())
-        publisher = DocsPublisher(store, NoWrites(), NoWrites(), lambda *a: None)
-        with pytest.raises(RuntimeError, match="credential defaults"):
-            await publisher.publish("SEG-001", yaml_example("\r\n", _SAMPLE))
-        assert tuple(store.connection.iterdump()) == before
+        store.set_setting("notebook_id", "synthetic-notebook")
+        enable_web_docs(store, 8)
+        store.ingest(conversation())
+        SegmentBuilder(store).build()
+        notebook, docs = Notebook(), Docs()
+        publisher = DocsPublisher(store, notebook, docs, lambda *a: None)
+        await publisher.publish("SEG-001", yaml_example("\r\n", _SAMPLE))
+        (model,) = docs.documents.values()
+        assert model.split("\n", 1)[1] == yaml_example("\n", _SAMPLE)
+        assert len(docs.writes) == 1
+        (source,) = notebook.sources.values()
+        assert source["ready"]
+        written, indexed = store.connection.execute(
+            "SELECT written_hash, indexed_hash FROM google_docs_parts"
+        ).fetchone()
+        assert written == indexed == snapshot_sha256(yaml_example("\n", _SAMPLE))
 
 
 @pytest.mark.parametrize("safe", ["*********************", "your_api_key_here", ""])
@@ -103,14 +125,26 @@ async def test_doc_mirror_can_remove_unsafe_remote_value_without_rewriting_it(tm
         assert _SAMPLE not in repr(docs.writes)
 
 
-async def test_doc_mirror_rejects_unsafe_repair_target_before_provider(tmp_path):
+async def test_doc_mirror_holds_legacy_repair_until_raw_target_is_proved(
+    tmp_path, no_outbound_detectors
+):
+    docs = Docs()
+    doc = await docs.create("Synthetic")
+    docs.documents[doc] = "last trusted content"
+    target = yaml_example("\n", _SAMPLE)
     with Store(tmp_path / "archive.sqlite") as store:
-        journal = DocumentJournal(store, NoWrites(), "synthetic")
+        journal = DocumentJournal(store, docs, doc)
         journal._save({"text": "last trusted content", "repair": True})
         before = journal._load()
-        with pytest.raises(RuntimeError, match="credential defaults"):
-            await journal.sync_mirror("safe", repair_target=lambda: yaml_example("\n", _SAMPLE))
+        with pytest.raises(DocsReconciliationRequired) as refused:
+            await journal.sync_mirror("safe", repair_target=lambda: target)
+        assert refused.value.observation == "other_revision"
         assert journal._load() == before
+        assert docs.writes == []
+        docs.documents[doc] = target
+        assert await journal.sync_mirror("safe", repair_target=lambda: target) == 0
+        assert journal._load() == {"text": target}
+        assert docs.writes == []
 
 
 def test_quoted_guard_retains_nested_parent_and_exits_the_credential_scope():
@@ -122,15 +156,18 @@ def test_quoted_guard_retains_nested_parent_and_exits_the_credential_scope():
 @pytest.mark.parametrize(
     "key", ['"api_key"', "'admin.password'", "service_api_key ", "admin.password  "]
 )
-async def test_credential_mapping_defaults_do_not_leave_archive(tmp_path, key):
+async def test_credential_mapping_defaults_upload_raw(tmp_path, key, no_outbound_detectors):
     remote = Remote()
     with Store(tmp_path / "archive.sqlite") as store:
         entry = conversation()
         entry["messages"][0]["text"] = f"{key}:\n  default: '{_SAMPLE}'\n"
         cid = store.ingest(entry)
         (row,) = preview(store, cid)["segments"]
-        assert row["blocked"] and row["text"] is None
+        assert not row["blocked"]
+        payload = entry["messages"][0]["text"]
+        assert payload.encode() in row["text"].encode()
         result = await SyncEngine(store, SegmentBuilder(store), remote, tmp_path / "out").run_once()
-        assert result["completed"] == 0
-        assert {failure["reason"] for failure in result["blocked"]} == {"SensitiveData"}
-        assert remote.operations == []
+        assert result["completed"] == 1 and result["blocked"] == []
+        assert [op[0] for op in remote.operations] == ["upload", "ready"]
+        assert next(iter(remote.sources.values()))["text"].encode() == row["text"].encode()
+        assert store.get_conversation(cid)["messages"][0]["text"] == payload

@@ -19,7 +19,8 @@ def registration(tmp_path, name="archive", browser=None):
     return db, browser, descriptor, result
 
 
-def test_repair_updates_only_launchers_to_current_python(tmp_path, monkeypatch):
+def test_pair_repair_without_native_journal_owner_preserves_registration(tmp_path, monkeypatch):
+    monkeypatch.setattr(native, "_native_launcher_for", lambda *a, **k: None)
     monkeypatch.setattr(native.sys, "executable", str(tmp_path / "old venv" / "bin" / "python"))
     db, browser, descriptor, _ = registration(tmp_path)
     manifest_root = browser / "NativeMessagingHosts"
@@ -28,12 +29,12 @@ def test_repair_updates_only_launchers_to_current_python(tmp_path, monkeypatch):
     monkeypatch.setattr(native.sys, "executable", str(tmp_path / "new venv" / "bin" / "python"))
     with pytest.raises(PublicInputError, match="were not replaced"):
         native.register(db, EXTENSION_ID, "brave", browser)
-    result = native.register(db, EXTENSION_ID, "brave", browser, repair=True)
-    for name in ("host", "discovery"):
-        launcher = descriptor.parent / name
-        assert "new venv" in launcher.read_text()
-        assert launcher.stat().st_mode & 0o777 == 0o700
-    assert result["auto_connect"] is True
+    launchers = [descriptor.parent / name for name in ("host", "discovery")]
+    original = [(path.read_bytes(), path.stat().st_mode, path.stat().st_ino) for path in launchers]
+    with pytest.raises(PublicInputError, match="requires the bundled journal owner"):
+        native.register(db, EXTENSION_ID, "brave", browser, repair=True)
+    assert [(path.read_bytes(), path.stat().st_mode, path.stat().st_ino) for path in launchers] == original
+    assert all(b"old venv" in path.read_bytes() for path in launchers)
     assert descriptor.read_bytes() == previous_descriptor
     assert {path: path.read_bytes() for path in manifest_root.glob("*.json")} == manifests
 
@@ -86,7 +87,7 @@ def test_repair_never_creates_missing_archive(tmp_path):
     assert not missing.exists()
 
 
-def test_repair_second_launcher_failure_restores_first_without_touching_other_edit(
+def test_legacy_launcher_transaction_rollback_preserves_external_edit(
     tmp_path, monkeypatch
 ):
     db, browser, descriptor, _ = registration(tmp_path)
@@ -107,11 +108,21 @@ def test_repair_second_launcher_failure_restores_first_without_touching_other_ed
         replace(path, previous, replacement)
 
     monkeypatch.setattr(native, "_replace_launcher", injected)
+    old_python = native.sys.executable
     monkeypatch.setattr(
         native.sys, "executable", str(tmp_path / "replacement-env" / "bin" / "python")
     )
+    # The pair setup route is now owned exclusively by the Rust journal. Keep
+    # the Python transaction rollback oracle at its legacy helper boundary.
+    candidates = [
+        (path, path.read_bytes(), path.read_bytes().replace(
+            str(old_python).encode(), native.sys.executable.encode(), 1
+        ))
+        for path in (host, discover)
+    ]
+    assert all(previous != replacement for _, previous, replacement in candidates)
     with pytest.raises(OSError, match="synthetic second replacement failure"):
-        native.register(db, EXTENSION_ID, "brave", browser, repair=True)
+        native._repair_launchers(candidates)
     assert host.read_bytes() == before
     assert discover.read_bytes() == external
     assert descriptor.read_bytes() == descriptor_bytes

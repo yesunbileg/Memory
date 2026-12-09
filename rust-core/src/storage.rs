@@ -137,10 +137,96 @@ pub(crate) fn aware_timestamp_micros(value: &str) -> Option<i64> {
     Some(seconds * 1_000_000 + micros)
 }
 
+// The writer and collector use the stricter canonical parser above. For
+// chronology only, normalize deterministic legacy forms accepted by Python's
+// datetime.fromisoformat; do not admit host-local (naive) timestamps.
+fn read_timestamp_micros(value: &str) -> Option<i64> {
+    if let Some(micros) = aware_timestamp_micros(value) {
+        return Some(micros);
+    }
+    let date = value.get(..10)?;
+    let rest = value.get(10..)?;
+    let separator = rest.chars().next()?;
+    let rest = rest.get(separator.len_utf8()..)?;
+    let time = rest.get(..8)?;
+    if !date.is_ascii() || !time.is_ascii() {
+        return None;
+    }
+    let mut normalized = Vec::with_capacity(32);
+    normalized.extend_from_slice(date.as_bytes());
+    normalized.push(b'T');
+    normalized.extend_from_slice(time.as_bytes());
+    let mut suffix = rest.get(8..)?.as_bytes();
+    if matches!(suffix.first(), Some(b'.' | b',')) {
+        let fraction = &suffix[1..];
+        let n = fraction.iter().take_while(|v| v.is_ascii_digit()).count();
+        if n == 0 {
+            return None;
+        }
+        // Python truncates fractional seconds after six digits, not rounds.
+        normalized.push(b'.');
+        normalized.extend_from_slice(&fraction[..n.min(6)]);
+        suffix = &fraction[n..];
+    }
+    if suffix == b"Z" {
+        normalized.push(b'Z');
+        return aware_timestamp_micros(std::str::from_utf8(&normalized).ok()?);
+    }
+    let (&sign, offset) = suffix.split_first()?;
+    if !matches!(sign, b'+' | b'-') {
+        return None;
+    }
+    let (whole, fraction) = match offset.iter().position(|b| matches!(b, b'.' | b',')) {
+        Some(i) => {
+            let fractional = &offset[i + 1..];
+            if fractional.is_empty() || !fractional.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let n = fractional.len().min(6);
+            (
+                &offset[..i],
+                digits(&fractional[..n])? * 10_i64.pow(6 - n as u32),
+            )
+        }
+        None => (offset, 0),
+    };
+    let (hours, minutes, seconds) = match whole {
+        [h0, h1] => (digits(&[*h0, *h1])?, 0, 0),
+        [h0, h1, m0, m1] | [h0, h1, b':', m0, m1] => {
+            (digits(&[*h0, *h1])?, digits(&[*m0, *m1])?, 0)
+        }
+        [h0, h1, m0, m1, s0, s1] | [h0, h1, b':', m0, m1, b':', s0, s1] => (
+            digits(&[*h0, *h1])?,
+            digits(&[*m0, *m1])?,
+            digits(&[*s0, *s1])?,
+        ),
+        _ => return None,
+    };
+    if hours >= 24 || minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    let offset_seconds = hours * 3600 + minutes * 60 + seconds;
+    // CPython treats a zero whole-second UTC offset as UTC even if it
+    // carries a fractional suffix. For nonzero offsets the fraction is
+    // fractional seconds, including the abbreviated hour/minute forms.
+    let offset_micros = if offset_seconds == 0 {
+        0
+    } else {
+        offset_seconds * 1_000_000 + fraction
+    };
+    normalized.push(b'Z');
+    let local = aware_timestamp_micros(std::str::from_utf8(&normalized).ok()?)?;
+    Some(if sign == b'+' {
+        local - offset_micros
+    } else {
+        local + offset_micros
+    })
+}
+
 fn aware_timestamp(value: &str) -> Option<f64> {
     // Python's aware timestamp conversion rounds the exact rational result once.
     // For ordinary archive dates the microsecond integer is exactly representable.
-    let total_micros = aware_timestamp_micros(value)?;
+    let total_micros = read_timestamp_micros(value)?;
     let magnitude = total_micros.unsigned_abs();
     if magnitude <= 1 << 53 {
         return Some(total_micros as f64 / 1_000_000.0);
@@ -280,8 +366,9 @@ fn chronological_page(
         } else {
             has_more = true;
             if ranks.peek().is_some_and(|weakest| rank < *weakest) {
-                let mut weakest = ranks.peek_mut().expect("limit is positive");
-                *weakest = rank;
+                if let Some(mut weakest) = ranks.peek_mut() {
+                    *weakest = rank;
+                }
             }
         }
     }

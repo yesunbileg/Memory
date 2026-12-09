@@ -630,36 +630,79 @@ fn ordinary_browser_ui_summary_and_progress_commit_replay_and_append() {
     let records = normalize(&source);
     let start = state(&db);
     let first = apply_ordinary_local_browser_packet(&mut db, &instance, &records, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((first.conversations, first.created, first.updated, first.unchanged), (1, 1, 0, 0));
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            first.conversations,
+            first.created,
+            first.updated,
+            first.unchanged
+        ),
+        (1, 1, 0, 0)
+    );
     let committed = state(&db);
     assert_eq!((committed.0, committed.1), (start.0 + 1, start.1 + 2));
     let replay = apply_ordinary_local_browser_packet(&mut db, &instance, &records, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((replay.conversations, replay.created, replay.updated, replay.unchanged), (1, 0, 0, 1));
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            replay.conversations,
+            replay.created,
+            replay.updated,
+            replay.unchanged
+        ),
+        (1, 0, 0, 1)
+    );
     assert_eq!(state(&db), committed);
-    source["conversations"][0]["messages"].as_array_mut().unwrap().push(json!({
-        "role":"assistant","content":"Done","createdAt":1700000002000_i64,
-        "metadata":{"id":"answer-1"},"parts":[{"id":"p-3","type":"text","text":"Done"}]
-    }));
+    source["conversations"][0]["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "role":"assistant","content":"Done","createdAt":1700000002000_i64,
+            "metadata":{"id":"answer-1"},"parts":[{"id":"p-3","type":"text","text":"Done"}]
+        }));
     let records = normalize(&source);
     let appended = apply_ordinary_local_browser_packet(&mut db, &instance, &records, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((appended.conversations, appended.created, appended.updated, appended.unchanged), (1, 0, 1, 0));
-    let rows = exact_rows(&db,
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            appended.conversations,
+            appended.created,
+            appended.updated,
+            appended.unchanged
+        ),
+        (1, 0, 1, 0)
+    );
+    let rows = exact_rows(
+        &db,
         "SELECT m.native_id,m.sequence,m.kind,m.text FROM main.messages m
          JOIN main.conversations c ON c.id=m.conversation_id
-         WHERE c.external_id='ui-summary-thread' ORDER BY m.sequence");
-    assert_eq!(rows, json!([
-        ["progress-1",1,"progress","Working"],
-        ["summary-1:thinking_summary:0",2,"thinking_summary","Visible summary"],
-        ["answer-1",3,"text","Done"]
-    ]));
+         WHERE c.external_id='ui-summary-thread' ORDER BY m.sequence",
+    );
+    assert_eq!(
+        rows,
+        json!([
+            ["progress-1", 1, "progress", "Working"],
+            [
+                "summary-1:thinking_summary:0",
+                2,
+                "thinking_summary",
+                "Visible summary"
+            ],
+            ["answer-1", 3, "text", "Done"]
+        ])
+    );
     let before_edit = normalized_rows(&db);
     source["conversations"][0]["messages"][1]["parts"][0]["text"] = json!("Changed summary");
     let changed = normalize(&source);
-    assert!(apply_ordinary_local_browser_packet(&mut db, &instance, &changed, || Ok(()))
-        .unwrap().is_none());
+    assert!(
+        apply_ordinary_local_browser_packet(&mut db, &instance, &changed, || Ok(()))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(normalized_rows(&db), before_edit);
 }
 
@@ -673,7 +716,8 @@ fn ordinary_browser_claude_ui_summary_commits_legacy_group_ids() {
     db.execute(
         "INSERT OR REPLACE INTO settings VALUES ('archive_instance_id',?1)",
         [serde_json::to_string(&instance).unwrap()],
-    ).unwrap();
+    )
+    .unwrap();
     let source = json!({
         "source":"claude-web-orgverif","adapter":"claude-web","archive_instance_id":instance,
         "conversations":[{"externalId":"claude-ui-thread","provider":"anthropic",
@@ -688,22 +732,50 @@ fn ordinary_browser_claude_ui_summary_commits_legacy_group_ids() {
     });
     let records = normalize_direct_claude_capture(&serde_json::to_vec(&source).unwrap()).unwrap();
     let first = apply_ordinary_local_browser_packet(&mut db, &instance, &records, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((first.conversations, first.created, first.updated, first.unchanged), (1, 1, 0, 0));
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            first.conversations,
+            first.created,
+            first.updated,
+            first.unchanged
+        ),
+        (1, 1, 0, 0)
+    );
     let stored = normalized_rows(&db);
     let replay = apply_ordinary_local_browser_packet(&mut db, &instance, &records, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((replay.conversations, replay.created, replay.updated, replay.unchanged), (1, 0, 0, 1));
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            replay.conversations,
+            replay.created,
+            replay.updated,
+            replay.unchanged
+        ),
+        (1, 0, 0, 1)
+    );
     assert_eq!(normalized_rows(&db), stored);
-    let rows = exact_rows(&db,
+    let rows = exact_rows(
+        &db,
         "SELECT m.native_id,m.sequence,m.kind,m.text FROM main.messages m
          JOIN main.conversations c ON c.id=m.conversation_id
-         WHERE c.external_id='claude-ui-thread' ORDER BY m.sequence");
-    assert_eq!(rows, json!([
-        ["native-1",1,"text","First"],
-        ["native-1:thinking_summary:0",2,"thinking_summary","Visible summary"],
-        ["native-1:text:1",3,"text","Last"]
-    ]));
+         WHERE c.external_id='claude-ui-thread' ORDER BY m.sequence",
+    );
+    assert_eq!(
+        rows,
+        json!([
+            ["native-1", 1, "text", "First"],
+            [
+                "native-1:thinking_summary:0",
+                2,
+                "thinking_summary",
+                "Visible summary"
+            ],
+            ["native-1:text:1", 3, "text", "Last"]
+        ])
+    );
 }
 
 #[test]
@@ -755,7 +827,10 @@ fn ordinary_gemini_late_fence_is_terminal_and_replay_never_duplicates() {
     let receipt = apply_ordinary_local_gemini_packet(&mut db, &archive, &capture, || Ok(()))
         .unwrap()
         .unwrap();
-    assert_eq!((receipt.created, receipt.updated, receipt.unchanged), (0, 0, 1));
+    assert_eq!(
+        (receipt.created, receipt.updated, receipt.unchanged),
+        (0, 0, 1)
+    );
     assert_eq!(state(&db), committed);
 }
 
@@ -791,14 +866,22 @@ fn gemini_positional_first_write_uncertain_commit_never_falls_back() {
     assert_eq!(
         apply_ordinary_local_gemini_packet(&mut db, &archive, &capture, || {
             seen.set(seen.get() + 1);
-            if seen.get() == 4 { Err(Error::OwnerRequired) } else { Ok(()) }
+            if seen.get() == 4 {
+                Err(Error::OwnerRequired)
+            } else {
+                Ok(())
+            }
         }),
         Err(OrdinaryBrowserError::Unconfirmed),
     );
     let committed = state(&db);
     assert_eq!((committed.0, committed.1), (before.0 + 1, before.1 + 2));
     let receipt = apply_ordinary_local_gemini_packet(&mut db, &archive, &capture, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((receipt.created, receipt.updated, receipt.unchanged), (0, 0, 1));
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (receipt.created, receipt.updated, receipt.unchanged),
+        (0, 0, 1)
+    );
     assert_eq!(state(&db), committed);
 }

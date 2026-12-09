@@ -70,8 +70,7 @@ pub(super) fn run_holds(input: impl Read, mut output: impl Write) -> Option<()> 
         .take((MAX_HOLD_WIRE + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() > MAX_HOLD_WIRE
-        || bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{')
+    if bytes.len() > MAX_HOLD_WIRE || bytes.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{')
     {
         return None;
     }

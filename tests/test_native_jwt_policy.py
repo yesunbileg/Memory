@@ -28,7 +28,7 @@ def binary():
     return Path(supplied).resolve()
 
 
-def packet(text, **changes):
+def packet(text, /, **changes):
     return dict(
         {"version": 8, "operation": "policy3_jwt_spans", "masking_policy": 3, "text": text},
         **changes,

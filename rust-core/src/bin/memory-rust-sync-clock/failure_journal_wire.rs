@@ -229,11 +229,12 @@ fn plan_observed(r: &ObservedRequest) -> Option<(Retry, &'static str)> {
         {
             return None;
         }
-        6 | 8 if r.witness.stage != "uncertain"
-            || r.witness.source.is_some()
-            || r.witness.failure_phase.is_some()
-            || r.witness.kind != "UploadUncertain"
-            || !bounded_prior_inventory(&r.witness) =>
+        6 | 8
+            if r.witness.stage != "uncertain"
+                || r.witness.source.is_some()
+                || r.witness.failure_phase.is_some()
+                || r.witness.kind != "UploadUncertain"
+                || !bounded_prior_inventory(&r.witness) =>
         {
             return None;
         }
@@ -242,8 +243,15 @@ fn plan_observed(r: &ObservedRequest) -> Option<(Retry, &'static str)> {
             || r.witness.prior_sources.is_some()
             || r.witness.failure_phase.is_some()
             || r.witness.old_sources != "[]"
-            || !matches!(r.witness.kind.as_str(), "timeout" | "TimeoutError" | "network_error"
-                | "ConnectionError" | "rate_limited" | "auth_required") =>
+            || !matches!(
+                r.witness.kind.as_str(),
+                "timeout"
+                    | "TimeoutError"
+                    | "network_error"
+                    | "ConnectionError"
+                    | "rate_limited"
+                    | "auth_required"
+            ) =>
         {
             return None;
         }
@@ -362,8 +370,12 @@ pub(super) fn run(fd: &str, mut out: impl Write) -> Option<()> {
 }
 
 fn apply_packet(
-    tx: &Transaction<'_>, packet: &Packet, r: &Request, next: Retry,
-    version: u8, binding: Option<&[Option<String>; 5]>,
+    tx: &Transaction<'_>,
+    packet: &Packet,
+    r: &Request,
+    next: Retry,
+    version: u8,
+    binding: Option<&[Option<String>; 5]>,
 ) -> Option<bool> {
     if let Some(binding) = binding {
         for (key, expected) in [
@@ -428,7 +440,7 @@ fn apply_packet(
             registered_readiness(tx, r)?
         } else {
             tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.source_map m
+                "SELECT EXISTS(SELECT 1 FROM main.source_map m
                JOIN main.source_receipts r USING(source_id, segment_id, revision)
                JOIN main.outbound_revisions o USING(segment_id, revision)
                JOIN main.segments s ON s.id=m.segment_id AND s.revision=m.revision
@@ -438,8 +450,10 @@ fn apply_packet(
                AND NOT EXISTS(SELECT 1 FROM main.checkpoints
                  WHERE key IN ('markdown-attempt-binding:'||?4, 'source-adoption:'||?3,
                                'docs-link-ownership:'||?3))",
-            params![r.segment, r.revision, r.source, r.id], |row| row.get(0),
-        ).ok()?
+                params![r.segment, r.revision, r.source, r.id],
+                |row| row.get(0),
+            )
+            .ok()?
         };
         if !matching {
             return Some(false);
@@ -450,7 +464,9 @@ fn apply_packet(
 
 pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()> {
     let packet: Packet = read_request(fd, "/memfd:memory-failure-journal (deleted)")?;
-    let Packet::Observed(observed) = &packet else { return None };
+    let Packet::Observed(observed) = &packet else {
+        return None;
+    };
     if !matches!(observed.version, 7 | 8) {
         return None;
     }
@@ -460,13 +476,23 @@ pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()>
     let mut db = open_scoped_owner(&r.archive, r.device, r.inode)?;
     let mut start = None;
     let status = scoped_owner_transaction(&mut db, &r.archive, r.device, r.inode, |tx| {
-        start = Some(tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0)).ok()?);
+        start = Some(
+            tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+                .ok()?,
+        );
         out.write_all(b"P").ok()?;
         out.flush().ok()?;
         if gate.recv_timeout(Duration::from_secs(1)).ok()? != b'C' {
             return None;
         }
-        apply_packet(tx, &packet, r, next, observed.version, observed.binding.as_ref())
+        apply_packet(
+            tx,
+            &packet,
+            r,
+            next,
+            observed.version,
+            observed.binding.as_ref(),
+        )
     })?;
     if status != "committed" {
         return None;
@@ -476,7 +502,9 @@ pub(super) fn run_bound(fd: &str, gate: &str, mut out: impl Write) -> Option<()>
     if gate.recv_timeout(Duration::from_secs(1)).ok()? != b'F' {
         return None;
     }
-    let generation: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0)).ok()?;
+    let generation: i64 = db
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .ok()?;
     if start != Some(generation) {
         return None;
     }

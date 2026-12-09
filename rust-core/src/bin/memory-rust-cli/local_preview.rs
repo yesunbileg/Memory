@@ -168,15 +168,15 @@ fn structural_segments(
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&key[2 * index..2 * index + 2], 16).map_err(|_| ERR)?;
     }
-    // With zero outbound rows, policy-3 sees only static front matter, one
+    // With zero outbound rows, policy-4 sees only static front matter, one
     // bounded numeric identifier, and hex (excluded by entropy grammar).
     // There are no document strings, credential fields, defaults, tokens,
     // code fences, or other user-provided text to classify.
     Ok(Some(segments.into_iter().map(|(segment_id, revision, _, _)| {
         let marker = receipt(&bytes, &segment_id, revision);
-        let text = format!("---\nschema: 2\nsegment_id: {segment_id}\nmasking_policy: 3\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# {segment_id}\n");
+        let text = format!("---\nschema: 2\nsegment_id: {segment_id}\nmasking_policy: 4\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# {segment_id}\n");
         StructuralSegment {
-            segment_id, revision, masking_policy: 3,
+            segment_id, revision, masking_policy: 4,
             sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
             text, blocked: false,
         }
@@ -341,8 +341,12 @@ mod tests {
              DELETE FROM messages WHERE id='remote-message';
              UPDATE segments SET revision=1;
              INSERT INTO segment_messages VALUES ('SEG-001','local-message',0);"#,
-        ).unwrap();
+        )
+        .unwrap();
         let tx = db.transaction().unwrap();
-        assert!(matches!(project(&tx, "local"), Ok(Projection::Compatibility)));
+        assert!(matches!(
+            project(&tx, "local"),
+            Ok(Projection::Compatibility)
+        ));
     }
 }

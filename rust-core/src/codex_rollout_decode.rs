@@ -1,11 +1,9 @@
-//! Exact visible scalar projection for one explicit, closed Codex JSONL file.
-//! Unknown, hidden, aliased and tool/context-bearing input uses the original
-//! Node parser before the owner writer is ever dispatched.
-
+//! Exact visible projection for an explicit, closed Codex JSONL file.
+//! Source witnesses and writer admission remain separate from parsing.
 use super::{
     DetachedImportError, Result,
     codex_first_rollout::{capture_closed_rollout, sealed_archive_packet},
-    opencode_json_decode::{iso, no_null, scalar},
+    opencode_json_decode::{iso, scalar},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,91 +12,7 @@ use std::{collections::HashSet, path::PathBuf};
 const NO: DetachedImportError = DetachedImportError::RequiresReconciliation;
 const MAX_RECORDS: usize = 4096;
 
-enum Event {
-    SessionMeta(Session),
-    TurnContext(Context),
-    ResponseItem(Response),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    timestamp: String,
-    #[serde(rename = "type")]
-    kind: Kind,
-    payload: Box<serde_json::value::RawValue>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    SessionMeta,
-    TurnContext,
-    ResponseItem,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Session {
-    id: String,
-    timestamp: Option<String>,
-    cwd: Option<String>,
-    #[serde(rename = "model")]
-    _ignored_legacy_model: Option<String>,
-    #[serde(rename = "originator")]
-    _originator: Option<String>,
-    #[serde(rename = "cli_version")]
-    _cli_version: Option<String>,
-    #[serde(rename = "model_provider")]
-    _model_provider: Option<String>,
-    #[serde(rename = "source")]
-    _source: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Context {
-    model: String,
-    #[serde(rename = "cwd")]
-    _cwd: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Response {
-    #[serde(rename = "type")]
-    kind: String,
-    role: String,
-    id: String,
-    content: Vec<Part>,
-    channel: Option<String>,
-    recipient: Option<String>,
-    visibility: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Part {
-    #[serde(rename = "type")]
-    kind: String,
-    text: String,
-}
-
-impl Record {
-    fn event(&self) -> Result<Event> {
-        let payload = self.payload.get();
-        match self.kind {
-            Kind::SessionMeta => serde_json::from_str(payload).map(Event::SessionMeta),
-            Kind::TurnContext => serde_json::from_str(payload).map(Event::TurnContext),
-            Kind::ResponseItem => serde_json::from_str(payload).map(Event::ResponseItem),
-        }
-        .map_err(|_| NO)
-    }
-}
-
-// Date.parse accepts many inputs. Admit only canonical UTC seconds or
-// milliseconds in the independently verified epoch range; let Node handle
-// timezones, leap/rollover dates, absent clocks and unknown formats.
+// Admit canonical UTC seconds or milliseconds in the verified epoch range.
 fn clock(value: &str) -> Result<u64> {
     let bytes = value.as_bytes();
     if !(bytes.len() == 20 || bytes.len() == 24) || bytes.last() != Some(&b'Z') {
@@ -125,8 +39,7 @@ fn clock(value: &str) -> Result<u64> {
     Ok(milliseconds)
 }
 
-// ECMAScript WhiteSpace + LineTerminator, not Rust char::is_whitespace
-// (which would collapse U+0085 and miss U+FEFF).
+// ECMAScript WhiteSpace + LineTerminator.
 fn js_whitespace(ch: char) -> bool {
     matches!(ch,
         '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' |
@@ -156,9 +69,6 @@ fn identity(id: &str) -> bool {
 }
 
 fn ambiguous_bootstrap(text: &str) -> bool {
-    // Avoid approximating either the adapter's reserved envelope matcher or
-    // Python's Codex XML-wrapper parser. They remain authoritative for such
-    // input; ordinary punctuation and nonreserved markup stay unaltered.
     [
         "<INSTRUCTIONS",
         "<environment_context",
@@ -171,6 +81,43 @@ fn ambiguous_bootstrap(text: &str) -> bool {
     ]
     .iter()
     .any(|prefix| text.contains(prefix))
+}
+
+fn hidden(value: &Value) -> bool {
+    value.get("visibility").and_then(Value::as_str) == Some("hidden")
+        || value.get("synthetic").and_then(Value::as_bool) == Some(true)
+        || value.get("ignored").and_then(Value::as_bool) == Some(true)
+}
+
+fn optional_string(value: &Value, field: &str) -> Result<Option<String>> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(scalar(Some(s.clone()))),
+        _ => Err(NO),
+    }
+}
+
+fn body(value: &Value, field: &str, summary: bool) -> Result<String> {
+    let parts = match value.get(field) {
+        None | Some(Value::Null) => return Ok(String::new()),
+        Some(Value::Array(parts)) => parts,
+        _ => return Err(NO),
+    };
+    let mut text = String::new();
+    for part in parts {
+        if hidden(part) {
+            continue;
+        }
+        let kind = part.get("type").and_then(Value::as_str);
+        if (summary && kind == Some("summary_text"))
+            || (!summary && matches!(kind, Some("input_text" | "output_text" | "text")))
+        {
+            if let Some(s) = part.get("text").and_then(Value::as_str) {
+                text.push_str(s);
+            }
+        }
+    }
+    Ok(text)
 }
 
 pub(super) fn decode(raw: &[u8]) -> Result<Vec<Value>> {
@@ -191,51 +138,105 @@ pub(super) fn decode(raw: &[u8]) -> Result<Vec<Value>> {
         if count > MAX_RECORDS {
             return Err(NO);
         }
-        no_null(line.as_bytes())?;
-        let record: Record = serde_json::from_str(line).map_err(|_| NO)?;
-        let seconds = clock(&record.timestamp)?;
+        let record: Value = serde_json::from_str(line).map_err(|_| NO)?;
+        let Some(kind) = record.get("type").and_then(Value::as_str) else {
+            // The adapter ignores records with no type.
+            continue;
+        };
+        let seconds = clock(record.get("timestamp").and_then(Value::as_str).ok_or(NO)?)?;
         latest = latest.max(Some(seconds));
-        match record.event()? {
-            Event::SessionMeta(session) if count == 1 && identity(&session.id) => {
-                meta = Some(session)
-            }
-            Event::TurnContext(context) if meta.is_some() && !context.model.is_empty() => {
-                current_model = Some(context.model);
-            }
-            Event::ResponseItem(item) if meta.is_some() => {
-                if item.kind != "message"
-                    || !matches!(item.role.as_str(), "user" | "assistant")
-                    || !identity(&item.id)
-                    || !ids.insert(item.id.clone())
-                    || item
-                        .channel
-                        .as_deref()
-                        .is_some_and(|v| !matches!(v, "final" | "commentary"))
-                    || item.recipient.as_deref().is_some_and(|v| v != "all")
-                    || item.visibility.as_deref().is_some_and(|v| v != "ui")
+        let payload = &record["payload"];
+        match kind {
+            "session_meta" if count == 1 => {
+                let session = payload
+                    .get("meta")
+                    .filter(|v| !v.is_null())
+                    .unwrap_or(payload);
+                if !session
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(identity)
                 {
                     return Err(NO);
                 }
-                let mut body = String::new();
-                for part in item.content {
-                    if !matches!(part.kind.as_str(), "input_text" | "output_text" | "text") {
-                        return Err(NO);
-                    }
-                    body.push_str(&part.text);
-                }
-                if body.is_empty() || (item.role == "user" && ambiguous_bootstrap(&body)) {
+                // Subagent sessions are not independent user transcripts.
+                if session
+                    .get("source")
+                    .and_then(Value::as_object)
+                    .is_some_and(|source| source.contains_key("subagent"))
+                {
                     return Err(NO);
                 }
-                if item.role == "user" && first_user.is_none() {
-                    first_user = Some(body.clone());
+                meta = Some(session.clone());
+            }
+            "session_meta" => return Err(NO),
+            "turn_context" if meta.is_some() => {
+                if let Some(model) = optional_string(payload, "model")? {
+                    current_model = Some(model);
                 }
-                let kind = if item.channel.as_deref() == Some("commentary") {
-                    "progress"
-                } else {
-                    "text"
+            }
+            "response_item" if meta.is_some() => {
+                if hidden(payload) {
+                    continue;
+                }
+                let (role, kind, text) = match payload.get("type").and_then(Value::as_str) {
+                    Some("message") => {
+                        let Some(role @ ("user" | "assistant")) =
+                            payload.get("role").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let channel = optional_string(payload, "channel")?;
+                        let recipient = optional_string(payload, "recipient")?;
+                        if channel
+                            .as_deref()
+                            .is_some_and(|v| !matches!(v, "final" | "commentary"))
+                            || recipient.as_deref().is_some_and(|v| v != "all")
+                        {
+                            continue;
+                        }
+                        let text = body(payload, "content", false)?;
+                        let kind = if channel.as_deref() == Some("commentary") {
+                            "progress"
+                        } else {
+                            "text"
+                        };
+                        (role, kind, text)
+                    }
+                    Some("reasoning")
+                        if payload.get("visibility").and_then(Value::as_str) == Some("ui") =>
+                    {
+                        (
+                            "assistant",
+                            "thinking_summary",
+                            body(payload, "summary", true)?,
+                        )
+                    }
+                    // These are tool, private reasoning, compaction or routing records,
+                    // not visible transcript messages. The adapter nevertheless uses
+                    // their record timestamp for the conversation's updated_at.
+                    _ => continue,
                 };
-                let mut row = json!({"native_id":item.id,"sequence":messages.len()+1,
-                    "role":item.role,"kind":kind,"text":body,"timestamp":iso(seconds)?});
+                if text.is_empty() {
+                    continue;
+                }
+                if role == "user" && ambiguous_bootstrap(&text) {
+                    // Context wrappers need a separate parity qualification.
+                    return Err(NO);
+                }
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| identity(s))
+                    .ok_or(NO)?;
+                if !ids.insert(id.to_owned()) {
+                    return Err(NO);
+                }
+                if role == "user" && first_user.is_none() {
+                    first_user = Some(text.clone());
+                }
+                let mut row = json!({"native_id":id,"sequence":messages.len()+1,
+                    "role":role,"kind":kind,"text":text,"timestamp":iso(seconds)?});
                 if let Some(model) = &current_model {
                     if !models.contains(model) {
                         models.push(model.clone());
@@ -244,6 +245,27 @@ pub(super) fn decode(raw: &[u8]) -> Result<Vec<Value>> {
                 }
                 messages.push(row);
             }
+            "event_msg" if meta.is_some() => {
+                // Visible event mirrors need identity reconciliation; do not
+                // silently drop or duplicate them in the current writer.
+                if !hidden(payload)
+                    && matches!(
+                        payload.get("type").and_then(Value::as_str),
+                        Some("agent_message" | "user_message")
+                    )
+                    && optional_string(payload, "channel")?
+                        .as_deref()
+                        .is_none_or(|v| matches!(v, "final" | "commentary"))
+                    && payload
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(NO);
+                }
+            }
+            // Other event types are ignored by the adapter.
+            _ if meta.is_some() => {}
             _ => return Err(NO),
         }
     }
@@ -256,8 +278,7 @@ pub(super) fn decode(raw: &[u8]) -> Result<Vec<Value>> {
             models.push(model);
         }
     }
-    let created = session
-        .timestamp
+    let created = optional_string(&session, "timestamp")?
         .as_deref()
         .map(clock)
         .transpose()?
@@ -265,8 +286,8 @@ pub(super) fn decode(raw: &[u8]) -> Result<Vec<Value>> {
         .transpose()?;
     let updated = latest.map(iso).transpose()?;
     Ok(vec![
-        json!({"platform":"codex","account":"local","external_id":session.id,
-        "title":first_user.as_deref().and_then(title),"project":scalar(session.cwd),
+        json!({"platform":"codex","account":"local","external_id":session["id"],
+        "title":first_user.as_deref().and_then(title),"project":optional_string(&session,"cwd")?,
         "models":models,"created_at":created,"updated_at":updated,"source_url":null,"messages":messages}),
     ])
 }

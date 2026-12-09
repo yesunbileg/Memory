@@ -24,7 +24,7 @@ TEXT = (
 )
 
 
-def packet(text, **changes):
+def packet(text, /, **changes):
     return dict(
         {"version": 9, "operation": "policy3_credential_query_spans",
          "masking_policy": 3, "text": text},

@@ -4,7 +4,7 @@
 //! state and outer transaction. No provider handles exist in this module.
 //! A successful return is still only pending local evidence: only the existing
 //! post-commit immutable job selector may establish the next authority.
-use std::{cell::Cell, collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range};
 
 use rusqlite::{
     Connection, DatabaseName, OptionalExtension, Transaction, TransactionState, params,
@@ -16,8 +16,8 @@ use crate::{
     archive_status::optional_setting,
     local_archive_build,
     render::{
-        self, CompactClock, ConversationMeta, MaskedText, OracleFailure, OutboundMessage,
-        OutboundSchema, OutboundSegment,
+        self, CompactClock, ConversationMeta, OracleFailure, OutboundMessage, OutboundSchema,
+        OutboundSegment,
     },
     valid_archive,
 };
@@ -27,8 +27,8 @@ const REVISIONS: &str = include_str!("../../src/ai_memory/archive-schema-revisio
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORDS: usize = 500_000;
 
-/// Mirrors the application outbound policy. This legacy native renderer
-/// understands only masked policy 3; it must not claim current publications.
+/// Current outbound policy. Installed native dispatch remains gated until
+/// the complete claim, completion and recovery chain is verified.
 #[doc(hidden)]
 pub const CURRENT_OUTBOUND_POLICY: i64 = 4;
 
@@ -56,52 +56,6 @@ pub trait Policy3 {
         timestamp: Option<&str>,
     ) -> Result<Option<CompactClock>, OracleFailure>;
     fn verify_outbound(&mut self, text: &str) -> Result<Receipt, OracleFailure>;
-}
-
-/// Attempt the conservative complete native subset before any queue or
-/// filesystem effects. A policy refusal from this adapter is not a verdict.
-#[doc(hidden)]
-pub struct NativeDraftPolicy {
-    clock: crate::local_archive_build::compact_clock::PinnedCompactClock,
-}
-
-impl NativeDraftPolicy {
-    pub fn open() -> Option<Self> {
-        Some(Self {
-            clock: crate::local_archive_build::compact_clock::PinnedCompactClock::open()?,
-        })
-    }
-}
-
-impl Policy3 for NativeDraftPolicy {
-    fn spans(&mut self, value: &str) -> Result<Vec<Range<usize>>, OracleFailure> {
-        if crate::detector::outbound_negative::clear_field(value) {
-            Ok(Vec::new())
-        } else {
-            Err(OracleFailure)
-        }
-    }
-
-    fn finds_secret(&mut self, value: &str) -> Result<bool, OracleFailure> {
-        self.spans(value).map(|_| false)
-    }
-
-    fn compact_clock(
-        &mut self,
-        timestamp: Option<&str>,
-    ) -> Result<Option<CompactClock>, OracleFailure> {
-        self.clock.compact_clock(timestamp).ok_or(OracleFailure)
-    }
-
-    fn verify_outbound(&mut self, value: &str) -> Result<Receipt, OracleFailure> {
-        if !crate::detector::outbound_negative::clear(value) {
-            return Err(OracleFailure);
-        }
-        Ok(Receipt {
-            snapshot_sha256: sha(value),
-            byte_length: value.len(),
-        })
-    }
 }
 
 pub struct Receipt {
@@ -315,100 +269,11 @@ fn select(tx: &Transaction<'_>) -> Result<Option<Witness>, Error> {
     Ok(Some(row))
 }
 
-fn checked_spans(
-    policy: &mut impl Policy3,
-    text: &str,
-) -> Result<Vec<Range<usize>>, OracleFailure> {
-    let spans = policy.spans(text)?;
-    let mut current = 0;
-    let mut chars = text.chars();
-    for (index, span) in spans.iter().enumerate() {
-        if span.start < current || span.start >= span.end || (index != 0 && span.start == current) {
-            return Err(OracleFailure);
-        }
-        if chars.by_ref().take(span.start - current).count() != span.start - current {
-            return Err(OracleFailure);
-        }
-        let mut replaced = 0;
-        for ch in chars.by_ref().take(span.end - span.start) {
-            if matches!(ch, '*' | '\r' | '\n') {
-                return Err(OracleFailure);
-            }
-            replaced += 1;
-        }
-        if replaced != span.end - span.start {
-            return Err(OracleFailure);
-        }
-        current = span.end;
-    }
-    Ok(spans)
+fn optional(data: &Value, key: &str) -> Option<String> {
+    data.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn text(policy: &mut impl Policy3, value: &str) -> Result<MaskedText, Error> {
-    // render::mask_for_upload deliberately substitutes *** when its oracle
-    // fails. Distinguish a canonical redaction from a lost/malformed oracle.
-    let fault = Cell::new(false);
-    let policy = std::cell::RefCell::new(policy);
-    let value = render::mask_for_upload(
-        value,
-        |s| checked_spans(&mut **policy.borrow_mut(), s).inspect_err(|_| fault.set(true)),
-        |s| {
-            policy
-                .borrow_mut()
-                .finds_secret(s)
-                .inspect_err(|_| fault.set(true))
-        },
-    );
-    if fault.get() {
-        Err(Error::Policy)
-    } else {
-        Ok(value)
-    }
-}
-
-fn heading(
-    policy: &mut impl Policy3,
-    role: &str,
-    platform: &str,
-    kind: &str,
-    timestamp: Option<&str>,
-) -> Result<MaskedText, Error> {
-    let clock = policy.compact_clock(timestamp).map_err(|_| Error::Policy)?;
-    let fault = Cell::new(false);
-    let policy = std::cell::RefCell::new(policy);
-    let value = render::compact_message_heading(
-        role,
-        platform,
-        kind,
-        clock,
-        |s| checked_spans(&mut **policy.borrow_mut(), s).inspect_err(|_| fault.set(true)),
-        |s| {
-            policy
-                .borrow_mut()
-                .finds_secret(s)
-                .inspect_err(|_| fault.set(true))
-        },
-    )
-    .map_err(|_| Error::Policy)?;
-    if fault.get() {
-        Err(Error::Policy)
-    } else {
-        Ok(value)
-    }
-}
-
-fn optional(
-    policy: &mut impl Policy3,
-    data: &Value,
-    key: &str,
-) -> Result<Option<MaskedText>, Error> {
-    data.get(key)
-        .and_then(Value::as_str)
-        .map(|s| text(policy, s))
-        .transpose()
-}
-
-fn render(tx: &Transaction<'_>, row: &Witness, policy: &mut impl Policy3) -> Result<String, Error> {
+fn render(tx: &Transaction<'_>, row: &Witness) -> Result<String, Error> {
     let receipt =
         local_archive_build::receipt(tx, &row.segment, row.revision).ok_or(Error::Archive)?;
     let mut source = tx
@@ -419,7 +284,8 @@ fn render(tx: &Transaction<'_>, row: &Witness, policy: &mut impl Policy3) -> Res
         )
         .map_err(|_| Error::Archive)?;
     let mut rows = source.query([&row.segment]).map_err(|_| Error::Archive)?;
-    let mut metadata = BTreeMap::<String, (ConversationMeta, String)>::new();
+    let mut metadata = BTreeMap::<String, (ConversationMeta<String>, String)>::new();
+    let clock = std::cell::OnceCell::new();
     let mut messages = Vec::new();
     let mut total = 0usize;
     while let Some(m) = rows.next().map_err(|_| Error::Archive)? {
@@ -440,23 +306,33 @@ fn render(tx: &Transaction<'_>, row: &Witness, policy: &mut impl Policy3) -> Res
                 .as_array()
                 .ok_or(Error::Archive)?
                 .iter()
-                .map(|v| text(policy, v.as_str().ok_or(Error::Archive)?))
+                .map(|v| v.as_str().map(str::to_owned).ok_or(Error::Archive))
                 .collect::<Result<_, _>>()?;
             let platform = data["platform"].as_str().unwrap_or("").to_owned();
             let meta = ConversationMeta {
                 id: chat.clone(),
-                platform: optional(policy, &data, "platform")?,
-                title: optional(policy, &data, "title")?,
+                platform: optional(&data, "platform"),
+                title: optional(&data, "title"),
                 models,
-                created_at: optional(policy, &data, "created_at")?,
-                updated_at: optional(policy, &data, "updated_at")?,
+                created_at: optional(&data, "created_at"),
+                updated_at: optional(&data, "updated_at"),
             };
             metadata.insert(chat.clone(), (meta, platform));
         }
         let platform = &metadata.get(&chat).ok_or(Error::Archive)?.1;
+        let compact = match timestamp.as_deref() {
+            None => None,
+            Some(stamp) => clock
+                .get_or_init(crate::local_archive_build::compact_clock::PinnedCompactClock::open)
+                .as_ref()
+                .ok_or(Error::Policy)?
+                .compact_clock(Some(stamp))
+                .ok_or(Error::Policy)?,
+        };
         messages.push(OutboundMessage {
-            heading: heading(policy, &role, platform, &kind, timestamp.as_deref())?,
-            body: text(policy, &body)?,
+            heading: render::compact_raw_message_heading(&role, platform, &kind, compact)
+                .map_err(|_| Error::Policy)?,
+            body,
             sequence,
             conversation_id: chat,
         });
@@ -464,7 +340,7 @@ fn render(tx: &Transaction<'_>, row: &Witness, policy: &mut impl Policy3) -> Res
     if messages.is_empty() {
         return Err(Error::Archive);
     }
-    render::render_outbound(&OutboundSegment {
+    render::render_policy4_outbound(&OutboundSegment {
         schema: OutboundSchema::V2,
         segment_id: row.segment.clone(),
         receipt,
@@ -486,26 +362,21 @@ fn render(tx: &Transaction<'_>, row: &Witness, policy: &mut impl Policy3) -> Res
 /// exact-selector handoff on the same cooperative archive lease.
 pub fn enqueue_one(
     tx: &mut Transaction<'_>,
-    policy: &mut impl Policy3,
     stage_exact: impl FnOnce(&str, &[u8]) -> Result<(), Error>,
 ) -> Result<Option<Pending>, Error> {
     let Some(row) = select(tx)? else {
         return Ok(None);
     };
-    let text = render(tx, &row, policy)?;
+    let text = render(tx, &row)?;
     if text.len() > MAX_BYTES || render::python_word_count(&text) > MAX_WORDS {
         return Err(Error::Policy);
     }
     let digest = sha(&text);
-    let receipt = policy.verify_outbound(&text).map_err(|_| Error::Policy)?;
-    if receipt.byte_length != text.len() || receipt.snapshot_sha256 != digest {
-        return Err(Error::Policy);
-    }
     let title = format!("{}-r{}-{}.md", row.segment, row.revision, &digest[..16]);
     let scope = tx.savepoint().map_err(|_| Error::Archive)?;
     scope.execute(
         "INSERT INTO main.outbound_revisions(segment_id,revision,masking_policy,sha256,snapshot)
-         VALUES(?1,?2,3,?3,?4)",
+         VALUES(?1,?2,4,?3,?4)",
         params![row.segment,row.revision,digest,text.as_bytes()],
     ).map_err(|_| Error::Archive)?;
     scope
@@ -544,10 +415,6 @@ pub fn enqueue_one(
 mod tests {
     use super::*;
     use rusqlite::TransactionBehavior;
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
 
     const CHAT: &str = "CG-000000000000000A";
     const CREATED: &str = "2026-12-07T11:00:00+08:00";
@@ -603,71 +470,23 @@ mod tests {
         db
     }
 
-    struct Policy {
-        calls: usize,
-        bad_receipt: bool,
-        bad_field: u8,
-    }
-
-    impl Policy3 for Policy {
-        fn spans(&mut self, _text: &str) -> Result<Vec<Range<usize>>, OracleFailure> {
-            self.calls += 1;
-            match self.bad_field {
-                1 => Err(OracleFailure),
-                2 => Ok(std::iter::once(0..usize::MAX).collect()),
-                _ => Ok(vec![]),
-            }
-        }
-        fn finds_secret(&mut self, _text: &str) -> Result<bool, OracleFailure> {
-            Ok(false)
-        }
-        fn compact_clock(
-            &mut self,
-            _timestamp: Option<&str>,
-        ) -> Result<Option<CompactClock>, OracleFailure> {
-            Ok(None)
-        }
-        fn verify_outbound(&mut self, text: &str) -> Result<Receipt, OracleFailure> {
-            Ok(Receipt {
-                snapshot_sha256: sha(text),
-                byte_length: text.len() + usize::from(self.bad_receipt),
-            })
-        }
-    }
-
     fn counts(db: &Connection) -> (u64, u64) {
         db.query_row("SELECT (SELECT count(*) FROM main.outbound_revisions),(SELECT count(*) FROM main.sync_jobs)",
             [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()
     }
 
     #[test]
-    fn failed_policy_and_stage_leave_no_waiting_job() {
-        for (bad_receipt, bad_field) in [(true, 0), (false, 1), (false, 2), (false, 0)] {
-            let mut db = fixture(false);
-            let mut tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .unwrap();
-            let mut policy = Policy {
-                calls: 0,
-                bad_receipt,
-                bad_field,
-            };
-            let mut staged = false;
-            let result = enqueue_one(&mut tx, &mut policy, |_, _| {
-                staged = true;
-                Err(Error::FileStage)
-            });
-            assert_eq!(staged, !bad_receipt && bad_field == 0);
-            assert_eq!(
-                result,
-                Err(if staged {
-                    Error::FileStage
-                } else {
-                    Error::Policy
-                })
-            );
-            assert_eq!(counts(&tx), (0, 0));
-        }
+    fn failed_stage_leaves_no_waiting_job() {
+        let mut db = fixture(true);
+        let mut tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let result = enqueue_one(&mut tx, |_, bytes| {
+            assert!(std::str::from_utf8(bytes).unwrap().contains(SECRET));
+            Err(Error::FileStage)
+        });
+        assert_eq!(result, Err(Error::FileStage));
+        assert_eq!(counts(&tx), (0, 0));
     }
 
     #[test]
@@ -684,118 +503,27 @@ mod tests {
             let mut tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
-            let mut policy = Policy {
-                calls: 0,
-                bad_receipt: false,
-                bad_field: 0,
-            };
             let before = counts(&tx);
             assert_eq!(
-                enqueue_one(&mut tx, &mut policy, |_, _| panic!("unexpected file stage")).unwrap(),
+                enqueue_one(&mut tx, |_, _| panic!("unexpected file stage")).unwrap(),
                 None
             );
             assert_eq!(counts(&tx), before);
-            assert_eq!(policy.calls, 0);
-        }
-    }
-
-    struct Installed(std::path::PathBuf);
-    impl Installed {
-        fn call(&self, operation: &str, text: Option<&str>) -> Result<Value, OracleFailure> {
-            let mut packet = serde_json::to_vec(&serde_json::json!({
-                "version":1,"policy":3,"operation":operation,"text": text,
-            }))
-            .map_err(|_| OracleFailure)?;
-            let wire = sha(&packet);
-            packet.push(b'\n');
-            let mut process = Command::new(&self.0)
-                .args(["-I", "-B", "-m", "ai_memory.rust_mcp_policy3_worker"])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("LC_ALL", "C.UTF-8")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|_| OracleFailure)?;
-            process
-                .stdin
-                .take()
-                .ok_or(OracleFailure)?
-                .write_all(&packet)
-                .map_err(|_| OracleFailure)?;
-            let output = process.wait_with_output().map_err(|_| OracleFailure)?;
-            if !output.status.success() || !output.stderr.is_empty() {
-                return Err(OracleFailure);
-            }
-            let reply: Value = serde_json::from_slice(&output.stdout).map_err(|_| OracleFailure)?;
-            if reply["version"] != 1
-                || reply["policy"] != 3
-                || reply["operation"] != operation
-                || reply["sha256"] != wire
-            {
-                return Err(OracleFailure);
-            }
-            Ok(reply["result"].clone())
-        }
-    }
-
-    impl Policy3 for Installed {
-        fn spans(&mut self, text: &str) -> Result<Vec<Range<usize>>, OracleFailure> {
-            let result: Vec<[usize; 2]> = serde_json::from_value(self.call("spans", Some(text))?)
-                .map_err(|_| OracleFailure)?;
-            Ok(result.into_iter().map(|[a, b]| a..b).collect())
-        }
-        fn finds_secret(&mut self, text: &str) -> Result<bool, OracleFailure> {
-            self.call("finds_secret", Some(text))?
-                .as_bool()
-                .ok_or(OracleFailure)
-        }
-        fn compact_clock(
-            &mut self,
-            timestamp: Option<&str>,
-        ) -> Result<Option<CompactClock>, OracleFailure> {
-            let clock: Option<[u8; 4]> =
-                serde_json::from_value(self.call("compact_clock", timestamp)?)
-                    .map_err(|_| OracleFailure)?;
-            Ok(clock.map(|[month, day, hour, minute]| CompactClock {
-                month,
-                day,
-                hour,
-                minute,
-            }))
-        }
-        fn verify_outbound(&mut self, text: &str) -> Result<Receipt, OracleFailure> {
-            let result = self.call("verify_outbound", Some(text))?;
-            Ok(Receipt {
-                snapshot_sha256: result["snapshot_sha256"]
-                    .as_str()
-                    .ok_or(OracleFailure)?
-                    .into(),
-                byte_length: result["byte_length"]
-                    .as_u64()
-                    .and_then(|value| value.try_into().ok())
-                    .ok_or(OracleFailure)?,
-            })
         }
     }
 
     #[test]
-    fn installed_canonical_oracle_issues_exact_masked_pending_bytes() {
-        let Some(python) = std::env::var_os("AI_MEMORY_PREQUEUE_TEST_PYTHON") else {
-            return;
-        };
+    fn raw_pending_bytes_and_receipt_are_exact() {
         let mut db = fixture(true);
         let mut tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        let mut policy = Installed(python.into());
         let mut staged = None;
-        let actual = enqueue_one(&mut tx, &mut policy, |title, bytes| {
+        let actual = enqueue_one(&mut tx, |title, bytes| {
             let text = std::str::from_utf8(bytes).unwrap();
-            assert!(!text.contains(SECRET));
+            assert!(text.contains(SECRET));
             assert!(!text.contains("private account"));
-            assert!(text.contains("Authorization: Bearer ***"));
+            assert!(text.contains(&format!("Authorization: Bearer {SECRET}")));
             staged = Some((title.to_owned(), bytes.to_owned()));
             Ok(())
         })
@@ -806,10 +534,10 @@ mod tests {
         assert_eq!(actual.title, title);
         assert_eq!(actual.sha256, sha(&bytes));
         tx.commit().unwrap();
-        let row:(String,String,Vec<u8>)=db.query_row(
-            "SELECT stage,title,snapshot FROM main.sync_jobs JOIN main.outbound_revisions USING(segment_id,revision)",
-            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        let row:(String,String,Vec<u8>,i64)=db.query_row(
+            "SELECT stage,title,snapshot,masking_policy FROM main.sync_jobs JOIN main.outbound_revisions USING(segment_id,revision)",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
         ).unwrap();
-        assert_eq!(row, ("pending".into(), title, bytes));
+        assert_eq!(row, ("pending".into(), title, bytes, 4));
     }
 }

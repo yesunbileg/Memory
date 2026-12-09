@@ -6,6 +6,7 @@ subset through the SDK's actual subprocess client on a temporary archive.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -18,7 +19,9 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from ai_memory.gateway import create_server, stdio_main
+from ai_memory.outbound_policy import OUTBOUND_POLICY
 from ai_memory.publication import allowed_sources
+from ai_memory.revisions import receipt_marker
 from ai_memory.segments import (
     SegmentBuilder,
     compact_message_heading,
@@ -49,7 +52,30 @@ def item(sequence, text):
     }
 
 
-def seed(path, mode):
+def historical_render(store, segment, revision, rendered):
+    """Construct historical synthetic bytes, not a fresh publication approval."""
+    current = receipt_marker(store, segment, revision, policy=OUTBOUND_POLICY)
+    historical = receipt_marker(store, segment, revision, policy=3)
+    assert OUTBOUND_POLICY == 4
+    return (
+        rendered.replace("\nmasking_policy: 4\n", "\nmasking_policy: 3\n", 1)
+        .replace(current, historical, 1)
+        .replace(SECRET_PASSAGE, mask_for_upload(SECRET_PASSAGE))
+    )
+
+
+def save_fixture(store, segment, revision, outbound, historical):
+    if historical:
+        # Retained history cannot be approved anew via save_outbound(policy=3).
+        store.connection.execute(
+            "INSERT INTO outbound_revisions VALUES(?,?,?,?,?)",
+            (segment, revision, 3, hashlib.sha256(outbound).hexdigest(), outbound),
+        )
+    else:
+        store.save_outbound(segment, revision, outbound)
+
+
+def seed(path, mode, *, historical=False):
     with Store(path) as store:
         store.set_setting("receipt_key", "35" * 32)
         store.set_setting("notebook_id", "fixture-only")
@@ -103,6 +129,8 @@ def seed(path, mode):
         db.execute("INSERT INTO source_map VALUES ('SEG-001','fixture-source',?)", (revision,))
         schema = 1 if mode in ("passage_legacy", "passage_legacy_cut") else 2
         rendered = builder.render_outbound("SEG-001", schema=schema)
+        if historical:
+            rendered = historical_render(store, "SEG-001", revision, rendered)
         if mode == "passage_boundary":
             rendered = rendered.replace(PASSAGE + "\n", PASSAGE + "\nNot a block boundary.\n", 1)
         if mode == "passage_legacy_cut":
@@ -110,7 +138,7 @@ def seed(path, mode):
         outbound = rendered.encode()
         if mode == "passage_invalid_utf8":
             outbound += b"\xff"
-        store.save_outbound("SEG-001", revision, outbound)
+        save_fixture(store, "SEG-001", revision, outbound, historical)
         if mode == "passage_bad_hash":
             outbound += b"\nExtra bytes after immutable storage."
             db.execute(
@@ -126,7 +154,10 @@ def seed(path, mode):
             builder._refresh("SEG-002")
             revision = db.execute("SELECT revision FROM segments WHERE id='SEG-002'").fetchone()[0]
             db.execute("INSERT INTO source_map VALUES ('SEG-002','fixture-unused',?)", (revision,))
-            store.save_outbound("SEG-002", revision, builder.render_outbound("SEG-002"))
+            rendered = builder.render_outbound("SEG-002")
+            if historical:
+                rendered = historical_render(store, "SEG-002", revision, rendered)
+            save_fixture(store, "SEG-002", revision, rendered.encode(), historical)
             store.attest_source("fixture-unused", "SEG-002", revision)
         db.commit()
         bundle = {"rows": proof, "quoted_headings": quoted}
@@ -269,7 +300,9 @@ async def generate(*, stdio=False, body_suite=False, native_body=False):
             elif stdio and name not in _STDIO_CASES:
                 continue
             path = Path(tmp) / f"{name}.sqlite"
-            proof, frozen = seed(path, mode)
+            # The checked-in oracle is immutable historical policy-3 evidence.
+            # New raw policy-4 citations are independently exercised by pytest.
+            proof, frozen = seed(path, mode, historical=True)
             lines = [row["heading"] for row in proof["rows"]]
 
             def ref(cited=None, number=None):
@@ -337,7 +370,7 @@ async def generate(*, stdio=False, body_suite=False, native_body=False):
                     "expected": expected,
                 }
             )
-            if mode in ("passage_compact", "passage_legacy", "passage_masked"):
+            if mode in ("passage_compact", "passage_legacy"):
                 assert expected["sources"][0]["message_ids"] == [proof["rows"][0]["message_id"]]
             elif mode in ("unreferenced_lost", "hash"):
                 assert expected["error"]["code"] == "unverified_sources"

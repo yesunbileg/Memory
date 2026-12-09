@@ -349,9 +349,11 @@ pub fn read_manual_local(
     use serde_json::Value;
 
     crate::validate_live_owner(tx)?;
-    // This pilot follows the current v3 Markdown policy only. An old/caller-
-    // chosen masking policy must not reclassify an older receipt as covered.
-    if masking_policy != 3 {
+    // The current projection is policy 4. Policy 3 remains available only
+    // for explicitly requested historical read-only projections; exact policy
+    // joins below never treat an old receipt as policy-4 coverage. This is
+    // not upload authorization.
+    if !matches!(masking_policy, 3 | 4) {
         return Err("manual_sync_requires_python");
     }
     let setting = |key: &str| -> Result<Value, &'static str> {

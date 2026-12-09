@@ -7,7 +7,8 @@ import json
 import re
 
 from .archive_lock import current_archive_lock_fd
-from .privacy import MASKING_POLICY, snapshot_sha256
+from .outbound_policy import OUTBOUND_POLICY
+from .privacy import snapshot_sha256
 from .rust_catalog import _invalid_constant, _unique_keys
 
 _KEYS = ("archive_instance_id", "notebook_id", "notebook_identity")
@@ -49,7 +50,7 @@ class AttemptBinding:
     def __init__(self, store, session, adapter, job, raw, sha, notebook_id, inventory):
         self._store, self._session, self._adapter = store, session, adapter
         self._fd = current_archive_lock_fd(store.path)
-        if self._fd is None or store.connection.in_transaction or MASKING_POLICY != 3:
+        if self._fd is None or store.connection.in_transaction or OUTBOUND_POLICY != 4:
             raise ValueError("missing owner")
         self._identity = _identity(session, adapter)
         if self._identity is None or self._identity["notebook"] != notebook_id:
@@ -87,7 +88,7 @@ class AttemptBinding:
         self._key = f'markdown-attempt-binding:{job["id"]}'
         self._marker = json.dumps(dict(version=1, archive_instance=instance,
             job_id=job["id"], segment=job["segment_id"], revision=job["revision"],
-            title=job["title"], masking_policy=3, snapshot_sha256=sha,
+            title=job["title"], masking_policy=4, snapshot_sha256=sha,
             issuer=self._identity["issuer"], account_subject=self._identity["subject"],
             notebook_id=notebook_id), separators=(",", ":"), ensure_ascii=True)
         if not self.valid(committed=False):
@@ -118,7 +119,7 @@ class AttemptBinding:
                    JOIN main.outbound_revisions o
                      ON o.segment_id=j.segment_id AND o.revision=j.revision
                    WHERE j.id=? AND j.segment_id=? AND j.revision=? AND j.title=?
-                     AND o.sha256=? AND o.masking_policy=3
+                     AND o.sha256=? AND o.masking_policy=4
                      AND s.state IN ('open','sealed') AND s.content_hash<>''""",
                 self._job,
             ).fetchone()

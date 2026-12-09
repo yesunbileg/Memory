@@ -18,6 +18,7 @@ def bundled(monkeypatch, tmp_path):
     return helper
 
 
+@pytest.mark.usefixtures("qualified_local_mask_protocol")
 def test_native_positive_blocks_without_running_python_parser(monkeypatch, bundled):
     def run(args, **kwargs):
         assert args == [bundled, "--validate-yaml-secret-default"]

@@ -5,7 +5,6 @@ use std::{
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 use rustix::fs::{SealFlags, fcntl_get_seals};
@@ -26,16 +25,13 @@ use super::{
     finish_cleanup_wire::{
         open_scoped_owner, scoped_owner_transaction, scoped_owner_transaction_mut,
     },
-    first_publication_policy::{ResidentPolicy3, installed_native_policy},
 };
 use memory_rust_catalog::{
     local_archive_build::{
         build_first_unprepared_in_transaction, build_replacement_in_transaction,
         replacement_input_work_proof, unbuilt_input_digest,
     },
-    local_sync_prequeue::{
-        Error as QueueError, NativeDraftPolicy, Target, enqueue_one, supports_current_publication,
-    },
+    local_sync_prequeue::{Target, enqueue_one, supports_current_publication},
 };
 
 const MAX_SNAPSHOT: i64 = 2 * 1024 * 1024;
@@ -57,6 +53,8 @@ pub(super) struct Packet {
     pub notebook: String,
     pub instance: String,
     pub storage: PathBuf,
+    // Legacy private packet field retained only for shared owner compilation.
+    // No sealed packet is admitted without a native transport.
     pub python: PathBuf,
     #[serde(default)]
     pub prior: Option<MappedPrior>,
@@ -157,7 +155,7 @@ fn read_exact(tx: &Transaction<'_>, packet: &Packet) -> Option<Vec<u8>> {
                 AND j.attempts=0 AND j.next_attempt=0 AND j.new_source_id IS NULL
                 AND j.prior_source_ids IS NULL AND j.old_source_ids='[]'
                 AND s.state IN ('open','sealed') AND s.content_hash=?5
-                AND o.sha256=?6 AND o.masking_policy=3 AND length(o.snapshot) BETWEEN 1 AND ?7
+                AND o.sha256=?6 AND o.masking_policy=4 AND length(o.snapshot) BETWEEN 1 AND ?7
                 AND NOT EXISTS(SELECT 1 FROM main.segment_parents)
                 AND NOT EXISTS(SELECT 1 FROM main.legacy_job_snapshots)
                 AND NOT EXISTS(SELECT 1 FROM main.settings WHERE key IN
@@ -231,7 +229,7 @@ fn trusted_executable(path: &Path, uid: u32) -> Option<fs::Metadata> {
     .then_some(meta)
 }
 
-fn installed_interpreter(parent: rustix::process::Pid) -> Option<PathBuf> {
+fn installed_native_transport(parent: rustix::process::Pid) -> Option<PathBuf> {
     let uid = rustix::process::geteuid().as_raw();
     let parent = fs::read_link(format!("/proc/{}/exe", parent.as_raw_nonzero())).ok()?;
     if parent.file_name()?.to_str()? != "ai-memory" {
@@ -244,28 +242,11 @@ fn installed_interpreter(parent: rustix::process::Pid) -> Option<PathBuf> {
     if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
         return None;
     }
-    let launcher = parent.with_file_name("ai-memory-python");
-    trusted_executable(&launcher, uid)?;
-    let mut bytes = Vec::new();
-    File::open(&launcher)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let line = bytes.split(|b| *b == b'\n').next()?.strip_prefix(b"#!")?;
-    if line.is_empty()
-        || line
-            .iter()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return None;
-    }
-    let python = PathBuf::from(std::str::from_utf8(line).ok()?);
-    if !python.is_absolute() || python.parent() != launcher.parent() {
-        return None;
-    }
-    trusted_executable(&python.canonicalize().ok()?, uid)?;
-    Some(python)
+    // No production authenticated native transport is wired. Refuse before
+    // deserializing or staging the publication packet. The caller must not
+    // interpret a refusal as permission to use a different sender.
+    eprintln!("Authenticated native sync transport unavailable; archive retained.");
+    None
 }
 
 fn sealed_packet(fd: &str, name: &str) -> Option<(Vec<u8>, u32, PathBuf)> {
@@ -298,7 +279,7 @@ fn sealed_packet(fd: &str, name: &str) -> Option<(Vec<u8>, u32, PathBuf)> {
     Some((
         bytes,
         parent.as_raw_nonzero().get() as u32,
-        installed_interpreter(parent)?,
+        installed_native_transport(parent)?,
     ))
 }
 
@@ -329,8 +310,6 @@ pub(super) fn read_reserved(fd: &str) -> Option<Reserved> {
                 &packet.sha256[..16]
             )
         || !packet.storage.is_absolute()
-        || !packet.python.is_absolute()
-        || !packet.python.is_file()
     {
         return None;
     }
@@ -505,22 +484,7 @@ pub(super) fn prepare(fd: &str) -> Option<Prequeue> {
             .pragma_query_value(None, "data_version", |r| r.get(0))
             .ok()?;
         let stage = |title: &str, raw: &[u8]| scope.stage_one(&w.archive, title, raw);
-        let result = match installed_native_policy(&python)
-            .then(NativeDraftPolicy::open)
-            .flatten()
-            .map(|mut policy| enqueue_one(tx, &mut policy, stage))
-        {
-            // QueueError::Policy arises only from rendering and verification,
-            // before provisional SQL or file effects. The staging closure
-            // returns FileStage, never Policy. Never retry any other error.
-            None | Some(Err(QueueError::Policy)) => {
-                let mut policy =
-                    ResidentPolicy3::open(&python, Instant::now() + Duration::from_secs(20))
-                        .ok()?;
-                enqueue_one(tx, &mut policy, stage)
-            }
-            Some(result) => result,
-        };
+        let result = enqueue_one(tx, stage);
         let Some(pending) = result.ok()? else {
             declined = true;
             return Some(false);
@@ -624,7 +588,7 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO outbound_revisions VALUES(?,1,3,?,?)",
+                "INSERT INTO outbound_revisions VALUES(?,1,4,?,?)",
                 params![sid, sha, snapshot.as_slice()],
             )
             .unwrap();
@@ -638,7 +602,7 @@ mod tests {
         db.execute_batch(
             "UPDATE sync_jobs SET stage='done',new_source_id='mapped-id' WHERE segment_id='SEG-001';
              INSERT INTO source_map VALUES('SEG-001','mapped-id',1);
-             INSERT INTO source_receipts SELECT 'mapped-id','SEG-001',1,3,sha256,123.0,'ready'
+             INSERT INTO source_receipts SELECT 'mapped-id','SEG-001',1,4,sha256,123.0,'ready'
                FROM outbound_revisions WHERE segment_id='SEG-001';
              INSERT INTO registered_sources VALUES('mapped-id');"
         ).unwrap();

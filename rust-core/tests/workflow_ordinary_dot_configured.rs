@@ -46,13 +46,15 @@ impl Fixture {
             "PRAGMA user_version=3; PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
              PRAGMA synchronous=FULL;",
-        ).unwrap();
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO settings(key,value) VALUES
              ('archive_instance_id',?1),('notebook_id','\"synthetic-notebook\"'),
              ('tui_auto_sync','false')",
             [serde_json::to_string(INSTANCE).unwrap()],
-        ).unwrap();
+        )
+        .unwrap();
         (fixture, db)
     }
 }
@@ -81,8 +83,12 @@ fn normalize(packet: &Value) -> Option<Vec<Value>> {
 }
 
 fn settings(db: &Connection) -> Vec<(String, String)> {
-    let mut query = db.prepare("SELECT key,value FROM settings ORDER BY key").unwrap();
-    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+    let mut query = db
+        .prepare("SELECT key,value FROM settings ORDER BY key")
+        .unwrap();
+    let rows = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
     rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
 }
 
@@ -91,15 +97,28 @@ fn counts(db: &Connection) -> (i64, i64, i64) {
         "SELECT (SELECT count(*) FROM conversations),
                 (SELECT count(*) FROM messages),
                 (SELECT count(*) FROM checkpoints)",
-        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).unwrap()
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
 }
 
 fn assert_no_publication(db: &Connection) {
-    for table in ["segments", "segment_messages", "segment_metadata", "segment_parents",
-        "source_map", "sync_jobs", "source_receipts", "registered_sources",
-        "outbound_revisions", "legacy_job_snapshots"] {
-        let n: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+    for table in [
+        "segments",
+        "segment_messages",
+        "segment_metadata",
+        "segment_parents",
+        "source_map",
+        "sync_jobs",
+        "source_receipts",
+        "registered_sources",
+        "outbound_revisions",
+        "legacy_job_snapshots",
+    ] {
+        let n: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 0, "unexpected state in {table}");
     }
 }
@@ -111,26 +130,59 @@ fn configured_dot_insert_replay_append_are_local_only() {
     let mut wire = packet();
     let rows = normalize(&wire).unwrap();
     let receipt = apply_ordinary_local_browser_packet(&mut db, INSTANCE, &rows, || Ok(()))
-        .unwrap().expect("qualified Dot room must not select compatibility");
-    assert_eq!((receipt.conversations, receipt.created, receipt.updated, receipt.unchanged), (1,1,0,0));
+        .unwrap()
+        .expect("qualified Dot room must not select compatibility");
+    assert_eq!(
+        (
+            receipt.conversations,
+            receipt.created,
+            receipt.updated,
+            receipt.unchanged
+        ),
+        (1, 1, 0, 0)
+    );
     let original = counts(&db);
     let replay = apply_ordinary_local_browser_packet(&mut db, INSTANCE, &rows, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((replay.conversations, replay.created, replay.updated, replay.unchanged), (1,0,0,1));
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            replay.conversations,
+            replay.created,
+            replay.updated,
+            replay.unchanged
+        ),
+        (1, 0, 0, 1)
+    );
     assert_eq!(counts(&db), original);
-    wire["conversations"][0]["messages"].as_array_mut().unwrap().push(json!({
-        "role":"assistant", "content":"synthetic answer", "createdAt":2,
-        "metadata":{"id":"message-b"}
-    }));
+    wire["conversations"][0]["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "role":"assistant", "content":"synthetic answer", "createdAt":2,
+            "metadata":{"id":"message-b"}
+        }));
     let appended = normalize(&wire).unwrap();
     let receipt = apply_ordinary_local_browser_packet(&mut db, INSTANCE, &appended, || Ok(()))
-        .unwrap().unwrap();
-    assert_eq!((receipt.conversations, receipt.created, receipt.updated, receipt.unchanged), (1,0,1,0));
-    assert_eq!((counts(&db).0, counts(&db).1), (1,2));
-    let actual: (String, String, String) = db.query_row(
-        "SELECT platform,account,external_id FROM conversations", [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).unwrap();
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            receipt.conversations,
+            receipt.created,
+            receipt.updated,
+            receipt.unchanged
+        ),
+        (1, 0, 1, 0)
+    );
+    assert_eq!((counts(&db).0, counts(&db).1), (1, 2));
+    let actual: (String, String, String) = db
+        .query_row(
+            "SELECT platform,account,external_id FROM conversations",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
     assert_eq!(actual.0, "chatgpt");
     assert_eq!(actual.1, rows[0]["account"].as_str().unwrap());
     assert_eq!(actual.2, rows[0]["external_id"].as_str().unwrap());
@@ -153,8 +205,10 @@ fn configured_dot_retains_principal_archive_and_batch_fences() {
     let mut hidden = wire.clone();
     hidden["conversations"][0]["messages"][0]["metadata"]["visibility"] = json!("hidden");
     assert!(normalize(&hidden).is_none());
-    assert_eq!(apply_ordinary_local_browser_packet(&mut db, &"d".repeat(32), &rows, || Ok(())),
-        Err(OrdinaryBrowserError::ArchiveChanged));
+    assert_eq!(
+        apply_ordinary_local_browser_packet(&mut db, &"d".repeat(32), &rows, || Ok(())),
+        Err(OrdinaryBrowserError::ArchiveChanged)
+    );
     // The direct parser may normalize multiple valid rooms; configured
     // publication admission remains one room per transaction.
     let mut multi = wire.clone();
@@ -164,8 +218,12 @@ fn configured_dot_retains_principal_archive_and_batch_fences() {
     second["metadata"]["url"] = json!(format!("https://chatgpt.com/dots/{room}"));
     multi["conversations"].as_array_mut().unwrap().push(second);
     let multiple = normalize(&multi).unwrap();
-    assert!(apply_ordinary_local_browser_packet(&mut db, INSTANCE, &multiple, || Ok(())).unwrap().is_none());
-    assert_eq!(counts(&db), (0,0,0));
+    assert!(
+        apply_ordinary_local_browser_packet(&mut db, INSTANCE, &multiple, || Ok(()))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(counts(&db), (0, 0, 0));
     assert_eq!(settings(&db), before);
     assert_no_publication(&db);
 }
@@ -174,16 +232,41 @@ fn configured_dot_retains_principal_archive_and_batch_fences() {
 fn configured_dot_declines_enabled_publication_or_existing_provider_effects() {
     let (_fixture, mut db) = Fixture::new();
     let rows = normalize(&packet()).unwrap();
-    db.execute("UPDATE settings SET value='true' WHERE key='tui_auto_sync'", []).unwrap();
+    db.execute(
+        "UPDATE settings SET value='true' WHERE key='tui_auto_sync'",
+        [],
+    )
+    .unwrap();
     let before = settings(&db);
-    assert!(apply_ordinary_local_browser_packet(&mut db, INSTANCE, &rows, || Ok(())).unwrap().is_none());
-    assert_eq!(counts(&db), (0,0,0));
+    assert!(
+        apply_ordinary_local_browser_packet(&mut db, INSTANCE, &rows, || Ok(()))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(counts(&db), (0, 0, 0));
     assert_eq!(settings(&db), before);
-    db.execute("UPDATE settings SET value='false' WHERE key='tui_auto_sync'", []).unwrap();
-    db.execute("INSERT INTO registered_sources(source_id) VALUES ('synthetic-existing-source')", []).unwrap();
+    db.execute(
+        "UPDATE settings SET value='false' WHERE key='tui_auto_sync'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO registered_sources(source_id) VALUES ('synthetic-existing-source')",
+        [],
+    )
+    .unwrap();
     let before = settings(&db);
-    assert!(apply_ordinary_local_browser_packet(&mut db, INSTANCE, &rows, || Ok(())).unwrap().is_none());
-    assert_eq!(counts(&db), (0,0,0));
+    assert!(
+        apply_ordinary_local_browser_packet(&mut db, INSTANCE, &rows, || Ok(()))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(counts(&db), (0, 0, 0));
     assert_eq!(settings(&db), before);
-    assert_eq!(db.query_row("SELECT source_id FROM registered_sources", [], |r| r.get::<_,String>(0)).unwrap(), "synthetic-existing-source");
+    assert_eq!(
+        db.query_row("SELECT source_id FROM registered_sources", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "synthetic-existing-source"
+    );
 }

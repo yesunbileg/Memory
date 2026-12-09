@@ -69,7 +69,8 @@ fn claim(input: &Claim) -> Option<&'static str> {
 }
 
 fn claim_with(
-    database: Option<&mut Connection>, input: &Claim,
+    database: Option<&mut Connection>,
+    input: &Claim,
     verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
 ) -> Option<&'static str> {
     let prior: Vec<String> = serde_json::from_str(&input.prior_sources).ok()?;
@@ -84,10 +85,12 @@ fn claim_with(
         ids.len() == ids.iter().collect::<std::collections::HashSet<_>>().len()
             && ids.iter().all(|id| valid_id(id))
     };
-    if !matches!((input.version, input.attempt_binding.is_some()), (1, false) | (2, true))
-        || input.job_id < 1
+    if !matches!(
+        (input.version, input.attempt_binding.is_some()),
+        (1, false) | (2, true)
+    ) || input.job_id < 1
         || input.revision < 1
-        || input.masking_policy != 3
+        || input.masking_policy != 4
         || prior.len() >= if old.is_empty() { 49 } else { 50 }
         || old.len() > 49
         || !unique(&prior)
@@ -109,11 +112,21 @@ fn claim_with(
         return None;
     }
     let mutate = |tx: &Transaction<'_>| {
-        if !verify(tx)? { return Some(false); }
+        if !verify(tx)? {
+            return Some(false);
+        }
         if let Some(binding) = &input.attempt_binding {
-            if !old.is_empty() || !binding.matches_claim(input.job_id, &input.segment,
-                input.revision, &input.title, &input.snapshot_sha256)?
-                || !binding.current(tx, input.job_id, false)? {
+            if !old.is_empty()
+                || !binding.matches_claim(
+                    input.job_id,
+                    &input.segment,
+                    input.revision,
+                    &input.title,
+                    &input.snapshot_sha256,
+                    input.masking_policy,
+                )?
+                || !binding.current(tx, input.job_id, false)?
+            {
                 return Some(false);
             }
         } else if !unbound(tx, input.job_id)? {
@@ -168,7 +181,9 @@ fn claim_with(
             "UPDATE main.sync_jobs SET stage='uploading',old_source_ids=?2,prior_source_ids=?3,failure_phase=NULL WHERE id=?1",
             params![input.job_id,input.old_sources,input.prior_sources],
         ).ok()?;
-        if changed != 1 { return None; }
+        if changed != 1 {
+            return None;
+        }
         if let Some(binding) = &input.attempt_binding {
             // Both writes commit together; insert conflict drops the owner tx.
             binding.insert(tx, input.job_id)?;
@@ -185,11 +200,16 @@ fn settle_body(input: &Claim, source: &str, error: Option<&str>) -> Option<&'sta
 }
 
 fn settle_body_with(
-    database: Option<&mut Connection>, input: &Claim, source: &str, error: Option<&str>,
+    database: Option<&mut Connection>,
+    input: &Claim,
+    source: &str,
+    error: Option<&str>,
     verify: impl FnOnce(&Transaction<'_>) -> Option<bool>,
 ) -> Option<&'static str> {
     let mutate = |tx: &Transaction<'_>| {
-        if !verify(tx)? { return Some(false); }
+        if !verify(tx)? {
+            return Some(false);
+        }
         if notebook_digest(tx)? != input.notebook_sha256 {
             return Some(false);
         }
@@ -197,7 +217,9 @@ fn settle_body_with(
             Some(binding) => binding.current(tx, input.job_id, true)?,
             None => unbound(tx, input.job_id)?,
         };
-        if !binding_matches { return Some(false); }
+        if !binding_matches {
+            return Some(false);
+        }
         let snapshot: Option<Vec<u8>> = tx.query_row(
             "SELECT o.snapshot FROM main.sync_jobs j
              JOIN main.registered_sources r ON r.source_id=j.new_source_id
@@ -241,13 +263,14 @@ fn settle_body_with(
 }
 
 fn transact(
-    database: Option<&mut Connection>, input: &Claim,
+    database: Option<&mut Connection>,
+    input: &Claim,
     mutate: impl FnOnce(&Transaction<'_>) -> Option<bool>,
 ) -> Option<&'static str> {
     match database {
-        Some(database) => scoped_owner_transaction(
-            database, &input.archive, input.device, input.inode, mutate,
-        ),
+        Some(database) => {
+            scoped_owner_transaction(database, &input.archive, input.device, input.inode, mutate)
+        }
         None => owner_transaction(&input.archive, input.device, input.inode, mutate),
     }
 }
@@ -294,7 +317,9 @@ fn checked_slot(
 ) -> Option<ArchiveSlot> {
     let input: Claim = read_request(fd, "/memfd:memory-claim-markdown (deleted)")?;
     if previous.is_some_and(|p| {
-        p.bound || input.attempt_binding.is_some() || p.archive != input.archive
+        p.bound
+            || input.attempt_binding.is_some()
+            || p.archive != input.archive
             || p.device != input.device
             || p.inode != input.inode
             || p.notebook_sha256 != input.notebook_sha256

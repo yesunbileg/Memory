@@ -77,7 +77,11 @@ fn scope_hash(row: &rusqlite::Row<'_>, key: &str) -> rusqlite::Result<Option<Str
         .map(|raw| format!("{:x}", Sha256::digest(raw.as_bytes()))))
 }
 
-pub(super) fn read(tx: &Transaction<'_>, id: i64, source: &str) -> rusqlite::Result<Option<Observed>> {
+pub(super) fn read(
+    tx: &Transaction<'_>,
+    id: i64,
+    source: &str,
+) -> rusqlite::Result<Option<Observed>> {
     tx.query_row(WITNESS, params![id, source], |row| {
         Ok(Observed {
             id: row.get("id")?,
@@ -181,11 +185,13 @@ pub(super) fn run(fd: &str, mut output: impl Write) -> Option<()> {
         return None;
     }
     let status = owner_transaction(&request.archive, request.device, request.inode, |tx| {
-        let instance = tx.query_row(
-            "SELECT value FROM main.settings WHERE key='archive_instance_id'",
-            [],
-            |row| row.get::<_, String>(0),
-        ).ok()?;
+        let instance = tx
+            .query_row(
+                "SELECT value FROM main.settings WHERE key='archive_instance_id'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?;
         if format!("{:x}", Sha256::digest(instance.as_bytes())) != request.archive_instance {
             return Some(false);
         }

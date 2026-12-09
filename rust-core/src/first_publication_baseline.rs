@@ -65,7 +65,7 @@ fn read_mapped(db: &Connection, source_id: &str) -> Option<MappedPrior> {
               AND j.new_source_id=m.source_id
          WHERE m.source_id=?1 AND m.revision>0
            AND s.state IN ('open','sealed') AND typeof(s.content_hash)='text'
-           AND r.remote_state='ready' AND r.masking_policy=3
+           AND r.remote_state='ready' AND r.masking_policy=4
            AND j.stage='done' AND j.id>0 AND j.error IS NULL AND j.failure_phase IS NULL
            AND j.next_attempt=0 AND j.attempts BETWEEN 0 AND 65535
            AND j.old_source_ids='[]'
@@ -288,7 +288,7 @@ impl ReplacementPrior {
              JOIN main.sync_jobs j ON j.segment_id=s.id AND j.revision=s.revision
              JOIN main.outbound_revisions o ON o.segment_id=s.id AND o.revision=s.revision
              WHERE s.id=?1 AND s.revision=?2 AND j.id=?3 AND j.title=?4 AND o.sha256=?5
-               AND s.content_hash=?6 AND s.created_at=?7 AND s.state=?8 AND o.masking_policy=3
+               AND s.content_hash=?6 AND s.created_at=?7 AND s.state=?8 AND o.masking_policy=4
                AND typeof(o.snapshot)='blob' AND length(o.snapshot) BETWEEN 1 AND ?9",
             params![
                 self.segment,
@@ -330,7 +330,7 @@ impl ReplacementPrior {
                    AND r.source_id=j.new_source_id AND r.sha256=o.sha256
                    AND r.masking_policy=o.masking_policy
              WHERE j.id=?1 AND j.segment_id=?2 AND j.revision=?3 AND j.new_source_id=?4
-               AND j.title=?5 AND o.sha256=?6 AND o.masking_policy=3 AND r.remote_state='ready'
+               AND j.title=?5 AND o.sha256=?6 AND o.masking_policy IN (3,4) AND r.remote_state='ready'
                AND j.stage='done' AND j.error IS NULL AND j.failure_phase IS NULL
                AND j.next_attempt=0 AND j.attempts=?7 AND j.prior_source_ids IS ?8
                AND j.old_source_ids='[]'
@@ -388,8 +388,17 @@ pub fn replacement_snapshot(
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
+    let policy = db.query_row(
+        "SELECT masking_policy FROM main.outbound_revisions
+         WHERE segment_id=?1 AND revision=?2 AND sha256=?3 AND snapshot=?4",
+        params![segment, revision, sha, bytes],
+        |r| r.get::<_, i64>(0),
+    );
+    let Ok(policy @ (3 | 4)) = policy else {
+        return false;
+    };
     [1, 2].into_iter().any(|schema| {
-        let header = format!("---\nschema: {schema}\nsegment_id: {segment}\nmasking_policy: 3\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# {segment}\n\n");
+        let header = format!("---\nschema: {schema}\nsegment_id: {segment}\nmasking_policy: {policy}\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# {segment}\n\n");
         text.strip_prefix(&header).is_some_and(|body| !body.trim().is_empty())
     })
 }
@@ -427,7 +436,7 @@ pub fn read_replacement_baseline(
          JOIN main.outbound_revisions p ON p.segment_id=s.id AND p.revision=s.revision
          WHERE s.id=?1 AND s.revision=?2 AND n.id=?3 AND j.id>0 AND j.id<n.id
            AND s.state IN ('open','sealed') AND typeof(s.content_hash)='text'
-           AND r.remote_state='ready' AND r.masking_policy=3 AND p.masking_policy=3
+           AND r.remote_state='ready' AND r.masking_policy IN (3,4) AND p.masking_policy=4
            AND j.stage='done' AND j.error IS NULL AND j.failure_phase IS NULL
            AND j.next_attempt=0 AND j.attempts BETWEEN 0 AND 65535 AND j.old_source_ids='[]'
            AND n.stage='pending' AND n.error IS NULL AND n.failure_phase IS NULL
@@ -626,7 +635,7 @@ fn read_unapproved_replacement_at(
          WHERE s.id=?1 AND s.revision=?3 AND j.id>0
            AND (?3=2 OR s.state='open')
            AND s.state IN ('open','sealed') AND typeof(s.content_hash)='text'
-           AND r.remote_state='ready' AND r.masking_policy=3
+           AND r.remote_state='ready' AND r.masking_policy IN (3,4)
            AND j.stage='done' AND j.error IS NULL AND j.failure_phase IS NULL
            AND j.next_attempt=0 AND j.attempts BETWEEN 0 AND 65535 AND j.old_source_ids='[]'
            AND typeof(o.snapshot)='blob' AND length(o.snapshot) BETWEEN 1 AND ?2
@@ -754,7 +763,7 @@ mod unapproved_tests {
         let hash = format!("{:x}", Sha256::digest(bytes));
         let title = format!("SEG-001-r1-{}.md", &hash[..16]);
         db.execute(
-            "INSERT INTO outbound_revisions VALUES('SEG-001',1,3,?1,?2)",
+            "INSERT INTO outbound_revisions VALUES('SEG-001',1,4,?1,?2)",
             params![hash, bytes],
         )
         .unwrap();
@@ -766,7 +775,7 @@ mod unapproved_tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO source_receipts VALUES('source-old','SEG-001',1,3,?1,123.5,'ready')",
+            "INSERT INTO source_receipts VALUES('source-old','SEG-001',1,4,?1,123.5,'ready')",
             [hash],
         )
         .unwrap();
@@ -838,12 +847,12 @@ mod replacement_tests {
         for revision in [1, 2] {
             let marker = crate::local_archive_build::receipt(&db, "SEG-001", revision).unwrap();
             let text = format!(
-                "---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 3\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\nSynthetic revision {revision}.\n"
+                "---\nschema: 2\nsegment_id: SEG-001\nmasking_policy: 4\narchive_receipt: {marker}\ntimezone: Asia/Ulaanbaatar\n---\n\n# SEG-001\n\nSynthetic revision {revision}.\n"
             );
             let sha = format!("{:x}", Sha256::digest(text.as_bytes()));
             let title = format!("SEG-001-r{revision}-{}.md", &sha[..16]);
             db.execute(
-                "INSERT INTO outbound_revisions VALUES('SEG-001',?1,3,?2,?3)",
+                "INSERT INTO outbound_revisions VALUES('SEG-001',?1,4,?2,?3)",
                 params![revision, sha, text.as_bytes()],
             )
             .unwrap();
@@ -853,7 +862,7 @@ mod replacement_tests {
             )
             .unwrap();
             if revision == 1 {
-                db.execute("INSERT INTO source_receipts VALUES('source-old','SEG-001',1,3,?1,12.5,'ready')", [&sha]).unwrap();
+                db.execute("INSERT INTO source_receipts VALUES('source-old','SEG-001',1,4,?1,12.5,'ready')", [&sha]).unwrap();
                 db.execute("UPDATE sync_jobs SET stage='done', new_source_id='source-old', attempts=1 WHERE id=1", []).unwrap();
             }
         }
@@ -882,7 +891,7 @@ mod replacement_tests {
         assert!(prior.prepared(&db, 2).is_none());
         let tx = db.transaction().unwrap();
         tx.execute(
-            "INSERT INTO outbound_revisions VALUES('SEG-001',2,3,?1,?2)",
+            "INSERT INTO outbound_revisions VALUES('SEG-001',2,4,?1,?2)",
             params![sha, bytes],
         )
         .unwrap();

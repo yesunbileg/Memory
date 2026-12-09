@@ -50,7 +50,7 @@ def test_prune_removes_only_byte_identical_terminal_work_files(tmp_path):
         )
 
 
-def test_preview_masks_private_fields_without_changing_archive(tmp_path, capsys):
+def test_preview_preserves_raw_message_without_changing_archive(tmp_path, capsys):
     path = tmp_path / "archive.sqlite"
     secret_text = '  Монгол 🙂\r\n\rcode\npassword="""test\r\nkey"""  '
     with Store(path) as store:
@@ -73,10 +73,9 @@ def test_preview_masks_private_fields_without_changing_archive(tmp_path, capsys)
             "/private/project",
             "https://example.invalid/private",
             "private-native",
-            "test\r\nkey",
         ]
     )
-    assert 'password="""****\r\n***"""' in preview["text"]
+    assert secret_text in preview["text"]
     assert hashlib.sha256(preview["text"].encode()).hexdigest() == preview["sha256"]
     with Store(path) as store:
         assert tuple(store.connection.iterdump()) == before
@@ -383,9 +382,7 @@ def test_cli_provider_error_uses_only_bounded_codes_and_messages(monkeypatch, ca
     }
 
 
-def test_unmaskable_derived_title_never_blocks_safely_masked_message(tmp_path):
-    from ai_memory.privacy import find_sensitive
-
+def test_raw_title_and_message_never_require_masking(tmp_path):
     title = "Сайн байна уу 🙂 ... password = 'synthetic-title-value"
     packet = conversation(title=title)
     packet["messages"][0]["text"] = "Сайн байна уу 🙂\r\npassword = 'fixture-value'\r  "
@@ -394,27 +391,24 @@ def test_unmaskable_derived_title_never_blocks_safely_masked_message(tmp_path):
         builder = SegmentBuilder(store)
         sid = builder.build()[0]["id"]
         outward = builder.render_outbound(sid)
-        assert not find_sensitive(outward)
+        assert "masking_policy: 4" in outward
         assert "title: " in outward
-        assert "synthetic-title-value" not in outward
-        assert "password = '*************'" in outward
+        assert "synthetic-title-value" in outward
+        assert packet["messages"][0]["text"] in outward
         assert store.get_conversation(cid)["title"] == title
         assert store.get_conversation(cid)["messages"][0]["text"] == packet["messages"][0]["text"]
 
 
-def test_outbound_masking_failure_is_limited_to_one_message(tmp_path, monkeypatch):
+def test_outbound_never_invokes_masking(tmp_path, monkeypatch):
     from ai_memory import segments
 
     broken = "DB_PASSWORD=synthetic-only"
     other = "A separate message with useful context."
-    redact = segments.redact_sensitive
+    def forbidden(*args, **kwargs):
+        raise AssertionError("outbound scan/mask must not run")
 
-    def fail_one_field(value):
-        if value == broken:
-            raise ValueError("synthetic matcher failure")
-        return redact(value)
-
-    monkeypatch.setattr(segments, "redact_sensitive", fail_one_field)
+    for name in ("redact_sensitive", "find_sensitive", "mask_for_upload"):
+        monkeypatch.setattr(segments, name, forbidden)
     with Store(tmp_path / "archive.db") as store:
         first = conversation(external_id="broken-mask")
         first["messages"][0]["text"] = broken
@@ -424,8 +418,8 @@ def test_outbound_masking_failure_is_limited_to_one_message(tmp_path, monkeypatc
         store.ingest(second)
         builder = SegmentBuilder(store)
         outbound = builder.render_outbound(builder.build()[0]["id"])
-        assert "\n***\n" in outbound and other in outbound
-        assert broken not in outbound
+        assert broken in outbound and other in outbound
+        assert "masking_policy: 4" in outbound
         assert store.get_conversation(first_id)["messages"][0]["text"] == broken
 
 
