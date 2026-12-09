@@ -1,8 +1,8 @@
-# Memory Rust Migration — Unified Work Board (Phase 0)
+# Memory Rust Migration — Unified Work Board (Phase 7)
 
 Consolidated tracking board unifying `docs/rust-whole-app-migration.md`, `docs/migration-repo-audit.md` (fallback inventory), `docs/memory-rust-migration-status.md`, and `docs/migration-agent-dispatch.md`.
 
-> **Environment Note:** Generated in an offline sandbox without `rustc`, `cargo`, `rustfmt`, or `pytest`. All new Rust modules added in this pass must be compiled, formatted, and tested in a CI or local environment with Rust `1.85.0` (MSRV) + `1.100.1` and `pytest`.
+> **Phase 7 acceptance:** Runtime ownership is Rust-first and fail-closed. Source scans and formatting do not establish behavioral parity; accept only after integrated Rust, wheel and replay gates pass.
 
 ## Baseline & CI Commands (Phase 0 Gate)
 
@@ -31,7 +31,7 @@ npm test
 | **4 – Eliminate General Fallback** | Remaining CLI, ordinary MCP (`gateway.py`), Native Messaging (`native.py`), Codex `run.py` | `rust-core/src/mcp_gateway.rs`, `native_messaging.rs`, `codex_plugin.rs`, `bin/memory-rust-cli.rs` | Core Rust modules added; CLI/installed entrypoint cutover pending |
 | **5 – Sync & Provider** | `sync.py`, `publication`, `web_docs` in Rust; fake-provider tests; no auto-retry on uncertain upload | `rust-core/src/sync_engine.rs`, `sync_decision.rs`, `sync_queue.rs`, `sync_recovery.rs`, `docs/` | `sync_engine.rs` + `SyncProvider` trait added; live provider adapter parity pending |
 | **6 – Rust TUI** | Replace `mem.py` (Textual); narrow/wide terminal, cancel, setup, sync progress | `rust-core/src/bin/memory-rust-terminal.rs`, `terminal_chat.rs`, `tui_progress.rs` | Read-only/protected shell exists; full editable PTY parity pending |
-| **7 – Final Gate** | Zero general fallback, replay suite, rollback check; JS extension stays JS; remove Python last | `docs/migration-repo-audit.md` fallback inventory | Blocked on Phases 0–6 verification |
+| **7 – Final Gate** | Zero general fallback, replay suite, rollback check; JS extension stays JS; remove Python last | `docs/migration-repo-audit.md` fallback inventory | Cutover in progress; integrated build, replay and wheel gates pending |
 
 ## Fallback Inventory Reference
 
@@ -44,3 +44,12 @@ Authoritative entrypoint & fallback table is maintained in `docs/migration-repo-
 6. Browser Native Messaging (`native.py` -> `native_messaging.rs`)
 7. Codex plugin MCP/Stop (`plugins/ai-memory/scripts/run.py` -> `codex_plugin.rs`)
 8. Optional legacy receiver (`ai-memory-receiver.service.example`)
+
+## Phase 7 — Zero-fallback ownership
+
+- Native Linux release: `ai-memory` and `mem` are Rust executables. MCP, native messaging, Codex hooks, sync and provider dispatch are assigned to Rust owners. Unsupported or unconfirmed operations fail closed rather than launching a compatibility interpreter.
+- The Python module entrypoint dispatches to the current environment's installed native ELF launcher, never a PATH-selected script. The older protected Rust show/status reader remains eligible under existing archive and receipt guards; otherwise the module exits nonzero.
+- The Hatch hook verifies prebuilt binaries before packaging them. The native CLI requires native MCP; native discovery is installed as a script when supplied with a native command wheel. Helper-only/development builds and explicit Python oracle/compatibility code remain outside the production native dispatch contract.
+- `vendor/hstry/extension/**` remains JavaScript and is excluded from Rust conversion.
+- Acceptance requires a literal fallback scan with no matches, native regression suites, installed-wheel checks and replay/parity tests. Explicit legacy scripts and Python dependencies are not claimed removed by this checkpoint.
+- A native refusal does not demonstrate parity. Do not report publication success without verified provider completion or bypass ownership, UID, WAL or Policy 4 checks.

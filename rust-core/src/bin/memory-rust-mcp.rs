@@ -691,103 +691,109 @@ fn configured_mcp_scope(path: &Path) -> Option<CatalogResult<bool>> {
     })
 }
 
-// The installed launcher probes with null public input, then execs this
-// owner. The real entry repeats admission and never switches public readers.
+// Resolve the installed SDK storage profile without starting its bootstrap.
+// Refuse ambiguous or escaping paths and never read credential contents.
 #[cfg(target_os = "linux")]
-fn serve_from_installed(archive: PathBuf, bootstrap: PathBuf, probe: bool) -> ExitCode {
-    use std::{
-        io::BufReader,
-        os::{fd::OwnedFd, unix::net::UnixStream},
-        process::{Command, Stdio},
-    };
+fn native_default_storage() -> Option<PathBuf> {
+    use std::{fs, path::Component};
 
-    let blocked = || {
-        if !probe {
-            eprintln!("Configured MCP archive unavailable. Check the archive and retry.");
+    fn canonical_prefix(path: &Path) -> Option<PathBuf> {
+        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().len() > 4096 {
+            return None;
         }
-        ExitCode::FAILURE
-    };
-    if !archive.is_absolute() || !bootstrap.is_absolute() {
-        return blocked();
+        let mut pending = Vec::new();
+        let mut cursor = path;
+        loop {
+            match cursor.canonicalize() {
+                Ok(mut base) => {
+                    for part in pending.into_iter().rev() {
+                        base.push(part);
+                    }
+                    return Some(base);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if fs::symlink_metadata(cursor).is_ok() {
+                        return None;
+                    }
+                    pending.push(cursor.file_name()?.to_owned());
+                    cursor = cursor.parent()?;
+                }
+                Err(_) => return None,
+            }
+        }
     }
-    let unsupported = || if probe { ExitCode::from(79) } else { blocked() };
-    match configured_mcp_scope(&archive) {
-        None | Some(Ok(false)) => return unsupported(),
-        Some(Err(_)) => return blocked(),
-        Some(Ok(true)) => {}
-    }
-    let Ok((socket, peer)) = UnixStream::pair() else {
-        return blocked();
-    };
-    if socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .is_err()
-        || socket
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .is_err()
-    {
-        return blocked();
-    }
-    let Ok(mut child) = Command::new(&bootstrap)
-        .arg("--private-sdk-peer-v1")
-        .env_remove("PYTHONHOME")
-        .env_remove("PYTHONPATH")
-        .env("PYTHONNOUSERSITE", "1")
-        .env("PYTHONSAFEPATH", "1")
-        .stdin(Stdio::from(OwnedFd::from(peer)))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return blocked();
-    };
-    let result = (|| -> io::Result<Option<ExitCode>> {
-        let mut input = BufReader::new(socket);
-        let mut bytes = Vec::new();
-        if !typed_transport::line(&mut input, &mut bytes)? {
-            return Err(io::Error::other("SDK peer closed"));
-        }
-        let startup: Value = serde_json::from_slice(&bytes)?;
-        if startup == json!({"sdk_unsupported": true}) {
-            return Ok(Some(unsupported()));
-        }
-        let trusted_python = startup["trusted_python"]
-            .as_str()
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::other("interpreter path"))?;
-        let default_storage = startup["default_storage"]
-            .as_str()
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::other("storage path"))?;
-        if !trusted_python.is_absolute()
-            || !trusted_python.is_file()
-            || !default_storage.is_absolute()
-        {
-            return Err(io::Error::other("configured MCP refused"));
-        }
-        if trusted_python.parent() != bootstrap.parent()
-            || !configured_services::admits(&archive, &default_storage, &trusted_python)
-        {
-            return Ok(Some(unsupported()));
-        }
-        if probe {
-            return Ok(Some(ExitCode::SUCCESS));
-        }
-        let handler = configured_services::handler(archive, default_storage, trusted_python);
-        // After this point no error may fall back to another public reader.
-        Ok(Some(
-            if typed_transport::run_peer(input, bytes, startup, None, Some(handler)).is_ok() {
-                ExitCode::SUCCESS
+
+    let home = match env::var_os("NOTEBOOKLM_HOME").filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let raw = PathBuf::from(v);
+            if raw.starts_with("~") {
+                PathBuf::from(env::var_os("HOME")?).join(raw.strip_prefix("~").ok()?)
+            } else if raw.is_absolute() {
+                raw
             } else {
-                ExitCode::FAILURE
-            },
-        ))
-    })();
-    if !child.try_wait().is_ok_and(|status| status.is_some()) {
-        let _ = child.kill();
+                env::current_dir().ok()?.join(raw)
+            }
+        }
+        None => PathBuf::from(env::var_os("HOME")?).join(".notebooklm"),
+    };
+    let home = canonical_prefix(&home)?;
+    let profile = match env::var("NOTEBOOKLM_PROFILE") {
+        Ok(value) if !value.is_empty() => value,
+        Err(env::VarError::NotUnicode(_)) => return None,
+        _ => {
+            let mut raw = Vec::new();
+            match fs::File::open(home.join("config.json")) {
+                Ok(file) => {
+                    file.take(65537).read_to_end(&mut raw).ok()?;
+                    if raw.len() > 65536 {
+                        return None;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+            serde_json::from_slice::<Value>(&raw)
+                .ok()
+                .and_then(|config| config["default_profile"].as_str().map(str::to_owned))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "default".to_owned())
+        }
+    };
+    let relative = Path::new(&profile);
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return None;
     }
-    let _ = child.wait();
-    result.ok().flatten().unwrap_or_else(blocked)
+    let profiles = canonical_prefix(&home.join("profiles"))?;
+    let directory = canonical_prefix(&profiles.join(relative))?;
+    if directory == profiles || !directory.starts_with(&profiles) {
+        return None;
+    }
+    let storage = directory.join("storage_state.json");
+    let legacy = home.join("storage_state.json");
+    if profile == "default" && !storage.exists() && legacy.exists() {
+        Some(legacy)
+    } else {
+        Some(storage)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn serve_from_installed(archive: PathBuf, legacy_peer: PathBuf, probe: bool) -> ExitCode {
+    if !archive.is_absolute() || !legacy_peer.is_absolute() {
+        return ExitCode::from(2);
+    }
+    let Some(storage) = native_default_storage() else {
+        if !probe {
+            eprintln!("native_mcp_storage_profile_unavailable");
+        }
+        return ExitCode::from(78);
+    };
+    // The historical peer argument is accepted for wire compatibility only.
+    // No executable is run. All admission and public framing are native.
+    serve_configured_native(archive, storage, legacy_peer, probe)
 }
 
 // The trusted launcher supplies the already resolved installed interpreter
@@ -999,11 +1005,33 @@ fn main() -> ExitCode {
         .as_deref()
         .is_some_and(|mode| mode == "--stdio-relay-v1")
     {
-        let (Some(python), Some(archive), None) = (args.next(), args.next(), args.next()) else {
+        let (Some(legacy_peer), Some(archive), None) = (args.next(), args.next(), args.next())
+        else {
             eprintln!("invalid_arguments");
             return ExitCode::from(2);
         };
-        return stdio_relay::serve(Path::new(&python), Path::new(&archive));
+        if !Path::new(&legacy_peer).is_absolute() || !Path::new(&archive).is_absolute() {
+            eprintln!("relay_invalid_arguments");
+            return ExitCode::from(2);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return match ordinary_local::Session::open(PathBuf::from(&archive)) {
+                Ok(session) => ordinary_local::serve(session),
+                Err(ordinary_local::AdmissionRefusal::Configured) => {
+                    serve_from_installed(archive.into(), legacy_peer.into(), false)
+                }
+                Err(refusal) => {
+                    eprintln!("{}", refusal.diagnostic());
+                    ExitCode::from(78)
+                }
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("native_mcp_relay_unavailable");
+            return ExitCode::from(78);
+        }
     }
     #[cfg(target_os = "linux")]
     if mode

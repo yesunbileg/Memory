@@ -28,7 +28,6 @@ use std::{
     io::{self, BufRead, BufReader, IsTerminal, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub fn interactive() -> bool {
@@ -214,7 +213,6 @@ pub(super) struct LocalOwner {
     pub(super) path: PathBuf,
     pub(super) identity: (u64, u64),
     pub(super) instance: String,
-    pub(super) shim: Option<PathBuf>,
     pub(super) sync_binding: Option<String>,
     stream: bool,
     pub(super) allow_idle_auto: bool,
@@ -282,24 +280,10 @@ impl LocalOwner {
 
     fn display_portable_help(&self) -> Result<bool, &'static str> {
         self.check()?;
-        let Some(shim) = self
-            .shim
-            .as_deref()
-            .filter(|path| crate::installed_mem::trusted_shim(path))
-        else {
-            return Ok(false);
-        };
         let original = tcgetattr(io::stdin()).map_err(|_| "input_unavailable")?;
         tcflush(io::stdin(), QueueSelector::IFlush).map_err(|_| "input_unavailable")?;
-        // No archive path, command text, config, or user data enters this
-        // fixed compatibility view. The query-only transactions are gone.
-        let finished = Command::new(shim)
-            .arg("--offline-help-view")
-            .env_clear()
-            .env("TERM", env::var_os("TERM").unwrap_or_else(|| "dumb".into()))
-            .env("LC_ALL", "C.UTF-8")
-            .status()
-            .is_ok_and(|status| status.success());
+        // Native help uses no archive data and returns to this owner.
+        let finished = crate::help_frame::offline_interactive().is_ok();
         tcsetattr(io::stdin(), OptionalActions::Now, &original).map_err(|_| "input_unavailable")?;
         tcflush(io::stdin(), QueueSelector::IFlush).map_err(|_| "input_unavailable")?;
         self.check()?;
@@ -307,29 +291,26 @@ impl LocalOwner {
     }
 }
 
-pub fn run_owner(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, summary) = admit_owner(path, shim, false, false, false)?;
+pub fn run_owner(path: PathBuf) -> Result<(), &'static str> {
+    let (owner, summary) = admit_owner(path, false, false, false)?;
     browse(Archive::Owner(&owner), MAX_ITEMS, None, Some(summary))
 }
 
-pub fn run_prompt_pilot(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, _) = admit_owner(path, shim, true, false, false)?;
+pub fn run_prompt_pilot(path: PathBuf) -> Result<(), &'static str> {
+    let (owner, _) = admit_owner(path, true, false, false)?;
     crate::prompt_pilot::run(&owner)
 }
 
-pub fn run_sync_prompt(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'static str> {
-    let (owner, _) = admit_owner(path, shim, true, true, false)?;
+pub fn run_sync_prompt(path: PathBuf) -> Result<(), &'static str> {
+    let (owner, _) = admit_owner(path, true, true, false)?;
     crate::prompt_pilot::run(&owner)
 }
 
 // Returning None is meaningful only before opening the native prompt.
 // After receiving input, the launcher must never silently run the other UI.
-pub(super) fn run_ordinary_prompt(
-    path: PathBuf,
-    shim: Option<PathBuf>,
-) -> Option<Result<(), &'static str>> {
-    let owner = admit_owner(path.clone(), shim.clone(), true, true, false)
-        .or_else(|_| admit_owner(path, shim, true, false, true))
+pub(super) fn run_ordinary_prompt(path: PathBuf) -> Option<Result<(), &'static str>> {
+    let owner = admit_owner(path.clone(), true, true, false)
+        .or_else(|_| admit_owner(path, true, false, true))
         .ok()?
         .0;
     if owner.sync_binding.is_none()
@@ -359,7 +340,6 @@ pub(super) fn run_ordinary_prompt(
 
 fn admit_owner(
     path: PathBuf,
-    shim: Option<PathBuf>,
     stream: bool,
     configured: bool,
     allow_idle_auto: bool,
@@ -386,7 +366,6 @@ fn admit_owner(
         path,
         identity,
         instance: archive_instance,
-        shim,
         sync_binding,
         stream,
         allow_idle_auto,

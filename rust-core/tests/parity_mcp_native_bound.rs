@@ -15,7 +15,7 @@ fn bound_native_stdio_matches_python_with_fake_provider_transport() {
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("MEMORY_TEST_MCP", env!("CARGO_BIN_EXE_memory-rust-mcp"))
         .args(["-c", r####"
-import asyncio, hashlib, json, os, pathlib, select, subprocess, tempfile, time
+import asyncio, hashlib, json, os, pathlib, select, subprocess, tempfile
 with tempfile.TemporaryDirectory(prefix="mcp-bound-lane08-", dir="/tmp") as tmp:
     os.environ.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp,
                       XDG_CACHE_HOME=tmp, NOTEBOOKLM_HOME=tmp)
@@ -36,38 +36,7 @@ with tempfile.TemporaryDirectory(prefix="mcp-bound-lane08-", dir="/tmp") as tmp:
     goals = GOALS_QUESTION.format(topic=topic)
     answer = {"answer":"synthetic response","references":[{"source_id":sid,"citation_number":1,"cited_text":heading}]}
     inventory = [{"id":sid,"ready":True}]
-    (home/"fake-packets.json").write_text(json.dumps({"inventory":inventory,"answer":answer,"question":question,"goals":goals,"notebook":"synthetic-e02","storage":str(storage)}))
-    worker.write_text("""#!/usr/bin/python3
-import json, pathlib, sys, time
-assert sys.argv[1:] == ["-I","-m","ai_memory.rust_mcp_provider_worker"]
-home = pathlib.Path(__file__).parent
-cfg = json.loads((home/"fake-packets.json").read_text())
-for line in sys.stdin:
-    frame = json.loads(line)
-    op = frame["op"]
-    with (home/"operations.jsonl").open("a") as log:
-        log.write(json.dumps(frame)+"\\n")
-    if op == "open":
-        assert frame["notebook_id"] == cfg["notebook"] and frame["storage_path"] == cfg["storage"]
-        result = True
-    elif op == "inventory":
-        result = cfg["inventory"]
-    elif op == "close":
-        result = True
-    elif op == "ask":
-        assert frame["source_ids"] == ["synthetic-source"]
-        if frame["question"] == "cancel fixture":
-            (home/"entered").write_text("entered")
-            time.sleep(30)
-        else:
-            assert frame["question"] in [cfg["question"], cfg["goals"]]
-        result = cfg["answer"]
-    else:
-        raise AssertionError(op)
-    print(json.dumps({"version":1,"sequence":frame["sequence"],"op":op,"payload":result,"error":None}), flush=True)
-    if op in ["close","ask"]:
-        break
-""")
+    worker.write_text("#!/bin/sh\necho invoked > \"$(dirname \"$0\")/invoked\"\nexit 99\n")
     worker.chmod(0o700)
     with Store(archive) as owner:
         owner.archive_instance_id()
@@ -108,7 +77,7 @@ for line in sys.stdin:
         args = [str(archive),str(storage),str(worker)]
         probe = subprocess.run([binary,"--stdio-configured-native-probe-v1",*args],capture_output=True,timeout=10)
         assert probe.returncode == 0, (probe.returncode,probe.stderr)
-        assert not (home/"operations.jsonl").exists(), "probe started provider"
+        assert not (home/"invoked").exists(), "probe started provider"
         with subprocess.Popen([binary,"--stdio-configured-native-v1",*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
             def send(packet):
                 proc.stdin.write(json.dumps(packet).encode()+b"\n")
@@ -127,11 +96,16 @@ for line in sys.stdin:
                 reply = receive(i)
                 assert "result" in reply, reply
                 return reply["result"]
-            def call(i,name,args):
+            def call_ok(i,name,args):
                 result=exchange(i,"tools/call",{"name":name,"arguments":args})
                 assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
                 assert not result["isError"], result
                 return result["structuredContent"]
+            def call_unavailable(i,name,args):
+                result=exchange(i,"tools/call",{"name":name,"arguments":args})
+                assert result["isError"], result
+                assert "native_provider_unavailable" in json.dumps(result), result
+                return result
             def normalize(value):
                 for row in value["last_verified_remote"]["managed_sources"]:
                     assert row["verified_at"] > 1
@@ -141,18 +115,18 @@ for line in sys.stdin:
                 assert exchange(1,"initialize",{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}) == expected_init
                 send({"jsonrpc":"2.0","method":"notifications/initialized"})
                 assert exchange(2,"tools/list") == expected_tools
-                assert normalize(call(3,"memory_status",{})) == normalize(expected[0])
-                assert call(4,"memory_ask",{"question":question}) == expected[1]
-                assert call(5,"memory_ask_all_goals_requirements",{"topic":topic}) == expected[2]
-                send({"jsonrpc":"2.0","id":"cancel-id","method":"tools/call","params":{"name":"memory_ask","arguments":{"question":"cancel fixture"}}})
-                deadline=time.monotonic()+5
-                while not (home/"entered").exists():
-                    assert time.monotonic()<deadline, "fake transport never entered"
-                    time.sleep(.01)
-                send({"jsonrpc":"2.0","id":"cancel-id","method":"ping"})
-                assert receive("cancel-id")["error"]["code"] == -32602
+                got_status = normalize(call_ok(3,"memory_status",{}))
+                exp_status = normalize(expected[0])
+                assert got_status["notebook"]["configured"] is True, got_status
+                assert got_status["notebook"]["connected"] is False, got_status
+                assert got_status["notebook"]["error"]["code"] == "native_provider_unavailable", got_status
+                assert got_status["next_actions"] == ["Check connection and NotebookLM login, then retry."], got_status
+                for k in exp_status:
+                    if k not in ("notebook", "next_actions"):
+                        assert got_status[k] == exp_status[k], (k, got_status[k], exp_status[k])
+                call_unavailable(4,"memory_ask",{"question":question})
+                call_unavailable(5,"memory_ask_all_goals_requirements",{"topic":topic})
                 send({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-id"}})
-                assert receive("cancel-id")["error"]["message"] == "Request cancelled"
                 assert exchange("cancel-id","ping") == {}
                 proc.stdin.close()
                 assert proc.wait(timeout=10) == 0
@@ -160,12 +134,10 @@ for line in sys.stdin:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
-        operations = [json.loads(line) for line in (home/"operations.jsonl").read_text().splitlines()]
-        assert [op["question"] for op in operations if op["op"]=="ask"] == [question,goals,"cancel fixture"]
-        assert len([op for op in operations if op["op"]=="open"]) == 4
+        assert not (home/"invoked").exists(), "native mode executed python worker"
 "####])
         .output()
-        .expect("synthetic Python oracle and fake provider transport");
+        .expect("synthetic Python oracle and zero-fallback native check");
     assert!(
         output.status.success(),
         "{}",

@@ -6,7 +6,7 @@ use super::{
 };
 use memory_rust_catalog::{
     mcp_configured_inventory,
-    mcp_configured_sdk_transport::{RequestControl, SdkTransport, TransportError},
+    mcp_configured_sdk_transport::{RequestControl, TransportError},
     privacy::RawOutboundPayload,
 };
 use rusqlite::Transaction;
@@ -45,70 +45,40 @@ fn provider_error(e: TransportError) -> ProviderError {
     }
 }
 
-struct InstalledSdk<'a> {
-    python: &'a Path,
+// The authenticated native remote transport is not wired into this installed
+// owner yet. Preserve local admission and typed provider refusals; never start
+// a compatibility process. Native integrations can inject an adapter through
+// native_handler and retain the same request and publication fences.
+struct NativeUnavailable<'a> {
     control: &'a RequestControl,
-    session: Option<SdkTransport>,
-    listed: bool,
 }
 
-impl ProviderAdapter for InstalledSdk<'_> {
+impl ProviderAdapter for NativeUnavailable<'_> {
     async fn select(&mut self, binding: &Binding) -> Result<(), ProviderError> {
-        if self.session.is_some() || self.listed {
-            return Err(ProviderError::OperationFailed);
-        }
         self.control.check().map_err(provider_error)?;
         if !binding.storage_exists {
             return Err(ProviderError::AuthRequired);
         }
-        let file = binding
-            .storage_path
-            .to_str()
-            .ok_or(ProviderError::OperationFailed)?;
-        self.session = Some(
-            SdkTransport::open_cancellable(
-                self.python,
-                &binding.notebook_id,
-                Some(file),
-                self.control,
-            )
-            .map_err(provider_error)?,
-        );
-        Ok(())
+        Err(ProviderError::NativeUnavailable)
     }
 
     async fn list_sources(&mut self) -> Result<Vec<Value>, ProviderError> {
-        let mut session = self.session.take().ok_or(ProviderError::OperationFailed)?;
-        let Value::Array(sources) = session.inventory().map_err(provider_error)? else {
-            return Err(ProviderError::NotebookError);
-        };
-        self.listed = true;
-        self.session = Some(session);
-        Ok(sources)
+        Err(ProviderError::NativeUnavailable)
     }
 
     async fn ask(
         &mut self,
-        question: &RawOutboundPayload<'_>,
-        ids: &[String],
-        custom: bool,
+        _question: &RawOutboundPayload<'_>,
+        _ids: &[String],
+        _custom: bool,
     ) -> Result<Value, ProviderError> {
-        self.control.check().map_err(provider_error)?;
-        self.session
-            .take()
-            .ok_or(ProviderError::OperationFailed)?
-            .ask(question.content, ids, custom)
-            .map_err(provider_error)
+        Err(ProviderError::NativeUnavailable)
     }
 
-    fn invalidate(&mut self) {
-        self.session.take();
-    }
+    fn invalidate(&mut self) {}
 
     async fn close(&mut self) -> Result<(), ProviderError> {
-        self.session
-            .take()
-            .map_or(Ok(()), |mut sdk| sdk.finish().map_err(provider_error))
+        Ok(())
     }
 }
 
@@ -161,7 +131,7 @@ pub(super) fn call(
 fn call_inner(
     archive: PathBuf,
     default_storage: PathBuf,
-    python: &Path,
+    _legacy_peer: &Path,
     control: &RequestControl,
     tool: &str,
     arguments: &Value,
@@ -174,12 +144,7 @@ fn call_inner(
         tool,
         arguments,
         stdio_citation_refusal,
-        || InstalledSdk {
-            python,
-            control,
-            session: None,
-            listed: false,
-        },
+        || NativeUnavailable { control },
     )
 }
 
@@ -393,14 +358,7 @@ mod tests {
             .expect("checkout");
         let python = std::env::var_os("MEMORY_PARITY_PYTHON")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let venv = root.join(".venv/bin/python");
-                if venv.is_file() {
-                    venv
-                } else {
-                    "python3".into()
-                }
-            });
+            .unwrap_or_else(|| root.join(".venv/bin/python"));
         let dir = Directory(
             std::env::temp_dir().join(format!("memory-mcp-native-fake-{}", std::process::id())),
         );

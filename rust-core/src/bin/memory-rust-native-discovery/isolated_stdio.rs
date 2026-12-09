@@ -1,17 +1,17 @@
-//! Explicitly enrolled, one-frame browser host. Reads never re-enter Python.
+//! Explicitly enrolled, one-frame browser host. All requests are handled natively.
 
 use memory_rust_catalog::{
     browser_capture_normalize::{
-        normalize_basic_capture, normalize_direct_chatgpt_capture, normalize_direct_claude_capture,
+        normalize_direct_chatgpt_capture, normalize_direct_claude_capture,
         normalize_direct_dot_capture, normalize_isolated_capture,
     },
     native_discovery_envelope::{
-        IsolatedOperation, MAX_DISCOVERY_BODY, exchange_isolated_capture, isolated_capture_wire,
-        isolated_requested, read_isolated_service_reply as read_reply,
+        IsolatedOperation, exchange_isolated_capture, isolated_capture_wire, isolated_requested,
+        read_isolated_service_reply as read_reply,
     },
 };
 use rustix::{
-    fs::{MemfdFlags, Mode, OFlags, memfd_create, open},
+    fs::{Mode, OFlags, open},
     net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
         sockopt::socket_peercred,
@@ -23,16 +23,13 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read as _, Seek as _, Write as _},
+    io::{self, Read as _, Write as _},
     net::Shutdown,
     os::unix::{
         fs::{FileTypeExt as _, MetadataExt as _},
         net::UnixStream,
     },
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    sync::mpsc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -333,113 +330,13 @@ fn send_capture(
     capture_reply(&reply, &binding.archive_instance_id, count)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CanonicalRequest<'a> {
-    version: u32,
-    archive_instance_id: &'a str,
-    conversations: Vec<serde::de::IgnoredAny>,
-}
-
-fn compatibility_capture(python: &Path, binding: &Binding, body: &[u8]) -> Failure<String> {
-    // Keep normalizer and writer within one browser ACK window. A late
-    // normalizer cannot trigger a write after the browser has given up.
-    let request_deadline = Instant::now() + Duration::from_secs(18);
-    identity(binding)?;
-    if !canonical(python) {
-        return Err(UNAVAILABLE);
-    }
-    let normalized = serde_json::from_slice(body)
-        .ok()
-        .and_then(|packet| normalize_basic_capture(&packet))
-        .and_then(|records| serde_json::to_vec(&records).ok())
-        .filter(|bytes| bytes.len() <= MAX_DISCOVERY_BODY as usize);
-    let fd = memfd_create("memory-browser-in", MemfdFlags::CLOEXEC).map_err(|_| UNAVAILABLE)?;
-    let mut file = File::from(fd);
-    let mut frame = |bytes: &[u8]| {
-        file.write_all(&(bytes.len() as u32).to_ne_bytes())
-            .map_err(|_| UNAVAILABLE)?;
-        file.write_all(bytes).map_err(|_| UNAVAILABLE)
-    };
-    frame(body)?;
-    if let Some(records) = normalized.as_deref() {
-        frame(records)?;
-    }
-    file.rewind().map_err(|_| UNAVAILABLE)?;
-    let mode = if normalized.is_some() {
-        "compare"
-    } else {
-        "raw"
-    };
-    // The child receives only original browser bytes and an optional Rust
-    // plan, never the socket endpoint, enrollment path, or write authority.
-    let mut child = Command::new(python)
-        .args(["-m", "ai_memory.native", "--isolated-normalize-only", mode])
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| UNAVAILABLE)?;
-    let stdout = child.stdout.take().expect("requested child stdout");
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let deadline = request_deadline.min(Instant::now() + Duration::from_secs(10));
-    let worker = thread::Builder::new().spawn(move || {
-        let mut frame = Vec::new();
-        let read = stdout
-            .take(u64::from(MAX_DISCOVERY_BODY) + 5)
-            .read_to_end(&mut frame);
-        let _ = sender.send(read.map(|_| frame));
-    });
-    let received = worker.ok().and_then(|_| {
-        receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()
-    });
-    let complete = received.is_some()
-        && loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                _ if Instant::now() >= deadline => break false,
-                Ok(None) => thread::sleep(Duration::from_millis(2)),
-                Err(_) => break false,
-            }
-        };
-    if !complete {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(UNAVAILABLE);
-    }
-    let frame = received.ok_or(UNAVAILABLE)?.map_err(|_| UNAVAILABLE)?;
-    let (prefix, wire) = frame.split_at_checked(4).ok_or(UNAVAILABLE)?;
-    let size = u32::from_ne_bytes(prefix.try_into().map_err(|_| UNAVAILABLE)?);
-    if size == 0 || size > MAX_DISCOVERY_BODY || size as usize != wire.len() {
-        return Err(UNAVAILABLE);
-    }
-    if wire == br#"{"error":"invalid_payload"}"# {
-        return Err(INVALID);
-    }
-    let canonical: CanonicalRequest<'_> = serde_json::from_slice(wire).map_err(|_| UNAVAILABLE)?;
-    if canonical.version != 1
-        || canonical.archive_instance_id != binding.archive_instance_id
-        || canonical.conversations.len() > 100
-    {
-        return Err(UNAVAILABLE);
-    }
-    send_capture(
-        binding,
-        wire,
-        canonical.conversations.len(),
-        request_deadline.min(Instant::now() + Duration::from_secs(10)),
-    )
-}
-
 pub fn run(args: &[OsString], input: &mut impl io::Read) -> Failure<String> {
     let [
         mode,
         path,
         config_hash,
         binary_hash,
-        python,
+        _legacy_interpreter,
         archive,
         allowed,
         origin,
@@ -499,7 +396,10 @@ pub fn run(args: &[OsString], input: &mut impl io::Read) -> Failure<String> {
             {
                 return direct_capture_write(&binding, records);
             }
-            compatibility_capture(Path::new(python), &binding, &body)
+            // Preserve service identity/error precedence without granting any
+            // write authority to an unsupported payload.
+            identity(&binding)?;
+            Err(INVALID)
         }
         IsolatedOperation::ReadIdentity | IsolatedOperation::InvalidPairedDiscover => {
             identity(&binding)?;

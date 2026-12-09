@@ -53,6 +53,8 @@ pub(super) struct Packet {
     pub notebook: String,
     pub instance: String,
     pub storage: PathBuf,
+    // Legacy private packet field retained only for shared owner compilation.
+    // No sealed packet is admitted without a native transport.
     pub python: PathBuf,
     #[serde(default)]
     pub prior: Option<MappedPrior>,
@@ -227,7 +229,7 @@ fn trusted_executable(path: &Path, uid: u32) -> Option<fs::Metadata> {
     .then_some(meta)
 }
 
-fn installed_interpreter(parent: rustix::process::Pid) -> Option<PathBuf> {
+fn installed_native_transport(parent: rustix::process::Pid) -> Option<PathBuf> {
     let uid = rustix::process::geteuid().as_raw();
     let parent = fs::read_link(format!("/proc/{}/exe", parent.as_raw_nonzero())).ok()?;
     if parent.file_name()?.to_str()? != "ai-memory" {
@@ -240,28 +242,11 @@ fn installed_interpreter(parent: rustix::process::Pid) -> Option<PathBuf> {
     if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
         return None;
     }
-    let launcher = parent.with_file_name("ai-memory-python");
-    trusted_executable(&launcher, uid)?;
-    let mut bytes = Vec::new();
-    File::open(&launcher)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let line = bytes.split(|b| *b == b'\n').next()?.strip_prefix(b"#!")?;
-    if line.is_empty()
-        || line
-            .iter()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return None;
-    }
-    let python = PathBuf::from(std::str::from_utf8(line).ok()?);
-    if !python.is_absolute() || python.parent() != launcher.parent() {
-        return None;
-    }
-    trusted_executable(&python.canonicalize().ok()?, uid)?;
-    Some(python)
+    // No production authenticated native transport is wired. Refuse before
+    // deserializing or staging the publication packet. The caller must not
+    // interpret a refusal as permission to use a different sender.
+    eprintln!("Authenticated native sync transport unavailable; archive retained.");
+    None
 }
 
 fn sealed_packet(fd: &str, name: &str) -> Option<(Vec<u8>, u32, PathBuf)> {
@@ -294,7 +279,7 @@ fn sealed_packet(fd: &str, name: &str) -> Option<(Vec<u8>, u32, PathBuf)> {
     Some((
         bytes,
         parent.as_raw_nonzero().get() as u32,
-        installed_interpreter(parent)?,
+        installed_native_transport(parent)?,
     ))
 }
 
@@ -325,8 +310,6 @@ pub(super) fn read_reserved(fd: &str) -> Option<Reserved> {
                 &packet.sha256[..16]
             )
         || !packet.storage.is_absolute()
-        || !packet.python.is_absolute()
-        || !packet.python.is_file()
     {
         return None;
     }

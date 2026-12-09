@@ -13,7 +13,7 @@ use memory_rust_catalog::{
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use rustix::{
-    fs::{FlockOperation, MemfdFlags, Mode, OFlags, flock, memfd_create, open},
+    fs::{FlockOperation, Mode, OFlags, flock, open},
     io::Errno,
     process::geteuid,
 };
@@ -23,12 +23,9 @@ use std::{
     cell::Cell,
     ffi::OsString,
     fs::{File, Metadata},
-    io::{self, Read, Seek, Write},
+    io::{self, Read},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::mpsc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -558,8 +555,8 @@ fn ordinary_capture(
         None
     };
     if records.is_none() && gemini.is_none() {
-        return Ok(None);
-    };
+        return Err(INVALID);
+    }
     let Some(baseline) = qualify(path)? else {
         return Ok(None);
     };
@@ -585,8 +582,8 @@ fn ordinary_capture(
         return Err(UNAVAILABLE);
     }
     match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-        // The preexisting capture route can still ingest while sync owns
-        // its cooperative lease. Never use Rust writable ownership then.
+        // Fail closed while sync owns its cooperative lease. Never use
+        // writable ownership then.
         Err(Errno::WOULDBLOCK) => return Ok(None),
         Err(_) => return Err(UNAVAILABLE),
         Ok(()) => {}
@@ -651,13 +648,14 @@ fn ordinary_capture(
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LegacyMode {
-    Discover,
     Check,
-    Capture(Option<usize>, Instant),
+    Capture(Option<usize>),
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyReceipt {
@@ -669,12 +667,14 @@ struct LegacyReceipt {
     capture_conflicts: u32,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyError<'a> {
     error: &'a str,
 }
 
+#[cfg(test)]
 fn legacy_reply(frame: &[u8], mode: LegacyMode, archive: &str) -> Option<String> {
     let (size, payload) = frame.split_at_checked(4)?;
     if u32::from_ne_bytes(size.try_into().ok()?) as usize != payload.len() {
@@ -685,7 +685,7 @@ fn legacy_reply(frame: &[u8], mode: LegacyMode, archive: &str) -> Option<String>
             error.error,
             ARCHIVE_CHANGED | UNAVAILABLE | INVALID | UNAUTHORIZED | "body_too_large"
         )
-    } else if let LegacyMode::Capture(expected, _) = mode {
+    } else if let LegacyMode::Capture(expected) = mode {
         serde_json::from_slice::<LegacyReceipt>(payload).is_ok_and(|receipt| {
             receipt.conversations <= 100
                 && expected.is_none_or(|count| count == receipt.conversations as usize)
@@ -704,85 +704,17 @@ fn legacy_reply(frame: &[u8], mode: LegacyMode, archive: &str) -> Option<String>
         .flatten()
 }
 
-fn legacy(
-    python: &Path,
-    mode: LegacyMode,
-    path: &Path,
-    archive: &str,
-    allowed: &str,
-    origin: &str,
-    body: &[u8],
-) -> Result<String, &'static str> {
-    let fd =
-        memfd_create("memory-browser-original", MemfdFlags::CLOEXEC).map_err(|_| UNAVAILABLE)?;
-    let mut original = File::from(fd);
-    original
-        .write_all(&(body.len() as u32).to_ne_bytes())
-        .map_err(|_| UNAVAILABLE)?;
-    original.write_all(body).map_err(|_| UNAVAILABLE)?;
-    original.rewind().map_err(|_| UNAVAILABLE)?;
-    let mut command = Command::new(python);
-    command.args(["-m", "ai_memory.native"]);
-    if mode == LegacyMode::Discover {
-        command.arg("--discover");
-    }
-    let deadline = match mode {
-        LegacyMode::Capture(_, deadline) => deadline,
-        _ => Instant::now() + Duration::from_secs(7),
-    };
-    if Instant::now() >= deadline {
-        return Err(UNAVAILABLE);
-    }
-    let mut child = command
-        .arg(path)
-        .args([archive, allowed, origin])
-        .stdin(Stdio::from(original))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| UNAVAILABLE)?;
-    // After spawning the selected writer, an abnormal exit, lost or
-    // malformed receipt cannot be represented as an ordinary refusal.
-    let failed = if matches!(mode, LegacyMode::Capture(_, _)) {
-        isolated_stdio::UNCONFIRMED
-    } else {
-        UNAVAILABLE
-    };
-    let stdout = child.stdout.take().expect("requested child stdout");
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let worker = thread::Builder::new().spawn(move || {
-        let mut frame = Vec::new();
-        let read = stdout.take(4097).read_to_end(&mut frame);
-        let _ = sender.send(read.map(|_| frame));
-    });
-    let received = worker.ok().and_then(|_| {
-        receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()
-    });
-    let complete = received.is_some()
-        && loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                _ if Instant::now() >= deadline => break false,
-                Ok(None) => thread::sleep(Duration::from_millis(2)),
-                Err(_) => break false,
-            }
-        };
-    if !complete {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(failed);
-    }
-    let frame = received.ok_or(failed)?.map_err(|_| failed)?;
-    if frame.len() > 4096 {
-        return Err(failed);
-    }
-    legacy_reply(&frame, mode, archive).ok_or(failed)
-}
-
 pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'static str> {
-    let [mode, hash, interpreter, path, archive, allowed, origin] = args else {
+    let [
+        mode,
+        hash,
+        _legacy_interpreter,
+        path,
+        archive,
+        allowed,
+        origin,
+    ] = args
+    else {
         return Err(UNAUTHORIZED);
     };
     let (Some(mode), Some(hash), Some(archive), Some(allowed), Some(origin)) = (
@@ -814,7 +746,6 @@ pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'
     {
         return Err(UNAUTHORIZED);
     }
-    let capture_deadline = Instant::now() + Duration::from_secs(18);
     isolated_stdio::verify_executable_hash(hash)?;
     let mut prefix = [0; 4];
     input.read_exact(&mut prefix).map_err(|_| INVALID)?;
@@ -828,17 +759,9 @@ pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'
     std::str::from_utf8(&body).map_err(|_| INVALID)?;
     let discover = mode == "discover";
     let path = Path::new(path);
-    let python = Path::new(interpreter);
-    let fallback = |mode| legacy(python, mode, path, archive, allowed, origin, &body);
-    let Ok(packet) = serde_json::from_slice::<Value>(&body) else {
-        // Independently unsupported JSON shapes keep their exact legacy
-        // parser/writer semantics; nothing in this branch opens the archive.
-        return fallback(if discover {
-            LegacyMode::Discover
-        } else {
-            LegacyMode::Capture(None, capture_deadline)
-        });
-    };
+    // The positional legacy launcher argument is accepted for ABI compatibility
+    // only. Malformed frames never enter archive admission or a child process.
+    let packet = serde_json::from_slice::<Value>(&body).map_err(|_| INVALID)?;
     let operation = packet.get("op").and_then(Value::as_str);
     if discover {
         if operation != Some("discover") || packet.as_object().is_none_or(|value| value.len() != 1)
@@ -860,25 +783,10 @@ pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'
                 None => {}
             }
         }
-        return match ordinary_capture(path, archive, &body)? {
-            Some(receipt) => Ok(receipt),
-            None => fallback(LegacyMode::Capture(
-                packet
-                    .get("conversations")
-                    .and_then(Value::as_array)
-                    .map(Vec::len),
-                capture_deadline,
-            )),
-        };
+        return ordinary_capture(path, archive, &body)?.ok_or(UNAVAILABLE);
     }
-    let Some(reply) = current_identity(path, Some(archive), IdentityScope::IncludingCleanRollback)?
-    else {
-        return fallback(if discover {
-            LegacyMode::Discover
-        } else {
-            LegacyMode::Check
-        });
-    };
+    let reply = current_identity(path, Some(archive), IdentityScope::IncludingCleanRollback)?
+        .ok_or(UNAVAILABLE)?;
     if !discover && operation == Some("discover") {
         Err(INVALID)
     } else {
@@ -938,7 +846,7 @@ mod tests {
 
     #[test]
     fn compatibility_accepts_exact_public_receipt_only() {
-        let mode = LegacyMode::Capture(Some(1), Instant::now());
+        let mode = LegacyMode::Capture(Some(1));
         let archive = "a".repeat(32);
         let valid =
             br#"{"conversations":1,"created":0,"updated":1,"unchanged":0,"capture_conflicts":1}"#;

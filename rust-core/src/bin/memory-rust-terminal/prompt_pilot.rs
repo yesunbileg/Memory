@@ -703,7 +703,7 @@ fn run_inner(
                         }
                         (true, 2) => {
                             dashboard.clear();
-                            banner = sync.start(owner);
+                            banner = sync.start(owner)?;
                         }
                         (_, 1) => {
                             archive = Some(prompt_scoped_archive(
@@ -1085,7 +1085,6 @@ fn run_inner(
                                 | "/check"
                                 | "/connect"
                                 | "/status"
-                                | "/dashboard"
                                 | "/flow"
                                 | "/auto"
                         ))
@@ -1109,7 +1108,7 @@ fn run_inner(
                         if name.eq_ignore_ascii_case("/sync") && owner.sync_binding.is_some() =>
                     {
                         dashboard.clear();
-                        banner = sync.start(owner);
+                        banner = sync.start(owner)?;
                     }
                     // Textual find_cmd strips leading slashes and cmd_stop
                     // ignores arguments. Never send an owned stop to a fallback.
@@ -1185,7 +1184,9 @@ fn run_inner(
                     }
                     (name, args) if name.eq_ignore_ascii_case("/help") => {
                         if args.eq_ignore_ascii_case("textual") {
-                            banner = "Open mem --textual for the Textual help view.".into();
+                            banner =
+                                "Textual help is unavailable; use /help for the native help view."
+                                    .into();
                         } else {
                             help =
                                 Some((HelpView::local(width)?, Mouse::enable().map_err(|_| IO)?));
@@ -1221,8 +1222,7 @@ fn run_inner(
                         active_chat = None;
                         dashboard = owner.read(SnapshotSummary::new)?.dashboard(true);
                         dashboard[0] = "Архивын төлөв".into();
-                        dashboard[1] =
-                            "Mode: private writable pilot; limited explicit effects".into();
+                        dashboard[1] = "Mode: private writable prompt; local archive counts".into();
                         dashboard.truncate(5);
                         banner.clear();
                     }

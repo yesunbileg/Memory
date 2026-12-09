@@ -3,12 +3,12 @@
 use super::{
     BASE, Connection, DbConfig, ExitCode, FAILURE, OpenFlags, OptionalExtension, Packet, Path,
     QUERY_FAILURE, REVISIONS, Transaction, TransactionBehavior, UNCERTAIN, Value, archive_status,
-    companions, live_show, lock_named, named_private, open_lock, output, params, render,
-    same_directory, schema, suffix, valid_archive, version,
+    companions, live_show, lock_named, named_private, open_lock, open_native_cleanup, output,
+    params, render, same_directory, schema, suffix, valid_archive, version,
 };
 use memory_rust_catalog::{
     first_publication_baseline::replacement_snapshot, local_archive_build::original_digest,
-    mcp_configured_sdk_transport::SdkTransport, prompt_sync_binding::CLEANUP_COMPLETED_EXIT,
+    prompt_sync_binding::CLEANUP_COMPLETED_EXIT,
 };
 use std::{collections::HashSet, ffi::OsStr, fs::File, time::Duration};
 
@@ -236,16 +236,9 @@ pub(super) fn run(
     };
     enum Outcome {
         Finished(ExitCode),
-        PreEffectCompatibility,
+        PreEffectRefusal,
     }
     let attempt = || -> Option<Outcome> {
-        let shim = std::env::current_exe()
-            .ok()?
-            .with_file_name("ai-memory-python");
-        if !super::super::super::trusted_script(&shim, uid) {
-            return None;
-        }
-        let python = super::super::super::browser_connect::wheel_python(&shim, uid)?;
         let lock_leaf = suffix(leaf, ".sync.lock");
         let lock = open_lock(parent, &lock_leaf, uid)?;
         let sidecar_before = companions(parent, leaf, uid)?;
@@ -288,14 +281,20 @@ pub(super) fn run(
         if !owner() || version(&db) != Some(generation) {
             return None;
         }
-        let mut sdk = SdkTransport::open_cleanup(
-            &python,
+        let mut sdk = match open_native_cleanup(
             &job.notebook,
             Some(&job.storage),
             &job.new_id,
             Duration::from_secs(75),
-        )
-        .ok()?;
+        ) {
+            Ok(session) => session,
+            Err(_) => {
+                return Some(Outcome::Finished(output(
+                    super::super::first_dispatch::NATIVE_UNAVAILABLE,
+                    ExitCode::FAILURE,
+                )));
+            }
+        };
         let first = observe(&sdk.cleanup_inventory(2).ok()?, &job)?;
         if !owner() || version(&db) != Some(generation) {
             return None;
@@ -316,14 +315,14 @@ pub(super) fn run(
             return None;
         }
         if first != second {
-            return None; // Mixed presence/absence never grants compatibility.
+            return None; // Mixed presence/absence never grants completion.
         }
         if first == Inventory::Present {
             // Both complete strict reads, same SDK, exact old and new ready.
             // The child is closed and no local or provider mutation occurred.
             tx.rollback().ok()?;
             return (owner() && version(&db) == Some(generation))
-                .then_some(Outcome::PreEffectCompatibility);
+                .then_some(Outcome::PreEffectRefusal);
         }
         if tx
             .execute(
@@ -351,7 +350,10 @@ pub(super) fn run(
     };
     match attempt() {
         Some(Outcome::Finished(exit)) => Some(exit),
-        Some(Outcome::PreEffectCompatibility) => None,
+        Some(Outcome::PreEffectRefusal) => Some(output(
+            super::super::first_dispatch::NATIVE_UNAVAILABLE,
+            ExitCode::FAILURE,
+        )),
         None => Some(output(
             if packet.is_some() { FAILURE } else { UNCERTAIN },
             ExitCode::FAILURE,

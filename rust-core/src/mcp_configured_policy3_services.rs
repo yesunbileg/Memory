@@ -13,7 +13,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     ops::Range,
     os::unix::process::CommandExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, Weak,
@@ -307,69 +307,9 @@ impl ActiveRequest {
         self.poisoned = true;
         drop(self.resident.take());
     }
-
-    fn call<T: DeserializeOwned>(
-        &mut self,
-        command: impl FnOnce() -> Command,
-        operation: &str,
-        text: Option<&str>,
-    ) -> Result<T, OracleFailure> {
-        let start = Instant::now();
-        let result = (|| {
-            if self.poisoned || self.calls >= MAX_CALLS {
-                return Err(OracleFailure);
-            }
-            let deadline = start
-                + WORK_BUDGET
-                    .checked_sub(self.spent)
-                    .ok_or(OracleFailure)?
-                    .min(FRAME_TIMEOUT);
-            remaining(deadline, &self.cancel)?;
-            let raw = serde_json::to_vec(&Request {
-                version: 1,
-                policy: 3,
-                operation,
-                text,
-            })
-            .map_err(|_| OracleFailure)?;
-            if raw.len() > MAX_REQUEST {
-                return Err(OracleFailure);
-            }
-            self.bytes = self.bytes.checked_add(raw.len() + 1).ok_or(OracleFailure)?;
-            if self.bytes > MAX_SESSION_BYTES {
-                return Err(OracleFailure);
-            }
-            self.calls += 1;
-            // First admitted operation starts the worker. No restart after
-            // refusal, cancellation, timeout or invalid response.
-            if self.resident.is_none() {
-                self.resident = Some(Resident::open(command())?);
-            }
-            let reply = self.resident.as_ref().ok_or(OracleFailure)?.exchange(
-                raw.clone(),
-                deadline,
-                &self.cancel,
-            )?;
-            self.bytes = self
-                .bytes
-                .checked_add(reply.len() + 1)
-                .ok_or(OracleFailure)?;
-            if self.bytes > MAX_SESSION_BYTES {
-                return Err(OracleFailure);
-            }
-            let decoded = decode(&reply, &raw, operation)?;
-            remaining(deadline, &self.cancel)?;
-            Ok(decoded)
-        })();
-        if result.is_err() {
-            self.poison();
-        }
-        result
-    }
 }
 
 struct Shared {
-    python: Option<PathBuf>,
     tzpath: Option<OsString>,
     active: Mutex<Option<ActiveRequest>>,
 }
@@ -477,74 +417,24 @@ impl Drop for Policy3Request<'_> {
 }
 
 impl LocalPolicy3Services {
-    pub fn new(trusted_python: &Path) -> Result<(Self, Policy3Controller), OwnerError> {
-        if !trusted_python.is_absolute() || !trusted_python.is_file() {
+    pub fn new(legacy_path: &Path) -> Result<(Self, Policy3Controller), OwnerError> {
+        if !legacy_path.is_absolute() || !legacy_path.is_file() {
             return Err(OwnerError::Unavailable);
         }
-        Ok(Self::with_python(Some(trusted_python.to_owned())))
+        Ok(Self::new_native())
     }
 
-    // No interpreter exists in the native-only request configuration.
     pub fn new_native() -> (Self, Policy3Controller) {
-        Self::with_python(None)
-    }
-
-    fn with_python(python: Option<PathBuf>) -> (Self, Policy3Controller) {
         let shared = Arc::new(Shared {
-            python,
             tzpath: std::env::var_os("PYTHONTZPATH"),
             active: Mutex::new(None),
         });
         (Self(Arc::clone(&shared)), Policy3Controller(shared))
     }
 
-    fn command(&self, python: &Path) -> Command {
-        let mut command = Command::new(python);
-        command
-            .args(["-I", "-B", "-m", "ai_memory.rust_mcp_policy3_worker"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C.UTF-8")
-            .current_dir("/");
-        if let Some(path) = &self.0.tzpath {
-            command.env("PYTHONTZPATH", path);
-        }
-        command
-    }
-
-    fn call<T: DeserializeOwned, U>(
-        &self,
-        operation: &str,
-        text: Option<&str>,
-        check: impl FnOnce(T) -> Result<U, OracleFailure>,
-    ) -> Result<U, OracleFailure> {
-        let mut state = self.0.active.lock().map_err(|_| OracleFailure)?;
-        let active = state.as_mut().ok_or(OracleFailure)?;
-        let Some(python) = self.0.python.as_deref() else {
-            active.poison();
-            return Err(OracleFailure);
-        };
-        let start = Instant::now();
-        let result = active
-            .call(|| self.command(python), operation, text)
-            .and_then(check);
-        // Count validation too, not only pipe time. Do not impose a deadline
-        // on the enclosing provider operation while the oracle is idle.
-        let total = start.elapsed();
-        active.spent = active.spent.saturating_add(total);
-        if active.cancel.cancelled() || total >= FRAME_TIMEOUT || active.spent >= WORK_BUDGET {
-            active.poison();
-            return Err(OracleFailure);
-        }
-        if result.is_err() {
-            active.poison();
-        }
-        result
-    }
-
     // Reuse the already-qualified R92 exact clock subset rather than assuming
     // that Ulaanbaatar used UTC+08 at every historical timestamp. The rest
-    // stays with the installed canonical worker, including custom TZ data.
+    // is refused, including custom TZ data.
     fn native_compact_clock(
         &self,
         stamp: Option<&str>,
@@ -612,7 +502,7 @@ impl LocalPolicy3Services {
     }
 
     // Only complete native classification may replace the local oracle.
-    // Unknown grammar retains the canonical path; cancellation and exhausted
+    // Unknown grammar is refused; cancellation and exhausted
     // budgets are hard failures, never permission to restart a worker.
     fn native_privacy<T: Serialize>(
         &self,
@@ -766,9 +656,7 @@ impl Policy3Services for LocalPolicy3Services {
                 .and_then(|pairs| checked_ranges(text, pairs))
                 .map_err(|_| self.refuse());
         }
-        self.call("spans", Some(text), |pairs: Vec<[usize; 2]>| {
-            checked_ranges(text, pairs)
-        })
+        Err(self.refuse())
     }
     fn finds_secret(&self, text: &str) -> Result<bool, OracleFailure> {
         if text.len() > MAX_FIELD {
@@ -781,7 +669,7 @@ impl Policy3Services for LocalPolicy3Services {
         }) {
             return result;
         }
-        self.call("finds_secret", Some(text), Ok)
+        Err(self.refuse())
     }
     fn compact_clock(&self, timestamp: Option<&str>) -> Result<Option<CompactClock>, OwnerError> {
         if timestamp.is_some_and(|value| value.len() > MAX_TIMESTAMP) {
@@ -791,34 +679,20 @@ impl Policy3Services for LocalPolicy3Services {
         if let Some(proved) = self.native_compact_clock(timestamp) {
             return proved;
         }
-        let clock: Option<[u8; 4]> = self
-            .call("compact_clock", timestamp, |clock: Option<[u8; 4]>| {
-                if let Some([month, day, hour, minute]) = clock {
-                    let days = match month {
-                        2 => 29,
-                        4 | 6 | 9 | 11 => 30,
-                        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-                        _ => 0,
-                    };
-                    if day == 0 || day > days || hour > 23 || minute > 59 {
-                        return Err(OracleFailure);
-                    }
-                }
-                Ok(clock)
-            })
-            .map_err(|_| OwnerError::Unavailable)?;
-        Ok(clock.map(|[month, day, hour, minute]| CompactClock {
-            month,
-            day,
-            hour,
-            minute,
-        }))
+        self.refuse();
+        Err(OwnerError::Unavailable)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod parity_fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/zf_provider_oracle_fixture.rs"
+        ));
+    }
     #[test]
     fn proved_clock_retains_the_resident_request_fence() {
         const STAMP: &str = "2026-01-01T20:34:56Z";
@@ -858,37 +732,13 @@ mod tests {
 
     #[test]
     fn admitted_native_privacy_matches_python_without_worker() {
-        use std::process::Command;
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("checkout");
-        let python = std::env::var_os("MEMORY_PARITY_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let venv = root.join(".venv/bin/python");
-                if venv.is_file() {
-                    venv
-                } else {
-                    "python3".into()
-                }
-            });
         let inputs = [
             "Discussed Rust migration phases and unit test structure.",
             "password = synthetic-value",
             "password = ***************",
             "",
         ];
-        let output = Command::new(python).current_dir(root)
-            .env("PYTHONPATH", root.join("src")).env("PYTHONDONTWRITEBYTECODE", "1")
-            .arg("-c").arg("import json,sys; from ai_memory import privacy; from ai_memory.rust_mcp_policy3_worker import _spans; print(json.dumps([[_spans(s,privacy.redact_sensitive(s)),bool(privacy.find_sensitive(s))] for s in sys.argv[1:]]))")
-            .args(inputs).output().expect("Python oracle");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected: Vec<(Vec<[usize; 2]>, bool)> =
-            serde_json::from_slice(&output.stdout).expect("oracle");
+        let expected = parity_fixture::expected_privacy(&inputs);
         let (oracle, mut controller) = LocalPolicy3Services::new(Path::new("/bin/false"))
             .ok()
             .expect("sentinel");

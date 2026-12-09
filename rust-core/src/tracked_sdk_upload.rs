@@ -1,25 +1,18 @@
-//! One private pinned-SDK transport child. The caller owns the archive lease,
-//! exact immutable outbound authorization and durable registration transaction.
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use serde::Deserialize;
-use serde_json::{json, value::RawValue};
+//! Tracked publication through a bound native provider. The caller owns the
+//! archive lease, exact immutable outbound authorization, and durable registration.
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    io::Read,
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
-const MAX_LINE: usize = 8192;
 const MAX_INVENTORY: usize = 48 * 1024;
 const MAX_SNAPSHOT: usize = 128 * 1024 * 1024;
-const POLL: Duration = Duration::from_millis(5);
 
 pub struct Upload<'a> {
     pub request_id: &'a str,
@@ -32,12 +25,105 @@ pub struct Upload<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Local preflight or spawn failed before any SDK request.
+    /// No provider mutation was started.
     NotStarted,
-    /// One grant and an exact matching SDK final identity were observed.
-    Confirmed { source_id: String },
-    /// No replay permission, even when no source ID was visible.
-    Unconfirmed { source_id: Option<String> },
+    Confirmed {
+        source_id: String,
+    },
+    /// No replay permission, including when no source ID was visible.
+    Unconfirmed {
+        source_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeProviderError {
+    UnsupportedProvider,
+    InvalidRequest,
+    ScopeChanged,
+    InvalidReceipt,
+    Unavailable,
+}
+impl std::fmt::Display for NativeProviderError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::UnsupportedProvider => "native tracked provider unavailable",
+            Self::InvalidRequest => "invalid native tracked request",
+            Self::ScopeChanged => "authenticated provider scope changed",
+            Self::InvalidReceipt => "invalid native provider receipt",
+            Self::Unavailable => "native tracked provider unavailable or timed out",
+        })
+    }
+}
+impl std::error::Error for NativeProviderError {}
+
+/// The stable subject and notebook must be attested by the authenticated
+/// transport, not inferred from a storage filename or caller-supplied address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderScope {
+    pub account_subject: String,
+    pub notebook_id: String,
+}
+impl ProviderScope {
+    fn valid(&self) -> bool {
+        !self.account_subject.trim().is_empty()
+            && self.account_subject.len() <= 512
+            && !self.account_subject.chars().any(char::is_control)
+            && provider_id(&self.notebook_id)
+    }
+}
+
+/// Metadata only: registration never receives the outbound snapshot.
+pub struct Registration<'a> {
+    pub request_id: &'a str,
+    pub title: &'a str,
+    pub sha256: &'a str,
+    pub byte_length: usize,
+}
+
+pub struct BodyReceipt {
+    pub source_id: String,
+    pub sha256: String,
+    pub byte_length: usize,
+}
+
+pub struct IndexedSnapshot {
+    pub source_id: String,
+    pub ready: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// One authenticated resident provider session. Every method must honor its
+/// deadline, enforce the supplied scope atomically at the actual provider
+/// operation, and never retry an ambiguous mutation. Implementations must
+/// not release or transmit body bytes until upload_body is called.
+pub trait TrackedUploadProvider {
+    fn verified_scope(&mut self) -> Option<ProviderScope>;
+    fn inventory(
+        &mut self,
+        scope: &ProviderScope,
+        deadline: Instant,
+    ) -> Result<Vec<Source>, NativeProviderError>;
+    fn register(
+        &mut self,
+        scope: &ProviderScope,
+        metadata: &Registration<'_>,
+        deadline: Instant,
+    ) -> Result<String, NativeProviderError>;
+    fn upload_body(
+        &mut self,
+        scope: &ProviderScope,
+        source_id: &str,
+        snapshot: &[u8],
+        deadline: Instant,
+    ) -> Result<BodyReceipt, NativeProviderError>;
+    fn indexed_snapshot(
+        &mut self,
+        scope: &ProviderScope,
+        source_id: &str,
+        deadline: Instant,
+    ) -> Result<IndexedSnapshot, NativeProviderError>;
+    fn close(self: Box<Self>, deadline: Instant) -> Result<(), NativeProviderError>;
 }
 
 fn hex(value: &str, length: usize) -> bool {
@@ -46,7 +132,6 @@ fn hex(value: &str, length: usize) -> bool {
             .bytes()
             .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
 }
-
 fn provider_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value.as_bytes()[0].is_ascii_alphanumeric()
@@ -54,7 +139,6 @@ fn provider_id(value: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
-
 fn canonical_title(value: &str, sha: &str) -> bool {
     let Some((segment, revision)) = value
         .strip_prefix("SEG-")
@@ -69,263 +153,143 @@ fn canonical_title(value: &str, sha: &str) -> bool {
     let digits = |s: &str| (1..=18).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
     digits(segment) && digits(revision) && !revision.starts_with('0')
 }
-
-// The caller selects the packaged interpreter, not archive settings or PATH.
-// Preserve the venv spelling (executing its canonical target loses venv state).
-fn trusted_interpreter(python: &Path) -> bool {
-    let uid = rustix::process::geteuid().as_raw();
-    let protected = |path: &Path| {
-        path.ancestors().all(|dir| {
-            dir.symlink_metadata().is_ok_and(|m| {
-                m.is_dir()
-                    && (m.uid() == 0 || m.uid() == uid)
-                    && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0)
-            })
-        })
-    };
-    if !python.is_absolute()
-        || !python
-            .parent()
-            .is_some_and(|dir| dir.canonicalize().as_deref().ok() == Some(dir) && protected(dir))
-    {
-        return false;
-    }
-    python.canonicalize().is_ok_and(|actual| {
-        actual.parent().is_some_and(protected)
-            && actual.metadata().is_ok_and(|m| {
-                m.is_file()
-                    && (m.uid() == uid || m.uid() == 0)
-                    && m.mode() & 0o6022 == 0
-                    && m.mode() & 0o111 != 0
-            })
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn storage(path: Option<&Path>) -> Result<Option<String>, NativeProviderError> {
+    path.map(|path| {
+        path.to_str()
+            .filter(|s| path.is_absolute() && s.len() <= 4096 && !s.contains('\0'))
+            .map(str::to_owned)
+            .ok_or(NativeProviderError::InvalidRequest)
     })
+    .transpose()
+}
+fn valid_snapshot(title: &str, snapshot: &[u8], sha: &str, deadline: Instant) -> bool {
+    hex(sha, 64)
+        && canonical_title(title, sha)
+        && (1..=MAX_SNAPSHOT).contains(&snapshot.len())
+        && digest(snapshot) == sha
+        && Instant::now() < deadline
 }
 
-struct Sidecar(Child);
-
-impl Drop for Sidecar {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
+fn scope_matches(
+    provider: &mut dyn TrackedUploadProvider,
+    scope: &ProviderScope,
+    deadline: Instant,
+) -> bool {
+    Instant::now() < deadline
+        && provider.verified_scope().as_ref() == Some(scope)
+        && Instant::now() < deadline
 }
 
-fn nap(deadline: Instant) -> io::Result<()> {
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return Err(io::ErrorKind::TimedOut.into());
-    };
-    thread::sleep(remaining.min(POLL));
-    Ok(())
-}
-
-fn send(pipe: &mut ChildStdin, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        match pipe.write(bytes) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => nap(deadline)?,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn read_byte(pipe: &mut ChildStdout, deadline: Instant) -> io::Result<Option<u8>> {
-    loop {
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let mut byte = [0];
-        match pipe.read(&mut byte) {
-            Ok(0) => return Ok(None),
-            Ok(_) => return Ok(Some(byte[0])),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => nap(deadline)?,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    kind: String,
-    request_id: String,
-    source_id: Option<String>,
-}
-
-fn line(pipe: &mut ChildStdout, deadline: Instant, limit: usize) -> Option<Vec<u8>> {
-    let mut line = Vec::with_capacity(256);
-    loop {
-        let byte = read_byte(pipe, deadline).ok()??;
-        if byte == b'\n' {
-            return Some(line);
-        }
-        if line.len() == limit - 1 {
-            return None;
-        }
-        line.push(byte);
-    }
-}
-
-fn reply(pipe: &mut ChildStdout, id: &str, deadline: Instant) -> Option<Reply> {
-    let line = line(pipe, deadline, MAX_LINE)?;
-    let frame = serde_json::from_slice::<Reply>(&line).ok()?;
-    if frame.request_id != id
-        || frame
-            .source_id
-            .as_deref()
-            .is_some_and(|id| !provider_id(id))
-    {
-        return None;
-    }
-    Some(frame)
-}
-
-/// Run exactly one upload using the installed SDK. The grant closure is called
-/// at most once and must return true only for the exact committed registration
-/// of the currently admitted immutable snapshot. It must itself be bounded.
-/// The sidecar joins the existing native worker process group for cancellation.
+/// The legacy executable-path call has no attested native provider. It is a
+/// fail-closed compatibility signature, not permission to launch that path.
 pub fn upload_tracked(
-    python: &Path,
+    _legacy_path: &Path,
+    _request: Upload<'_>,
+    _deadline: Instant,
+    _persist: impl FnOnce(&str) -> bool,
+) -> Outcome {
+    eprintln!("{}", NativeProviderError::UnsupportedProvider);
+    Outcome::NotStarted
+}
+
+/// One native upload with the same durable registration-before-body rule.
+pub fn upload_tracked_native(
+    scope: ProviderScope,
+    mut provider: Box<dyn TrackedUploadProvider>,
     request: Upload<'_>,
     deadline: Instant,
     persist: impl FnOnce(&str) -> bool,
 ) -> Outcome {
-    let storage = match request.storage_path {
-        Some(path) => match path.to_str() {
-            Some(s) if path.is_absolute() && s.len() <= 4096 && !s.contains('\0') => Some(s),
-            _ => return Outcome::NotStarted,
-        },
-        None => None,
-    };
-    if !hex(request.request_id, 32)
-        || !hex(request.sha256, 64)
-        || !provider_id(request.notebook_id)
-        || !canonical_title(request.title, request.sha256)
-        || !(1..=MAX_SNAPSHOT).contains(&request.snapshot.len())
-        || format!("{:x}", Sha256::digest(request.snapshot)) != request.sha256
-        || !trusted_interpreter(python)
-        || Instant::now() >= deadline
+    if !scope.valid()
+        || scope.notebook_id != request.notebook_id
+        || !hex(request.request_id, 32)
+        || storage(request.storage_path).is_err()
+        || !valid_snapshot(request.title, request.snapshot, request.sha256, deadline)
+        || !scope_matches(provider.as_mut(), &scope, deadline)
     {
         return Outcome::NotStarted;
     }
-    let header = json!({
-        "kind":"upload", "request_id":request.request_id, "notebook_id":request.notebook_id,
-        "storage_path":storage, "title":request.title, "sha256":request.sha256,
-        "size":request.snapshot.len(),
-    })
-    .to_string()
-        + "\n";
-    if header.len() > MAX_LINE {
-        return Outcome::NotStarted;
-    }
-    let Ok(child) = Command::new(python)
-        .args(["-I", "-m", "ai_memory.rust_sync_sdk_upload"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Outcome::NotStarted;
+    let metadata = Registration {
+        request_id: request.request_id,
+        title: request.title,
+        sha256: request.sha256,
+        byte_length: request.snapshot.len(),
     };
-
-    let Some(session) = Pipes::take(Sidecar(child)) else {
-        return Outcome::Unconfirmed { source_id: None };
-    };
-    session.transfer(
-        request.request_id,
-        header,
+    match transfer(
+        provider.as_mut(),
+        &scope,
+        &metadata,
         request.snapshot,
         deadline,
         persist,
-    )
-}
-
-struct Pipes {
-    input: ChildStdin,
-    output: ChildStdout,
-    child: Sidecar,
-}
-
-impl Pipes {
-    fn take(mut child: Sidecar) -> Option<Self> {
-        let input = child.0.stdin.take()?;
-        let output = child.0.stdout.take()?;
-        fcntl_setfl(&input, fcntl_getfl(&input).ok()? | OFlags::NONBLOCK).ok()?;
-        fcntl_setfl(&output, fcntl_getfl(&output).ok()? | OFlags::NONBLOCK).ok()?;
-        Some(Self {
-            input,
-            output,
-            child,
-        })
-    }
-
-    fn transfer(
-        self,
-        id: &str,
-        header: String,
-        snapshot: &[u8],
-        deadline: Instant,
-        persist: impl FnOnce(&str) -> bool,
-    ) -> Outcome {
-        let Self {
-            input: mut tx,
-            output: mut rx,
-            child: mut sidecar,
-        } = self;
-        let mut observed = None;
-        let confirmed = (|| -> Option<String> {
-            send(&mut tx, header.as_bytes(), deadline).ok()?;
-            send(&mut tx, snapshot, deadline).ok()?;
-            let registered = reply(&mut rx, id, deadline)?;
-            if registered.kind != "registration" {
-                return None;
-            }
-            let source = registered.source_id?;
-            observed = Some(source.clone());
-            if Instant::now() >= deadline || !persist(&source) {
-                return None;
-            }
-            let grant = json!({
-                "kind":"registration_committed","request_id":id,"source_id":source,
-            })
-            .to_string()
-                + "\n";
-            send(&mut tx, grant.as_bytes(), deadline).ok()?;
-            drop(tx);
-            let final_reply = reply(&mut rx, id, deadline)?;
-            if final_reply.kind != "complete"
-                || final_reply.source_id.as_deref() != Some(&source)
-                || read_byte(&mut rx, deadline).ok()?.is_some()
-            {
-                return None;
-            }
-            loop {
-                if let Some(exit) = sidecar.0.try_wait().ok()? {
-                    return exit.success().then_some(source);
+    ) {
+        Ok((source_id, _)) => {
+            if close_provider(provider, &scope, deadline) {
+                Outcome::Confirmed { source_id }
+            } else {
+                Outcome::Unconfirmed {
+                    source_id: Some(source_id),
                 }
-                nap(deadline).ok()?;
             }
-        })();
-        match confirmed {
-            Some(source_id) => Outcome::Confirmed { source_id },
-            None => Outcome::Unconfirmed {
-                source_id: observed,
-            },
         }
+        Err(outcome) => outcome,
     }
 }
 
-/// A strict provider row offered to the authoritative publication gateway, not
-/// a portable proof that another SDK session saw the same authenticated account.
-#[derive(Deserialize, Debug)]
+fn transfer(
+    provider: &mut dyn TrackedUploadProvider,
+    scope: &ProviderScope,
+    metadata: &Registration<'_>,
+    snapshot: &[u8],
+    deadline: Instant,
+    persist: impl FnOnce(&str) -> bool,
+) -> Result<(String, Duration), Outcome> {
+    if !scope_matches(provider, scope, deadline) {
+        return Err(Outcome::NotStarted);
+    }
+    let source_id = provider
+        .register(scope, metadata, deadline)
+        .ok()
+        .filter(|id| provider_id(id))
+        .ok_or(Outcome::Unconfirmed { source_id: None })?;
+    let after = || Outcome::Unconfirmed {
+        source_id: Some(source_id.clone()),
+    };
+    if !scope_matches(provider, scope, deadline)
+        || !persist(&source_id)
+        || !scope_matches(provider, scope, deadline)
+    {
+        return Err(after());
+    }
+    let granted = Instant::now();
+    let receipt = provider
+        .upload_body(scope, &source_id, snapshot, deadline)
+        .map_err(|_| after())?;
+    if !scope_matches(provider, scope, deadline)
+        || receipt.source_id != source_id
+        || receipt.sha256 != metadata.sha256
+        || receipt.byte_length != snapshot.len()
+    {
+        return Err(after());
+    }
+    Ok((source_id, granted.elapsed()))
+}
+
+fn close_provider(
+    mut provider: Box<dyn TrackedUploadProvider>,
+    scope: &ProviderScope,
+    deadline: Instant,
+) -> bool {
+    scope_matches(provider.as_mut(), scope, deadline)
+        && provider.close(deadline).is_ok()
+        && Instant::now() < deadline
+}
+
+/// A strict provider row offered to the authoritative publication gateway.
+#[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub id: String,
@@ -334,194 +298,102 @@ pub struct Source {
     pub drive_document_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InventoryReply {
-    kind: String,
-    request_id: String,
-    inventory_sha256: String,
-    source_id: Option<String>,
-    sources: Box<RawValue>,
+fn list(
+    provider: &mut dyn TrackedUploadProvider,
+    scope: &ProviderScope,
+    deadline: Instant,
+    max_rows: usize,
+) -> Result<Vec<Source>, NativeProviderError> {
+    if !scope_matches(provider, scope, deadline) {
+        return Err(NativeProviderError::ScopeChanged);
+    }
+    let rows = provider.inventory(scope, deadline)?;
+    if !scope_matches(provider, scope, deadline) {
+        return Err(NativeProviderError::ScopeChanged);
+    }
+    let distinct = rows.iter().map(|s| &s.id).collect::<HashSet<_>>().len();
+    if rows.len() > max_rows
+        || distinct != rows.len()
+        || !rows.iter().all(|s| provider_id(&s.id))
+        || serde_json::to_vec(&rows).map_or(true, |bytes| bytes.len() >= MAX_INVENTORY)
+    {
+        return Err(NativeProviderError::InvalidReceipt);
+    }
+    Ok(rows)
 }
 
-/// In-process receipt for exactly one live process/session. It cannot be
-/// minted or rehydrated from a provider ID, account address or JSON digest.
+/// In-process inventory authority tied to one resident session and observation.
 pub struct InventoryWitness(Arc<()>);
 
 pub struct ResidentUpload {
-    context: ResidentContext,
-    pipe: Pipes,
+    request_id: String,
+    scope: ProviderScope,
+    storage: Option<String>,
+    provider: Box<dyn TrackedUploadProvider>,
     sources: Vec<Source>,
-    inventory_sha256: String,
     witness: Arc<()>,
     relisted: bool,
 }
 
-struct ResidentContext {
-    request_id: String,
-    notebook_id: String,
-    storage: Option<String>,
-}
-
 impl ResidentUpload {
-    /// Starts precisely one strict inventory using the future installed
-    /// resident SDK entry. The package entrypoint is deliberately not routed
-    /// by the ordinary launcher until its archive-side approval is integrated.
+    /// No native provider can be established from an executable path.
     pub fn open(
-        python: &Path,
-        notebook_id: &str,
-        storage_path: Option<&Path>,
-        deadline: Instant,
+        _legacy_path: &Path,
+        _notebook_id: &str,
+        _storage_path: Option<&Path>,
+        _deadline: Instant,
     ) -> Option<Self> {
-        if !provider_id(notebook_id) || !trusted_interpreter(python) || Instant::now() >= deadline {
-            return None;
+        eprintln!("{}", NativeProviderError::UnsupportedProvider);
+        None
+    }
+
+    /// The caller must supply an authenticated native adapter. This entry is
+    /// also fakeable without any external process or network.
+    pub fn open_native(
+        scope: ProviderScope,
+        storage_path: Option<&Path>,
+        mut provider: Box<dyn TrackedUploadProvider>,
+        deadline: Instant,
+    ) -> Result<Self, NativeProviderError> {
+        if !scope.valid() || Instant::now() >= deadline {
+            return Err(NativeProviderError::InvalidRequest);
         }
-        let storage = match storage_path {
-            Some(path) => {
-                let path = path.to_str()?;
-                if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
-                    return None;
-                }
-                Some(path.to_owned())
-            }
-            None => None,
-        };
+        let storage = storage(storage_path)?;
         let mut nonce = [0u8; 16];
         File::open("/dev/urandom")
-            .ok()?
-            .read_exact(&mut nonce)
-            .ok()?;
+            .and_then(|mut file| file.read_exact(&mut nonce))
+            .map_err(|_| NativeProviderError::Unavailable)?;
         let request_id = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let child = Command::new(python)
-            .args(["-I", "-m", "ai_memory.rust_sync_sdk_upload", "--resident"])
-            .env(
-                "AI_MEMORY_PRIVATE_WORKER_PARENT",
-                std::process::id().to_string(),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut pipe = Pipes::take(Sidecar(child))?;
-        let greeting = json!({
-            "kind":"inventory", "request_id":request_id,
-            "notebook_id":notebook_id, "storage_path":storage,
-        })
-        .to_string()
-            + "\n";
-        if greeting.len() > MAX_LINE {
-            return None;
-        }
-        send(&mut pipe.input, greeting.as_bytes(), deadline).ok()?;
-        let packet = line(&mut pipe.output, deadline, MAX_INVENTORY)?;
-        let inventory: InventoryReply = serde_json::from_slice(&packet).ok()?;
-        if inventory.kind != "inventory_complete"
-            || inventory.request_id != request_id
-            || inventory.source_id.is_some()
-            || !hex(&inventory.inventory_sha256, 64)
-            || format!("{:x}", Sha256::digest(inventory.sources.get().as_bytes()))
-                != inventory.inventory_sha256
-        {
-            return None;
-        }
-        let sources: Vec<Source> = serde_json::from_str(inventory.sources.get()).ok()?;
-        let valid = sources
-            .iter()
-            .map(|s| s.id.as_str())
-            .all(|id| provider_id(id));
-        let distinct = sources.iter().map(|s| &s.id).collect::<HashSet<_>>().len();
-        if sources.len() > 100 || distinct != sources.len() || !valid {
-            return None;
-        }
-        Some(Self {
-            context: ResidentContext {
-                request_id,
-                notebook_id: notebook_id.to_owned(),
-                storage,
-            },
-            pipe,
+        let sources = list(provider.as_mut(), &scope, deadline, 100)?;
+        Ok(Self {
+            request_id,
+            scope,
+            storage,
+            provider,
             sources,
-            inventory_sha256: inventory.inventory_sha256,
             witness: Arc::new(()),
             relisted: false,
         })
     }
 
     pub(crate) fn session_nonce(&self) -> &str {
-        &self.context.request_id
+        &self.request_id
     }
 
-    /// One additional strict pre-claim observation, on the exact same
-    /// connected SDK. Replacing the opaque witness invalidates approval
-    /// against the older view even when the returned inventory bytes match.
     pub fn relist(mut self, deadline: Instant) -> Option<Self> {
         if self.relisted {
             return None;
         }
-        let id = &self.context.request_id;
-        let request = json!({
-            "kind":"relist", "request_id":id, "inventory_sha256":self.inventory_sha256,
-        })
-        .to_string()
-            + "\n";
-        send(&mut self.pipe.input, request.as_bytes(), deadline).ok()?;
-        let packet = line(&mut self.pipe.output, deadline, MAX_INVENTORY)?;
-        let frame: InventoryReply = serde_json::from_slice(&packet).ok()?;
-        if frame.kind != "inventory_relisted"
-            || frame.request_id != *id
-            || frame.source_id.is_some()
-            || !hex(&frame.inventory_sha256, 64)
-            || format!("{:x}", Sha256::digest(frame.sources.get().as_bytes()))
-                != frame.inventory_sha256
-        {
-            return None;
-        }
-        let sources: Vec<Source> = serde_json::from_str(frame.sources.get()).ok()?;
-        let distinct = sources.iter().map(|s| &s.id).collect::<HashSet<_>>().len();
-        if sources.len() > 100
-            || distinct != sources.len()
-            || !sources.iter().all(|s| provider_id(&s.id))
-        {
-            return None;
-        }
-        self.sources = sources;
-        self.inventory_sha256 = frame.inventory_sha256;
+        self.sources = list(self.provider.as_mut(), &self.scope, deadline, 100).ok()?;
         self.witness = Arc::new(());
         self.relisted = true;
         Some(self)
     }
 
-    /// Close a known read-only session before invoking a compatibility owner.
-    /// A missing close receipt is not authority to start another owner.
     pub fn decline(self, deadline: Instant) -> bool {
-        let id = self.context.request_id;
-        let Pipes {
-            input: mut tx,
-            output: mut rx,
-            mut child,
-        } = self.pipe;
-        let request = json!({"kind":"decline", "request_id":id}).to_string() + "\n";
-        if send(&mut tx, request.as_bytes(), deadline).is_err() {
-            return false;
-        }
-        drop(tx);
-        if !reply(&mut rx, &id, deadline)
-            .is_some_and(|frame| frame.kind == "declined" && frame.source_id.is_none())
-            || !matches!(read_byte(&mut rx, deadline), Ok(None))
-        {
-            return false;
-        }
-        loop {
-            match child.0.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if nap(deadline).is_ok() => (),
-                _ => return false,
-            }
-        }
+        close_provider(self.provider, &self.scope, deadline)
     }
 
-    /// Valid only for the private live pipes opened with this exact context.
     #[doc(hidden)]
     pub fn matches_inventory(
         &self,
@@ -531,8 +403,8 @@ impl ResidentUpload {
         source_ids: &[String],
     ) -> bool {
         Arc::ptr_eq(&self.witness, &witness.0)
-            && self.context.notebook_id == notebook_id
-            && self.context.storage.as_deref() == storage_path
+            && self.scope.notebook_id == notebook_id
+            && self.storage.as_deref() == storage_path
             && self
                 .sources
                 .iter()
@@ -544,11 +416,8 @@ impl ResidentUpload {
         (&self.sources, InventoryWitness(self.witness.clone()))
     }
 
-    /// The exact current lease, complete outbound masking authority, claim
-    /// transaction and durable registration remain the caller's responsibility.
-    /// There is no method to re-open a failed resident handle or retry a body.
     pub fn upload(
-        self,
+        mut self,
         witness: InventoryWitness,
         title: &str,
         snapshot: &[u8],
@@ -557,30 +426,76 @@ impl ResidentUpload {
         persist: impl FnOnce(&str) -> bool,
     ) -> Outcome {
         if !Arc::ptr_eq(&self.witness, &witness.0)
-            || snapshot.is_empty()
-            || snapshot.len() > MAX_SNAPSHOT
-            || !hex(sha256, 64)
-            || !canonical_title(title, sha256)
-            || format!("{:x}", Sha256::digest(snapshot)) != sha256
-            || Instant::now() >= deadline
+            || !valid_snapshot(title, snapshot, sha256, deadline)
         {
             return Outcome::NotStarted;
         }
-        let header = json!({
-            "kind":"upload", "request_id":self.context.request_id, "notebook_id":self.context.notebook_id,
-            "storage_path":self.context.storage, "title":title, "sha256":sha256,
-            "size":snapshot.len(), "inventory_sha256":self.inventory_sha256,
-        }).to_string() + "\n";
-        if header.len() > MAX_LINE {
-            return Outcome::NotStarted;
-        }
-        self.pipe.transfer(
-            &self.context.request_id,
-            header,
+        let metadata = Registration {
+            request_id: &self.request_id,
+            title,
+            sha256,
+            byte_length: snapshot.len(),
+        };
+        match transfer(
+            self.provider.as_mut(),
+            &self.scope,
+            &metadata,
             snapshot,
             deadline,
             persist,
-        )
+        ) {
+            Ok((source_id, _)) => {
+                if close_provider(self.provider, &self.scope, deadline) {
+                    Outcome::Confirmed { source_id }
+                } else {
+                    Outcome::Unconfirmed {
+                        source_id: Some(source_id),
+                    }
+                }
+            }
+            Err(outcome) => outcome,
+        }
+    }
+
+    pub fn upload_for_readiness(
+        mut self,
+        witness: InventoryWitness,
+        title: &str,
+        snapshot: &[u8],
+        sha256: &str,
+        deadline: Instant,
+        persist: impl FnOnce(&str) -> bool,
+    ) -> Result<ResidentReady, Outcome> {
+        if !Arc::ptr_eq(&self.witness, &witness.0)
+            || !valid_snapshot(title, snapshot, sha256, deadline)
+        {
+            return Err(Outcome::NotStarted);
+        }
+        let metadata = Registration {
+            request_id: &self.request_id,
+            title,
+            sha256,
+            byte_length: snapshot.len(),
+        };
+        let (source_id, grant_to_ack) = transfer(
+            self.provider.as_mut(),
+            &self.scope,
+            &metadata,
+            snapshot,
+            deadline,
+            persist,
+        )?;
+        Ok(ResidentReady {
+            id: self.request_id,
+            scope: self.scope,
+            storage: self.storage,
+            source_id,
+            sha256: sha256.to_owned(),
+            snapshot: snapshot.to_vec(),
+            grant_to_ack,
+            provider: Some(self.provider),
+            state: ReadPhase::Body,
+        })
     }
 }
 
@@ -600,221 +515,84 @@ enum ReadPhase {
 
 pub struct ResidentReady {
     id: String,
-    notebook_id: String,
+    scope: ProviderScope,
     storage: Option<String>,
     source_id: String,
     sha256: String,
+    snapshot: Vec<u8>,
     grant_to_ack: Duration,
-    pipe: Option<Pipes>,
+    provider: Option<Box<dyn TrackedUploadProvider>>,
     state: ReadPhase,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IndexedReply {
-    kind: String,
-    request_id: String,
-    source_id: String,
-    indexed_sha256: String,
-}
-
-impl ResidentUpload {
-    /// Return the same connected SDK child, paused after its exact body ACK.
-    /// No readiness request is issued until the archive owner calls prove.
-    pub fn upload_for_readiness(
-        mut self,
-        witness: InventoryWitness,
-        title: &str,
-        snapshot: &[u8],
-        sha256: &str,
-        deadline: Instant,
-        persist: impl FnOnce(&str) -> bool,
-    ) -> Result<ResidentReady, Outcome> {
-        if !Arc::ptr_eq(&self.witness, &witness.0)
-            || !(1..=MAX_SNAPSHOT).contains(&snapshot.len())
-            || !hex(sha256, 64)
-            || !canonical_title(title, sha256)
-            || format!("{:x}", Sha256::digest(snapshot)) != sha256
-            || Instant::now() >= deadline
-        {
-            return Err(Outcome::NotStarted);
-        }
-        let id = self.context.request_id;
-        let header = json!({
-            "kind":"upload", "request_id":id, "notebook_id":self.context.notebook_id,
-            "storage_path":self.context.storage, "title":title, "sha256":sha256,
-            "size":snapshot.len(), "inventory_sha256":self.inventory_sha256,
-            "retain_ready":true,
-        })
-        .to_string()
-            + "\n";
-        if header.len() > MAX_LINE {
-            return Err(Outcome::NotStarted);
-        }
-        let before = || Outcome::Unconfirmed { source_id: None };
-        send(&mut self.pipe.input, header.as_bytes(), deadline).map_err(|_| before())?;
-        send(&mut self.pipe.input, snapshot, deadline).map_err(|_| before())?;
-        let registration = reply(&mut self.pipe.output, &id, deadline).ok_or_else(before)?;
-        if registration.kind != "registration" {
-            return Err(before());
-        }
-        let source_id = registration.source_id.ok_or_else(before)?;
-        let after = || Outcome::Unconfirmed {
-            source_id: Some(source_id.clone()),
-        };
-        if Instant::now() >= deadline || !persist(&source_id) {
-            return Err(after());
-        }
-        let grant = json!({
-            "kind":"registration_committed","request_id":id,"source_id":source_id,
-        })
-        .to_string()
-            + "\n";
-        let granted = Instant::now();
-        send(&mut self.pipe.input, grant.as_bytes(), deadline).map_err(|_| after())?;
-        let frame = reply(&mut self.pipe.output, &id, deadline).ok_or_else(after)?;
-        if frame.kind != "complete" || frame.source_id.as_deref() != Some(&source_id) {
-            return Err(after());
-        }
-        Ok(ResidentReady {
-            id,
-            notebook_id: self.context.notebook_id,
-            storage: self.context.storage,
-            source_id,
-            sha256: sha256.to_owned(),
-            grant_to_ack: granted.elapsed(),
-            pipe: Some(self.pipe),
-            state: ReadPhase::Body,
-        })
-    }
-}
-
 impl ResidentReady {
-    /// Historical elapsed time from sending the durable grant to exact SDK ACK.
-    /// No partial transfer or instantaneous speed is observable here.
     pub fn grant_to_ack(&self) -> Duration {
         self.grant_to_ack
     }
-
     pub(crate) fn session_nonce(&self) -> &str {
         &self.id
     }
-
     pub(crate) fn notebook_id(&self) -> &str {
-        &self.notebook_id
+        &self.scope.notebook_id
     }
-
     pub(crate) fn storage_path(&self) -> Option<&str> {
         self.storage.as_deref()
     }
-
     pub(crate) fn acknowledged_sha256(&self) -> &str {
         &self.sha256
     }
-
     pub fn source_id(&self) -> &str {
         &self.source_id
     }
 
-    /// The archive owner calls this only after settling the exact body
-    /// acknowledgement and reserving the local readiness transition.
-    /// Failure poisons this handle. It never starts a fresh provider session.
+    /// Exact readback on the same authenticated session. Failure consumes
+    /// the handle, so neither a new attempt nor a cleanup can follow.
     pub fn prove(&mut self, deadline: Instant) -> Option<IndexedProof> {
         if self.state != ReadPhase::Body {
             return None;
         }
-        let mut pipe = self.pipe.take()?;
-        let request = json!({
-            "kind":"prove_indexed", "request_id":self.id, "source_id":self.source_id,
-            "sha256":self.sha256,
-        })
-        .to_string()
-            + "\n";
-        send(&mut pipe.input, request.as_bytes(), deadline).ok()?;
-        let frame = line(&mut pipe.output, deadline, MAX_LINE)?;
-        let indexed: IndexedReply = serde_json::from_slice(&frame).ok()?;
-        if indexed.kind != "indexed"
-            || indexed.request_id != self.id
-            || indexed.source_id != self.source_id
-            || indexed.indexed_sha256 != self.sha256
+        let mut provider = self.provider.take()?;
+        if !scope_matches(provider.as_mut(), &self.scope, deadline) {
+            return None;
+        }
+        let result = provider
+            .indexed_snapshot(&self.scope, &self.source_id, deadline)
+            .ok()?;
+        if !scope_matches(provider.as_mut(), &self.scope, deadline)
+            || !result.ready
+            || result.source_id != self.source_id
+            || result.bytes != self.snapshot
+            || digest(&result.bytes) != self.sha256
         {
             return None;
         }
+        self.snapshot.clear();
         self.state = ReadPhase::Indexed;
-        self.pipe = Some(pipe);
+        self.provider = Some(provider);
         Some(IndexedProof {
-            session_nonce: indexed.request_id,
-            source_id: indexed.source_id,
-            indexed_sha256: indexed.indexed_sha256,
+            session_nonce: self.id.clone(),
+            source_id: self.source_id.clone(),
+            indexed_sha256: self.sha256.clone(),
         })
     }
 
-    /// Post-link read-only observation for the exact newly mapped source.
     pub fn cleanup_inventory(&mut self, deadline: Instant) -> Option<Vec<Source>> {
         if self.state != ReadPhase::Indexed {
             return None;
         }
-        let mut pipe = self.pipe.take()?;
-        let request = json!({
-            "kind":"cleanup_inventory", "request_id":self.id, "source_id":self.source_id,
-        })
-        .to_string()
-            + "\n";
-        send(&mut pipe.input, request.as_bytes(), deadline).ok()?;
-        let frame = line(&mut pipe.output, deadline, MAX_INVENTORY)?;
-        let inventory: InventoryReply = serde_json::from_slice(&frame).ok()?;
-        if inventory.kind != "cleanup_inventory"
-            || inventory.request_id != self.id
-            || inventory.source_id.as_deref() != Some(&self.source_id)
-            || format!("{:x}", Sha256::digest(inventory.sources.get().as_bytes()))
-                != inventory.inventory_sha256
-        {
-            return None;
-        }
-        let sources: Vec<Source> = serde_json::from_str(inventory.sources.get()).ok()?;
-        let distinct = sources.iter().map(|s| &s.id).collect::<HashSet<_>>().len();
-        if sources.len() > 50
-            || distinct != sources.len()
-            || !sources.iter().all(|s| provider_id(&s.id))
-        {
-            return None;
-        }
+        let mut provider = self.provider.take()?;
+        let rows = list(provider.as_mut(), &self.scope, deadline, 50).ok()?;
         self.state = ReadPhase::Cleanup;
-        self.pipe = Some(pipe);
-        Some(sources)
+        self.provider = Some(provider);
+        Some(rows)
     }
 
     pub fn close(mut self, deadline: Instant) -> bool {
         if self.state != ReadPhase::Cleanup {
             return false;
         }
-        let Some(Pipes {
-            input: mut tx,
-            output: mut rx,
-            mut child,
-        }) = self.pipe.take()
-        else {
-            return false;
-        };
-        let request = json!({"kind":"close", "request_id":self.id, "source_id":self.source_id})
-            .to_string()
-            + "\n";
-        if send(&mut tx, request.as_bytes(), deadline).is_err() {
-            return false;
-        }
-        drop(tx);
-        if !reply(&mut rx, &self.id, deadline).is_some_and(|frame| {
-            frame.kind == "closed" && frame.source_id.as_deref() == Some(&self.source_id)
-        }) || !matches!(read_byte(&mut rx, deadline), Ok(None))
-        {
-            return false;
-        }
-        loop {
-            match child.0.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if nap(deadline).is_ok() => (),
-                _ => return false,
-            }
-        }
+        self.provider
+            .take()
+            .is_some_and(|provider| close_provider(provider, &self.scope, deadline))
     }
 }

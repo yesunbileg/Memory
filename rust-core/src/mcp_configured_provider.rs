@@ -110,6 +110,7 @@ pub enum ProviderError {
     NetworkError,
     NotebookError,
     OperationFailed,
+    NativeUnavailable,
 }
 
 impl ProviderError {
@@ -124,9 +125,12 @@ impl ProviderError {
             Self::NetworkError => "network_error",
             Self::NotebookError => "notebooklm_error",
             Self::OperationFailed => "operation_failed",
+            Self::NativeUnavailable => "native_provider_unavailable",
         };
         let message = if self == Self::AuthRequired {
             "Sign in to NotebookLM and retry."
+        } else if self == Self::NativeUnavailable {
+            "Native NotebookLM transport is unavailable; no remote request was sent."
         } else {
             "NotebookLM request failed. Check memory_status and retry."
         };
@@ -361,8 +365,8 @@ fn no_synced_sources(sync: &str) -> Value {
 
 // Only the read-only configured owner may use this local projection. The
 // existing retrieval branch returns before select when the eligible scope
-// is empty; InstalledSdk::select returns AuthRequired before opening its
-// worker if the explicit storage file is absent. Do not skip live inventory
+// is empty; NativeUnavailable::select returns AuthRequired without opening a
+// remote session if the explicit storage file is absent. Do not skip live inventory
 // for an authenticated binding, even if it has no eligible sources.
 pub(super) fn offline_empty_result(
     initial: &BoundSnapshot,

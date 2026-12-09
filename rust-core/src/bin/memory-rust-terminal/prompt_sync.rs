@@ -72,9 +72,9 @@ fn cleanup_worker_capability(worker: &Path) -> bool {
     stdout.take(64).read_to_end(&mut reply).is_ok() && reply == CLEANUP_LAUNCHER_PROTOCOL
 }
 
-fn paired_cleanup_worker(shim: &Path) -> Option<PathBuf> {
+fn paired_cleanup_worker() -> Option<PathBuf> {
     let launcher = env::current_exe().ok()?;
-    if launcher.file_name()? != "mem" || launcher.with_file_name("mem-python") != shim {
+    if launcher.file_name()? != "mem" {
         return None;
     }
     let worker = launcher.with_file_name("ai-memory");
@@ -184,11 +184,9 @@ impl EngineWorker {
     }
 
     fn spawn(owner: &LocalOwner) -> io::Result<Self> {
-        let shim = owner
-            .shim
-            .as_deref()
-            .filter(|p| trusted_shim(p))
-            .ok_or_else(|| io::Error::other("trusted sync worker unavailable"))?;
+        owner.check().map_err(io::Error::other)?;
+        let candidate = paired_cleanup_worker()
+            .ok_or_else(|| io::Error::other("trusted native sync worker unavailable"))?;
         let payload = serde_json::to_vec(&serde_json::json!({
             "version": 1, "path": owner.path.to_str().ok_or_else(|| io::Error::other("non-UTF8 archive"))?,
             "dev": owner.identity.0, "ino": owner.identity.1, "instance": owner.instance,
@@ -197,18 +195,13 @@ impl EngineWorker {
         if payload.len() > 4096 {
             return Err(io::Error::other("invalid sync packet"));
         }
-        let candidate = paired_cleanup_worker(shim);
-        let mut child = Command::new(candidate.as_deref().unwrap_or(shim))
+        let mut child = Command::new(&candidate)
             .arg("--native-prompt-sync-worker")
             .env_remove("PYTHONPATH")
             .env_remove("PYTHONHOME")
             .env("PYTHONSAFEPATH", "1")
             .stdin(Stdio::piped())
-            .stdout(if candidate.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
@@ -228,7 +221,7 @@ impl EngineWorker {
             child,
             pid,
             handoff_failed,
-            paired_worker: candidate.is_some(),
+            paired_worker: true,
             progress_pipe,
         };
         if handoff_failed {
@@ -315,11 +308,11 @@ impl PromptSync {
             inode: owner.identity.1,
         })
     }
-    pub fn start(&mut self, owner: &LocalOwner) -> String {
+    pub fn start(&mut self, owner: &LocalOwner) -> Result<String, &'static str> {
         let Ok(binding) = Self::current(owner) else {
-            return "Sync archive changed or unavailable.".into();
+            return Err("sync_archive_changed_or_unavailable");
         };
-        match self.lifecycle.reserve(binding) {
+        Ok(match self.lifecycle.reserve(binding) {
             Admission::Busy => "Another sync owns the prompt.".into(),
             Admission::Rejoined(_) => "Rejoined existing sync.".into(),
             Admission::Reserved(ticket) => {
@@ -333,7 +326,7 @@ impl PromptSync {
                         let _ = self.lifecycle.cancel(ticket, binding, Instant::now());
                         self.binding = None;
                         self.deadline = None;
-                        return outcome.banner().into();
+                        return Ok(outcome.banner().into());
                     }
                 }
                 match self
@@ -355,10 +348,15 @@ impl PromptSync {
                             "Sync started.".into()
                         }
                     }
-                    _ => "Sync worker was not started.".into(),
+                    Ok(false) => return Err("native_sync_worker_reservation_lost"),
+                    Err(_) => {
+                        self.binding = None;
+                        self.deadline = None;
+                        return Err("native_sync_worker_unavailable; no worker was started");
+                    }
                 }
             }
-        }
+        })
     }
     pub fn hide(&mut self) {
         if let Some(ticket) = self.lifecycle.ticket() {

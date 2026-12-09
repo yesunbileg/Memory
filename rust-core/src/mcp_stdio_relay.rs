@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{self, BufRead, Read, Write},
-    process::{Command, ExitCode, Stdio},
+    process::ExitCode,
     sync::{Arc, Mutex},
     thread,
 };
@@ -260,46 +260,6 @@ fn backend(mut input: impl BufRead, state: &Mutex<Relay>) -> io::Result<()> {
         output.flush()?;
     }
     Ok(())
-}
-
-pub(super) fn serve(python: &std::path::Path, archive: &std::path::Path) -> ExitCode {
-    if !python.is_absolute() || !archive.is_absolute() {
-        eprintln!("relay_invalid_arguments");
-        return ExitCode::from(2);
-    }
-    let mut child = match Command::new(python)
-        .args(["-I", "-m", "ai_memory.rust_mcp_worker"])
-        .arg(archive)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => {
-            eprintln!("relay_start_failed");
-            return ExitCode::FAILURE;
-        }
-    };
-    let writer = child.stdin.take().expect("piped stdin");
-    let reader = child.stdout.take().expect("piped stdout");
-    let state = Arc::new(Mutex::new(Relay::default()));
-    let write_state = state.clone();
-    // Run stdout/child supervision on the main thread. A backend failure can
-    // then end the process even if the client kept its input pipe open.
-    let _writer = thread::spawn(move || {
-        let mut stderr = io::stderr();
-        let trace = std::env::var_os("AI_MEMORY_TRACE")
-            .is_some_and(|value| value == "1")
-            .then_some(&mut stderr as &mut dyn Write);
-        let _ = client(io::stdin().lock(), writer, &write_state, trace);
-    });
-    if backend(io::BufReader::new(reader), &state).is_err() {
-        let _ = child.kill();
-    }
-    match child.wait() {
-        Ok(status) if status.success() => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
-    }
 }
 
 /// Existing Python interpreter owns the SDK; this child handles stdio. Do
