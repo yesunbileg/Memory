@@ -244,6 +244,38 @@ pub fn copy_closed_for_restore(
 }
 
 fn copy_pinned(tx: &Transaction<'_>, destination: &Path) -> Result<PathBuf, &'static str> {
+    copy_database(tx, destination, true)
+}
+
+// The migration writer has already reserved the original database and this
+// independent read transaction pins its pre-DDL image. A v1 archive has no
+// immutable revision tables yet, so its recovery image cannot use v3 validation.
+pub(crate) fn copy_pre_v2(
+    tx: &Transaction<'_>,
+    destination: &Path,
+) -> Result<PathBuf, &'static str> {
+    if tx
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .ok()
+        != Some(1)
+        || !tx
+            .is_readonly(rusqlite::DatabaseName::Main)
+            .unwrap_or(false)
+        || tx
+            .transaction_state(Some(rusqlite::DatabaseName::Main))
+            .ok()
+            != Some(rusqlite::TransactionState::Read)
+    {
+        return Err("restore_source_unsupported");
+    }
+    copy_database(tx, destination, false)
+}
+
+fn copy_database(
+    tx: &Transaction<'_>,
+    destination: &Path,
+    snapshots: bool,
+) -> Result<PathBuf, &'static str> {
     if !tx
         .pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0))
         .map_err(|_| "archive_unavailable")?
@@ -266,7 +298,9 @@ fn copy_pinned(tx: &Transaction<'_>, destination: &Path) -> Result<PathBuf, &'st
         return Err("backup_destination_unavailable");
     }
     absent(destination)?;
-    validate_snapshots(tx).map_err(|_| "backup_snapshot_unavailable")?;
+    if snapshots {
+        validate_snapshots(tx).map_err(|_| "backup_snapshot_unavailable")?;
+    }
 
     let path = parent.join(format!(
         ".memory-rust-db-{}-{}",

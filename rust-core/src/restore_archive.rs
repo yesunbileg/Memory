@@ -39,35 +39,7 @@ fn fresh_instance_id() -> Result<String, &'static str> {
 // Only for the already-admitted private staging transaction. No live archive
 // migration or ownership takeover is implied by accepting a v2 copy here.
 fn upgrade_staged_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), &'static str> {
-    let version: i64 = tx
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|_| INVALID)?;
-    match version {
-        3 => crate::valid_archive(tx),
-        2 => {
-            // Validate the same base tables and receipt marker as v3 before
-            // changing any content. The version change is transactional.
-            tx.pragma_update(None, "user_version", crate::SCHEMA_VERSION)
-                .map_err(|_| FAILURE)?;
-            crate::valid_archive(tx)?;
-            let consent: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations','main') WHERE name='consent')",
-                [], |row| row.get(0),
-            ).map_err(|_| INVALID)?;
-            if consent {
-                tx.execute_batch("ALTER TABLE main.conversations DROP COLUMN consent;")
-                    .map_err(|_| FAILURE)?;
-            }
-            tx.execute_batch(
-                "DROP TABLE IF EXISTS main.retained_segments;
-                 DROP TABLE IF EXISTS main.retained_sources;
-                 DELETE FROM main.settings WHERE key='default_publication_v3';",
-            )
-            .map_err(|_| FAILURE)?;
-            Ok(())
-        }
-        _ => Err("unsupported_schema"),
-    }
+    crate::init_archive::upgrade_schema(tx, None)
 }
 
 fn setting(db: &Connection, key: &str) -> Result<Value, &'static str> {

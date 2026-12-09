@@ -378,3 +378,128 @@ pub fn write_discovery_response(output: &mut impl Write, body: &[u8]) -> io::Res
     output.write_all(&size.to_le_bytes())?;
     output.write_all(body)
 }
+
+/// Encode a service request, not a browser LE frame. This does not confer
+/// writer authority; the caller must authenticate the enrolled service first.
+pub fn isolated_capture_wire(
+    archive: &str,
+    records: &[serde_json::Value],
+) -> Result<Vec<u8>, DiscoveryError> {
+    if archive.len() != 32
+        || !archive
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || records.len() > 100
+    {
+        return Err(DiscoveryError::InvalidPayload);
+    }
+    let wire = serde_json::to_vec(
+        &serde_json::json!({"version":1,"archive_instance_id":archive,"conversations":records}),
+    )
+    .map_err(|_| DiscoveryError::InvalidPayload)?;
+    if wire.len() > MAX_DISCOVERY_BODY as usize {
+        return Err(DiscoveryError::InvalidPayload);
+    }
+    Ok(wire)
+}
+#[cfg(unix)]
+mod isolated_wire {
+    use super::MAX_DISCOVERY_BODY;
+    use std::{
+        io::{self, Read, Write},
+        net::Shutdown,
+        os::unix::net::UnixStream,
+        time::Instant,
+    };
+    const MAX_REPLY: u32 = 4096;
+    const UNAVAILABLE: &str = "archive_unavailable";
+    const UNCONFIRMED: &str = "capture_has_no_browser_ack";
+    struct DeadlineReader<'a> {
+        stream: &'a UnixStream,
+        deadline: Instant,
+    }
+
+    impl io::Read for DeadlineReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            let remaining = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            self.stream.set_read_timeout(Some(remaining))?;
+            self.stream.read(output)
+        }
+    }
+
+    pub fn read_isolated_service_reply(
+        peer: &UnixStream,
+        deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
+        let mut reader = DeadlineReader {
+            stream: peer,
+            deadline,
+        };
+        let mut size = [0u8; 4];
+        reader.read_exact(&mut size)?;
+        let size = u32::from_be_bytes(size);
+        if size == 0 || size > MAX_REPLY {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut body = vec![0; size as usize];
+        reader.read_exact(&mut body)?;
+        if reader.read(&mut [0u8])? != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(body)
+    }
+
+    pub fn write_isolated_before(
+        peer: &mut UnixStream,
+        mut bytes: &[u8],
+        deadline: Instant,
+        attempted: &mut bool,
+    ) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            peer.set_write_timeout(Some(remaining))?;
+            *attempted = true;
+            match peer.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Exchange exactly one already-authorized service packet. A lost reply
+    /// after the first write attempt is unconfirmed. Never retry.
+    pub fn exchange_isolated_capture(
+        mut peer: UnixStream,
+        wire: &[u8],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, &'static str> {
+        if wire.is_empty() || wire.len() > MAX_DISCOVERY_BODY as usize {
+            return Err(UNAVAILABLE);
+        }
+        let size = (wire.len() as u32).to_be_bytes();
+        let mut attempted = false;
+        let transmitted = write_isolated_before(&mut peer, &size, deadline, &mut attempted)
+            .and_then(|()| write_isolated_before(&mut peer, wire, deadline, &mut attempted));
+        transmitted.map_err(|_| if attempted { UNCONFIRMED } else { UNAVAILABLE })?;
+        peer.shutdown(Shutdown::Write).map_err(|_| UNCONFIRMED)?;
+        read_isolated_service_reply(&peer, deadline).map_err(|_| UNCONFIRMED)
+    }
+}
+#[cfg(unix)]
+#[doc(hidden)]
+pub use isolated_wire::{
+    exchange_isolated_capture, read_isolated_service_reply, write_isolated_before,
+};

@@ -1028,9 +1028,29 @@ fn run_inner(
                     previous_size = None;
                     continue;
                 }
+                // An admitted unbound archive cannot answer provider questions.
+                // Textual reports this locally; do not launch another UI or
+                // dispatch any provider operation for the edited question.
+                if handoff.is_some() && owner.sync_binding.is_none() && !name.starts_with('/') {
+                    dashboard.clear();
+                    banner = "NotebookLM тохируулаагүй байна. /setup ажиллуулна уу.".into();
+                    continue;
+                }
+                if handoff.is_some()
+                    && owner.sync_binding.is_none()
+                    && name.starts_with('/')
+                    && name.trim_start_matches('/').eq_ignore_ascii_case("stop")
+                    && !sync.active()
+                {
+                    dashboard.clear();
+                    banner = "Зогсоох ажил алга".into();
+                    continue;
+                }
                 if let Some(selected_handoff) = handoff.as_deref_mut() {
-                    if name.eq_ignore_ascii_case("/setup")
-                        && args.is_empty()
+                    // Textual delegates an unconfigured /sync to setup.
+                    // Keep the draft and cancellation under the native owner.
+                    if (name.eq_ignore_ascii_case("/setup") && args.is_empty()
+                        || name.eq_ignore_ascii_case("/sync"))
                         && owner.sync_binding.is_none()
                         && !sync.active()
                     {

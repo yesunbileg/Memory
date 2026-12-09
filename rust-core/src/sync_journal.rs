@@ -1035,11 +1035,87 @@ fn finish_bound(tx: Transaction<'_>, job: &BoundJob) -> Result<BoundProgress, Du
     Ok(BoundProgress::Done)
 }
 
+/// Materialize portable queue ordering in one coherent SQLite transaction.
+/// Missing rows fence all revisions of their segment, even outside a scope.
+/// Bound execution revalidates each job; the plan is not upload authorization.
+pub(crate) fn advance_bound_queue<T: NotebookLmTransport>(
+    db: &mut Connection,
+    adapter: &mut NotebookLmAdapter<T>,
+    segment_scope: Option<&[&str]>,
+    now: f64,
+) -> Result<Vec<(i64, BoundProgress)>, DurableError> {
+    const MAX_QUEUE_ROWS: usize = 4096;
+    if !now.is_finite() || now < 0.0 {
+        return Err(Error::InvalidInput.into());
+    }
+    require_owner(db)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    require_archive(&tx)?;
+    let version = generation(&tx)?;
+    let rows = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT j.id,j.segment_id,j.stage,
+                    EXISTS(SELECT 1 FROM main.segment_parents p WHERE p.segment_id=j.segment_id)
+             FROM main.sync_jobs j WHERE j.stage NOT IN ('done','superseded')
+             ORDER BY j.id LIMIT ?1",
+            )
+            .map_err(sql_error)?;
+        let rows = stmt
+            .query_map([MAX_QUEUE_ROWS + 1], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
+            .map_err(sql_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error)?
+    };
+    if rows.len() > MAX_QUEUE_ROWS {
+        return Err(Error::InvalidInput.into());
+    }
+    let jobs = rows
+        .iter()
+        .map(|(id, segment, stage, has_parent)| {
+            let stage = match stage.as_str() {
+                "missing" => Stage::Missing,
+                "blocked" => Stage::Blocked,
+                other => stage_of(other).ok_or(Error::InvalidInput)?,
+            };
+            if *id <= 0 {
+                return Err(Error::InvalidInput);
+            }
+            Ok(sync_queue::Job {
+                id: *id,
+                segment,
+                stage,
+                has_parent: *has_parent,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let ordered = sync_queue::order(&jobs, segment_scope);
+    tx.commit().map_err(sql_error)?;
+    let mut results = Vec::with_capacity(ordered.len());
+    for id in ordered {
+        // Check the original generation inside the next job transaction.
+        // Our own writes do not change data_version; external commits do.
+        let progress = advance_bound(db, adapter, id, now, Some(version))?;
+        results.push((id, progress));
+    }
+    Ok(results)
+}
+
 pub(crate) fn advance_bound<T: NotebookLmTransport>(
     db: &mut Connection,
     adapter: &mut NotebookLmAdapter<T>,
     id: i64,
     now: f64,
+    expected_generation: Option<i64>,
 ) -> Result<BoundProgress, DurableError> {
     if id <= 0 || !now.is_finite() || now < 0.0 {
         return Err(Error::InvalidInput.into());
@@ -1050,6 +1126,9 @@ pub(crate) fn advance_bound<T: NotebookLmTransport>(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     let version = generation(&tx)?;
+    if expected_generation.is_some_and(|expected| expected != version) {
+        return Err(Error::OutcomeUnconfirmed.into());
+    }
     let Some(job) = load_bound(&tx, id, &scope)? else {
         return Ok(BoundProgress::NotEligible);
     };

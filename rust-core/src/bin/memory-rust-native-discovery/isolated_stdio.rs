@@ -3,9 +3,12 @@
 use memory_rust_catalog::{
     browser_capture_normalize::{
         normalize_basic_capture, normalize_direct_chatgpt_capture, normalize_direct_claude_capture,
-        normalize_direct_dot_capture,
+        normalize_direct_dot_capture, normalize_isolated_capture,
     },
-    native_discovery_envelope::{IsolatedOperation, MAX_DISCOVERY_BODY, isolated_requested},
+    native_discovery_envelope::{
+        IsolatedOperation, MAX_DISCOVERY_BODY, exchange_isolated_capture, isolated_capture_wire,
+        isolated_requested, read_isolated_service_reply as read_reply,
+    },
 };
 use rustix::{
     fs::{MemfdFlags, Mode, OFlags, memfd_create, open},
@@ -35,7 +38,6 @@ use std::{
 
 const MAX_BINARY: u64 = 32 * 1024 * 1024;
 const MAX_CONFIG: u64 = 4096;
-const MAX_REPLY: u32 = 4096;
 const UNAVAILABLE: &str = "archive_unavailable";
 const CHANGED: &str = "archive_changed";
 const UNAUTHORIZED: &str = "unauthorized";
@@ -231,26 +233,6 @@ fn reply(body: &[u8], expected: &str) -> Failure<()> {
     }
 }
 
-struct DeadlineReader<'a> {
-    stream: &'a UnixStream,
-    deadline: Instant,
-}
-
-impl io::Read for DeadlineReader<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        let remaining = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|duration| !duration.is_zero())
-            .ok_or(io::ErrorKind::TimedOut)?;
-        self.stream.set_read_timeout(Some(remaining))?;
-        self.stream.read(output)
-    }
-}
-
 fn identity(binding: &Binding) -> Failure<()> {
     let mut peer = open_service(binding)?;
     let limit = Duration::from_secs(10);
@@ -269,25 +251,6 @@ fn identity(binding: &Binding) -> Failure<()> {
         &read_reply(&peer, deadline).map_err(|_| UNAVAILABLE)?,
         &binding.archive_instance_id,
     )
-}
-
-fn read_reply(peer: &UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
-    let mut reader = DeadlineReader {
-        stream: peer,
-        deadline,
-    };
-    let mut size = [0u8; 4];
-    reader.read_exact(&mut size)?;
-    let size = u32::from_be_bytes(size);
-    if size == 0 || size > MAX_REPLY {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut body = vec![0; size as usize];
-    reader.read_exact(&mut body)?;
-    if reader.read(&mut [0u8])? != 0 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(body)
 }
 
 #[derive(Deserialize)]
@@ -347,13 +310,8 @@ fn capture_reply(body: &[u8], expected_id: &str, expected_rows: usize) -> Failur
 
 fn direct_capture_write(binding: &Binding, records: Vec<serde_json::Value>) -> Failure<String> {
     let count = records.len();
-    let request = serde_json::json!({
-        "version":1, "archive_instance_id":binding.archive_instance_id, "conversations":records,
-    });
-    let wire = serde_json::to_vec(&request).map_err(|_| INVALID)?;
-    if wire.len() > MAX_DISCOVERY_BODY as usize {
-        return Err(INVALID);
-    }
+    let wire = isolated_capture_wire(&binding.archive_instance_id, &records)
+        .map_err(|error| error.code())?;
     identity(binding)?;
     send_capture(
         binding,
@@ -370,40 +328,9 @@ fn send_capture(
     deadline: Instant,
 ) -> Failure<String> {
     // The service repeats binding/path/normalization checks in its transaction.
-    let mut peer = open_service(binding)?;
-    let size = (wire.len() as u32).to_be_bytes();
-    // From first write attempt, even transport failure is not evidence that
-    // no commit occurred. This branch never executes a compatibility child.
-    let mut attempted = false;
-    let transmitted = write_before(&mut peer, &size, deadline, &mut attempted)
-        .and_then(|()| write_before(&mut peer, wire, deadline, &mut attempted));
-    transmitted.map_err(|_| if attempted { UNCONFIRMED } else { UNAVAILABLE })?;
-    peer.shutdown(Shutdown::Write).map_err(|_| UNCONFIRMED)?;
-    let reply = read_reply(&peer, deadline).map_err(|_| UNCONFIRMED)?;
+    let peer = open_service(binding)?;
+    let reply = exchange_isolated_capture(peer, wire, deadline)?;
     capture_reply(&reply, &binding.archive_instance_id, count)
-}
-
-fn write_before(
-    peer: &mut UnixStream,
-    mut bytes: &[u8],
-    deadline: Instant,
-    attempted: &mut bool,
-) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|duration| !duration.is_zero())
-            .ok_or(io::ErrorKind::TimedOut)?;
-        peer.set_write_timeout(Some(remaining))?;
-        *attempted = true;
-        match peer.write(bytes) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(count) => bytes = &bytes[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -565,6 +492,10 @@ pub fn run(args: &[OsString], input: &mut impl io::Read) -> Failure<String> {
             if let Some(records) = normalize_direct_dot_capture(&body)
                 .or_else(|| normalize_direct_chatgpt_capture(&body))
                 .or_else(|| normalize_direct_claude_capture(&body))
+                .or_else(|| {
+                    let packet = serde_json::from_slice(&body).ok()?;
+                    normalize_isolated_capture(&packet)
+                })
             {
                 return direct_capture_write(&binding, records);
             }
@@ -584,6 +515,7 @@ pub fn run(args: &[OsString], input: &mut impl io::Read) -> Failure<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memory_rust_catalog::native_discovery_envelope::write_isolated_before as write_before;
 
     #[test]
     fn service_receipt_is_strict_and_only_known_errors_leave_the_host() {

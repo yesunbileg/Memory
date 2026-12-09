@@ -2,6 +2,12 @@
 //!
 //! Replaces `plugins/ai-memory/scripts/run.py` with pure-Rust validation of
 //! `~/.config/ai-memory/hooks.json` and safe `Command` argument construction.
+//! Both Codex manifests invoke the installed `memory-rust-native-discovery`
+//! executable on the host PATH with `--codex-plugin-dispatch <mode>`.
+//! Installation must expose that native executable on the Codex host PATH;
+//! the configured absolute CLI and archive paths remain in the HOME settings.
+//! The legacy Python launcher is retained only as a thin compatibility
+//! adapter and parity oracle for older installations, not a manifest target.
 
 use std::path::{Path, PathBuf};
 

@@ -3,7 +3,7 @@ use super::{ARCHIVE_CHANGED, isolated_stdio, success};
 use memory_rust_catalog::{
     browser_capture_normalize::{
         normalize_direct_chatgpt_capture, normalize_direct_claude_capture,
-        normalize_direct_dot_capture, normalize_direct_gemini_capture,
+        normalize_direct_dot_capture, normalize_direct_gemini_capture, normalize_isolated_capture,
     },
     import_writer::{
         DetachedImportError, OrdinaryBrowserError, apply_ordinary_local_browser_packet,
@@ -542,7 +542,16 @@ fn ordinary_capture(
     let records = normalize_direct_dot_capture(body)
         .or_else(|| normalize_direct_chatgpt_capture(body))
         .or_else(|| normalize_direct_claude_capture(body))
-        .or_else(|| canonical_empty_capture(body, archive).then(Vec::new));
+        .or_else(|| canonical_empty_capture(body, archive).then(Vec::new))
+        .or_else(|| {
+            // A zero-row batch cannot enter any provider-specific identity or
+            // reconciliation path. Still use the existing guarded transaction.
+            let packet: Value = serde_json::from_slice(body).ok()?;
+            if packet.get("archive_instance_id").and_then(Value::as_str) != Some(archive) {
+                return None;
+            }
+            normalize_isolated_capture(&packet).filter(Vec::is_empty)
+        });
     let gemini = if records.is_none() {
         normalize_direct_gemini_capture(body)
     } else {
@@ -839,6 +848,18 @@ pub(super) fn run(args: &[OsString], input: &mut impl Read) -> Result<String, &'
     } else if packet.get("archive_instance_id").and_then(Value::as_str) != Some(archive) {
         return Err(ARCHIVE_CHANGED);
     } else if !matches!(operation, Some("check" | "discover")) {
+        // Unsupported adapters cannot reach normalization or the writer.
+        // Preserve the legacy archive-identity precedence on qualified reads.
+        if !matches!(
+            packet.get("adapter").and_then(Value::as_str),
+            Some("chatgpt-web" | "dot-web" | "claude-web" | "gemini" | "gemini-web")
+        ) {
+            match current_identity(path, Some(archive), IdentityScope::IncludingCleanRollback)? {
+                Some(IdentityRead::Assigned(_)) => return Err(INVALID),
+                Some(IdentityRead::Unassigned) => return Err(ARCHIVE_CHANGED),
+                None => {}
+            }
+        }
         return match ordinary_capture(path, archive, &body)? {
             Some(receipt) => Ok(receipt),
             None => fallback(LegacyMode::Capture(

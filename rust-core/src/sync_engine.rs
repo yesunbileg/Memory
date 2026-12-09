@@ -332,7 +332,21 @@ impl<T: NotebookLmTransport> SyncEngine<NotebookLmAdapter<T>> {
         job_id: i64,
         now: f64,
     ) -> Result<BoundProgress, DurableError> {
-        sync_journal::advance_bound(db, &mut self.provider, job_id, now)
+        sync_journal::advance_bound(db, &mut self.provider, job_id, now, None)
+    }
+
+    /// One ordered pass over the durable Markdown queue. Each job advances
+    /// at most once; a later pass must observe its committed state anew.
+    /// Caller must hold the same publisher lease as advance_bound.
+    /// On error earlier jobs may have committed; never fall back to another
+    /// sender. Re-open the durable queue to reconcile.
+    pub fn advance_bound_queue(
+        &mut self,
+        db: &mut Connection,
+        segment_scope: Option<&[&str]>,
+        now: f64,
+    ) -> Result<Vec<(i64, BoundProgress)>, DurableError> {
+        sync_journal::advance_bound_queue(db, &mut self.provider, segment_scope, now)
     }
 }
 

@@ -225,6 +225,7 @@ pub struct IsolatedOwner {
     paths: Paths,
     peer_uid: u32,
     bound_read: Option<bound_read::Scope>,
+    live_scope: Option<super::canonical_live::Scope>,
 }
 
 impl IsolatedOwner {
@@ -245,6 +246,71 @@ impl IsolatedOwner {
             return Err(DetachedImportError::OwnerRequired);
         }
         Self::open_browser_service_owned(root, uid, peer_uid)
+    }
+
+    /// Explicit local ingestion service for a preprovisioned, canonical WAL
+    /// archive, including existing publication history. Does not authorize
+    /// provider work, legacy-writer takeover, or ordinary browser dispatch.
+    pub fn open_live_writer_service(root: &Path, peer_uid: u32, expected: &str) -> Result<Self> {
+        let uid = geteuid().as_raw();
+        if !distinct_unprivileged(uid, peer_uid) || !valid_identity(expected) {
+            return Err(DetachedImportError::OwnerRequired);
+        }
+        let paths = Paths::open(root, uid)?;
+        let scope = read_snapshot_with(
+            &paths,
+            |_| Ok(()),
+            |tx, _| super::canonical_live::Scope::capture(tx, expected),
+        )??;
+        let mut owner = Self::open_owned_paths(paths, peer_uid)?;
+        owner.live_scope = Some(scope);
+        Ok(owner)
+    }
+
+    /// The caller must independently authenticate the source and normalize a
+    /// default Store packet. Kernel peer credentials and the provisioned
+    /// owner lease are checked here; no generic transport route is enabled.
+    pub fn live_packet(
+        &mut self,
+        peer: &UnixStream,
+        archive_instance: &str,
+        normalized: &[Value],
+    ) -> Result<DetachedBrowserReceipt> {
+        self.authenticate_peer(peer)?;
+        let scope = self
+            .live_scope
+            .as_ref()
+            .ok_or(DetachedImportError::OwnerRequired)?;
+        if !scope.matches(archive_instance) || self.bound_read.is_some() {
+            return Err(DetachedImportError::UnsupportedArchive);
+        }
+        self.paths.check()?;
+        super::write_settings(&self.db, "wal")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let result = (|| {
+            scope.verify(&tx)?;
+            let receipt = super::apply_admitted_live_rows(&tx, archive_instance, normalized)?;
+            scope.verify(&tx)?;
+            self.paths.check()?;
+            Ok(receipt)
+        })();
+        let receipt = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback()
+                    .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+                return Err(error);
+            }
+        };
+        tx.commit()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        self.paths
+            .check()
+            .map_err(|_| DetachedImportError::CommitUnconfirmed)?;
+        Ok(receipt)
     }
 
     fn open_browser_service_owned(root: &Path, uid: u32, peer_uid: u32) -> Result<Self> {
@@ -282,6 +348,7 @@ impl IsolatedOwner {
             paths,
             peer_uid,
             bound_read: Some(scope),
+            live_scope: None,
         })
     }
 
@@ -338,6 +405,7 @@ impl IsolatedOwner {
             db,
             peer_uid,
             bound_read: None,
+            live_scope: None,
         })
     }
 
@@ -445,7 +513,7 @@ impl IsolatedOwner {
         normalized: &[Value],
         before_path_recheck: impl FnOnce(),
     ) -> Result<DetachedBrowserReceipt> {
-        if self.bound_read.is_some() {
+        if self.bound_read.is_some() || self.live_scope.is_some() {
             return Err(DetachedImportError::UnsupportedState);
         }
         self.paths.check()?;

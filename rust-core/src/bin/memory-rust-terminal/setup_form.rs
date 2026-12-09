@@ -484,7 +484,7 @@ pub(super) fn run(
         let archive = format!("Архив: {path:?}");
         let lines = exact_lines(&archive, width.saturating_sub(1).max(1));
         // Do not accept submission when the selected archive cannot be shown.
-        let fits = width >= 32 && height >= lines.len() + 14;
+        let fits = width >= 31 && height >= lines.len() + 14;
         if last_size != Some((width, height)) {
             write!(out, "\x1b[H\x1b[2J\x1b[?25l").map_err(|_| IO)?;
             if !fits {
@@ -539,14 +539,13 @@ pub(super) fn run(
                         if form.focus == 4 { "[" } else { "" },
                         if form.focus == 4 { "]" } else { "" }
                     );
-                    write!(
-                        out,
-                        "\x1b[{};1H{buttons}\x1b[{};1H{}\x1b[{height};1HTab · Enter · Esc",
-                        base + 6,
-                        base + 7,
-                        form.error
-                    )
-                    .map_err(|_| IO)?;
+                    write!(out, "\x1b[{};1H{buttons}", base + 6).map_err(|_| IO)?;
+                    // Two reserved rows fit even on a 32-column physical
+                    // terminal; never let a validation message autowrap.
+                    for (i, line) in wrap(form.error, width - 1).iter().take(2).enumerate() {
+                        write!(out, "\x1b[{};1H{line}", base + 7 + i).map_err(|_| IO)?;
+                    }
+                    write!(out, "\x1b[{height};1HTab · Enter · Esc").map_err(|_| IO)?;
                     if let Some((y, x)) = cursor {
                         write!(out, "\x1b[{y};{x}H\x1b[?25h").map_err(|_| IO)?;
                     }

@@ -135,36 +135,42 @@ fn explicit_offset_legacy_iso_forms_match_python_under_pinned_wal() {
         ),
         (5, None, None),
         (6, None, Some("2026-01-02T00:00:00.123457Z")),
+        (8, None, Some("2026-01-02T00:00:30.623456+00:00:30.5")),
+        (9, None, Some("2026-01-02🐍00:00:00.123456+00:00")),
     ] {
         fixture.insert(n, created, updated);
     }
     fixture.writer.execute("INSERT INTO messages VALUES(?1,?2,'synthetic',1,'user','text','synthetic body',NULL,NULL,'synthetic')",
         params!["a".repeat(64), "CX-0000000000000001"]).unwrap();
-    let before = fixture.oracle(6, 1)["page"].clone();
+    let before = fixture.oracle(10, 1)["page"].clone();
     let mut reader = fixture.reader();
     let tx = reader.transaction().unwrap();
     pin(&tx);
     assert_eq!(
-        projection(chronological_first_page(&tx, 6).unwrap()),
+        projection(chronological_first_page(&tx, 10).unwrap()),
         before
     );
     fixture.insert(7, None, Some("2026-01-03T00:00:00Z"));
     assert_eq!(
-        projection(chronological_first_page(&tx, 6).unwrap()),
+        projection(chronological_first_page(&tx, 10).unwrap()),
         before
     );
     tx.commit().unwrap();
-    let after = fixture.oracle(6, 1)["page"].clone();
+    let after = fixture.oracle(10, 1)["page"].clone();
     assert_ne!(before, after);
     let tx = reader.transaction().unwrap();
     pin(&tx);
-    assert_eq!(projection(chronological_first_page(&tx, 6).unwrap()), after);
+    assert_eq!(
+        projection(chronological_first_page(&tx, 10).unwrap()),
+        after
+    );
 }
 
 #[test]
 #[ignore = "explicit synthetic latency benchmark; run in release with --ignored --nocapture"]
 fn chronology_p50_p95_against_python() {
-    let sizes = std::env::var("MEMORY_PARITY_SIZES").unwrap_or_else(|_| "1000,100000".into());
+    let sizes =
+        std::env::var("MEMORY_PARITY_SIZES").unwrap_or_else(|_| "1000,100000,1000000".into());
     let repeats = 21;
     for size in sizes.split(',').map(|s| s.parse::<i64>().unwrap()) {
         let mut fixture = Fixture::new();
@@ -210,6 +216,14 @@ fn chronology_p50_p95_against_python() {
             percentile(&py, 95),
             percentile(&timings, 50),
             percentile(&timings, 95)
+        );
+        assert!(
+            percentile(&timings, 50) < percentile(&py, 50),
+            "Rust p50 regression at {size}"
+        );
+        assert!(
+            percentile(&timings, 95) < percentile(&py, 95),
+            "Rust p95 regression at {size}"
         );
     }
 }

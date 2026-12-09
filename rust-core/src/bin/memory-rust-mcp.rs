@@ -130,6 +130,12 @@ fn protected_status(tx: &rusqlite::Transaction<'_>) -> CatalogResult<Value> {
 }
 
 #[cfg(target_os = "linux")]
+fn ordinary_status(tx: &rusqlite::Transaction<'_>) -> CatalogResult<Value> {
+    let counts = live_counts(tx)?;
+    snapshot_status::ordinary_snapshot(tx, counts).ok_or(LIVE_STATUS_UNAVAILABLE)
+}
+
+#[cfg(target_os = "linux")]
 fn leased_status_batch(packet: Value) -> Option<Value> {
     let object = packet.as_object()?;
     if object.len() != 5 || object.get("version")?.as_u64()? != 1 {
@@ -154,7 +160,7 @@ fn leased_status_batch(packet: Value) -> Option<Value> {
         return Some(json!({"version":1,"result":result}));
     }
     let status =
-        live_show::inspect_leased_identity(Path::new(path), (device, inode), protected_status)
+        live_show::inspect_leased_identity(Path::new(path), (device, inode), ordinary_status)
             .ok()?;
     let result = if operation == "deny" {
         snapshot_denial::not_configured(&status["sync_status"])
@@ -784,9 +790,65 @@ fn serve_from_installed(archive: PathBuf, bootstrap: PathBuf, probe: bool) -> Ex
     result.ok().flatten().unwrap_or_else(blocked)
 }
 
+// The trusted launcher supplies the already resolved installed interpreter
+// and default storage. Unlike the SDK-bootstrap route, public framing and
+// classification never start a Python MCP peer. The provider-only adapter
+// remains isolated behind the configured handler and its request tickets.
+#[cfg(target_os = "linux")]
+fn serve_configured_native(
+    archive: PathBuf,
+    default_storage: PathBuf,
+    trusted_python: PathBuf,
+    probe: bool,
+) -> ExitCode {
+    if !archive.is_absolute()
+        || !default_storage.is_absolute()
+        || !trusted_python.is_absolute()
+        || !trusted_python.is_file()
+    {
+        return ExitCode::from(2);
+    }
+    let blocked = || {
+        if !probe {
+            eprintln!("Configured MCP archive unavailable. Check the archive and retry.");
+        }
+        ExitCode::FAILURE
+    };
+    let unsupported = || if probe { ExitCode::from(79) } else { blocked() };
+    match configured_mcp_scope(&archive) {
+        None | Some(Ok(false)) => return unsupported(),
+        Some(Err(_)) => return blocked(),
+        Some(Ok(true)) => {}
+    }
+    if !configured_services::admits(&archive, &default_storage, &trusted_python) {
+        return unsupported();
+    }
+    if probe {
+        return ExitCode::SUCCESS;
+    }
+    let handler = configured_services::handler(archive, default_storage, trusted_python);
+    // Admission is complete; never select a second public reader.
+    match typed_transport::run_native(handler) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => blocked(),
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mode = args.next();
+    #[cfg(target_os = "linux")]
+    if mode.as_deref().is_some_and(|mode| {
+        mode == "--stdio-configured-native-v1" || mode == "--stdio-configured-native-probe-v1"
+    }) {
+        let probe = mode.as_deref() == Some("--stdio-configured-native-probe-v1".as_ref());
+        let (Some(archive), Some(storage), Some(python), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            return ExitCode::from(2);
+        };
+        return serve_configured_native(archive.into(), storage.into(), python.into(), probe);
+    }
     #[cfg(target_os = "linux")]
     if mode.as_deref().is_some_and(|mode| {
         mode == "--stdio-configured-installed-v1" || mode == "--stdio-configured-installed-probe-v1"
@@ -1075,7 +1137,7 @@ fn main() -> ExitCode {
                     serde_json::from_slice(&raw).map_err(|_| LIVE_STATUS_UNAVAILABLE)?;
                 return Ok(json!({"version": 1, "result": result}));
             }
-            let status = protected_status(tx)?;
+            let status = ordinary_status(tx)?;
             let result = if operation == "deny" {
                 snapshot_denial::not_configured(&status["sync_status"])
             } else {

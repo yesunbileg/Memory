@@ -23,8 +23,87 @@ pub struct AllowedMapping {
     pub source_id: String,
     pub segment_id: String,
     pub content_hash: String,
+    pub sha256: String,
     pub source_revision: i64,
     pub revision: i64,
+}
+
+/// Read-only publication eligibility. Historical policy 3 receipts remain
+/// readable; this never authorizes a new outbound write under policy 3.
+pub fn allowed_sources(
+    conn: &Connection,
+    include_staged: bool,
+) -> Result<HashMap<String, AllowedMapping>> {
+    let setting = |key: &str| -> Result<Value> {
+        let raw: Option<String> = conn
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        raw.map(|v| {
+            serde_json::from_str(&v).map_err(|_| DocsWebError::new(DocsErrorCode::DocsWebUncertain))
+        })
+        .transpose()
+        .map(|v| v.unwrap_or(Value::Null))
+    };
+    let docs = crate::docs::journal::json_truthy(&setting("docs_web_session")?);
+    let plan = if include_staged {
+        Value::Null
+    } else {
+        setting("cold_archive_plan")?
+    };
+    let staged = if crate::docs::journal::json_truthy(&plan) && plan.get("cleanup").is_none() {
+        plan.get("children")
+            .filter(|v| v.is_array())
+            .ok_or_else(|| DocsWebError::new(DocsErrorCode::DocsWebUncertain))?
+            .to_string()
+    } else {
+        "[]".to_owned()
+    };
+    let sql = "WITH complete_docs AS (
+        SELECT d.segment_id,d.ready_revision,d.part_count FROM google_docs_publications d
+        WHERE ?1 AND d.updating=0 AND d.part_count>0 AND d.part_count=(
+            SELECT count(*) FROM google_docs_parts p JOIN source_receipts r USING(source_id)
+            JOIN outbound_revisions o ON o.segment_id=r.segment_id AND o.revision=r.revision
+                AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
+            WHERE p.segment_id=d.segment_id AND p.part<d.part_count
+              AND r.segment_id=d.segment_id AND r.revision=d.ready_revision
+              AND r.remote_state='ready')
+        ), mappings AS (
+        SELECT m.segment_id,m.source_id,m.revision FROM source_map m
+        WHERE NOT ?1 OR NOT EXISTS (SELECT 1 FROM google_docs_parts p WHERE p.source_id=m.source_id)
+          OR EXISTS (SELECT 1 FROM complete_docs d
+            WHERE d.segment_id=m.segment_id AND d.ready_revision=m.revision)
+        UNION ALL
+        SELECT p.segment_id,p.source_id,m.revision FROM google_docs_parts p
+        JOIN complete_docs d ON d.segment_id=p.segment_id
+        JOIN source_map m ON m.segment_id=p.segment_id AND m.revision=d.ready_revision
+        WHERE p.part>0 AND p.part<d.part_count AND p.source_id IS NOT NULL
+        )
+        SELECT m.source_id,m.segment_id,s.content_hash,m.revision,s.revision,r.sha256
+        FROM mappings m JOIN segments s ON s.id=m.segment_id
+        JOIN source_receipts r ON r.source_id=m.source_id AND r.segment_id=m.segment_id AND r.revision=m.revision
+        JOIN outbound_revisions o ON o.segment_id=m.segment_id AND o.revision=m.revision
+          AND o.masking_policy=r.masking_policy AND o.sha256=r.sha256
+        WHERE s.state!='retired' AND r.masking_policy IN (3,4) AND r.remote_state='ready'
+          AND s.id NOT IN (SELECT value FROM json_each(?2))
+          AND NOT EXISTS(SELECT 1 FROM sync_jobs h WHERE h.segment_id=s.id AND h.stage='missing')
+        ORDER BY m.segment_id";
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(rusqlite::params![docs, staged])?;
+    let mut map = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let mapping = AllowedMapping {
+            source_id: r.get(0)?,
+            segment_id: r.get(1)?,
+            content_hash: r.get(2)?,
+            source_revision: r.get(3)?,
+            revision: r.get(4)?,
+            sha256: r.get(5)?,
+        };
+        map.insert(mapping.source_id.clone(), mapping);
+    }
+    Ok(map)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,29 +293,7 @@ impl<'a, T: DocsTransport + ?Sized, N: NotebookClient + ?Sized> DocsPublisher<'a
     }
 
     pub fn allowed_sources(&self) -> Result<HashMap<String, AllowedMapping>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT sm.source_id,sm.segment_id,o.sha256,r.revision,s.revision
-             FROM source_map sm
-             JOIN segments s ON s.id=sm.segment_id
-             JOIN source_receipts r ON r.source_id=sm.source_id AND r.segment_id=sm.segment_id
-                  AND r.revision=sm.revision AND r.remote_state='ready' AND r.masking_policy=?1
-             JOIN outbound_revisions o ON o.segment_id=sm.segment_id AND o.revision=sm.revision
-                  AND o.masking_policy=?1 AND o.sha256=r.sha256
-             WHERE s.state!='retired'",
-        )?;
-        let mut map = HashMap::new();
-        let mut rows = stmt.query([self.masking_policy])?;
-        while let Some(r) = rows.next()? {
-            let mapping = AllowedMapping {
-                source_id: r.get(0)?,
-                segment_id: r.get(1)?,
-                content_hash: r.get(2)?,
-                source_revision: r.get(3)?,
-                revision: r.get(4)?,
-            };
-            map.insert(mapping.source_id.clone(), mapping);
-        }
-        Ok(map)
+        allowed_sources(self.conn, false)
     }
 
     /// Queue repairs to current managed copies even if SQLite content is unchanged.
@@ -381,31 +438,7 @@ impl<'a, T: DocsTransport + ?Sized, N: NotebookClient + ?Sized> DocsPublisher<'a
                 }
                 map
             };
-            let current_allowed: HashMap<String, AllowedMapping> = {
-                let mut stmt = tx.prepare(
-                    "SELECT sm.source_id,sm.segment_id,o.sha256,r.revision,s.revision
-                     FROM source_map sm
-                     JOIN segments s ON s.id=sm.segment_id
-                     JOIN source_receipts r ON r.source_id=sm.source_id AND r.segment_id=sm.segment_id
-                          AND r.revision=sm.revision AND r.remote_state='ready' AND r.masking_policy=?1
-                     JOIN outbound_revisions o ON o.segment_id=sm.segment_id AND o.revision=sm.revision
-                          AND o.masking_policy=?1 AND o.sha256=r.sha256
-                     WHERE s.state!='retired'",
-                )?;
-                let mut map = HashMap::new();
-                let mut rows = stmt.query([self.masking_policy])?;
-                while let Some(r) = rows.next()? {
-                    let mapping = AllowedMapping {
-                        source_id: r.get(0)?,
-                        segment_id: r.get(1)?,
-                        content_hash: r.get(2)?,
-                        source_revision: r.get(3)?,
-                        revision: r.get(4)?,
-                    };
-                    map.insert(mapping.source_id.clone(), mapping);
-                }
-                map
-            };
+            let current_allowed = allowed_sources(&tx, false)?;
             let mut prefixes = HashMap::new();
             let mut journal_texts = HashMap::new();
             for (key, cand) in &drift {

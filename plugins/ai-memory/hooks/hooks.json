@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${PLUGIN_ROOT}/scripts/run.py\" codex",
+            "command": "memory-rust-native-discovery --codex-plugin-dispatch codex",
             "timeout": 120,
             "statusMessage": "Saving this Codex conversation locally"
           }

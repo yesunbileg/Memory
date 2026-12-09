@@ -119,6 +119,23 @@ fn heading(
         // Reuse the reviewed clock only for its canonical input domain. Other
         // timestamp grammars must retain the authoritative fallback.
         let b = stamp.as_bytes();
+        // A canonical date or timezone-less date/time cannot carry a Python
+        // tzinfo. Whether fromisoformat accepts it or raises ValueError, the
+        // Python compact heading omits the clock. Never interpret it as UTC.
+        if b.len() >= 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && [0..4, 5..7, 8..10]
+                .iter()
+                .all(|r| b[r.clone()].iter().all(u8::is_ascii_digit))
+            && (b.len() == 10
+                || (matches!(b[10], b'T' | b' ')
+                    && b[11..]
+                        .iter()
+                        .all(|c| matches!(c, b'0'..=b'9' | b':' | b'.' | b','))))
+        {
+            return Ok(text);
+        }
         if b.len() < 20
             || !b.is_ascii()
             || b[4] != b'-'

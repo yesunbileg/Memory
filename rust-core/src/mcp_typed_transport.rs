@@ -654,8 +654,21 @@ impl Front {
         self.state.lock().map_err(|_| io::Error::other("pending"))
     }
 
+    fn lock_configured_admission(&self) -> io::Result<MutexGuard<'_, Pending>> {
+        let state = self.lock()?;
+        if !state.configured.emitting() {
+            return Ok(state);
+        }
+        // The client may have read the terminal line before the writer records
+        // Emitted. Synchronize with that write, not with provider cleanup.
+        // Match the writer's stdout -> state lock order.
+        drop(state);
+        let _output = io::stdout().lock();
+        self.lock()
+    }
+
     fn owns_configured(&self, id: &PublicId) -> io::Result<bool> {
-        let mut state = self.lock()?;
+        let mut state = self.lock_configured_admission()?;
         state.configured.retire();
         Ok(state.configured.owns(id))
     }
@@ -672,7 +685,7 @@ impl Front {
             .as_ref()
             .filter(|_| self.native_only || configured_dispatch::handles(&name))
         {
-            let mut state = self.lock()?;
+            let mut state = self.lock_configured_admission()?;
             if state.calls.values().any(|entry| entry.id == *id) {
                 return Ok(Admission::Invalid);
             }

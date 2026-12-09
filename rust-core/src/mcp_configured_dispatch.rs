@@ -136,8 +136,18 @@ impl Dispatch {
         }
     }
 
+    // The public ID lives only until its terminal response is written.
+    // The single-flight worker lease may outlive that response during cleanup.
     pub(super) fn owns(&self, id: &PublicId) -> bool {
-        self.slot.as_ref().is_some_and(|slot| slot.id == *id)
+        self.slot
+            .as_ref()
+            .is_some_and(|slot| slot.id == *id && slot.phase != Phase::Emitted)
+    }
+
+    pub(super) fn emitting(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_some_and(|slot| slot.phase == Phase::Emitting)
     }
 
     pub(super) fn settled(&self) -> bool {
@@ -188,7 +198,11 @@ impl Dispatch {
     // Once the writer claims emission, cancellation is too late, matching the
     // existing typed frontend's commit point. Still reserve the exact ID.
     pub(super) fn cancel(&mut self, id: &PublicId) -> bool {
-        let Some(slot) = self.slot.as_mut().filter(|slot| slot.id == *id) else {
+        let Some(slot) = self
+            .slot
+            .as_mut()
+            .filter(|slot| slot.id == *id && slot.phase != Phase::Emitted)
+        else {
             return false;
         };
         if slot.phase == Phase::Pending && !slot.cancelled {
@@ -495,6 +509,11 @@ mod tests {
         assert!(d.cancel(&one));
         assert!(wire(poll(&mut d)).contains("Request cancelled"));
         d.emitted();
+        // A terminal wire response releases the public ID, not the worker lease.
+        assert!(!d.owns(&one));
+        assert!(!d.cancel(&one));
+        assert!(d.poll().is_none());
+        assert!(matches!(admit(&mut d, &one, handler()), Admission::Full));
         assert!(matches!(admit(&mut d, &two, handler()), Admission::Full));
         release.send(()).unwrap();
         wait_settled(&d);

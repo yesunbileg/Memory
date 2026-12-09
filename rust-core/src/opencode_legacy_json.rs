@@ -1,6 +1,6 @@
 //! Bounded old-layout text-only export projection. Unknown shapes stay portable.
 use super::super::opencode_json_rollout::{legacy_graph_image, name};
-use super::{NO, Result, iso, scalar};
+use super::{NO, Part, Result, append_groups, iso, scalar, visible_groups};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -63,27 +63,6 @@ struct Tokens {
     reasoning: Option<f64>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Part {
-    id: String,
-    #[serde(rename = "messageID")]
-    message_id: String,
-    #[serde(rename = "sessionID")]
-    session_id: String,
-    #[serde(rename = "type")]
-    kind: String,
-    text: String,
-    updated_at: Option<u64>,
-    time: Option<PartClock>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PartClock {
-    updated: Option<u64>,
-}
-
 fn project_name(source: &Path) -> Result<&str> {
     source
         .parent()
@@ -136,17 +115,15 @@ fn decode(source: &Path, captured: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<Value>
                 .and_then(|s| s.to_str())
                 .ok_or(NO)?;
             if part.id != name(&path, "prt_")?
-                || part.message_id != owner
-                || part.session_id != session.id
-                || part.kind != "text"
-                || part.text.is_empty()
+                || part.message_id.as_deref() != Some(owner)
+                || part.session_id.as_deref() != Some(session.id.as_str())
             {
                 return Err(NO);
             }
-            // The exporter emits one text part per message. No locale sort guess.
-            if parts.insert(owner.to_owned(), part).is_some() {
-                return Err(NO);
-            }
+            parts
+                .entry(owner.to_owned())
+                .or_insert_with(Vec::new)
+                .push(part);
         }
     }
     if messages.is_empty() {
@@ -159,37 +136,40 @@ fn decode(source: &Path, captured: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<Value>
     {
         return Err(NO);
     }
+    let conversation_model = messages
+        .iter()
+        .find_map(|m| m.model_id.as_deref().filter(|s| !s.is_empty()))
+        .map(str::to_owned);
     let mut models = Vec::new();
     let mut output = Vec::new();
     for message in messages {
-        let part = parts.remove(&message.id).ok_or(NO)?;
-        let mut item = json!({"native_id":message.id,"sequence":output.len()+1,
-            "role":message.role,"kind":"text","text":part.text,"timestamp":iso(message.time.created)?});
-        let mut update = None;
-        for clock in [
-            message.time.updated,
-            part.updated_at,
-            part.time.and_then(|t| t.updated),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            iso(clock)?;
-            update = update.max(Some(clock));
-        }
-        if let Some(clock) = update {
-            item["updated_at"] = json!(iso(clock)?);
-        }
-        if let Some(model) = scalar(message.model_id) {
-            if !models.contains(&model) {
-                models.push(model.clone());
+        let found = parts.remove(&message.id).unwrap_or_default();
+        let groups = visible_groups(found)?;
+        let model = scalar(message.model_id);
+        if !groups.is_empty() {
+            if let Some(model) = &model {
+                if !models.contains(model) {
+                    models.push(model.clone());
+                }
             }
-            item["model"] = json!(model);
         }
-        output.push(item);
+        append_groups(
+            &mut output,
+            groups,
+            &message.id,
+            &message.role,
+            message.time.created,
+            message.time.updated,
+            model.as_deref(),
+        )?;
     }
-    if !parts.is_empty() {
+    if !parts.is_empty() || output.is_empty() {
         return Err(NO);
+    }
+    if let Some(model) = conversation_model {
+        if !models.contains(&model) {
+            models.push(model);
+        }
     }
     let project = match scalar(session.directory) {
         Some(directory) => directory,

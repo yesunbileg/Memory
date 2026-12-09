@@ -326,10 +326,10 @@ pub fn run_sync_prompt(path: PathBuf, shim: Option<PathBuf>) -> Result<(), &'sta
 // After receiving input, the launcher must never silently run the other UI.
 pub(super) fn run_ordinary_prompt(
     path: PathBuf,
-    shim: PathBuf,
+    shim: Option<PathBuf>,
 ) -> Option<Result<(), &'static str>> {
-    let owner = admit_owner(path.clone(), Some(shim.clone()), true, true, false)
-        .or_else(|_| admit_owner(path, Some(shim), true, false, true))
+    let owner = admit_owner(path.clone(), shim.clone(), true, true, false)
+        .or_else(|_| admit_owner(path, shim, true, false, true))
         .ok()?
         .0;
     if owner.sync_binding.is_none()

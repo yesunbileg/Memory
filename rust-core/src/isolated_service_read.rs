@@ -107,6 +107,15 @@ fn valid_metadata(payload: &str, id: &str) -> bool {
         })
 }
 
+// serde's typed fields reject duplicate correlation keys; a generic JSON
+// object would silently keep the last id or messages field.
+#[derive(Deserialize)]
+struct ShowCorrelation {
+    id: String,
+    #[serde(rename = "messages")]
+    _messages: Vec<serde::de::IgnoredAny>,
+}
+
 fn checked_projection(
     bytes: &[u8],
     instance: &str,
@@ -128,12 +137,22 @@ fn checked_projection(
                     Err(INVALID)
                 };
             }
+            if let Kind::Show(id) = kind {
+                if !value.payload.trim_start().starts_with('{') {
+                    return Err(INVALID);
+                }
+                let shape: ShowCorrelation =
+                    serde_json::from_str(&value.payload).map_err(|_| INVALID)?;
+                return if shape.id == id {
+                    Ok(value.payload)
+                } else {
+                    Err(INVALID)
+                };
+            }
             let shape: Value = serde_json::from_str(&value.payload).map_err(|_| INVALID)?;
             if !shape.is_object()
                 || match kind {
-                    Kind::Show(id) => {
-                        shape["id"].as_str() != Some(id) || !shape["messages"].is_array()
-                    }
+                    Kind::Show(_) => unreachable!("validated above"),
                     Kind::Status => !shape["conversations"].is_u64(),
                     Kind::ConversationMetadata(_) => unreachable!("validated above"),
                     Kind::McpLocalStatus => {
@@ -366,6 +385,25 @@ mod tests {
             checked_projection(&bytes, key, Kind::Show("synthetic")).unwrap(),
             transcript
         );
+    }
+    #[test]
+    fn show_rejects_ambiguous_identity_and_messages() {
+        let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for payload in [
+            "{\"id\":\"foreign\",\"id\":\"chat\",\"messages\":[]}\n",
+            "{\"id\":\"chat\",\"messages\":null,\"messages\":[]}\n",
+            "[\"chat\",[]]\n",
+        ] {
+            let bytes = serde_json::to_vec(&json!({
+                "version":1, "archive_instance_id":instance, "projection":"show",
+                "chat_id":"chat", "payload":payload
+            }))
+            .unwrap();
+            assert_eq!(
+                checked_projection(&bytes, instance, Kind::Show("chat")),
+                Err(INVALID)
+            );
+        }
     }
     #[test]
     fn metadata_reply_requires_exact_shape_and_correlation() {

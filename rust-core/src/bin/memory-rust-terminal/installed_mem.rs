@@ -427,9 +427,13 @@ pub fn dispatch_if_installed(args: &[OsString]) -> Option<ExitCode> {
             Err(SERVICE_TTY)
         }));
     }
-    if terminal_ok() && inline_reader::size().is_ok_and(|(w, h)| w >= 32 && h >= 12) {
-        if let (Some(archive), Some(shim)) = (ordinary_archive(args), installed_shim(&executable)) {
-            if let Some(result) = chat_session::run_ordinary_prompt(archive, shim) {
+    // size() reserves the last physical terminal column. A 32-column
+    // terminal therefore has 31 usable cells; local input needs no shim.
+    if terminal_ok() && inline_reader::size().is_ok_and(|(w, h)| w >= 31 && h >= 12) {
+        if let Some(archive) = ordinary_archive(args) {
+            if let Some(result) =
+                chat_session::run_ordinary_prompt(archive, installed_shim(&executable))
+            {
                 return Some(report(result));
             }
         }

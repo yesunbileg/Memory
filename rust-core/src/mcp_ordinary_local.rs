@@ -7,7 +7,7 @@ use crate::{
     live_show::inspect_cli_owner_identity,
     local_call,
     mcp_local_scheduler::{Admission as Slot, Cancellation, LocalScheduler},
-    protected_status, tool_result, typed_transport as typed,
+    ordinary_status, tool_result, typed_transport as typed,
 };
 use memory_rust_catalog::{archive_status::optional_setting, mcp_input};
 use rusqlite::Transaction;
@@ -98,7 +98,7 @@ fn classify(tx: &Transaction<'_>) -> CatalogResult<Admission> {
             explicit_storage: false,
         });
     }
-    protected_status(tx).map(Admission::Local)
+    ordinary_status(tx).map(Admission::Local)
 }
 
 // Snapshot of the public contract from the locked SDK (1.30.0), generated

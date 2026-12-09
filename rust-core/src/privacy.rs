@@ -229,6 +229,8 @@ fn simple_assignment(text: &str) -> Option<Option<Range<usize>>> {
 }
 
 // Additional bounded grammar for independently delimited recovery records.
+// Closed assignments may repeat; no record admits an assignment separator
+// inside its value, or an expression continuing onto the next record.
 // Full-field context is retained for the short literal exemptions.
 fn neutral_recovery_line(text: &str) -> bool {
     let trimmed = text.trim_matches(horizontal);
@@ -358,24 +360,15 @@ fn recovery_assignments(text: &str) -> Option<Vec<Range<usize>>> {
     }
     let mut offset = 0;
     let mut spans = Vec::new();
-    let mut seen_assignment = false;
     while offset < text.len() {
         let rest = &text[offset..];
         let end = rest.find(['\r', '\n']).unwrap_or(rest.len());
         let field = &rest[..end];
         if let Some((span, consumed)) = recovery_triple(rest, field) {
-            if seen_assignment {
-                return None;
-            }
-            seen_assignment = true;
             spans.push(offset + span.start..offset + span.end);
             offset += consumed;
         } else {
             if let Some(span) = simple_assignment(field) {
-                if seen_assignment {
-                    return None;
-                }
-                seen_assignment = true;
                 if let Some(span) = span {
                     spans.push(offset + span.start..offset + span.end);
                 }

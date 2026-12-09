@@ -294,7 +294,10 @@ with tempfile.TemporaryDirectory(prefix="memory-native-replay-") as root:
     );
     let archive = expected["archive"].as_str().unwrap();
     packet["archive_instance_id"] = json!(archive);
-    let root = std::env::temp_dir().join(format!(
+    // Native admission requires secure ancestors. Cargo TMPDIR may be on
+    // a shared, world-writable mount; use the Linux sticky tmpfs for this
+    // private synthetic archive, without changing the production fence.
+    let root = Path::new("/tmp").join(format!(
         "memory-native-phase4-replay-{}-{archive}",
         std::process::id()
     ));
@@ -506,7 +509,7 @@ fn python_codex_dispatch_process_parity() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn python_unsupported_capture_compatibility_and_idempotency() {
+fn python_extended_dot_capture_native_idempotency() {
     use memory_rust_catalog::browser_capture_normalize::normalize_direct_dot_capture;
     use rusqlite::Connection;
     use std::{
@@ -562,8 +565,11 @@ with tempfile.TemporaryDirectory(prefix="memory-unsupported-oracle-") as root:
     );
     let archive = expected["archive"].as_str().unwrap();
     packet["archive_instance_id"] = json!(archive);
-    assert!(normalize_direct_dot_capture(&serde_json::to_vec(&packet).unwrap()).is_none());
-    let root = std::env::temp_dir().join(format!(
+    assert!(normalize_direct_dot_capture(&serde_json::to_vec(&packet).unwrap()).is_some());
+    // Native admission requires secure ancestors. Cargo TMPDIR may be on
+    // a shared, world-writable mount; use the Linux sticky tmpfs for this
+    // private synthetic archive, without changing the production fence.
+    let root = Path::new("/tmp").join(format!(
         "memory-native-unsupported-{}-{archive}",
         std::process::id()
     ));
@@ -660,7 +666,7 @@ native.main()
     );
     let receipts = json!([refused, send(&packet), send(&packet)]);
     assert_eq!(receipts, expected["receipts"]);
-    assert_eq!(fs::read_to_string(marker).unwrap().lines().count(), 3);
+    assert!(!marker.exists(), "native host invoked Python compatibility");
     let mut query = db
         .prepare("SELECT text FROM messages ORDER BY sequence")
         .unwrap();
@@ -670,4 +676,268 @@ native.main()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(json!(messages), expected["messages"]);
+}
+
+#[test]
+fn python_content_only_and_extended_envelope_parity() {
+    use memory_rust_catalog::browser_capture_normalize::{
+        normalize_direct_chatgpt_capture, normalize_direct_claude_capture,
+    };
+    let archive = "a".repeat(32);
+    let cases = json!([
+        {"adapter":"chatgpt-web","source":"chatgpt-web","archive_instance_id":archive,"extra":true,
+         "conversations":[{"externalId":"content-chat","provider":"openai","metadata":{"url":"https://chatgpt.com/c/content-chat","accountId":"acct","capturePrincipal":["user","acct"]},"messages":[{"role":"user","content":"Synthetic Монгол","createdAt":1,"metadata":{"id":"m1"}}]}]},
+        {"adapter":"claude-web","source":"claude-web","archive_instance_id":archive,"extra":true,
+         "conversations":[{"externalId":"content-claude","provider":"anthropic","metadata":{"url":"https://claude.ai/chat/content-claude","orgId":"org","capturePrincipal":["user","org"]},"messages":[{"role":"assistant","content":"Synthetic answer","createdAt":2,"metadata":{"id":"m2"},"parts":[]}]}]}
+    ]);
+    let expected = oracle(
+        r#"
+import json,sys
+from ai_memory import ingest,normalization
+normalization._native_part_plans=lambda messages:None
+print(json.dumps([ingest._normalize_packet(p) for p in json.load(sys.stdin)]))
+"#,
+        &cases,
+    );
+    for (i, packet) in cases.as_array().unwrap().iter().enumerate() {
+        let body = serde_json::to_vec(packet).unwrap();
+        let result = if i == 0 {
+            normalize_direct_chatgpt_capture(&body)
+        } else {
+            normalize_direct_claude_capture(&body)
+        };
+        assert_eq!(json!(result), expected[i], "provider case {i}");
+    }
+}
+
+#[test]
+fn python_isolated_gemini_alias_and_empty_parity() {
+    use memory_rust_catalog::browser_capture_normalize::normalize_isolated_capture;
+    let archive = "a".repeat(32);
+    let cases = json!([
+        {"adapter":"gemini-web","source":"gemini-web","archive_instance_id":archive,
+         "conversations":[{"externalId":"sample","metadata":{"accountId":"gemini-synthetic"},"messages":[{"role":"user","id":"turn-1:user","content":"Synthetic input","createdAt":1},{"role":"assistant","id":"turn-1:assistant","parts":[{"type":"text","text":"Synthetic output"},{"type":"thinking","text":"excluded"}]}]}]},
+        {"adapter":"gemini","source":"gemini-web","archive_instance_id":archive,"conversations":[]},
+        {"adapter":"dot-web","source":"dot-web","archive_instance_id":archive,"conversations":[]},
+        {"adapter":"chatgpt-web","source":"chatgpt-web-acct","archive_instance_id":archive,"conversations":[],"extra":true},
+        {"adapter":"claude-web","source":"claude-web-org","archive_instance_id":archive,"conversations":[]}
+    ]);
+    let expected = oracle(
+        r#"
+import io,json,struct,sys
+from ai_memory import native,normalization
+normalization._native_part_plans=lambda messages:None
+out=[]
+for packet in json.load(sys.stdin):
+    body=json.dumps(packet).encode()
+    out.append(json.loads(native._isolated_normalize(['raw'],io.BytesIO(struct.pack('<I',len(body))+body))))
+print(json.dumps(out))
+"#,
+        &cases,
+    );
+    for (i, packet) in cases.as_array().unwrap().iter().enumerate() {
+        let rows = normalize_isolated_capture(packet).expect("supported native shape");
+        let envelope = json!({"version":1,"archive_instance_id":archive,"conversations":rows});
+        assert_eq!(envelope, expected[i], "isolated case {i}");
+    }
+    let mut unsupported = cases[0].clone();
+    unsupported["conversations"][0]["messages"][0]["createdAt"] = json!(1.25);
+    let expected = oracle(
+        r#"
+import json,sys
+from ai_memory import ingest,normalization
+normalization._native_part_plans=lambda messages:None
+print(json.dumps(ingest._normalize_packet(json.load(sys.stdin))))
+"#,
+        &unsupported,
+    );
+    // Fractional timestamps are deliberately outside the integral-clock native scope.
+    assert!(expected.is_array());
+    assert!(normalize_isolated_capture(&unsupported).is_none());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn python_ordinary_empty_and_content_only_capture_replay() {
+    use rusqlite::Connection;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+    let archive = "b".repeat(32);
+    let origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+    let mut packets = vec![
+        json!({"adapter":"chatgpt-web","source":"chatgpt-web","archive_instance_id":archive,"extra":true,
+         "conversations":[{"externalId":"content-chat","provider":"openai","metadata":{"url":"https://chatgpt.com/c/content-chat","accountId":"acct","capturePrincipal":["user","acct"]},"messages":[{"role":"user","content":"Synthetic Монгол","createdAt":1,"metadata":{"id":"m1"}}]}]}),
+        json!({"adapter":"claude-web","source":"claude-web","archive_instance_id":archive,"extra":true,
+         "conversations":[{"externalId":"content-claude","provider":"anthropic","metadata":{"url":"https://claude.ai/chat/content-claude","orgId":"org","capturePrincipal":["user","org"]},"messages":[{"role":"assistant","content":"Synthetic answer","createdAt":2,"metadata":{"id":"m2"},"parts":[]}]}]}),
+    ];
+    let mut null_parts = packets[0].clone();
+    null_parts["conversations"][0]["externalId"] = json!("null-parts-chat");
+    null_parts["conversations"][0]["metadata"]["url"] =
+        json!("https://chatgpt.com/c/null-parts-chat");
+    null_parts["conversations"][0]["messages"][0]["parts"] = Value::Null;
+    packets.push(null_parts);
+    let gemini_account = format!("gemini-account-{}", "d".repeat(64));
+    let gemini = json!({"adapter":"gemini-web","source":"gemini-web","archive_instance_id":archive,"extra":true,
+        "conversations":[{"externalId":"gemini-alias","provider":"google","metadata":{"url":"https://gemini.google.com/app/gemini-alias","accountId":gemini_account},"messages":[{"role":"user","content":"Synthetic Gemini input","metadata":{"id":"turn-1:user"},"parts":[{"id":"p-1","type":"text","text":"Synthetic Gemini input"}]}]}]});
+    packets.push(gemini.clone());
+    let mut content_gemini = gemini;
+    content_gemini["conversations"][0]["externalId"] = json!("gemini-content");
+    content_gemini["conversations"][0]["metadata"]["url"] =
+        json!("https://gemini.google.com/app/gemini-content");
+    content_gemini["conversations"][0]["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("parts");
+    packets.push(content_gemini);
+    for (adapter, source) in [
+        ("dot-web", "dot-web"),
+        ("gemini", "gemini-web"),
+        ("gemini-web", "gemini-web"),
+        ("chatgpt-web", "chatgpt-web-acct"),
+        ("claude-web", "claude-web-org"),
+    ] {
+        packets.push(json!({"adapter":adapter,"source":source,"archive_instance_id":archive,"conversations":[],"extra":true}));
+    }
+    let expected = oracle(
+        r#"
+import json,sys,tempfile
+from pathlib import Path
+from ai_memory import ingest,normalization
+from ai_memory.store import Store
+normalization._native_part_plans=lambda messages:None
+packets=json.load(sys.stdin)
+with tempfile.TemporaryDirectory(prefix='memory-native-ordinary-oracle-') as root:
+    with Store(Path(root)/'archive.sqlite') as store:
+        store.set_setting('archive_instance_id',packets[0]['archive_instance_id'])
+        print(json.dumps([ingest.save_packet(store,p) for p in packets+packets]))
+"#,
+        &json!(packets),
+    );
+    let root = Path::new("/tmp").join(format!(
+        "memory-native-ordinary-extended-{}",
+        std::process::id()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let _guard = TempBinaryDir(root.clone());
+    let db_path = root.join("archive.sqlite");
+    let db = Connection::open(&db_path).unwrap();
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute_batch(include_str!("../../src/ai_memory/archive-schema-v1.sql"))
+        .unwrap();
+    db.execute_batch(include_str!(
+        "../../src/ai_memory/archive-schema-revisions.sql"
+    ))
+    .unwrap();
+    db.execute_batch("PRAGMA user_version=3; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;").unwrap();
+    db.execute("INSERT INTO settings(key,value) VALUES ('archive_instance_id',?1),('tui_auto_sync','false')",[json!(archive).to_string()]).unwrap();
+    let (bin, digest, _bin_guard) = native_binary();
+    let mut receipts = Vec::new();
+    for packet in packets.iter().chain(&packets) {
+        let mut child = Command::new(&bin)
+            .args([
+                "--ordinary-native-stdio",
+                "paired",
+                &digest,
+                "/bin/false",
+                db_path.to_str().unwrap(),
+                &archive,
+                origin,
+                origin,
+            ])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        memory_rust_catalog::native_messaging::write_frame(
+            &mut child.stdin.take().unwrap(),
+            packet,
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "native-only capture failed: {out:?}");
+        receipts.push(read_frame(&mut out.stdout.as_slice()).unwrap().unwrap());
+    }
+    assert_eq!(json!(receipts), expected);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn python_fake_isolated_writer_envelope_and_ack_loss() {
+    use memory_rust_catalog::{
+        browser_capture_normalize::normalize_isolated_capture,
+        native_discovery_envelope::{exchange_isolated_capture, isolated_capture_wire},
+    };
+    use std::{
+        io::Read,
+        os::unix::net::UnixStream,
+        thread,
+        time::{Duration, Instant},
+    };
+    let archive = "c".repeat(32);
+    let packet = json!({"adapter":"gemini-web","source":"gemini-web","archive_instance_id":archive,"conversations":[{"externalId":"isolated-chat","metadata":{"accountId":"synthetic"},"messages":[{"role":"user","id":"synthetic-id","content":"Synthetic isolated Монгол"}]}]});
+    let expected = oracle(
+        r#"
+import io,json,struct,sys
+from ai_memory import native,normalization
+normalization._native_part_plans=lambda messages:None
+body=json.dumps(json.load(sys.stdin)).encode()
+print(native._isolated_normalize(['raw'],io.BytesIO(struct.pack('<I',len(body))+body)).decode())
+"#,
+        &packet,
+    );
+    let records = normalize_isolated_capture(&packet).unwrap();
+    let wire = isolated_capture_wire(&archive, &records).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), expected);
+    for replay in [false, true] {
+        let (peer, mut writer) = UnixStream::pair().unwrap();
+        let expected = expected.clone();
+        let archive = archive.clone();
+        let server = thread::spawn(move || {
+            let mut size = [0; 4];
+            writer.read_exact(&mut size).unwrap();
+            let mut body = vec![0; u32::from_be_bytes(size) as usize];
+            writer.read_exact(&mut body).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+            assert_eq!(writer.read(&mut [0; 1]).unwrap(), 0);
+            let receipt = json!({"version":1,"archive_instance_id":archive,"receipt":{"conversations":1,"created":u8::from(!replay),"updated":0,"unchanged":u8::from(replay)}});
+            let response = serde_json::to_vec(&receipt).unwrap();
+            writer
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            writer.write_all(&response).unwrap();
+            receipt
+        });
+        let response =
+            exchange_isolated_capture(peer, &wire, Instant::now() + Duration::from_secs(5))
+                .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response).unwrap(),
+            server.join().unwrap()
+        );
+    }
+    let (peer, mut writer) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let mut data = Vec::new();
+        writer.read_to_end(&mut data).unwrap();
+        data
+    });
+    assert_eq!(
+        exchange_isolated_capture(peer, &wire, Instant::now() + Duration::from_secs(5)),
+        Err("capture_has_no_browser_ack")
+    );
+    let data = server.join().unwrap();
+    assert_eq!(
+        u32::from_be_bytes(data[..4].try_into().unwrap()) as usize,
+        wire.len()
+    );
+    assert_eq!(&data[4..], wire.as_slice());
 }

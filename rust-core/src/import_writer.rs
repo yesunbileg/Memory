@@ -3,6 +3,13 @@
 #[cfg(target_os = "linux")]
 pub mod isolated_owner;
 
+#[cfg(target_os = "linux")]
+#[path = "import_writer/canonical_live.rs"]
+mod canonical_live;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use canonical_live::apply_admitted_live_rows;
+
 use crate::import::{
     ImportError, PreparedConversation, PreparedMessage, prepare_normalized_packet,
 };
@@ -881,9 +888,8 @@ fn apply_ordinary_browser_rows(
             };
             let result = match mode {
                 GeminiCaptureMode::Stable => {
-                    if configured.is_none()
-                        && ordinary_dot_edit(&tx, normalized, &conversations)
-                            .map_err(|_| Browser::Unavailable)?
+                    if ordinary_dot_edit(&tx, normalized, &conversations)
+                        .map_err(|_| Browser::Unavailable)?
                     {
                         Ok(DetachedImportSummary {
                             inserted: 0,

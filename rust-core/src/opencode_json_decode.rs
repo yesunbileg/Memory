@@ -50,8 +50,10 @@ struct Message {
     time: Time,
 }
 
+// Parts carry provider bookkeeping fields that are not part of the visible
+// archive projection. Parent IDs and edit clocks remain independently checked.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Part {
     id: String,
     #[serde(rename = "messageID")]
@@ -60,15 +62,98 @@ struct Part {
     session_id: Option<String>,
     #[serde(rename = "type")]
     kind: String,
-    text: String,
+    text: Option<String>,
     updated_at: Option<u64>,
     time: Option<PartTime>,
+    visibility: Option<String>,
+    synthetic: Option<bool>,
+    ignored: Option<bool>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PartTime {
     updated: Option<u64>,
+}
+
+// The adapter's localeCompare is not a byte sort for arbitrary names. The
+// graph witness already produces byte-sorted paths; admit only a proven
+// equivalent ordering for multipart input.
+fn visible_groups(parts: Vec<Part>) -> Result<Vec<(&'static str, String, Option<u64>)>> {
+    if parts.len() > 1 {
+        let width = parts[0].id.len();
+        if parts.iter().any(|p| {
+            p.id.len() != width
+                || !p
+                    .id
+                    .as_bytes()
+                    .get(4..)
+                    .is_some_and(|tail| tail.iter().all(u8::is_ascii_digit))
+        }) {
+            return Err(NO);
+        }
+    }
+    let mut groups: Vec<(&'static str, String, Option<u64>)> = Vec::new();
+    for part in parts {
+        if part.synthetic == Some(true)
+            || part.ignored == Some(true)
+            || part.visibility.as_deref() == Some("hidden")
+        {
+            continue;
+        }
+        let kind = match part.kind.as_str() {
+            "text" => "text",
+            "reasoning" if part.visibility.as_deref() == Some("ui") => "thinking_summary",
+            _ => continue,
+        };
+        let Some(text) = part.text.filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let updated = part.updated_at.max(part.time.and_then(|t| t.updated));
+        if let Some(clock) = updated {
+            iso(clock)?;
+        }
+        if let Some((previous, body, clock)) = groups.last_mut() {
+            if *previous == kind {
+                body.push_str(&text);
+                *clock = (*clock).max(updated);
+                continue;
+            }
+        }
+        groups.push((kind, text, updated));
+    }
+    Ok(groups)
+}
+
+fn append_groups(
+    output: &mut Vec<Value>,
+    groups: Vec<(&'static str, String, Option<u64>)>,
+    id: &str,
+    role: &str,
+    created: u64,
+    message_updated: Option<u64>,
+    model: Option<&str>,
+) -> Result<()> {
+    let timestamp = iso(created)?;
+    let mut counts = HashMap::<&str, usize>::new();
+    for (kind, text, part_updated) in groups {
+        let ordinal = counts.entry(kind).or_default();
+        let native_id = if kind == "text" && *ordinal == 0 {
+            id.to_owned()
+        } else {
+            format!("{id}:{kind}:{ordinal}")
+        };
+        *ordinal += 1;
+        let mut row = json!({"native_id":native_id, "sequence":output.len()+1,
+            "role":role,"kind":kind,"text":text,"timestamp":timestamp});
+        if let Some(clock) = message_updated.max(part_updated) {
+            row["updated_at"] = json!(iso(clock)?);
+        }
+        if let Some(model) = model {
+            row["model"] = json!(model);
+        }
+        output.push(row);
+    }
+    Ok(())
 }
 
 // In this bounded epoch range a fractional IEEE double second rounds to the
@@ -178,8 +263,6 @@ pub(super) fn decode(source: &Path, files: Vec<(PathBuf, Vec<u8>)>) -> Result<Ve
             .ok_or(NO)?;
         let part: Part = serde_json::from_slice(&raw).map_err(|_| NO)?;
         if part_id != part.id
-            || part.kind != "text"
-            || part.text.is_empty()
             || part.message_id.as_deref().is_some_and(|id| id != parent)
             || part
                 .session_id
@@ -202,50 +285,40 @@ pub(super) fn decode(source: &Path, files: Vec<(PathBuf, Vec<u8>)>) -> Result<Ve
         // for tied timestamps. Do not replace it with lexicographic order.
         return Err(NO);
     }
+    let conversation_model = messages
+        .iter()
+        .find_map(|m| m.model_id.as_deref().filter(|s| !s.is_empty()))
+        .map(str::to_owned);
     let mut models = Vec::new();
     let mut normalized = Vec::new();
     for message in messages {
-        let found = parts.remove(&message.id).ok_or(NO)?;
-        if found.len() > 1 {
-            let width = found[0].id.len();
-            if found
-                .iter()
-                .any(|p| p.id.len() != width || !p.id[4..].bytes().all(|c| c.is_ascii_digit()))
-            {
-                // The adapter calls localeCompare; only equal-width ASCII
-                // digit tails (or a single part) have a portable exact order.
-                return Err(NO);
+        let found = parts.remove(&message.id).unwrap_or_default();
+        let groups = visible_groups(found)?;
+        let model = scalar(message.model_id);
+        if !groups.is_empty() {
+            if let Some(model) = &model {
+                if !models.contains(model) {
+                    models.push(model.clone());
+                }
             }
         }
-        let mut text = String::new();
-        let mut update = message.time.updated;
-        for part in found {
-            text.push_str(&part.text);
-            for clock in [part.updated_at, part.time.and_then(|t| t.updated)]
-                .into_iter()
-                .flatten()
-            {
-                iso(clock)?;
-                update = update.max(Some(clock));
-            }
-        }
-        let mut item = json!({
-            "native_id":message.id,"sequence":normalized.len()+1,"role":message.role,
-            "kind":"text","text":text,"timestamp":iso(message.time.created)?
-        });
-        if let Some(clock) = update {
-            item["updated_at"] = json!(iso(clock)?);
-        }
-        if let Some(model) = scalar(message.model_id) {
-            if !models.contains(&model) {
-                models.push(model.clone());
-            }
-            item["model"] = json!(model);
-        }
-        normalized.push(item);
+        append_groups(
+            &mut normalized,
+            groups,
+            &message.id,
+            &message.role,
+            message.time.created,
+            message.time.updated,
+            model.as_deref(),
+        )?;
     }
-    if !parts.is_empty() {
+    if !parts.is_empty() || normalized.is_empty() {
         return Err(NO);
+    }
+    if let Some(model) = conversation_model {
+        if !models.contains(&model) {
+            models.push(model);
+        }
     }
     Ok(vec![json!({
         "platform":"opencode","account":"local","external_id":session.id,

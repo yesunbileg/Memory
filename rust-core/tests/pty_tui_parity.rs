@@ -295,3 +295,115 @@ fn narrow_reader_keeps_scroll_footer_and_last_line_visible() {
         assert!(screen.lines().count() <= 10);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_unconfigured_chat_stays_native_on_real_pty() {
+    let result = Command::new("python3")
+        .args(["-I", "-c", r#"
+import ast, fcntl, os, pty, select, shutil, sqlite3, struct, subprocess, sys, tempfile, termios, time
+from pathlib import Path
+root, binary = map(Path, sys.argv[1:])
+source = ast.parse((root / 'mem.py').read_text())
+messages = next(ast.literal_eval(n.value) for n in source.body
+    if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name)
+    and t.id == 'ASK_ERROR_MESSAGES' for t in n.targets))
+expected = messages['not_configured'].encode()
+# Execute the actual Python command handlers in an inert local state.
+from types import SimpleNamespace
+mem = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == 'Mem')
+methods = [n for n in mem.body if isinstance(n, ast.FunctionDef)
+           and n.name in {'cmd_sync', 'stop_job'}]
+oracle = {}
+exec(compile(ast.Module(body=methods, type_ignores=[]), 'mem.py', 'exec'), oracle)
+actions = []
+state = SimpleNamespace(job=None, sync_activity={}, archive_error_code='',
+    archive_loading=False, archive_error=False, archive_status={'notebook_configured': False},
+    cmd_setup=lambda: actions.append('setup'), toast=lambda msg: actions.append(msg))
+oracle['cmd_sync'](state)
+assert actions == ['setup']
+oracle['stop_job'](state)
+stop_message = actions[-1].encode()
+with tempfile.TemporaryDirectory(prefix='lane11-', dir='/tmp') as tmp:
+    directory = Path(tmp)
+    launcher = directory / 'mem'
+    shutil.copy2(binary, launcher)
+    db = directory / 'fixture.sqlite'
+    conn = sqlite3.connect(db)
+    for schema in ['archive-schema-v1.sql', 'archive-schema-revisions.sql']:
+        conn.executescript((root / 'src/ai_memory' / schema).read_text())
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA user_version=3')
+    conn.execute('INSERT INTO settings (key,value) VALUES (?,?)',
+                 ('archive_instance_id', '"0123456789abcdef0123456789abcdef"'))
+    conn.commit()
+    before = list(conn.iterdump())
+    db.chmod(0o600)
+    conn.close()
+    shim = directory / 'mem-python'
+    shim.write_text('#!/bin/sh\n: > shim-called\nexit 17\n')
+    shim.chmod(0o700)
+    for width, with_shim in [(54, True), (100, True), (32, False), (100, False)]:
+        if not with_shim:
+            shim.unlink(missing_ok=True)
+        master, slave = pty.openpty()
+        initial = termios.tcgetattr(slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, width, 0, 0))
+        proc = subprocess.Popen([launcher, '--db', db], cwd=directory,
+            env={'TERM': 'xterm-256color', 'HOME': tmp, 'PATH': '/usr/bin:/bin'},
+            stdin=slave, stdout=slave, stderr=slave)
+        def expect(needle):
+            output = bytearray()
+            deadline = time.monotonic() + 5
+            while needle not in output and time.monotonic() < deadline:
+                if select.select([master], [], [], .05)[0]:
+                    output.extend(os.read(master, 8192))
+                assert len(output) < 2 * 1024 * 1024
+                if proc.poll() is not None:
+                    break
+            assert needle in output, (width, with_shim, bytes(output[-3000:]), proc.poll())
+            assert os.readlink(f'/proc/{proc.pid}/exe') == str(launcher)
+            assert not (directory / 'shim-called').exists()
+        try:
+            expect(b'> ')
+            os.write(master, 'synthetic 質問'.encode() + b'\x7f?\r')
+            expect(b' '.join(expected.split()[:2]))
+            os.write(master, b'/stop\r')
+            expect(stop_message)
+            os.write(master, b'/sync\r')
+            expect(b'Memory | /setup')
+            os.write(master, b'\r')
+            expect(b'AI Memory')
+            os.write(master, ' 質問'.encode() + b'\x7f')
+            expect('AI Memory 質'.encode())
+            os.write(master, b'\x18')
+            expect('Тохиргоо цуцлагдлаа.'.encode())
+            os.write(master, b'/provider\r')
+            expect('Provider шүүлтүүр'.encode())
+            os.write(master, b'\x1b')
+            expect(b'Provider selection cancelled.')
+            os.write(master, b'/exit\r')
+            assert proc.wait(timeout=5) == 0
+            assert termios.tcgetattr(slave) == initial
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+        conn = sqlite3.connect(db)
+        assert list(conn.iterdump()) == before
+        conn.close()
+"#])
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .arg(env!("CARGO_BIN_EXE_memory-rust-terminal"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
